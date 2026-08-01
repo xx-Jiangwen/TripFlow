@@ -5,6 +5,9 @@ from src.llm import LLMConfig, LLM
 
 
 def test_llm_config_loads():
+    api_key = os.getenv("ANTHROPIC_API_KEY") or os.getenv("OPENAI_API_KEY") or os.getenv("DASHSCOPE_API_KEY")
+    if not api_key:
+        pytest.skip("未配置 API Key，跳过配置加载测试")
     cfg = LLMConfig("config/models.yaml")
     assert cfg.default_model in ("claude", "qwen", "openai")
     assert cfg.api_key is not None or cfg.api_key_env
