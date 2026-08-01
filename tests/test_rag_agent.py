@@ -1,10 +1,12 @@
 # tests/test_rag_agent.py
+import os
 import pytest
 from src.agents.rag_agent import rag_agent
 from src.rag_store import RAGStore
 from src.models import ParsedConstraint
 
 
+@pytest.mark.skipif(not os.getenv("ANTHROPIC_API_KEY"), reason="ANTHROPIC_API_KEY 未配置")
 @pytest.mark.asyncio
 async def test_rag_agent_returns_knowledge():
     from src.llm import LLM
