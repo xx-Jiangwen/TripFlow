@@ -1,0 +1,13 @@
+# TripFlow 主配置
+app:
+  name: TripFlow
+  version: 0.1.0
+
+rag:
+  chunk_size: 500
+  chunk_overlap: 50
+  top_k: 5
+  guide_dir: data/guides
+
+mock:
+  data_dir: data/mock
