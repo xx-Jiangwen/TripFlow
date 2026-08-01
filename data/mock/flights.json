@@ -1,0 +1,11 @@
+{
+  "东京": [
+    {"airline": "中国国航", "price_cny": 2200, "depart": "08:00", "arrive": "12:30", "duration_min": 210},
+    {"airline": "东方航空", "price_cny": 1850, "depart": "14:00", "arrive": "18:20", "duration_min": 200},
+    {"airline": "春秋航空", "price_cny": 1200, "depart": "06:30", "arrive": "11:00", "duration_min": 210}
+  ],
+  "大阪": [
+    {"airline": "中国国航", "price_cny": 2400, "depart": "09:00", "arrive": "13:00", "duration_min": 180},
+    {"airline": "南方航空", "price_cny": 2000, "depart": "13:00", "arrive": "17:00", "duration_min": 180}
+  ]
+}
