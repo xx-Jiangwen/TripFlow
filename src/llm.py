@@ -1,0 +1,69 @@
+"""统一 LLM 调用封装，支持 Claude / Qwen / OpenAI 切换"""
+
+import os
+import yaml
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+class LLMConfig:
+    """从 models.yaml 加载的模型配置"""
+    def __init__(self, config_path: str = "config/models.yaml"):
+        with open(config_path) as f:
+            data = yaml.safe_load(f)
+        self.default_model = data["default_model"]
+        model_cfg = data["models"][self.default_model]
+        self.api_type = model_cfg["api_type"]
+        self.model = model_cfg["model"]
+        self.api_key_env = model_cfg["api_key_env"]
+        self.api_key = os.getenv(self.api_key_env)
+        self.max_tokens = model_cfg.get("max_tokens", 4096)
+        self.temperature = model_cfg.get("temperature", 0.3)
+        self.base_url = model_cfg.get("base_url", None)
+        if not self.api_key:
+            raise ValueError(f"环境变量 {self.api_key_env} 未设置")
+
+
+class LLM:
+    """统一 LLM 接口"""
+
+    def __init__(self, config_path: str = "config/models.yaml"):
+        self.cfg = LLMConfig(config_path)
+
+    async def chat(self, system: str, user: str) -> str:
+        if self.cfg.api_type == "anthropic":
+            return await self._call_anthropic(system, user)
+        elif self.cfg.api_type in ("openai", "openai_compatible"):
+            return await self._call_openai(system, user)
+        else:
+            raise ValueError(f"不支持的 api_type: {self.cfg.api_type}")
+
+    async def _call_anthropic(self, system: str, user: str) -> str:
+        import anthropic
+        client = anthropic.AsyncAnthropic(api_key=self.cfg.api_key)
+        response = await client.messages.create(
+            model=self.cfg.model,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+            max_tokens=self.cfg.max_tokens,
+            temperature=self.cfg.temperature,
+        )
+        return response.content[0].text
+
+    async def _call_openai(self, system: str, user: str) -> str:
+        from openai import AsyncOpenAI
+        kwargs = {"api_key": self.cfg.api_key}
+        if self.cfg.base_url:
+            kwargs["base_url"] = self.cfg.base_url
+        client = AsyncOpenAI(**kwargs)
+        response = await client.chat.completions.create(
+            model=self.cfg.model,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            max_tokens=self.cfg.max_tokens,
+            temperature=self.cfg.temperature,
+        )
+        return response.choices[0].message.content
