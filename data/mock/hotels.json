@@ -1,0 +1,11 @@
+{
+  "东京": [
+    {"name": "浅草超级酒店", "price_cny_per_night": 350, "rating": 4.2, "area": "浅草"},
+    {"name": "新宿华盛顿酒店", "price_cny_per_night": 480, "rating": 4.0, "area": "新宿"},
+    {"name": "上野东横酒店", "price_cny_per_night": 280, "rating": 3.8, "area": "上野"}
+  ],
+  "大阪": [
+    {"name": "心斋桥舒适酒店", "price_cny_per_night": 320, "rating": 4.1, "area": "心斋桥"},
+    {"name": "梅田都酒店", "price_cny_per_night": 450, "rating": 4.3, "area": "梅田"}
+  ]
+}

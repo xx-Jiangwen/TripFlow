@@ -1,0 +1,17 @@
+{
+  "东京": [
+    {"name": "浅草寺", "rating": 4.4, "duration_min": 90, "category": "历史", "lat": 35.7148, "lng": 139.7967},
+    {"name": "涩谷天空", "rating": 4.5, "duration_min": 120, "category": "观景", "lat": 35.6580, "lng": 139.7016},
+    {"name": "筑地市场", "rating": 4.3, "duration_min": 150, "category": "美食", "lat": 35.6654, "lng": 139.7707},
+    {"name": "秋叶原", "rating": 4.2, "duration_min": 180, "category": "购物", "lat": 35.7022, "lng": 139.7745},
+    {"name": "新宿御苑", "rating": 4.3, "duration_min": 120, "category": "自然", "lat": 35.6852, "lng": 139.7100},
+    {"name": "东京塔", "rating": 4.4, "duration_min": 90, "category": "观景", "lat": 35.6586, "lng": 139.7454},
+    {"name": "明治神宫", "rating": 4.5, "duration_min": 100, "category": "历史", "lat": 35.6764, "lng": 139.6993},
+    {"name": "银座", "rating": 4.1, "duration_min": 120, "category": "购物", "lat": 35.6717, "lng": 139.7650}
+  ],
+  "大阪": [
+    {"name": "大阪城", "rating": 4.4, "duration_min": 120, "category": "历史", "lat": 34.6873, "lng": 135.5262},
+    {"name": "道顿堀", "rating": 4.3, "duration_min": 150, "category": "美食", "lat": 34.6687, "lng": 135.5013},
+    {"name": "环球影城", "rating": 4.7, "duration_min": 480, "category": "娱乐", "lat": 34.6654, "lng": 135.4323}
+  ]
+}
