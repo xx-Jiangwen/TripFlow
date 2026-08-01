@@ -1,0 +1,24 @@
+default_model: claude
+
+models:
+  claude:
+    api_type: anthropic
+    model: claude-sonnet-5-20251001
+    api_key_env: ANTHROPIC_API_KEY
+    max_tokens: 4096
+    temperature: 0.3
+
+  qwen:
+    api_type: openai_compatible
+    model: qwen-max
+    api_key_env: DASHSCOPE_API_KEY
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    max_tokens: 4096
+    temperature: 0.3
+
+  openai:
+    api_type: openai
+    model: gpt-4o
+    api_key_env: OPENAI_API_KEY
+    max_tokens: 4096
+    temperature: 0.3
