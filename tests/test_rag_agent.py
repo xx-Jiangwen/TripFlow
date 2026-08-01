@@ -13,5 +13,5 @@ async def test_rag_agent_returns_knowledge():
     parsed = ParsedConstraint(dest="东京", days=5, interests=["美食"])
     result = await rag_agent(llm, store, parsed)
     assert len(result) > 0
-    assert result[0]["content"]
-    assert result[0]["src"]
+    assert result[0].content
+    assert result[0].src
