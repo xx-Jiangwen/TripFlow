@@ -1,7 +1,8 @@
 """TripFlow 核心数据模型"""
 
 from pydantic import BaseModel
-from typing import Optional
+from typing import Annotated, Optional
+import operator
 
 
 class ParsedConstraint(BaseModel):
@@ -52,7 +53,7 @@ class TripState(BaseModel):
     searches: Optional[dict] = None
     knowledge: Optional[list] = None
     itinerary: Optional[Itinerary] = None
-    errors: list[str] = []
+    errors: Annotated[list[str], operator.add] = []
 
 
 # --- 搜索数据模型 ---
