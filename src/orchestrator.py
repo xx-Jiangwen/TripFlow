@@ -19,33 +19,33 @@ async def parse_node(state: TripState) -> dict:
         parsed = await parse_agent(llm, state.raw_query)
         return {"parsed": parsed}
     except Exception as e:
-        return {"errors": state.errors + [f"意图解析失败: {e}"]}
+        return {"errors": [f"意图解析失败: {e}"]}
 
 
 async def search_node(state: TripState) -> dict:
     """搜索比价节点"""
     if not state.parsed:
-        return {"errors": state.errors + ["搜索跳过：缺少解析结果"]}
+        return {"errors": ["搜索跳过：缺少解析结果"]}
     try:
         llm = LLM()
         mcp = MockMCPServer()
         results = await search_agent(llm, mcp, state.parsed)
         return {"searches": results}
     except Exception as e:
-        return {"errors": state.errors + [f"搜索失败: {e}"]}
+        return {"errors": [f"搜索失败: {e}"]}
 
 
 async def rag_node(state: TripState) -> dict:
     """RAG 知识检索节点"""
     if not state.parsed:
-        return {"errors": state.errors + ["RAG 跳过：缺少解析结果"]}
+        return {"errors": ["RAG 跳过：缺少解析结果"]}
     try:
         llm = LLM()
         store = RAGStore()
         results = await rag_agent(llm, store, state.parsed)
         return {"knowledge": results}
     except Exception as e:
-        return {"errors": state.errors + [f"RAG 检索失败: {e}"]}
+        return {"errors": [f"RAG 检索失败: {e}"]}
 
 
 async def plan_node(state: TripState) -> dict:
@@ -66,7 +66,7 @@ async def plan_node(state: TripState) -> dict:
                 title="生成失败",
                 status="error",
             ),
-            "errors": state.errors + [f"行程规划失败: {e}"],
+            "errors": [f"行程规划失败: {e}"],
         }
 
 
