@@ -1,33 +1,40 @@
 <template>
-  <div class="input-panel">
-    <h3 class="panel-title">📝 输入需求</h3>
-    <el-input
-      v-model="inputText"
-      type="textarea"
-      :rows="4"
-      placeholder="输入你的旅行需求，比如：东京玩3天预算5000喜欢美食"
-      :disabled="loading"
-    />
-    <div class="examples">
-      <el-button
-        v-for="ex in examples"
-        :key="ex"
-        size="small"
-        @click="fillExample(ex)"
-        :disabled="loading"
-      >
-        {{ ex }}
-      </el-button>
-    </div>
-    <el-button
-      type="primary"
-      :loading="loading"
-      :disabled="!inputText.trim()"
-      @click="handleSubmit"
-      class="submit-btn"
-    >
-      {{ loading ? '生成中...' : '生成行程' }}
-    </el-button>
+  <div :class="['input-panel', mode]">
+    <template v-if="mode === 'landing'">
+      <div class="landing-content">
+        <h1 class="logo">🧳 TripFlow</h1>
+        <p class="subtitle">说一句话，出行程单</p>
+        <el-input
+          v-model="inputText"
+          type="textarea"
+          :rows="3"
+          placeholder="输入你的旅行需求，比如：东京玩3天预算5000喜欢美食"
+          :disabled="loading"
+          class="landing-input"
+        />
+        <div class="examples">
+          <el-button
+            v-for="ex in examples"
+            :key="ex"
+            size="small"
+            @click="fillExample(ex)"
+            :disabled="loading"
+          >
+            {{ ex }}
+          </el-button>
+        </div>
+        <el-button
+          type="primary"
+          :loading="loading"
+          :disabled="!inputText.trim()"
+          @click="handleSubmit"
+          class="submit-btn"
+          size="large"
+        >
+          {{ loading ? '生成中...' : '生成行程' }}
+        </el-button>
+      </div>
+    </template>
 
     <div v-if="loading || error" class="progress-section">
       <el-steps :active="activeStep" finish-status="success" align-center>
@@ -47,6 +54,7 @@
 import { ref } from 'vue'
 
 const props = defineProps<{
+  mode: 'landing' | 'chat'
   loading: boolean
   steps: string[]
   activeStep: number
@@ -84,19 +92,38 @@ function stepStatus(index: number): '' | 'wait' | 'process' | 'finish' | 'error'
 .input-panel {
   padding: 20px;
 }
-.panel-title {
-  margin-bottom: 12px;
-  font-size: 16px;
+.input-panel.landing {
+  padding: 0;
+}
+.landing-content {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 60px 40px;
+}
+.logo {
+  font-size: 48px;
+  margin: 0;
+}
+.subtitle {
+  font-size: 18px;
+  color: #606266;
+  margin: 0;
+}
+.landing-input {
+  max-width: 600px;
+  width: 100%;
 }
 .examples {
-  margin: 12px 0;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  justify-content: center;
 }
 .submit-btn {
-  width: 100%;
-  margin-bottom: 16px;
+  width: 200px;
 }
 .progress-section {
   margin-top: 16px;
