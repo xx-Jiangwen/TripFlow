@@ -54,6 +54,8 @@ class TripState(BaseModel):
     knowledge: Optional[list] = None
     itinerary: Optional[Itinerary] = None
     errors: Annotated[list[str], operator.add] = []
+    context: Optional[str] = None          # 新增：对话上下文
+    previous_itinerary: Optional[Itinerary] = None  # 新增：历史行程
 
 
 # --- 搜索数据模型 ---
