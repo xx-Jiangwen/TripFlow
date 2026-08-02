@@ -79,7 +79,7 @@ async function handleSubmit(query: string) {
     const response = await axios.post<Itinerary | { error: string; errors?: string[] }>(
       '/api/plan',
       { raw_query: query },
-      { timeout: 60000 }
+      { timeout: 180000 }
     )
     clearInterval(progressTimer)
     activeStep.value = 4
