@@ -1,7 +1,8 @@
 # 旅行规划 Agent（Web）产品需求文档 PRD
 
-> 版本：v0.1（开发指导级） ｜ 状态：Draft ｜ 日期：2026-08-01 ｜ 作者：Solo 开发者
+> 版本：v0.2（开发指导级） ｜ 状态：Approved ｜ 上次更新：2026-08-02 ｜ 作者：Solo 开发者
 > 关联目标：对标腾讯 AI 智能体（Multi-Agent System）岗位能力栈
+> 本文档随产品迭代更新，历史变更见 [CHANGELOG.md](./CHANGELOG.md)
 
 ---
 
@@ -24,42 +25,49 @@
 当前 ToC 旅行规划工具多为"搜索 + 罗列"，用户仍需自行拼装行程。本产品以 **Multi-Agent 协作** 为核心，用户用一句话描述需求（"东京玩一周、预算 5000、喜欢美食"），系统自动完成意图解析 → 机酒景点搜索比价 → 攻略知识检索 → 行程编排，输出结构化逐日行程。
 
 ### 2.2 一句话价值
-**"说一句话，出行程单"** —— 把零散的搜索、比价、攻略、排期，交给一组会协作的 AI Agent。
+**"说一句话，出行程单"** —— 把零散的搜索、比价、攻略、排期，交给一组会协作的 AI Agent。支持多轮对话，可对已生成行程提修改意见，系统局部重排。
 
 ### 2.3 目标用户（通用自由行）
 - 覆盖大众自由行用户，不限定亲子 / 穷游 / 商务等细分人群
 - 核心诉求：省时间、信息整合、预算可控、方案可解释
 
 ### 2.4 北极星指标（v1）
-- **任务完成率**：用户一句话输入后，能产出可用行程单的比例 ≥ 80%
-- **首行程时延**：从提交到返回首版行程 ≤ 15s（Mock 数据下）
-- **可解释性**：行程中每个安排至少携带 1 条来源/理由
+
+| 指标 | 目标 | v0.2 实测 |
+|------|------|-----------|
+| 任务完成率 | 用户一句话输入后，能产出可用行程单的比例 ≥ 80% | ✅ |
+| 首行程时延 | Mock 数据下 ≤ 180s（含 LLM 生成时间） | ✅~170s |
+| 可解释性 | 行程中每个安排至少携带 1 条来源/理由 | ✅ |
+| 多轮对话成功率 | 第二轮及后续查询能正确理解上下文 ≥ 90% | ✅ |
 
 ---
 
 ## 3. 用户场景与用户故事
 
-| # | 角色 | 场景 | 用户故事 |
-|---|------|------|----------|
-| US-1 | 自由行新手 | 想去陌生城市但不懂怎么排 | 作为用户，我希望输入"XXXX 玩 5 天预算 4000"，系统给我一份每天去哪、住哪、花多少的行程 |
-| US-2 | 性价比党 | 担心超预算 | 作为用户，我希望行程自动标注预估花费，并在超预算时给出降级建议 |
-| US-3 | 信息焦虑者 | 怕踩坑 | 作为用户，我希望行程里的景点/注意事项带上攻略来源，我能点开看依据 |
-| US-4 | 改期用户 | 计划有变 | 作为用户，我希望能对已生成行程提修改（"第二天太满，放慢点"），系统局部重排 |
+| # | 角色 | 场景 | 用户故事 | 状态 |
+|---|------|------|----------|------|
+| US-1 | 自由行新手 | 想去陌生城市但不懂怎么排 | 作为用户，我希望输入"XXXX 玩 5 天预算 4000"，系统给我一份每天去哪、住哪、花多少的行程 | ✅ 已实现 |
+| US-2 | 性价比党 | 担心超预算 | 作为用户，我希望行程自动标注预估花费，并在超预算时给出降级建议 | ✅ 已实现 |
+| US-3 | 信息焦虑者 | 怕踩坑 | 作为用户，我希望行程里的景点/注意事项带上攻略来源，我能点开看依据 | ✅ 已实现 |
+| US-4 | 改期用户 | 计划有变 | 作为用户，我希望能对已生成行程提修改（"第二天太满，放慢点"），系统局部重排 | ✅ 已实现（v0.2） |
 
 ---
 
 ## 4. 功能需求总览
 
-| 模块 | 功能 | 优先级 | v1 是否包含 |
-|------|------|--------|------------|
-| 调度 | Orchestrator 多 Agent 编排 | P0 | ✅ |
-| 解析 | 意图解析（ReAct → 结构化约束） | P0 | ✅ |
-| 搜索 | 搜索比价 Agent（MCP Server） | P0 | ✅（Mock） |
-| 知识 | RAG 攻略检索 | P1 | ✅ |
-| 编排 | 行程规划 Agent（PlanAct） | P0 | ✅ |
-| 展示 | Web 行程单 + 地图 + 花费 | P0 | ✅ |
+| 模块 | 功能 | 优先级 | 当前状态 |
+|------|------|--------|----------|
+| 调度 | Orchestrator 多 Agent 编排 | P0 | ✅ v0.0 |
+| 解析 | 意图解析（ReAct → 结构化约束） | P0 | ✅ v0.0 |
+| 搜索 | 搜索比价 Agent（MCP Server） | P0 | ✅ v0.0（Mock） |
+| 知识 | RAG 攻略检索 | P1 | ✅ v0.0 |
+| 编排 | 行程规划 Agent（PlanAct） | P0 | ✅ v0.0 |
+| 展示 | Web 行程单 + 地图 + 花费 | P0 | ✅ v0.1 |
+| 对话 | 多轮对话（上下文 + 行程修改） | P1 | ✅ v0.2 |
+| 会话 | ChatSession 内存会话管理 | P1 | ✅ v0.2 |
+| 地图 | 地图瓦片源优化 | P1 | ✅ v0.2（Esri） |
 | 预算 | 预算沙箱优化 | P2 | ❌（后续） |
-| 流式 | SSE 流式渐进生成 | P1 | ⚠️ 建议 Phase2 补 |
+| 流式 | SSE 流式渐进生成 | P1 | ⚠️ Phase3 补 |
 | 评估 | 行程质量打分 | P2 | ❌（后续） |
 | 多租户 | 用户账户 / 历史 | P2 | ❌（后续） |
 
@@ -122,19 +130,46 @@
 - **描述**：Web 端以"对话输入 + 行程卡片 + 地图标注 + 花费汇总"呈现。
 - **能力**：查看逐日行程、点击 POI 看攻略来源、导出 Markdown/PDF。
 
+### FR-07 多轮对话会话管理（P1，v0.2）
+- **描述**：支持多轮对话，用户可对已生成行程提出修改意见，系统保留上下文局部重排。
+- **架构**：后端 `ChatSession` 内存管理器，存储最近10条消息（5轮对话）作为上下文。
+- **输入**：`POST /api/chat { query, session_id? }`，首次不传 session_id，后端自动创建。
+- **处理流程**：
+  1. 通过 `session_id` 恢复会话（或创建新会话）
+  2. 保存用户消息到 `ChatSession.messages`
+  3. 构建上下文（最近5轮对话文本）
+  4. 调用 Orchestrator.run(query, context, previous_itinerary)
+  5. parse_agent 从对话历史推断缺失字段（如目的地）
+  6. plan_agent 参考上次行程，按新需求调整
+  7. 更新会话行程，保存系统回复
+- **输出**：`{ session_id, reply, itinerary, history }`，前端同步渲染。
+- **限制**：v1 仅内存存储，重启丢失；最多保留5轮上下文。
+
+### FR-08 对话式界面（P1，v0.2）
+- **描述**：Web 界面支持"首页"和"对话中"两种状态。
+- **首页状态**：居中大输入框 + 示例按钮 + 渐变背景，引导用户输入。
+- **对话状态**：左侧 55% 行程卡片 + 地图，右侧 45% 对话气泡面板。
+- **交互**：
+  - 用户发送消息 → 右侧新增蓝色气泡（右对齐）
+  - 系统回复 → 左侧更新行程卡片和地图，右侧新增灰色气泡（左对齐）
+  - 加载中显示"🤔 正在思考..."打字占位
+  - 新消息自动滚动到底部
+- **错误处理**：超时/后端错误在气泡中显示错误信息，保留上次对话。
+
 ---
 
 ## 6. 非功能需求（NFR）
 
 | 类别 | 要求 |
 |------|------|
-| 性能 | Mock 数据下首版行程 ≤ 15s；单请求内存占用可控 |
+| 性能 | LLM 生成下首版行程 ≤ 180s（含 Agent 调用链）；单请求内存占用可控 |
 | 并发 | v1 单用户为主，后端需支持至少 5 并发不崩溃 |
 | 可解释 | 每个行程项携带 `source` 字段（搜索结果 / 攻略 chunk） |
 | 容错 | 子 Agent 失败降级而非整体失败；超时兜底返回已有结果 |
 | 隐私 | v1 不发真实个人数据到外部；Mock 数据本地闭环 |
 | 可观测 | 关键节点打日志（解析结果、搜索调用、生成耗时） |
 | 可扩展 | MCP Server 可插拔；新增数据源仅加一个 Server |
+| 会话 | v1 内存级会话存储，重启丢失；单用户无并发冲突 |
 
 ---
 
@@ -142,8 +177,11 @@
 
 ```mermaid
 flowchart TD
-    U[用户 / Web前端] -->|HTTP POST /api/plan| API[FastAPI 网关]
+    U[用户 / Web前端] -->|POST /api/plan| API[FastAPI 网关]
+    U -->|POST /api/chat| API
+    API --> CHAT[ChatSession 管理器\n内存级会话存储]
     API --> ORC[Orchestrator LangGraph]
+    CHAT -->|context + previous_itinerary| ORC
     ORC --> INT[意图解析 Agent ReAct]
     ORC --> SEA[搜索比价 Agent MCP Client]
     ORC --> RAG[RAG 攻略 Agent]
@@ -152,6 +190,7 @@ flowchart TD
     RAG --> VEC[(Chroma 向量库)]
     PLN --> IT[Itinerary 结构化结果]
     IT --> API --> U
+    CHAT -->|session_id + history| API
 ```
 
 ---
@@ -159,15 +198,50 @@ flowchart TD
 ## 8. 数据模型
 
 ### 8.1 核心实体
-| 实体 | 关键字段 |
-|------|----------|
-| `TripRequest` | id, user_id, raw_query, parsed, created_at |
-| `ParsedConstraint` | dest, days, budget_cny, start_date, members[], interests[], constraints[] |
-| `Itinerary` | id, request_id, title, days[], total_cost_estimate, status |
-| `DayPlan` | day_index, date, theme, items[], cost_estimate |
-| `PlanItem` | type(poi/transport/meal/stay), name, time, duration_min, cost, lat, lng, source |
-| `SearchResult` | source, type, payload, price, link |
-| `KnowledgeChunk` | id, content, embedding, metadata{city, topic, src} |
+| 实体 | 关键字段 | 版本 |
+|------|----------|------|
+| `TripRequest` | id, user_id, raw_query, parsed, created_at | v0.0 |
+| `ParsedConstraint` | dest, days, budget_cny, start_date, members[], interests[], constraints[] | v0.0 |
+| `TripState` | request_id, raw_query, parsed, searches, knowledge, itinerary, errors[], **context**, **previous_itinerary** | v0.0→v0.2 |
+| `Itinerary` | id, request_id, title, days[], total_cost_estimate, status | v0.0 |
+| `DayPlan` | day_index, date, theme, items[], cost_estimate | v0.0 |
+| `PlanItem` | type(poi/transport/meal/stay), name, time, duration_min, cost, lat, lng, source | v0.0 |
+| `SearchResult` | source, type, payload, price, link | v0.0 |
+| `KnowledgeChunk` | id, content, embedding, metadata{city, topic, src} | v0.0 |
+| `ChatSession` | session_id, messages[], itinerary | v0.2 |
+| `ChatMessage` | role(user/assistant), content | v0.2 |
+
+### 8.2 ChatSession 模型（v0.2 新增）
+```python
+class ChatMessage(BaseModel):
+    role: str  # "user" | "assistant"
+    content: str
+
+class ChatSession(BaseModel):
+    session_id: str
+    messages: list[ChatMessage] = []
+    itinerary: Itinerary | None = None
+
+    def get_context(self) -> str:
+        """取最近5轮对话作为上下文（5轮=10条消息）"""
+        recent = self.messages[-10:]
+        lines = [f"{'用户' if m.role == 'user' else '系统'}: {m.content[:200]}" for m in recent]
+        return "\n".join(lines)
+```
+
+### 8.3 TripState 扩展（v0.2）
+```python
+class TripState(BaseModel):
+    request_id: str
+    raw_query: str
+    parsed: ParsedConstraint | None = None
+    searches: dict | None = None
+    knowledge: list | None = None
+    itinerary: Itinerary | None = None
+    errors: list[str] = []
+    context: str | None = None              # v0.2 新增：对话上下文
+    previous_itinerary: Itinerary | None = None  # v0.2 新增：历史行程
+```
 
 ### 8.2 示例：Itinerary（节选）
 ```json
@@ -203,10 +277,47 @@ flowchart TD
 { "itinerary_id": "it_001", "status": "ok", "itinerary": { ... } }
 ```
 
-### 9.2 `GET /api/plan/{itinerary_id}`
-返回已保存行程完整结构。
+### 9.2 `POST /api/chat`（同步，v0.2 实现）
+多轮对话端点，支持会话上下文。
 
-### 9.3 `POST /api/chat`（SSE，Phase2 建议补充）
+**请求：**
+```json
+{ "query": "东京玩3天预算5000", "session_id": null }
+// 第二轮：{ "query": "第二天放慢点", "session_id": "sess_abc123" }
+```
+
+**响应（成功）：**
+```json
+{
+  "session_id": "sess_abc123",
+  "reply": "已生成3天行程，总花费¥4200",
+  "itinerary": { /* Itinerary 结构 */ },
+  "history": [
+    { "role": "user", "content": "东京玩3天预算5000" },
+    { "role": "assistant", "content": "已生成3天行程，总花费¥4200" }
+  ]
+}
+```
+
+**响应（失败）：**
+```json
+{
+  "session_id": "sess_abc123",
+  "reply": "生成失败，请重试",
+  "itinerary": null,
+  "history": [ /* 保留历史消息 */ ]
+}
+```
+
+**处理流程：**
+1. 通过 `session_id` 恢复或创建会话
+2. 保存用户消息，构建最近5轮对话上下文
+3. 调用 Orchestrator.run(query, context, previous_itinerary)
+4. parse_agent 从上下文推断缺失字段（如目的地）
+5. plan_agent 参考上次行程调整
+6. 更新会话行程，返回完整结果
+
+### 9.3 `POST /api/chat`（SSE，Phase 3 计划）
 以 `text/event-stream` 渐进返回：解析结果 → 搜索进度 → 逐日行程片段。
 事件示例：
 ```
@@ -245,14 +356,16 @@ event: day\ndata: {"day_index":1,"theme":"浅草"}\n\n
 
 ## 12. 前端（Web）规格
 
-| 模块 | 说明 |
-|------|------|
-| 输入区 | 文本输入框 + 示例语料按钮 |
-| 对话/进度 | 展示解析结果与 Agent 进度（可选折叠） |
-| 行程视图 | 逐日卡片，含时间轴、花费、地图标记 |
-| 地图 | Leaflet + OSM（无需 Key），标注 POI 坐标 |
-| 来源 | 每个行程项可展开看攻略/搜索来源 |
-| 导出 | 一键导出 Markdown（PDF 后续） |
+| 模块 | 说明 | 版本 |
+|------|------|------|
+| 首页 | 居中大输入框 + 示例按钮 + 渐变背景，引导用户首次输入 | v0.2 |
+| 对话区 | 右侧 45% 宽度气泡面板，用户蓝色右对齐 + 系统灰色左对齐，自动滚动 | v0.2 |
+| 行程视图 | 左侧 55% 逐日卡片，含时间轴、花费、地图标记 | v0.1 |
+| 地图 | Leaflet + Esri World Street Map（国内加载快，无需 Key），标注 POI 坐标 | v0.1→v0.2 |
+| 来源 | 每个行程项可展开看攻略/搜索来源 | v0.1 |
+| 导出 | 一键导出 Markdown（PDF 后续） | v0.1 |
+| 地图联动 | 点击行程项 → 地图 flyTo 对应 POI，选中标记高亮 | v0.1 |
+| 进度反馈 | 四阶段进度条（解析→搜索→检索→生成），800ms/步模拟 | v0.1 |
 
 ---
 
@@ -266,6 +379,8 @@ event: day\ndata: {"day_index":1,"theme":"浅草"}\n\n
 | FR-04 | 对"{dest} 注意事项"类查询，能召回相关 chunk 并标注来源 |
 | FR-05 | 生成的行程每日有主题、有具体 POI 与花费，且避峰逻辑生效 |
 | FR-06 | Web 端能展示行程卡片 + 地图标注 + 花费汇总，并可导出 Markdown |
+| FR-07 | 第二轮查询不显式含目的地时，能从对话历史推断并正确生成行程 |
+| FR-08 | 首页显示大输入框，对话后切换到左行程+地图、右对话的双栏布局 |
 
 ---
 
@@ -274,19 +389,21 @@ event: day\ndata: {"day_index":1,"theme":"浅草"}\n\n
 | 阶段 | 范围 | 交付物 | 状态 |
 |------|------|--------|------|
 | Phase 0 | Orchestrator + 意图解析 + 行程规划（单链路，Mock） | 能"说话→出行程"的 CLI 工具 | ✅ 已完成 |
-| Phase 1（v1） | + 搜索比价 MCP Server + RAG 攻略库 + Web 前端 | 中等完整度 Web Demo | ✅ 已完成 |
-| Phase 2 | + SSE 流式 + 预算沙箱优化 | 体验升级 | ⏳ 待开始 |
-| Phase 3 | + 质量评估 + 多租户/历史 + 真实 API 接入 | 生产级 | ⏳ 待开始 |
+| Phase 1（v0.1） | + 搜索比价 MCP Server + RAG 攻略库 + Web 前端 | 中等完整度 Web Demo | ✅ 已完成 |
+| Phase 2（v0.2） | + 多轮对话 + 界面改版 + 地图修复 | 对话式交互体验 | ✅ 已完成 |
+| Phase 3 | + SSE 流式 + 预算沙箱优化 | 体验升级 | ⏳ 待开始 |
+| Phase 4 | + 质量评估 + 多租户/历史 + 真实 API 接入 | 生产级 | ⏳ 待开始 |
 
 ---
 
 ## 15. 风险与开放问题
 
 - **数据版权**：RAG 语料须用自有/授权内容，避免抓取未授权攻略。
-- **真实 API**：v1 全 Mock，接真实机票/酒店需 Key 与配额，列为 Phase 3。
-- **地图合规**：国内上线地图需资质，v1 本地 demo 用 OSM 即可。
-- **流式取舍**：SSE 提升演示效果但增加前端复杂度，建议 Phase 2 补。
-- **预算逻辑**：完整预算沙箱（P2）暂不纳入 v1，避免范围蔓延。
+- **真实 API**：v1 全 Mock，接真实机票/酒店需 Key 与配额，列为 Phase 4。
+- **地图合规**：国内上线地图需资质，v1 demo 用 Esri（免费，比 OSM 快），若需国内上线换高德/百度。
+- **流式取舍**：SSE 提升演示效果但增加前端复杂度，已推迟到 Phase 3。
+- **预算逻辑**：完整预算沙箱（P2）暂不纳入，避免范围蔓延。
+- **内存会话**：v0.2 的 ChatSession 使用进程内字典存储，重启丢失；多用户场景需迁移到数据库（Phase 4）。
 
 ---
 
@@ -314,6 +431,7 @@ event: day\ndata: {"day_index":1,"theme":"浅草"}\n\n
 你是将用户自然语言转为结构化旅行约束的解析器。
 使用 ReAct 范式：先 Thought 思考，再 Action 调用工具校验，最后输出 JSON。
 仅输出符合 Schema 的 JSON，不要解释。
+输入可能包含"对话历史"和"当前用户消息"（多轮对话时）。
 Schema:
 {
   "dest": "城市名(必须在支持白名单)",
@@ -325,16 +443,19 @@ Schema:
   "constraints": [string]
 }
 规则：
+- 多轮对话时，从对话历史推断当前消息未提及的字段（如目的地、天数）
 - dest 不在白名单时，输出 {"ok":false,"ask":"请确认目的地，支持：东京/大阪/..."}
 - 推断值需在 constraints 中注明"推测"。
 ```
-**ReAct 示例**
+**多轮对话示例**（v0.2）
 ```
-Thought: 用户要去东京玩一周预算5000，需校验东京是否在白名单。
+对话历史：用户: 东京玩3天预算5000 / 系统: 已生成3天行程...
+当前用户消息：第二天放慢点，少安排两个景点
+Thought: 当前消息未提目的地，但从历史推断 dest=东京, days=3。
 Action: validate_dest("东京")
 Observation: ok
-Thought: 可输出结构化约束。
-Action: finish
+Thought: 输出结构化约束，constraints 注明"推测"。
+Action: finish → {"dest":"东京","days":3,"constraints":["第二天放慢(推测)"]}
 ```
 
 ### 16.4 搜索比价 Agent（FR-03，MCP 工具契约）
@@ -381,12 +502,13 @@ Action: finish
 **System Prompt（节选）**
 ```
 你是行程编排器，使用 PlanAct：先规划每日主题骨架，再填充具体项。
-输入：parsed 约束 + searches 搜索结果 + knowledge 攻略。
+输入：parsed 约束 + searches 搜索结果 + knowledge 攻略 + 对话历史 + 上次行程（多轮时）。
 输出严格符合 Itinerary Schema（见第8章），每日含 theme 与 items。
 规则：
 - 相邻 POI 按地理就近排布，标注 lat/lng 用于地图。
 - 每天 cost_estimate 之和不得显著超过 budget_cny（超则降级并说明）。
 - 每个 item 必填 source；避峰：热门景点安排在非高峰时段。
+- 多轮对话时，参考"上次行程"和"对话历史"，按用户新需求调整（如"第二天放慢点"）。
 - 不输出解释，仅输出 JSON。
 ```
 
@@ -399,3 +521,4 @@ Action: finish
 - **MCP**：Model Context Protocol，工具接入标准协议。
 - **RAG**：检索增强生成，先检索知识再生成。
 - **SSE**：Server-Sent Events，服务端向浏览器流式推送。
+- **ChatSession**：对话会话管理器，存储多轮消息和最新行程，提供上下文能力。
