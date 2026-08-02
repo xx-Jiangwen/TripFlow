@@ -82,7 +82,11 @@ async def plan_node(state: TripState) -> dict:
         llm = LLM()
         searches = state.searches or {}
         knowledge = state.knowledge or []
-        itinerary = await plan_agent(llm, state.parsed, searches, knowledge)
+        itinerary = await plan_agent(
+            llm, state.parsed, searches, knowledge,
+            context=state.context,
+            previous_itinerary=state.previous_itinerary,
+        )
         if state.errors:
             itinerary.status = "partial"
         logger.info(f"[{state.request_id}] ✅ 行程生成完成: {len(itinerary.days)}天, ¥{itinerary.total_cost_estimate:.0f}, 总耗时={time.time()-t0:.1f}s")
@@ -118,11 +122,14 @@ class Orchestrator:
         builder.set_finish_point("plan")
         return builder.compile()
 
-    async def run(self, query: str) -> TripState:
+    async def run(self, query: str, context: str | None = None,
+                  previous_itinerary: Itinerary | None = None) -> TripState:
         """执行一次完整行程规划"""
         initial = TripState(
             request_id=f"req_{uuid.uuid4().hex[:8]}",
             raw_query=query,
+            context=context,
+            previous_itinerary=previous_itinerary,
         )
         result = await self.graph.ainvoke(initial)
         return TripState(**result)
