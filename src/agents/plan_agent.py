@@ -43,8 +43,10 @@ SYSTEM_PROMPT = """你是旅行行程编排器。
 - 仅输出 JSON，不要解释"""
 
 
-async def plan_agent(llm, parsed: ParsedConstraint, searches: dict, knowledge: list) -> Itinerary:
-    """生成行程规划"""
+async def plan_agent(llm, parsed: ParsedConstraint, searches: dict,
+                     knowledge: list, context: str | None = None,
+                     previous_itinerary: Itinerary | None = None) -> Itinerary:
+    """生成行程规划（支持多轮对话上下文）"""
     # 精简攻略知识（只保留关键内容，缩短 prompt）
     knowledge_texts = []
     for k in knowledge:
@@ -60,6 +62,24 @@ async def plan_agent(llm, parsed: ParsedConstraint, searches: dict, knowledge: l
     hotels_text = '; '.join([f"{h['name']} ¥{h['price_cny_per_night']}/晚" for h in searches.get('hotels', [])])
     attractions_text = '; '.join([f"{a['name']} ¥{a.get('cost', 0)}" for a in searches.get('attractions', [])])
 
+    # 构建对话上下文块
+    context_block = ""
+    if context:
+        context_block = f"""
+对话历史（最近5轮）：
+{context}
+"""
+    prev_itinerary_block = ""
+    if previous_itinerary:
+        prev_days = []
+        for d in previous_itinerary.days:
+            items_summary = "; ".join([f"{i.name}" for i in d.items[:3]])
+            prev_days.append(f"  第{d.day_index}天({d.theme}): {items_summary}")
+        prev_itinerary_block = f"""
+上次生成的行程（共{len(previous_itinerary.days)}天，总花费¥{previous_itinerary.total_cost_estimate:.0f}）：
+{chr(10).join(prev_days)}
+"""
+
     context = f"""
 用户需求：
 - 目的地：{parsed.dest}
@@ -68,7 +88,8 @@ async def plan_agent(llm, parsed: ParsedConstraint, searches: dict, knowledge: l
 - 兴趣：{', '.join(parsed.interests)}
 - 成员：{', '.join(parsed.members)}
 - 其他约束：{'; '.join(parsed.constraints)}
-
+{context_block}
+{prev_itinerary_block}
 搜索结果：
 - 航班：{flights_text}
 - 酒店：{hotels_text}
