@@ -274,7 +274,7 @@ event: day\ndata: {"day_index":1,"theme":"浅草"}\n\n
 | 阶段 | 范围 | 交付物 | 状态 |
 |------|------|--------|------|
 | Phase 0 | Orchestrator + 意图解析 + 行程规划（单链路，Mock） | 能"说话→出行程"的 CLI 工具 | ✅ 已完成 |
-| Phase 1（v1） | + 搜索比价 MCP Server + RAG 攻略库 + Web 前端 | 中等完整度 Web Demo | ⏳ 待开始 |
+| Phase 1（v1） | + 搜索比价 MCP Server + RAG 攻略库 + Web 前端 | 中等完整度 Web Demo | ✅ 已完成 |
 | Phase 2 | + SSE 流式 + 预算沙箱优化 | 体验升级 | ⏳ 待开始 |
 | Phase 3 | + 质量评估 + 多租户/历史 + 真实 API 接入 | 生产级 | ⏳ 待开始 |
 

@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 .chroma/
 dist/
+frontend/dist/
 *.egg-info/
 .claude/settings.local.json
 node_modules/
