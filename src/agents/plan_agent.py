@@ -45,6 +45,11 @@ SYSTEM_PROMPT = """你是旅行行程编排器。
 
 async def plan_agent(llm, parsed: ParsedConstraint, searches: dict, knowledge: list) -> Itinerary:
     """生成行程规划"""
+    # 将 KnowledgeChunk 对象转为 dict（JSON 序列化需要）
+    knowledge_dicts = []
+    for k in knowledge:
+        knowledge_dicts.append(k.model_dump() if hasattr(k, 'model_dump') else k)
+
     context = f"""
 用户需求：
 - 目的地：{parsed.dest}
@@ -60,7 +65,7 @@ async def plan_agent(llm, parsed: ParsedConstraint, searches: dict, knowledge: l
 - 景点：{json.dumps(searches.get('attractions', []), ensure_ascii=False)}
 
 攻略知识：
-{json.dumps(knowledge, ensure_ascii=False, indent=2)}
+{json.dumps(knowledge_dicts, ensure_ascii=False, indent=2)}
 """
     response = await llm.chat(SYSTEM_PROMPT, context)
     data = json.loads(response)
