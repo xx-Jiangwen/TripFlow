@@ -1,11 +1,12 @@
 <template>
-  <el-button
+  <button
+    class="export-btn"
     :disabled="!itinerary"
     @click="handleExport"
-    class="export-btn"
   >
-    💾 导出 Markdown
-  </el-button>
+    <span class="material-symbols-outlined" style="font-size: 18px;">download</span>
+    导出 Markdown
+  </button>
 </template>
 
 <script setup lang="ts">
@@ -42,9 +43,8 @@ async function handleExport() {
 
   try {
     await navigator.clipboard.writeText(md)
-    ElMessage.success('已复制到剪贴板')
+    alert('✅ 已复制到剪贴板')
   } catch {
-    // Fallback: download as file
     const blob = new Blob([md], { type: 'text/markdown' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -56,13 +56,29 @@ async function handleExport() {
 }
 </script>
 
-<script lang="ts">
-import { ElMessage } from 'element-plus'
-</script>
-
 <style scoped>
 .export-btn {
-  width: 100%;
-  margin-top: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  font-size: var(--text-label-md);
+  font-weight: 600;
+  font-family: var(--font-label);
+  color: var(--on-surface-variant);
+  background: var(--surface-container-low);
+  border: 1px solid var(--outline-variant);
+  border-radius: var(--radius);
+  cursor: pointer;
+  transition: all 0.2s;
+}
+.export-btn:hover:not(:disabled) {
+  background: var(--primary-container);
+  color: var(--on-primary);
+  border-color: var(--primary-container);
+}
+.export-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 </style>

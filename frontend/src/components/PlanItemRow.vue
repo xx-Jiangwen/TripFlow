@@ -1,19 +1,22 @@
 <template>
-  <div class="plan-item" @click="handleClick">
-    <el-tag :type="tagType" size="small" class="item-tag">
-      {{ typeLabel }}
-    </el-tag>
-    <span class="item-time" v-if="item.time">{{ item.time }}</span>
-    <span class="item-name">{{ item.name }}</span>
-    <span class="item-cost" :class="{ free: item.cost === 0 }">
-      {{ item.cost > 0 ? `¥${item.cost}` : '免费' }}
-    </span>
-    <el-popover placement="bottom" :width="300" trigger="click">
-      <template #reference>
-        <el-button link size="small" class="source-btn">来源</el-button>
-      </template>
-      <div class="source-content">{{ item.source }}</div>
-    </el-popover>
+  <div class="timeline-item" :class="[`type-${item.type}`]" @click="handleClick">
+    <div class="timeline-icon">
+      <span class="material-symbols-outlined fill">{{ iconName }}</span>
+    </div>
+    <div class="timeline-card glass-card">
+      <div class="card-header">
+        <h4 class="item-name">{{ item.name }}</h4>
+        <span v-if="item.time" class="item-time">{{ item.time }}</span>
+      </div>
+      <p class="item-desc">{{ item.source }}</p>
+      <div class="card-footer">
+        <span class="cost-tag" :class="{ free: item.cost === 0 }">
+          <span class="material-symbols-outlined" style="font-size: 14px;">payments</span>
+          {{ item.cost > 0 ? `¥${item.cost}` : '免费' }}
+        </span>
+        <span class="source-tag">{{ typeLabel }}</span>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -29,9 +32,9 @@ const typeLabel = computed(() => {
   return map[props.item.type] || props.item.type
 })
 
-const tagType = computed(() => {
-  const map: Record<string, string> = { poi: '', transport: 'warning', meal: 'danger', stay: 'success' }
-  return map[props.item.type] || ''
+const iconName = computed(() => {
+  const map: Record<string, string> = { poi: 'storefront', transport: 'directions_bus', meal: 'ramen_dining', stay: 'hotel' }
+  return map[props.item.type] || 'circle'
 })
 
 function handleClick() {
@@ -42,45 +45,118 @@ function handleClick() {
 </script>
 
 <style scoped>
-.plan-item {
+.timeline-item {
+  display: flex;
+  gap: 16px;
+  position: relative;
+  padding-bottom: 24px;
+}
+
+.timeline-item::before {
+  content: '';
+  position: absolute;
+  left: 19px;
+  top: 40px;
+  bottom: 0;
+  width: 2px;
+  background: linear-gradient(to bottom, var(--outline-variant), transparent);
+}
+
+.timeline-item:last-child::before {
+  display: none;
+}
+
+.timeline-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-full);
+  background: var(--surface-bright);
+  border: 1px solid var(--surface-container-lowest);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  z-index: 1;
+  font-size: 20px;
+}
+
+.type-poi .timeline-icon { color: var(--secondary-container); }
+.type-meal .timeline-icon { color: #d35400; }
+.type-transport .timeline-icon { color: var(--primary-container); }
+.type-stay .timeline-icon { color: var(--secondary); }
+
+.timeline-card {
+  flex: 1;
+  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.2s, box-shadow 0.2s;
+  cursor: pointer;
+}
+
+.timeline-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-md);
+}
+
+.card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-bottom: 4px;
+}
+
+.item-name {
+  font-family: var(--font-label);
+  font-size: var(--text-label-md);
+  font-weight: 600;
+  color: var(--on-surface);
+}
+
+.item-time {
+  font-size: var(--text-label-sm);
+  font-weight: 600;
+  color: var(--secondary);
+  flex-shrink: 0;
+  margin-left: 8px;
+}
+
+.item-desc {
+  font-size: var(--text-label-sm);
+  color: var(--on-surface-variant);
+  margin-bottom: 8px;
+  line-height: 1.4;
+}
+
+.card-footer {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 0;
-  border-bottom: 1px solid #f0f0f0;
-  cursor: pointer;
-  transition: background 0.2s;
 }
-.plan-item:hover {
-  background: #f5f7fa;
-}
-.item-tag {
-  flex-shrink: 0;
-}
-.item-time {
-  color: #909399;
-  font-size: 13px;
-  flex-shrink: 0;
-}
-.item-name {
-  flex: 1;
-  font-size: 14px;
-}
-.item-cost {
-  flex-shrink: 0;
-  font-size: 13px;
-  color: #e6a23c;
+
+.cost-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  background: var(--surface-container-high);
+  border-radius: var(--radius-full);
+  font-size: var(--text-label-sm);
+  color: var(--on-surface);
   font-weight: 500;
 }
-.item-cost.free {
+
+.cost-tag.free {
   color: #67c23a;
 }
-.source-btn {
-  flex-shrink: 0;
-}
-.source-content {
-  font-size: 13px;
-  line-height: 1.6;
-  color: #606266;
+
+.source-tag {
+  padding: 2px 8px;
+  background: var(--primary-fixed);
+  border-radius: var(--radius-full);
+  font-size: var(--text-label-sm);
+  color: var(--on-primary-fixed-variant);
+  font-weight: 500;
 }
 </style>
