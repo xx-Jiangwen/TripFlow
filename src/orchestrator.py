@@ -1,5 +1,7 @@
 """Orchestrator — LangGraph 状态机编排多 Agent"""
 
+import logging
+import time
 import uuid
 from langgraph.graph import StateGraph
 from src.models import TripState, Itinerary
@@ -11,14 +13,25 @@ from src.agents.search_agent import search_agent
 from src.agents.rag_agent import rag_agent
 from src.agents.plan_agent import plan_agent
 
+logger = logging.getLogger("tripflow")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("[%(asctime)s] [%(name)s] %(message)s", datefmt="%H:%M:%S"))
+    logger.addHandler(handler)
+
 
 async def parse_node(state: TripState) -> dict:
     """意图解析节点"""
+    logger.info(f"[{state.request_id}] 📝 阶段1/4：解析意图... query={state.raw_query}")
+    t0 = time.time()
     try:
         llm = LLM()
         parsed = await parse_agent(llm, state.raw_query)
+        logger.info(f"[{state.request_id}] ✅ 解析完成: dest={parsed.dest}, days={parsed.days}, 耗时={time.time()-t0:.1f}s")
         return {"parsed": parsed}
     except Exception as e:
+        logger.error(f"[{state.request_id}] ❌ 解析失败: {e}")
         return {"errors": [f"意图解析失败: {e}"]}
 
 
@@ -26,12 +39,19 @@ async def search_node(state: TripState) -> dict:
     """搜索比价节点"""
     if not state.parsed:
         return {"errors": ["搜索跳过：缺少解析结果"]}
+    logger.info(f"[{state.request_id}] 🔍 阶段2/4：搜索比价... dest={state.parsed.dest}")
+    t0 = time.time()
     try:
         llm = LLM()
         mcp = MockMCPServer()
         results = await search_agent(llm, mcp, state.parsed)
+        n_flights = len(results.get("flights", []))
+        n_hotels = len(results.get("hotels", []))
+        n_attractions = len(results.get("attractions", []))
+        logger.info(f"[{state.request_id}] ✅ 搜索完成: 航班={n_flights}, 酒店={n_hotels}, 景点={n_attractions}, 耗时={time.time()-t0:.1f}s")
         return {"searches": results}
     except Exception as e:
+        logger.error(f"[{state.request_id}] ❌ 搜索失败: {e}")
         return {"errors": [f"搜索失败: {e}"]}
 
 
@@ -39,12 +59,16 @@ async def rag_node(state: TripState) -> dict:
     """RAG 知识检索节点"""
     if not state.parsed:
         return {"errors": ["RAG 跳过：缺少解析结果"]}
+    logger.info(f"[{state.request_id}] 📚 阶段2/4：检索攻略... dest={state.parsed.dest}")
+    t0 = time.time()
     try:
         llm = LLM()
         store = RAGStore()
         results = await rag_agent(llm, store, state.parsed)
+        logger.info(f"[{state.request_id}] ✅ 攻略检索完成: {len(results)} 条, 耗时={time.time()-t0:.1f}s")
         return {"knowledge": results}
     except Exception as e:
+        logger.error(f"[{state.request_id}] ❌ 攻略检索失败: {e}")
         return {"errors": [f"RAG 检索失败: {e}"]}
 
 
@@ -52,6 +76,8 @@ async def plan_node(state: TripState) -> dict:
     """行程规划节点"""
     if not state.parsed:
         return {"itinerary": Itinerary(title="无法生成行程", status="error")}
+    logger.info(f"[{state.request_id}] 📋 阶段3/4：生成行程... 搜索数据={len(state.searches or {})}类, 攻略={len(state.knowledge or [])}条")
+    t0 = time.time()
     try:
         llm = LLM()
         searches = state.searches or {}
@@ -59,8 +85,10 @@ async def plan_node(state: TripState) -> dict:
         itinerary = await plan_agent(llm, state.parsed, searches, knowledge)
         if state.errors:
             itinerary.status = "partial"
+        logger.info(f"[{state.request_id}] ✅ 行程生成完成: {len(itinerary.days)}天, ¥{itinerary.total_cost_estimate:.0f}, 总耗时={time.time()-t0:.1f}s")
         return {"itinerary": itinerary}
     except Exception as e:
+        logger.error(f"[{state.request_id}] ❌ 行程生成失败: {e}")
         return {
             "itinerary": Itinerary(
                 title="生成失败",
