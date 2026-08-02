@@ -1,5 +1,6 @@
 """行程规划 Agent — 使用 PlanAct 范式生成结构化逐日行程"""
 
+import json
 from src.models import ParsedConstraint, Itinerary
 
 SYSTEM_PROMPT = """你是旅行行程编排器。
