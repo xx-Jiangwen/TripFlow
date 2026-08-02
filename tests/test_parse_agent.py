@@ -14,8 +14,8 @@ def test_system_prompt_contains_required_elements():
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(
-    not os.getenv("ANTHROPIC_API_KEY"),
-    reason="ANTHROPIC_API_KEY 未配置，跳过集成测试",
+    not (os.getenv("ANTHROPIC_API_KEY") or os.getenv("DASHSCOPE_API_KEY") or os.getenv("OPENAI_API_KEY")),
+    reason="未配置 API Key，跳过集成测试",
 )
 async def test_parse_agent_returns_parsed_constraint():
     """集成测试：需要有效的 API Key"""
