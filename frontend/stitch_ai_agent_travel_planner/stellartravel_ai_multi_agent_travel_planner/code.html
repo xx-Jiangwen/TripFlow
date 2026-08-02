@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+
+<html class="light" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>AI Travel Agent - 智能旅行规划</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;600;700&amp;family=Inter:wght@400;500;600&amp;family=Noto+Sans+SC:wght@400;500;700;900&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+        tailwind.config = {
+            darkMode: "class",
+            theme: {
+                extend: {
+                    colors: {
+                        "secondary": "#00677e",
+                        "on-surface": "#191c1e",
+                        "on-secondary-fixed-variant": "#004e5f",
+                        "on-tertiary-fixed-variant": "#38485d",
+                        "on-error-container": "#93000a",
+                        "primary-fixed": "#d2e4ff",
+                        "background": "#f7f9fb",
+                        "on-primary-fixed-variant": "#314865",
+                        "surface-bright": "#f7f9fb",
+                        "inverse-on-surface": "#eff1f3",
+                        "outline-variant": "#c4c6ce",
+                        "surface-container-highest": "#e0e3e5",
+                        "tertiary": "#000f22",
+                        "on-error": "#ffffff",
+                        "on-primary": "#ffffff",
+                        "on-tertiary-container": "#7c8ca4",
+                        "on-secondary": "#ffffff",
+                        "on-primary-fixed": "#001c37",
+                        "secondary-fixed-dim": "#3cd7ff",
+                        "error-container": "#ffdad6",
+                        "surface-tint": "#49607e",
+                        "primary-fixed-dim": "#b0c8eb",
+                        "on-secondary-container": "#005669",
+                        "surface": "#f7f9fb",
+                        "primary-container": "#0a2540",
+                        "tertiary-fixed-dim": "#b7c8e1",
+                        "on-secondary-fixed": "#001f27",
+                        "surface-container-high": "#e6e8ea",
+                        "on-primary-container": "#768dad",
+                        "on-tertiary": "#ffffff",
+                        "outline": "#74777e",
+                        "tertiary-container": "#142538",
+                        "surface-dim": "#d8dadc",
+                        "primary": "#000f22",
+                        "on-background": "#191c1e",
+                        "secondary-fixed": "#b4ebff",
+                        "surface-variant": "#e0e3e5",
+                        "inverse-primary": "#b0c8eb",
+                        "surface-container": "#eceef0",
+                        "surface-container-low": "#f2f4f6",
+                        "surface-container-lowest": "#ffffff",
+                        "inverse-surface": "#2d3133",
+                        "tertiary-fixed": "#d3e4fe",
+                        "secondary-container": "#00d2fd",
+                        "error": "#ba1a1a",
+                        "on-tertiary-fixed": "#0b1c30",
+                        "on-surface-variant": "#43474d"
+                    },
+                    borderRadius: {
+                        DEFAULT: "0.25rem",
+                        lg: "0.5rem",
+                        xl: "0.75rem",
+                        full: "9999px"
+                    },
+                    fontFamily: {
+                        "body-lg": ["Inter", "Noto Sans SC", "sans-serif"],
+                        "headline-lg": ["Hanken Grotesk", "Noto Sans SC", "sans-serif"],
+                        "label-sm": ["Inter", "Noto Sans SC", "sans-serif"],
+                        "label-md": ["Inter", "Noto Sans SC", "sans-serif"],
+                        "body-md": ["Inter", "Noto Sans SC", "sans-serif"],
+                        "display-lg": ["Hanken Grotesk", "Noto Sans SC", "sans-serif"],
+                        "headline-lg-mobile": ["Hanken Grotesk", "Noto Sans SC", "sans-serif"],
+                        "headline-md": ["Hanken Grotesk", "Noto Sans SC", "sans-serif"]
+                    },
+                    spacing: {
+                        "margin-desktop": "40px",
+                        "base": "8px",
+                        "gutter": "24px",
+                        "container-max": "1280px",
+                        "margin-mobile": "16px",
+                        "stack-md": "24px",
+                        "stack-sm": "12px",
+                        "stack-lg": "48px"
+                    }
+                }
+            }
+        }
+    </script>
+<style>
+        .material-symbols-outlined {
+            font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+        }
+        .ai-pulse {
+            animation: pulse-ring 2s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+        }
+        @keyframes pulse-ring {
+            0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(10, 37, 64, 0.7); }
+            70% { transform: scale(1); box-shadow: 0 0 0 10px rgba(10, 37, 64, 0); }
+            100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(10, 37, 64, 0); }
+        }
+        
+        /* Floating background elements for Hero */
+        .bg-shape {
+            position: absolute;
+            filter: blur(80px);
+            opacity: 0.5;
+            z-index: 0;
+            border-radius: 50%;
+            animation: float 10s infinite ease-in-out alternate;
+        }
+        @keyframes float {
+            0% { transform: translate(0, 0) scale(1); }
+            100% { transform: translate(30px, -30px) scale(1.1); }
+        }
+    </style>
+</head>
+<body class="bg-background text-on-background font-body-md antialiased overflow-x-hidden">
+<!-- TopNavBar -->
+<div class="relative flex h-auto min-h-screen w-full flex-col group/design-root overflow-x-hidden">
+<div class="layout-container flex h-full grow flex-col">
+<div class="px-margin-mobile md:px-margin-desktop flex flex-1 justify-center py-5">
+<div class="layout-content-container flex flex-col max-w-container-max flex-1">
+<header class="flex items-center justify-between whitespace-nowrap border-b border-solid border-outline-variant px-4 md:px-10 py-4 mb-stack-lg z-10 relative bg-surface-container-lowest/80 backdrop-blur-md rounded-2xl sticky top-4">
+<div class="flex items-center gap-4 text-on-surface">
+<div class="size-6 text-primary-container">
+<span class="material-symbols-outlined text-[24px]">travel_explore</span>
+</div>
+<h2 class="text-on-surface text-lg font-bold leading-tight tracking-[-0.015em] font-headline-md">AI Travel Agent</h2>
+</div>
+<div class="hidden md:flex flex-1 justify-end gap-8">
+<nav class="flex items-center gap-9">
+<a class="text-on-surface-variant hover:text-primary transition-colors text-sm font-medium leading-normal" href="#home">首页</a>
+<a class="text-on-surface-variant hover:text-primary transition-colors text-sm font-medium leading-normal" href="#features">功能流程</a>
+<a class="text-on-surface-variant hover:text-primary transition-colors text-sm font-medium leading-normal" href="#preview">行程预览</a>
+<a class="text-on-surface-variant hover:text-primary transition-colors text-sm font-medium leading-normal" href="#advantages">核心优势</a>
+</nav>
+<button class="flex cursor-pointer items-center justify-center overflow-hidden rounded-full h-10 px-6 bg-primary-container text-on-primary text-sm font-bold leading-normal tracking-[0.015em] hover:bg-primary transition-colors">
+<span class="truncate">立即体验</span>
+</button>
+</div>
+</header>
+<!-- Hero Section -->
+<main class="relative @container mb-stack-lg min-h-[716px] flex flex-col items-center justify-center pt-10" id="home">
+<!-- Background abstract shapes -->
+<div class="bg-shape bg-primary-fixed-dim w-96 h-96 top-0 left-[-10%] mix-blend-multiply"></div>
+<div class="bg-shape bg-secondary-fixed-dim w-80 h-80 bottom-0 right-[5%] mix-blend-multiply animation-delay-2000"></div>
+<div class="flex flex-col gap-6 items-center justify-center p-4 z-10 w-full max-w-[800px] text-center">
+<h1 class="text-on-surface text-headline-lg-mobile md:text-display-lg font-black leading-tight tracking-[-0.033em]">
+                                说一句话，出行程单
+                            </h1>
+<p class="text-on-surface-variant text-body-lg max-w-[600px]">
+                                让一组会协作的 AI Agent，为您搞定搜索、比价、攻略与排期。告别繁琐攻略，即刻出发。
+                            </p>
+<!-- Search Input -->
+<div class="w-full mt-8 relative group">
+<div class="absolute -inset-1 bg-gradient-to-r from-primary-fixed to-secondary-fixed rounded-2xl blur opacity-25 group-hover:opacity-50 transition duration-1000 group-hover:duration-200"></div>
+<div class="relative flex items-center w-full h-16 md:h-20 bg-surface-container-lowest rounded-2xl shadow-sm border border-outline-variant p-2 md:p-3 overflow-hidden">
+<div class="flex-none px-4 text-primary-container">
+<span class="material-symbols-outlined text-[28px] animate-pulse">robot_2</span>
+</div>
+<input class="flex-1 w-full h-full bg-transparent border-none text-on-surface text-base md:text-lg focus:ring-0 placeholder:text-on-surface-variant/50" placeholder="例如：东京玩一周，预算 5000，喜欢美食和二次元..." type="text"/>
+<button class="flex-none h-full px-6 md:px-8 bg-primary-container text-on-primary rounded-xl font-bold text-base hover:bg-primary transition-all ai-pulse flex items-center gap-2">
+<span class="hidden md:inline">生成行程</span>
+<span class="material-symbols-outlined text-[20px]">auto_awesome</span>
+</button>
+</div>
+</div>
+<div class="flex gap-4 mt-4 text-sm text-on-surface-variant">
+<span>热搜：</span>
+<a class="hover:text-primary underline decoration-outline-variant underline-offset-4" href="#">京都赏樱五日游</a>
+<a class="hover:text-primary underline decoration-outline-variant underline-offset-4" href="#">云南大理自驾</a>
+</div>
+</div>
+</main>
+<!-- Feature Showcase (Multi-Agent Process) -->
+<section class="py-stack-lg @container" id="features">
+<div class="flex flex-col gap-4 text-center mb-stack-md">
+<h2 class="text-on-surface text-headline-md md:text-headline-lg font-bold">
+                                多智能体协作流程
+                            </h2>
+<p class="text-on-surface-variant text-body-md max-w-[720px] mx-auto">
+                                您的私人AI旅行专家团队如何工作：分工明确，高效协同，为您打造完美旅程。
+                            </p>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 p-0 relative">
+<!-- Connection Line (Desktop only) -->
+<div class="hidden lg:block absolute top-[50px] left-[10%] right-[10%] h-[2px] bg-gradient-to-r from-transparent via-outline-variant to-transparent z-0"></div>
+<!-- Step 1 -->
+<div class="flex flex-col gap-4 rounded-2xl bg-surface-container-lowest p-6 shadow-sm border border-surface-container-highest relative z-10 hover:-translate-y-1 transition-transform duration-300">
+<div class="w-14 h-14 rounded-full bg-primary-fixed flex items-center justify-center text-primary-container mb-2 mx-auto">
+<span class="material-symbols-outlined text-[28px]">psychology</span>
+</div>
+<div class="flex flex-col gap-2 text-center">
+<h3 class="text-on-surface text-lg font-bold">1. 意图解析</h3>
+<p class="text-on-surface-variant text-sm">精准理解您的自然语言需求，提取关键旅行偏好与约束条件。</p>
+</div>
+</div>
+<!-- Step 2 -->
+<div class="flex flex-col gap-4 rounded-2xl bg-surface-container-lowest p-6 shadow-sm border border-surface-container-highest relative z-10 hover:-translate-y-1 transition-transform duration-300">
+<div class="w-14 h-14 rounded-full bg-secondary-fixed flex items-center justify-center text-on-secondary-container mb-2 mx-auto">
+<span class="material-symbols-outlined text-[28px]">travel_explore</span>
+</div>
+<div class="flex flex-col gap-2 text-center">
+<h3 class="text-on-surface text-lg font-bold">2. 机酒景点搜索</h3>
+<p class="text-on-surface-variant text-sm">全网多渠道比价，搜罗最合适的航班、酒店与热门景点信息。</p>
+</div>
+</div>
+<!-- Step 3 -->
+<div class="flex flex-col gap-4 rounded-2xl bg-surface-container-lowest p-6 shadow-sm border border-surface-container-highest relative z-10 hover:-translate-y-1 transition-transform duration-300">
+<div class="w-14 h-14 rounded-full bg-tertiary-fixed flex items-center justify-center text-on-tertiary-fixed mb-2 mx-auto">
+<span class="material-symbols-outlined text-[28px]">menu_book</span>
+</div>
+<div class="flex flex-col gap-2 text-center">
+<h3 class="text-on-surface text-lg font-bold">3. 攻略知识检索</h3>
+<p class="text-on-surface-variant text-sm">深入本地知识库，为您挖掘小众玩法、避坑指南与地道美食。</p>
+</div>
+</div>
+<!-- Step 4 -->
+<div class="flex flex-col gap-4 rounded-2xl bg-surface-container-lowest p-6 shadow-sm border border-surface-container-highest relative z-10 hover:-translate-y-1 transition-transform duration-300">
+<div class="w-14 h-14 rounded-full bg-primary-fixed-dim flex items-center justify-center text-primary-container mb-2 mx-auto">
+<span class="material-symbols-outlined text-[28px]">edit_calendar</span>
+</div>
+<div class="flex flex-col gap-2 text-center">
+<h3 class="text-on-surface text-lg font-bold">4. 智能行程编排</h3>
+<p class="text-on-surface-variant text-sm">综合考虑时间、交通距离与疲劳度，自动生成最优合理日程。</p>
+</div>
+</div>
+</div>
+</section>
+<!-- Trust & Benefits -->
+<section class="py-stack-lg bg-surface-container-low rounded-3xl px-8 my-stack-md" id="advantages">
+<div class="grid grid-cols-2 md:grid-cols-4 gap-8">
+<div class="flex flex-col items-center text-center gap-3">
+<span class="material-symbols-outlined text-[32px] text-secondary">timer</span>
+<h4 class="font-bold text-on-surface">省时间</h4>
+<p class="text-sm text-on-surface-variant">秒级出方案，告别通宵查攻略</p>
+</div>
+<div class="flex flex-col items-center text-center gap-3">
+<span class="material-symbols-outlined text-[32px] text-secondary">account_tree</span>
+<h4 class="font-bold text-on-surface">全整合</h4>
+<p class="text-sm text-on-surface-variant">机酒景行吃，一站式无缝衔接</p>
+</div>
+<div class="flex flex-col items-center text-center gap-3">
+<span class="material-symbols-outlined text-[32px] text-secondary">account_balance_wallet</span>
+<h4 class="font-bold text-on-surface">可控预算</h4>
+<p class="text-sm text-on-surface-variant">实时比价，严格遵守您的预算线</p>
+</div>
+<div class="flex flex-col items-center text-center gap-3">
+<span class="material-symbols-outlined text-[32px] text-secondary">fact_check</span>
+<h4 class="font-bold text-on-surface">方案可解释</h4>
+<p class="text-sm text-on-surface-variant">每项推荐均有理有据，透明安心</p>
+</div>
+</div>
+</section>
+<!-- CTA Section -->
+<section class="py-stack-lg mb-stack-lg flex flex-col items-center text-center bg-primary-container text-on-primary rounded-3xl relative overflow-hidden p-10">
+<div class="absolute inset-0 opacity-10 bg-[radial-gradient(circle_at_center,_var(--tw-gradient-stops))] from-white via-transparent to-transparent"></div>
+<h2 class="text-headline-md md:text-display-lg font-bold mb-4 relative z-10">准备好开启完美假期了吗？</h2>
+<p class="text-primary-fixed mb-8 max-w-[500px] relative z-10">只需一句话，即刻获取为您量身定制的专属行程安排。</p>
+<button class="flex items-center justify-center rounded-full h-14 px-8 bg-on-primary text-primary-container text-lg font-bold hover:bg-primary-fixed transition-colors shadow-lg relative z-10">
+                            开始您的智能旅程
+                            <span class="material-symbols-outlined ml-2">arrow_forward</span>
+</button>
+</section>
+</div>
+</div>
+</div>
+</div>
+</body></html>

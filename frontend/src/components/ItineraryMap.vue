@@ -1,6 +1,9 @@
 <template>
   <div class="map-container">
-    <h3 class="map-title">🗺️ 地图</h3>
+    <div class="map-header">
+      <span class="material-symbols-outlined" style="font-size: 18px; color: var(--secondary);">map</span>
+      <span class="map-label">地图</span>
+    </div>
     <div class="map-wrapper" ref="mapContainer">
       <l-map
         ref="leafletMap"
@@ -88,17 +91,26 @@ watch(() => props.activeItem, (item) => {
 
 <style scoped>
 .map-container {
-  border-top: 1px solid #e4e7ed;
-  padding: 16px 20px;
+  border-top: 1px solid var(--outline-variant);
+  padding: 12px 16px;
 }
-.map-title {
-  margin-bottom: 12px;
-  font-size: 16px;
+.map-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.map-label {
+  font-family: var(--font-label);
+  font-size: var(--text-label-sm);
+  font-weight: 600;
+  color: var(--on-surface-variant);
 }
 .map-wrapper {
-  height: 350px;
-  border-radius: 8px;
+  height: 200px;
+  border-radius: var(--radius);
   overflow: hidden;
+  border: 1px solid var(--outline-variant);
 }
 .popup-content {
   font-size: 13px;

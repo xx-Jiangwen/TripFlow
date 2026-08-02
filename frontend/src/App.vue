@@ -1,7 +1,7 @@
 <template>
   <div :class="['app-container', { started }]">
     <!-- 首页 -->
-    <div v-if="!started" class="landing-page">
+    <div v-if="!started" class="landing-wrapper">
       <InputPanel
         mode="landing"
         :loading="loading"
@@ -15,17 +15,26 @@
 
     <!-- 对话中 -->
     <template v-else>
-      <div class="left-panel">
+      <!-- 左侧面板：对话 -->
+      <section class="left-panel">
+        <ChatPanel
+          :messages="messages"
+          :loading="loading"
+          :steps="steps"
+          :activeStep="activeStep"
+          @send="handleSend"
+        />
+      </section>
+
+      <!-- 右侧面板：行程 + 地图 -->
+      <section class="right-panel">
         <div class="itinerary-section">
           <ItineraryCard :itinerary="itinerary" @poi-click="handlePOIClick" />
         </div>
-        <div class="map-section">
+        <div class="map-section" v-if="itinerary && allPOIItems.length > 0">
           <ItineraryMap :items="allPOIItems" :activeItem="activePOI" />
         </div>
-      </div>
-      <div class="right-panel">
-        <ChatPanel :messages="messages" :loading="loading" @send="handleSend" />
-      </div>
+      </section>
     </template>
   </div>
 </template>
@@ -109,38 +118,52 @@ function handlePOIClick(item: PlanItem) {
   height: 100vh;
   display: flex;
   flex-direction: column;
+  background: var(--background);
 }
+
 .app-container.started {
   flex-direction: row;
-}
-.landing-page {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  height: 100vh;
-  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-}
-.left-panel {
-  width: 55%;
-  display: flex;
-  flex-direction: column;
-  background: #f5f7fa;
-}
-.itinerary-section {
-  flex: 1;
-  overflow-y: auto;
-  background: #fff;
-  margin: 8px;
-  border-radius: 8px;
-}
-.map-section {
-  height: 300px;
-  margin: 0 8px 8px 8px;
-  border-radius: 8px;
   overflow: hidden;
 }
+
+/* 首页 */
+.landing-wrapper {
+  flex: 1;
+  overflow-y: auto;
+}
+
+/* 对话中 */
+.left-panel {
+  width: 33.333%;
+  min-width: 320px;
+  max-width: 420px;
+  padding: 12px;
+  background: var(--surface);
+  border-right: 1px solid var(--outline-variant);
+  display: flex;
+  flex-direction: column;
+}
+
 .right-panel {
-  width: 45%;
-  border-left: 1px solid #e4e7ed;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 12px 12px 0;
+  overflow: hidden;
+}
+
+.itinerary-section {
+  flex: 1;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.map-section {
+  flex-shrink: 0;
+  margin-top: 8px;
+  background: var(--surface-container-lowest);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--outline-variant);
 }
 </style>
