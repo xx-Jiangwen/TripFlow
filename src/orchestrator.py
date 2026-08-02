@@ -27,7 +27,7 @@ async def parse_node(state: TripState) -> dict:
     t0 = time.time()
     try:
         llm = LLM()
-        parsed = await parse_agent(llm, state.raw_query)
+        parsed = await parse_agent(llm, state.raw_query, context=state.context)
         logger.info(f"[{state.request_id}] ✅ 解析完成: dest={parsed.dest}, days={parsed.days}, 耗时={time.time()-t0:.1f}s")
         return {"parsed": parsed}
     except Exception as e:
