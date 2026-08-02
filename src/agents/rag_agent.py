@@ -34,4 +34,4 @@ async def rag_agent(llm, store: RAGStore, parsed: ParsedConstraint) -> list[Know
             seen.add(c.content)
             deduped.append(c)
 
-    return deduped[:10]  # 最多返回 10 条
+    return deduped[:5]  # 最多返回 5 条

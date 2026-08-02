@@ -1,6 +1,5 @@
 """行程规划 Agent — 使用 PlanAct 范式生成结构化逐日行程"""
 
-import json
 from src.models import ParsedConstraint, Itinerary
 
 SYSTEM_PROMPT = """你是旅行行程编排器。
@@ -45,10 +44,20 @@ SYSTEM_PROMPT = """你是旅行行程编排器。
 
 async def plan_agent(llm, parsed: ParsedConstraint, searches: dict, knowledge: list) -> Itinerary:
     """生成行程规划"""
-    # 将 KnowledgeChunk 对象转为 dict（JSON 序列化需要）
-    knowledge_dicts = []
+    # 精简攻略知识（只保留关键内容，缩短 prompt）
+    knowledge_texts = []
     for k in knowledge:
-        knowledge_dicts.append(k.model_dump() if hasattr(k, 'model_dump') else k)
+        content = k.content if hasattr(k, 'content') else k.get('content', '')
+        src = k.src if hasattr(k, 'src') else k.get('src', '')
+        # 截断过长的内容
+        if len(content) > 150:
+            content = content[:150] + '...'
+        knowledge_texts.append(f"- {content} (来源: {src})")
+
+    # 精简搜索结果
+    flights_text = '; '.join([f"{f['airline']} ¥{f['price_cny']}" for f in searches.get('flights', [])])
+    hotels_text = '; '.join([f"{h['name']} ¥{h['price_cny_per_night']}/晚" for h in searches.get('hotels', [])])
+    attractions_text = '; '.join([f"{a['name']} ¥{a.get('cost', 0)}" for a in searches.get('attractions', [])])
 
     context = f"""
 用户需求：
@@ -60,12 +69,12 @@ async def plan_agent(llm, parsed: ParsedConstraint, searches: dict, knowledge: l
 - 其他约束：{'; '.join(parsed.constraints)}
 
 搜索结果：
-- 航班：{json.dumps(searches.get('flights', []), ensure_ascii=False)}
-- 酒店：{json.dumps(searches.get('hotels', []), ensure_ascii=False)}
-- 景点：{json.dumps(searches.get('attractions', []), ensure_ascii=False)}
+- 航班：{flights_text}
+- 酒店：{hotels_text}
+- 景点：{attractions_text}
 
 攻略知识：
-{json.dumps(knowledge_dicts, ensure_ascii=False, indent=2)}
+{chr(10).join(knowledge_texts)}
 """
     response = await llm.chat(SYSTEM_PROMPT, context)
     data = json.loads(response)
