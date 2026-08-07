@@ -1,13 +1,23 @@
 # TripFlow 主配置
 app:
   name: TripFlow
-  version: 0.1.0
+  version: 0.3.0
 
 rag:
   chunk_size: 500
   chunk_overlap: 50
   top_k: 5
   guide_dir: data/guides
+
+memory:
+  redis_url: redis://localhost:6379/0
+  mysql_dsn: mysql+aiomysql://root:tripflow@localhost:3306/tripflow
+  es_url: http://localhost:9200
+  dialogue_ttl_sec: 1800
+  dialogue_turns: 5
+  temp_cache_ttl_sec: 300
+  embedding_model: text-embedding-3-small
+  embedding_dim: 768
 
 mock:
   data_dir: data/mock
