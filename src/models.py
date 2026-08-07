@@ -3,6 +3,7 @@
 from pydantic import BaseModel
 from typing import Annotated, Optional
 import operator
+from src.memory.models import MemoryContext
 
 
 class ParsedConstraint(BaseModel):
@@ -54,8 +55,11 @@ class TripState(BaseModel):
     knowledge: Optional[list] = None
     itinerary: Optional[Itinerary] = None
     errors: Annotated[list[str], operator.add] = []
-    context: Optional[str] = None          # 新增：对话上下文
-    previous_itinerary: Optional[Itinerary] = None  # 新增：历史行程
+    context: Optional[str] = None                  # 对话上下文
+    previous_itinerary: Optional[Itinerary] = None  # 历史行程
+    memory_context: Optional[MemoryContext] = None      # 记忆上下文
+    user_id: str = "anonymous"                          # 用户标识
+    session_id: str = "anonymous"                       # 会话标识
 
 
 # --- 搜索数据模型 ---
