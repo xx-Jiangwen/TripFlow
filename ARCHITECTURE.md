@@ -1,6 +1,6 @@
 # TripFlow 技术架构文档
 
-> 最后更新：2026-08-02 | 对应版本：v0.2（多轮对话与界面改版）
+> 最后更新：2026-08-07 | 对应版本：v0.3（混合记忆架构）
 
 ---
 
@@ -12,11 +12,12 @@
 4. [系统架构](#4-系统架构)
 5. [数据流](#5-数据流)
 6. [Agent 架构](#6-agent-架构)
-7. [数据模型](#7-数据模型)
-8. [前端架构](#8-前端架构)
-9. [API 契约](#9-api-契约)
-10. [错误处理](#10-错误处理)
-11. [配置与扩展](#11-配置与扩展)
+7. [混合记忆架构](#7-混合记忆架构)
+8. [数据模型](#8-数据模型)
+9. [前端架构](#9-前端架构)
+10. [API 契约](#10-api-契约)
+11. [错误处理](#11-错误处理)
+12. [配置与扩展](#12-配置与扩展)
 
 ---
 
@@ -63,13 +64,23 @@ TripFlow/
 ├── src/                            # 后端 Python 源码
 │   ├── __init__.py
 │   ├── api.py                      # FastAPI 应用（HTTP 端点）
-│   ├── chat_session.py             # 对话会话管理（多轮上下文）
+│   ├── chat_session.py             # 对话会话管理（Redis 存储）
 │   ├── cli.py                      # CLI 入口
 │   ├── llm.py                      # LLM 调用封装层
 │   ├── mcp_server.py               # Mock MCP Server
 │   ├── models.py                   # Pydantic 数据模型
 │   ├── orchestrator.py             # LangGraph 状态机编排
-│   ├── rag_store.py                # Chroma 向量库封装
+│   ├── rag_store.py                # RAG 知识库（Chroma/ES）
+│   ├── memory/                     # 记忆系统模块
+│   │   ├── __init__.py
+│   │   ├── models.py               # 记忆数据模型
+│   │   ├── embedding.py            # Embedding 抽象层
+│   │   ├── redis_store.py          # Redis 短期记忆
+│   │   ├── mysql_store.py          # MySQL 强事实 + 乐观锁
+│   │   ├── es_store.py             # ES 统一检索（BM25+向量）
+│   │   ├── memory_mq.py            # Redis Streams 消息队列
+│   │   ├── memory_orch.py          # 记忆编排器
+│   │   └── classifier.py           # 轻量状态变更分类器
 │   └── agents/
 │       ├── __init__.py
 │       ├── parse_agent.py          # 意图解析 Agent（ReAct）
@@ -363,7 +374,64 @@ TripState {
 
 ---
 
-## 7. 数据模型
+## 7. 混合记忆架构
+
+### 7.1 记忆分层
+
+TripFlow 实现了生产级混合记忆架构，按数据类型和优先级分层存储：
+
+| 层级 | 记忆类型 | 存储组件 | 优先级 | 准确性要求 |
+|------|----------|----------|--------|-----------|
+| L1 | 强事实结构化数据 | MySQL | 最高 | 100% 零容错 |
+| L2 | 半结构化长文本 | ES (BM25) | 高 | 关键字精确召回 |
+| L3 | 非结构化模糊语义 | ES (dense_vector) | 低 | 语义补充 |
+| L4 | 短期对话上下文 | Redis | 基础 | 连贯性保障 |
+
+### 7.2 记忆模块结构
+
+```
+src/memory/
+├── models.py         # 记忆数据模型（UserProfile, MemoryDocument, SessionState, MemoryContext, MemoryEvent）
+├── embedding.py       # Embedding 抽象（768 维，OpenAI 兼容）
+├── redis_store.py     # Redis 短期记忆（对话缓存 + Session 状态机 + 临时缓存）
+├── mysql_store.py     # MySQL 强事实存储（用户画像 + 版本号乐观锁）
+├── es_store.py        # ES 统一检索（BM25 + 向量 kNN 混合，RRF 融合排序）
+├── memory_mq.py       # Redis Streams 消息队列（异步记忆更新事件）
+├── memory_orch.py     # 记忆编排器（主链路同步组装 + 旁路异步更新）
+└── classifier.py      # 轻量状态变更分类器（规则引擎，可升级为小模型）
+```
+
+### 7.3 记忆流转
+
+```
+主链路（同步，RT < 500ms）：
+  用户请求 → Redis(短期记忆) → MySQL(强事实) → ES(混合检索) → 优先级组装 → Prompt → LLM
+
+旁路（异步，事件驱动）：
+  用户输入 + LLM 输出 → Redis Streams (MQ) → 轻量分类器 → 异构存储更新
+
+一致性兜底：
+  L1: Session State 永远优先
+  L2: 关键数据同步写入 MySQL（不走 MQ）
+  L3: 双写 Redis 临时缓存（5min TTL）
+  L4: 版本号乐观锁
+```
+
+### 7.4 记忆优先级
+
+```
+记忆读取优先级（从高到低）：
+  1. Session State（会话内最新状态，Redis）
+  2. Redis 临时缓存（双写兜底，5min TTL）
+  3. MySQL 强事实（用户画像）
+  4. ES 精确检索（BM25 结果）
+  5. ES 向量检索（语义补充）
+  6. Redis 对话缓存（基础上下文连贯性）
+```
+
+---
+
+## 8. 数据模型
 
 ### 7.1 核心实体关系
 
@@ -418,7 +486,7 @@ TripState
 
 ---
 
-## 8. 前端架构
+## 9. 前端架构
 
 ### 8.1 组件树
 
@@ -507,7 +575,7 @@ const activeStep = ref(0)                     // 进度条位置
 
 ---
 
-## 9. API 契约
+## 10. API 契约
 
 ### 9.1 `POST /api/plan`
 
@@ -583,7 +651,7 @@ const activeStep = ref(0)                     // 进度条位置
 
 ---
 
-## 10. 错误处理
+## 11. 错误处理
 
 ### 10.1 错误处理矩阵
 
@@ -613,7 +681,7 @@ LLM 从对话历史推断 dest=东京，继续解析
 
 ---
 
-## 11. 配置与扩展
+## 12. 配置与扩展
 
 ### 11.1 LLM 配置 (`config/models.yaml`)
 
@@ -652,19 +720,28 @@ models:
 ## 附录：启动方式
 
 ```bash
-# 后端（开发模式，热重载）
+# 1. 启动基础设施（Redis + MySQL + ES）
+docker-compose up -d redis mysql es
+
+# 2. 初始化 ES 索引
+python scripts/init_es.py
+
+# 3. 索引攻略知识到 ES（迁移后首次运行）
+python -c "import asyncio; from src.rag_store import RAGStore; asyncio.run(RAGStore().index_all())"
+
+# 4. 后端（开发模式，热重载）
 cd /home/xiaoxin/TripFlow
 uvicorn src.api:app --reload --port 8000
 
-# 前端（开发模式，热重载）
+# 5. 前端（开发模式，热重载）
 cd /home/xiaoxin/TripFlow/frontend
 npm run dev
 
-# 运行测试
+# 6. 运行测试
 cd /home/xiaoxin/TripFlow
 python -m pytest tests/ -v --tb=short -k "not (orchestrator_full or parse_agent_returns or plan_agent_returns or rag_agent_returns or search_agent_returns or llm_chat)"
 
-# 构建前端
+# 7. 构建前端
 cd /home/xiaoxin/TripFlow/frontend
 npx vite build
 ```
