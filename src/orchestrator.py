@@ -21,6 +21,22 @@ if not logger.handlers:
     logger.addHandler(handler)
 
 
+async def memory_node(state: TripState) -> dict:
+    """记忆组装节点：从 MemoryOrch 获取记忆上下文"""
+    from src.memory.memory_orch import MemoryOrch
+    try:
+        orch = MemoryOrch()
+        ctx = await orch.assemble_memory(state.user_id, state.session_id, state.raw_query)
+        logger.info(f"[{state.request_id}] 🧠 记忆组装完成: "
+                     f"profile={'有' if ctx.profile else '无'}, "
+                     f"state={'有' if ctx.state else '无'}, "
+                     f"es_docs={len(ctx.es_docs)}条")
+        return {"memory_context": ctx}
+    except Exception as e:
+        logger.warning(f"[{state.request_id}] ⚠️ 记忆组装失败(降级): {e}")
+        return {"memory_context": None}
+
+
 async def parse_node(state: TripState) -> dict:
     """意图解析节点"""
     logger.info(f"[{state.request_id}] 📝 阶段1/4：解析意图... query={state.raw_query}")
@@ -110,26 +126,32 @@ class Orchestrator:
 
     def _build_graph(self) -> StateGraph:
         builder = StateGraph(TripState)
+        builder.add_node("memory", memory_node)  # 新增：记忆组装节点
         builder.add_node("parse", parse_node)
         builder.add_node("search", search_node)
         builder.add_node("rag", rag_node)
         builder.add_node("plan", plan_node)
+        builder.set_entry_point("memory")        # 记忆先于解析
+        builder.add_edge("memory", "parse")
         builder.add_edge("parse", "search")
         builder.add_edge("parse", "rag")
         builder.add_edge("search", "plan")
         builder.add_edge("rag", "plan")
-        builder.set_entry_point("parse")
         builder.set_finish_point("plan")
         return builder.compile()
 
     async def run(self, query: str, context: str | None = None,
-                  previous_itinerary: Itinerary | None = None) -> TripState:
+                  previous_itinerary: Itinerary | None = None,
+                  user_id: str | None = None,
+                  session_id: str | None = None) -> TripState:
         """执行一次完整行程规划"""
         initial = TripState(
             request_id=f"req_{uuid.uuid4().hex[:8]}",
             raw_query=query,
             context=context,
             previous_itinerary=previous_itinerary,
+            user_id=user_id or "anonymous",
+            session_id=session_id or "anonymous",
         )
         result = await self.graph.ainvoke(initial)
         return TripState(**result)
