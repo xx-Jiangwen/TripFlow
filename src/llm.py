@@ -3,8 +3,22 @@
 import os
 import yaml
 from dotenv import load_dotenv
+from pydantic import BaseModel
 
 load_dotenv()
+
+
+class ToolCall(BaseModel):
+    """工具调用，兼容 OpenAI tool_calls 格式"""
+    id: str | None = None
+    name: str
+    arguments: str  # JSON 字符串
+
+
+class LLMResponse(BaseModel):
+    """LLM 调用返回，支持纯文本回复和工具调用"""
+    content: str | None = None
+    tool_calls: list[ToolCall] | None = None
 
 
 class LLMConfig:
@@ -67,3 +81,38 @@ class LLM:
             temperature=self.cfg.temperature,
         )
         return response.choices[0].message.content
+
+    async def chat_with_tools(self, system: str, user: str, tools: list[dict] | None = None) -> LLMResponse:
+        """支持工具调用的对话。返回 LLMResponse，包含 content 或 tool_calls。"""
+        if self.cfg.api_type not in ("openai", "openai_compatible"):
+            raise ValueError(f"工具调用暂不支持 api_type: {self.cfg.api_type}")
+
+        from openai import AsyncOpenAI
+        kwargs = {"api_key": self.cfg.api_key}
+        if self.cfg.base_url:
+            kwargs["base_url"] = self.cfg.base_url
+        client = AsyncOpenAI(**kwargs)
+
+        response = await client.chat.completions.create(
+            model=self.cfg.model,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            tools=tools,
+            max_tokens=self.cfg.max_tokens,
+            temperature=self.cfg.temperature,
+        )
+        msg = response.choices[0].message
+
+        tool_calls = None
+        if msg.tool_calls:
+            tool_calls = [
+                ToolCall(
+                    id=tc.id,
+                    name=tc.function.name,
+                    arguments=tc.function.arguments,
+                )
+                for tc in msg.tool_calls
+            ]
+        return LLMResponse(content=msg.content, tool_calls=tool_calls)
