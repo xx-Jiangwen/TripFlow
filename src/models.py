@@ -2,8 +2,34 @@
 
 from pydantic import BaseModel
 from typing import Annotated, Optional
+from enum import Enum
 import operator
 from src.memory.models import MemoryContext
+
+
+class IntentType(str, Enum):
+    CHITCHAT = "chitchat"
+    TRAVEL = "travel"
+
+
+class RewriteResult(BaseModel):
+    """query_rewrite 节点输出"""
+    is_related: bool
+    query: str
+    origin: str = "rewrite"  # "rewrite" | "original"
+
+
+class IntentResult(BaseModel):
+    """intent_classification 节点输出"""
+    intent: IntentType
+    reply: str
+
+
+class ParamResult(BaseModel):
+    """parameter_extraction 节点输出"""
+    params: dict = {}
+    complete: bool = False
+    reply: str = ""
 
 
 class ParsedConstraint(BaseModel):
@@ -60,6 +86,11 @@ class TripState(BaseModel):
     memory_context: Optional[MemoryContext] = None      # 记忆上下文
     user_id: str = "anonymous"                          # 用户标识
     session_id: str = "anonymous"                       # 会话标识
+    # 意图识别相关字段
+    rewritten_query: str = ""                           # query_rewrite 输出
+    intent_result: Optional[IntentResult] = None
+    param_result: Optional[ParamResult] = None
+    accumulated_params: dict = {}                       # 跨轮累积参数
 
 
 # --- 搜索数据模型 ---
