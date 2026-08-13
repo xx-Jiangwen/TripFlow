@@ -223,6 +223,7 @@ class Orchestrator:
         return builder.compile()
 
     async def run(self, query: str, context: str | None = None,
+                  accumulated_params: dict | None = None,
                   previous_itinerary: Itinerary | None = None,
                   user_id: str | None = None,
                   session_id: str | None = None,
@@ -234,6 +235,7 @@ class Orchestrator:
             request_id=rid,
             raw_query=query,
             context=context,
+            accumulated_params=accumulated_params or {},
             previous_itinerary=previous_itinerary,
             user_id=user_id or "anonymous",
             session_id=session_id or "anonymous",
