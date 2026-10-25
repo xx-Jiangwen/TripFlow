@@ -29,7 +29,13 @@ class OsmOverpassProvider:
 
     @staticmethod
     def _build_query(tags: list[str], bbox: tuple[float, float, float, float]) -> str:
-        """tags: ["amenity=restaurant", "amenity=cafe"] → Overpass OR 条件。
+        """tags → 单条 Overpass 语句。跨 key 条件拆成 union，避免单个方括号内 `|` 拼接。
+
+        同一 key 的多值用单括号正则 ``"amenity"~"restaurant|cafe|bar"``（合法）。
+        跨 key 条件（如 ``["amenity=restaurant", "tourism=museum"]``）若拼进同一个
+        方括号会非法（Overpass 400：``',' or ']' expected - '|' found``），因此每个
+        key 生成一个独立子语句，多个 key 时用 ``(...;...)`` union 合并成一条语句：
+        ``(node["amenity"~"restaurant"](bbox);node["tourism"~"museum"](bbox);)``。
 
         `shop=*` 这类 key-presence 通配符展开为 `["shop"]`（键存在即匹配），
         而不是 `"shop"~"*"` ——后者是一个悬空的 `*` 量词，Overpass QL 会拒绝。
@@ -38,18 +44,20 @@ class OsmOverpassProvider:
         for tag in tags:
             key, _, value = tag.partition("=")
             key_groups.setdefault(key, []).append(value)
-        fragments = []
+        south, north, west, east = bbox
+        bbox_q = f"({south},{north},{west},{east})"
+        child_statements = []
         for key, vals in key_groups.items():
             if "*" in vals:
-                fragments.append(f'"{key}"')
+                cond = f'"{key}"'
             else:
-                fragments.append(f'"{key}"~"{"|".join(vals)}"')
-        conds = "|".join(fragments)
-        south, north, west, east = bbox
-        return (
-            f'[out:json];node[{conds}]({south},{north},{west},{east});'
-            f"out center {MAX_RESULTS};"
-        )
+                cond = f'"{key}"~"{"|".join(vals)}"'
+            child_statements.append(f"node[{cond}]{bbox_q}")
+        if len(child_statements) == 1:
+            body = child_statements[0] + ";"
+        else:
+            body = "(" + ";".join(child_statements) + ";);"
+        return f"[out:json];{body}out center {MAX_RESULTS};"
 
     @staticmethod
     def _map_element(el: dict) -> AttractionResult | None:
