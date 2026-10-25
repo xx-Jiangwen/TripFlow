@@ -78,3 +78,22 @@ async def test_osm_provider_empty_overpass_returns_empty():
         provider = OsmOverpassProvider(http_client=client)
         results = await provider.search_attractions("东京")
     assert results == []
+
+
+def test_build_query_shop_wildcard_emits_key_presence():
+    """`shop=*` 必须编译成键存在匹配 ``["shop"]``，而不是悬空量词 ``~"*"``。"""
+    bbox = (35.61, 35.73, 139.68, 139.82)
+    query = OsmOverpassProvider._build_query(["shop=*"], bbox)
+    assert '["shop"]' in query
+    assert '~"*"' not in query
+
+
+def test_build_query_mixed_value_and_wildcard():
+    """值匹配与键存在匹配可共存于同一查询。"""
+    bbox = (35.61, 35.73, 139.68, 139.82)
+    query = OsmOverpassProvider._build_query(
+        ["amenity=restaurant", "amenity=cafe", "shop=*"], bbox
+    )
+    assert '"amenity"~"restaurant|cafe"' in query
+    assert '|"shop"]' in query
+    assert '~"*"' not in query
