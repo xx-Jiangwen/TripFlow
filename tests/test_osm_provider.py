@@ -5,6 +5,7 @@ import httpx
 import pytest
 from src.models import AttractionResult
 from src.providers.osm_provider import OsmOverpassProvider
+from src.providers.tag_mapping import map_interests_to_tags
 
 
 def _overpass_handler(bbox: tuple) -> httpx.Response:
@@ -129,11 +130,48 @@ def test_build_query_shop_wildcard_emits_key_presence():
 
 
 def test_build_query_mixed_value_and_wildcard():
-    """值匹配与键存在匹配可共存于同一查询。"""
+    """跨 key 的值匹配与键存在匹配 → union 分括号，而非单括号内跨 key `|`。"""
     bbox = (35.61, 35.73, 139.68, 139.82)
     query = OsmOverpassProvider._build_query(
         ["amenity=restaurant", "amenity=cafe", "shop=*"], bbox
     )
     assert '"amenity"~"restaurant|cafe"' in query
-    assert '|"shop"]' in query
+    assert 'node["shop"](' in query
+    assert '|"shop"]' not in query
+    assert '~"*"' not in query
+
+
+def test_build_query_mixed_keys_produce_union():
+    """跨 key（如 美食+历史）→ 每 key 一个括号，union 合并，绝不跨 key `|`。"""
+    bbox = (35.61, 35.73, 139.68, 139.82)
+    query = OsmOverpassProvider._build_query(
+        ["amenity=restaurant", "tourism=museum"], bbox
+    )
+    assert query.startswith("[out:json];(")
+    assert 'node["amenity"~"restaurant"](' in query
+    assert 'node["tourism"~"museum"](' in query
+    assert '|"tourism"' not in query
+    assert query.endswith("out center 20;")
+
+
+def test_build_query_single_key_multi_value_single_bracket():
+    """单 key 多值仍是单括号正则（不加 union 括号）。"""
+    bbox = (35.61, 35.73, 139.68, 139.82)
+    query = OsmOverpassProvider._build_query(
+        ["amenity=restaurant", "amenity=cafe", "amenity=bar"], bbox
+    )
+    assert 'node["amenity"~"restaurant|cafe|bar"](' in query
+    assert '";node["' not in query  # 没有 union 子语句分隔
+    assert not query.startswith("[out:json];(")
+
+
+def test_build_query_shopping_food_mixed_valid_brackets():
+    """购物(shop=*) + 美食(amenity=...) 映射后 → 各自独立括号，union 合并。"""
+    bbox = (35.61, 35.73, 139.68, 139.82)
+    tags = map_interests_to_tags(["购物", "美食"])
+    query = OsmOverpassProvider._build_query(tags, bbox)
+    assert query.startswith("[out:json];(")
+    assert 'node["shop"](' in query
+    assert 'node["amenity"~"restaurant|cafe|bar"](' in query
+    assert '|"shop"]' not in query
     assert '~"*"' not in query
