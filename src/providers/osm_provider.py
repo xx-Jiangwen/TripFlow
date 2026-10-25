@@ -93,15 +93,15 @@ class OsmOverpassProvider:
             )
             elements.raise_for_status()
             raw = elements.json().get("elements", [])
-        except (httpx.HTTPError, ValueError, KeyError):
+            # 映射阶段也在降级边界内：任何解析/映射异常 → fallback（spec：解析失败即降级）
+            results = []
+            for el in raw:
+                mapped = self._map_element(el)
+                if mapped is not None:
+                    results.append(mapped)
+            return results
+        except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError):
             return await self._fallback.search_attractions(city, interests)
-
-        results = []
-        for el in raw:
-            mapped = self._map_element(el)
-            if mapped is not None:
-                results.append(mapped)
-        return results
 
 
 _default_provider: OsmOverpassProvider | None = None
