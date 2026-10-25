@@ -29,14 +29,22 @@ class OsmOverpassProvider:
 
     @staticmethod
     def _build_query(tags: list[str], bbox: tuple[float, float, float, float]) -> str:
-        """tags: ["amenity=restaurant", "amenity=cafe"] → Overpass OR 条件。"""
+        """tags: ["amenity=restaurant", "amenity=cafe"] → Overpass OR 条件。
+
+        `shop=*` 这类 key-presence 通配符展开为 `["shop"]`（键存在即匹配），
+        而不是 `"shop"~"*"` ——后者是一个悬空的 `*` 量词，Overpass QL 会拒绝。
+        """
         key_groups: dict[str, list[str]] = {}
         for tag in tags:
             key, _, value = tag.partition("=")
             key_groups.setdefault(key, []).append(value)
-        conds = "|".join(
-            f'"{key}"~"{"|".join(vals)}"' for key, vals in key_groups.items()
-        )
+        fragments = []
+        for key, vals in key_groups.items():
+            if "*" in vals:
+                fragments.append(f'"{key}"')
+            else:
+                fragments.append(f'"{key}"~"{"|".join(vals)}"')
+        conds = "|".join(fragments)
         south, north, west, east = bbox
         return (
             f'[out:json];node[{conds}]({south},{north},{west},{east});'
