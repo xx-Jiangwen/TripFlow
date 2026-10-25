@@ -97,8 +97,9 @@ orchestrator.py:74-75  改为：
 - **① Nominatim**：`GET https://nominatim.openstreetmap.org/search?q={city}&format=json&limit=1`，取 `boundingbox`（south/north/west/east）。需携带 `User-Agent`（OSM 使用条款要求）。失败/无结果 → 常用海外城市 fallback 表（东京/大阪/京都…）。
 - **② Overpass**：`POST https://overpass-api.de/api/interpreter`，表单 `data=`。tag 子句**由 §5.3 的 interests 映射构建**（而非写死 tourism）；无 interests 时用默认 `tourism=attraction`。示例（`interests=["美食"]`）：
   ```
-  [out:json];node["amenity"~"restaurant|cafe|bar"](south,north,west,east);out center 20;
+  [out:json];node["amenity"~"restaurant|cafe|bar"](south,west,north,east);out center 20;
   ```
+  > **bbox 顺序**：Overpass QL 的 bbox 过滤器顺序是 `(south, west, north, east)`，与 Nominatim `boundingbox` 字段的 `(south, north, west, east)` 不同；`_build_query` 在拼查询时做此转换（见 `osm_provider.py::_build_query`）。
   说明：`leisure=park`、`leisure=garden` 等通常是 **way** 而非 node，v1 采用 `out center` 亦可取到中心坐标，但公园类可能召回不全——属已知取舍。
 - **③ 映射**：见 §5。
 - **截断**：单次最多 20 个，避免塞爆行程规划 prompt。
