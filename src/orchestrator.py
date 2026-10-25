@@ -12,6 +12,7 @@ from src.agents.parse_agent import parse_agent
 from src.agents.search_agent import search_agent
 from src.agents.rag_agent import rag_agent
 from src.agents.plan_agent import plan_agent
+from src.providers import select_provider
 
 logger = logging.getLogger("tripflow")
 logger.setLevel(logging.INFO)
@@ -60,7 +61,8 @@ async def search_node(state: TripState) -> dict:
     try:
         llm = LLM()
         mcp = MockMCPServer()
-        results = await search_agent(llm, mcp, state.parsed)
+        attractions_provider = select_provider()   # 新增：真实 OSM provider
+        results = await search_agent(llm, mcp, state.parsed, attractions_provider)
         n_flights = len(results.get("flights", []))
         n_hotels = len(results.get("hotels", []))
         n_attractions = len(results.get("attractions", []))

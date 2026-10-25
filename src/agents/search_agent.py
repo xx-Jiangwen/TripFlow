@@ -3,6 +3,7 @@
 import json
 from src.models import ParsedConstraint
 from src.mcp_server import MockMCPServer
+from src.providers import AttractionsProvider, MockAttractionsProvider
 
 SYSTEM_PROMPT = """你是旅行搜索比价助手。
 
@@ -20,13 +21,18 @@ SYSTEM_PROMPT = """你是旅行搜索比价助手。
 - 如果某个工具无数据，返回空数组"""
 
 
-async def search_agent(llm, mcp: MockMCPServer, parsed: ParsedConstraint) -> dict:
-    """执行搜索比价"""
-    # 简化实现：直接调用 MCP 工具，不经过 LLM 决策
+async def search_agent(
+    llm,
+    mcp: MockMCPServer,
+    parsed: ParsedConstraint,
+    attractions_provider: AttractionsProvider = MockAttractionsProvider(),
+) -> dict:
+    """执行搜索比价。景点走 attractions_provider（真实/Mock），航班酒店走 mcp。"""
+    # 简化实现：直接调用工具，不经过 LLM 决策
     # 后续可升级为 LLM 决定调用顺序
     flights = [f.model_dump() for f in mcp.search_flights("上海", parsed.dest, parsed.start_date)]
     hotels = [h.model_dump() for h in mcp.search_hotels(parsed.dest, max_price=parsed.budget_cny // parsed.days if parsed.budget_cny else None)]
-    attractions = [a.model_dump() for a in mcp.search_attractions(parsed.dest, parsed.interests)]
+    attractions = [a.model_dump() for a in await attractions_provider.search_attractions(parsed.dest, parsed.interests)]
 
     return {
         "flights": flights,

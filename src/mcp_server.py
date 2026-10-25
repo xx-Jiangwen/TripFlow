@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from src.models import FlightResult, HotelResult, AttractionResult
+from src.models import FlightResult, HotelResult
 
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "mock"
@@ -36,9 +36,3 @@ class MockMCPServer:
         if max_price:
             results = [r for r in results if r["price_cny_per_night"] <= max_price]
         return [HotelResult(**r) for r in results]
-
-    def search_attractions(self, city: str, interests: list[str] | None = None) -> list[AttractionResult]:
-        """查询景点"""
-        data = self._load("attractions")
-        results = data.get(city, [])
-        return [AttractionResult(**r) for r in results]
