@@ -164,14 +164,15 @@ OSM/Overpass **不提供 rating 与 duration_min**（TREK 分析已确认）。�
 
 ## 9. 开放问题
 
-- **运行时验证受阻**：本分析环境外网受限，未能实际调通 Overpass/Nominatim（`example.com` 连接失败）。需在真实环境执行 §10 的验证命令。
+- **运行时验证受阻（本环境）**：实施环境外网受限，未能实际调通 Overpass/Nominatim。需在真实环境执行 §10.2 的冒烟命令确认真实 POI 召回。
+- **预存测试损坏（与本法案无关）**：`tests/test_orchestrator.py` 因 `ModuleNotFoundError: No module named 'src.progress'` 在收集期失败——`src/progress.py` 从未被 track 进仓库（只在主工作区以未提交文件存在）。**修复方式**：将 `src/progress.py` 纳入版本控制（提交到其所属分支）即可恢复全量 `pytest tests/`。当前实施以 `--ignore=tests/test_orchestrator.py` 跑通其余 103 项。
 - Overpass 公共实例限流策略（具体配额）待真实环境确认。
 
 ---
 
 ## 10. 验收标准
 
-1. `pytest tests/ -v` 全绿（含新增 4 文件 + search_agent 轻量用例）。
+1. `pytest tests/ -v --ignore=tests/test_orchestrator.py` 全绿（86 passed / 17 skipped，含新增 provider/geocoding/tag_mapping/osm 测试 + search_agent 轻量用例）。注：`test_orchestrator.py` 因预存 `src.progress` 缺失在收集期失败（见 §9），修复后全量应全绿。
 2. 真实环境跑 `search_agent` 于 `dest="东京"`：返回的 `attractions` 均为真实 OSM POI，`lat/lng` 落在东京范围内，`category` 非空。
 3. 断网/Overpass 不可用时：仍能返回结果（降级 Mock），不抛错、不拖慢。
 4. 航班/酒店结果与改造前一致（仍走 Mock）。
