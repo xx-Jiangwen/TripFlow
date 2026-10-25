@@ -26,3 +26,12 @@ async def test_mock_provider_filters_by_interests():
 def test_mock_provider_satisfies_protocol():
     provider = MockAttractionsProvider()
     assert isinstance(provider, AttractionsProvider)
+
+
+from src.providers import select_provider
+
+
+def test_select_provider_returns_osm_provider():
+    provider = select_provider()
+    assert provider.__class__.__name__ == "OsmOverpassProvider"
+    assert isinstance(provider, AttractionsProvider)
