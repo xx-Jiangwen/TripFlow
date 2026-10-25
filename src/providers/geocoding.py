@@ -7,7 +7,8 @@ OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 GEOCODE_TIMEOUT = 5.0
 USER_AGENT = "TripFlow-dev/0.1 (tripflow research)"
 
-# 常用海外城市 fallback 坐标 (south, north, west, east)。Nominatim 失败时兜底。
+# 常用海外城市 fallback 坐标，元组顺序 (south, north, west, east)，与 Nominatim
+# `boundingbox` 字段一致（bbox_from_name 返回同序）。Nominatim 失败时兜底。
 FALLBACK_BBOX: dict[str, tuple[float, float, float, float]] = {
     "东京": (35.61, 35.73, 139.68, 139.82),
     "大阪": (34.60, 34.72, 135.44, 135.55),

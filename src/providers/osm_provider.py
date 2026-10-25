@@ -39,13 +39,16 @@ class OsmOverpassProvider:
 
         `shop=*` 这类 key-presence 通配符展开为 `["shop"]`（键存在即匹配），
         而不是 `"shop"~"*"` ——后者是一个悬空的 `*` 量词，Overpass QL 会拒绝。
+
+        bbox: (south, north, west, east) — Nominatim/FALLBACK_BBOX order;
+        emitted to Overpass as (south, west, north, east).
         """
         key_groups: dict[str, list[str]] = {}
         for tag in tags:
             key, _, value = tag.partition("=")
             key_groups.setdefault(key, []).append(value)
         south, north, west, east = bbox
-        bbox_q = f"({south},{north},{west},{east})"
+        bbox_q = f"({south},{west},{north},{east})"  # Overpass QL 顺序: (south, west, north, east)
         child_statements = []
         for key, vals in key_groups.items():
             if "*" in vals:

@@ -175,3 +175,13 @@ def test_build_query_shopping_food_mixed_valid_brackets():
     assert 'node["amenity"~"restaurant|cafe|bar"](' in query
     assert '|"shop"]' not in query
     assert '~"*"' not in query
+
+
+def test_build_query_emits_overpass_bbox_order():
+    """bbox 以 Nominatim 序 (south, north, west, east) 传入，但必须按 Overpass QL
+    顺序 (south, west, north, east) 输出；东京 (35.61, 35.73, 139.68, 139.82) 应
+    变成 (35.61,139.68,35.73,139.82)，而不是原样拼接的 (35.61,35.73,139.68,139.82)。"""
+    bbox = (35.61, 35.73, 139.68, 139.82)
+    query = OsmOverpassProvider._build_query(["tourism=attraction"], bbox)
+    assert "(35.61,139.68,35.73,139.82)" in query
+    assert "(35.61,35.73,139.68,139.82)" not in query
