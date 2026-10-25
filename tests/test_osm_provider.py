@@ -80,6 +80,46 @@ async def test_osm_provider_empty_overpass_returns_empty():
     assert results == []
 
 
+@pytest.mark.asyncio
+async def test_osm_provider_non_object_json_falls_back():
+    """Overpass 返回 200 但 JSON 非对象（如 []）→ 解析失败降级 Mock 而非抛错。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[])  # list 无 .get → AttributeError
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OsmOverpassProvider(http_client=client)
+        results = await provider.search_attractions("东京")
+    assert len(results) >= 3          # 降级 Mock 东京数据
+
+
+@pytest.mark.asyncio
+async def test_osm_provider_malformed_element_falls_back():
+    """元素 tags 不是 dict（解析期异常）→ 映射阶段也在降级边界内，降级 Mock。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"elements": [
+            {"type": "node", "id": 99, "tags": "not-a-dict"},
+        ]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OsmOverpassProvider(http_client=client)
+        results = await provider.search_attractions("东京")
+    assert len(results) >= 3          # 降级 Mock 东京数据
+
+
+@pytest.mark.asyncio
+async def test_osm_provider_missing_tags_element_skipped():
+    """元素缺 tags 键 → _map_element 返回 None 被跳过，返回空数组而非崩溃。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"elements": [
+            {"type": "node", "id": 100},  # 无 tags → 无 name → 丢弃
+        ]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OsmOverpassProvider(http_client=client)
+        results = await provider.search_attractions("东京")
+    assert results == []
+
+
 def test_build_query_shop_wildcard_emits_key_presence():
     """`shop=*` 必须编译成键存在匹配 ``["shop"]``，而不是悬空量词 ``~"*"``。"""
     bbox = (35.61, 35.73, 139.68, 139.82)
