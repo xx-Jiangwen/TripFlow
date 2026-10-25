@@ -600,16 +600,6 @@ class OsmOverpassProvider:
             f"out center {MAX_RESULTS};"
         )
 
-    def _query_overpass(self, tags: list[str], bbox: tuple) -> list[dict]:
-        query = self._build_query(tags, bbox)
-        resp = self._client.post(
-            OVERPASS_URL,
-            data={"data": query},
-            headers={"User-Agent": USER_AGENT},
-        )
-        resp.raise_for_status()
-        return resp.json().get("elements", [])
-
     @staticmethod
     def _map_element(el: dict) -> AttractionResult | None:
         tags = el.get("tags") or {}
@@ -663,7 +653,7 @@ class OsmOverpassProvider:
         return results
 ```
 
-> 注：`_query_overpass` 方法在测试里未直接用，但保留它是为了清晰分离"构造查询"与"执行"。若实现时发现 `self._client.post` 需在 async 上下文，把 `search_attractions` 内两次 `post` 各包 `await`（上面已如此写）；`_query_overpass` 若需 async，改为 `async def` 并在 `search_attractions` 中 `await self._query_overpass(...)`（二选一保持一致即可，以测试通过为准）。
+> 注：`search_attractions` 内联了 `await self._client.post(...)`（AsyncClient 必须 await）。无单独的 `_query_overpass` 方法，避免死代码。
 
 - [ ] **Step 4: 运行测试确认通过**
 
