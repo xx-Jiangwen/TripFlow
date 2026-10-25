@@ -102,3 +102,19 @@ class OsmOverpassProvider:
             if mapped is not None:
                 results.append(mapped)
         return results
+
+
+_default_provider: OsmOverpassProvider | None = None
+
+
+def default_provider() -> OsmOverpassProvider:
+    """进程级共享的 OsmOverpassProvider（复用同一个 httpx.AsyncClient）。
+
+    只作用于 ``select_provider()`` 的默认路径：调用方未注入 http_client 时复用
+    同一连接池，避免长驻服务每个请求新建 AsyncClient 而泄漏。测试注入自己的
+    MockTransport client，不经过本单例。
+    """
+    global _default_provider
+    if _default_provider is None:
+        _default_provider = OsmOverpassProvider()
+    return _default_provider

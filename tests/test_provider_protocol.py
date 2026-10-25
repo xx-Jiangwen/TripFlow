@@ -35,3 +35,15 @@ def test_select_provider_returns_osm_provider():
     provider = select_provider()
     assert provider.__class__.__name__ == "OsmOverpassProvider"
     assert isinstance(provider, AttractionsProvider)
+
+
+def test_select_provider_reuses_shared_client():
+    """select_provider() 复用进程级单例：多个调用共享同一个 httpx.AsyncClient。
+
+    这样长驻服务里不因每次请求新建连接池而泄漏（修复前每请求新建 client）。
+    """
+    p1 = select_provider()
+    p2 = select_provider()
+    assert p1 is not None
+    assert p1 is p2
+    assert p1._client is p2._client
