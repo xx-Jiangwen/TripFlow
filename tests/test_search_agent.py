@@ -21,3 +21,21 @@ async def test_search_agent_returns_all_categories():
     assert "hotels" in result
     assert "attractions" in result
     assert len(result["attractions"]) > 0
+
+
+import pytest_asyncio
+from src.providers import MockAttractionsProvider
+
+
+@pytest.mark.asyncio
+async def test_search_agent_returns_categories_with_mock_provider():
+    """不依赖 LLM key：直接注入 Mock provider，验证三分类结构。"""
+    llm = None  # 本用例不触发 LLM 调用
+    mcp = MockMCPServer()
+    parsed = ParsedConstraint(dest="东京", days=5, budget_cny=5000, interests=["美食"])
+    result = await search_agent(llm, mcp, parsed, attractions_provider=MockAttractionsProvider())
+    assert "flights" in result
+    assert "hotels" in result
+    assert "attractions" in result
+    assert len(result["attractions"]) > 0
+    assert result["attractions"][0]["name"]

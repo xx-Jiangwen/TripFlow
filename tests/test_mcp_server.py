@@ -22,11 +22,3 @@ def test_search_hotels_with_max_price():
     mcp = MockMCPServer()
     hotels = mcp.search_hotels("东京", max_price=300)
     assert all(h.price_cny_per_night <= 300 for h in hotels)
-
-
-def test_search_attractions():
-    mcp = MockMCPServer()
-    attractions = mcp.search_attractions("东京")
-    assert len(attractions) >= 3
-    assert attractions[0].lat is not None
-    assert attractions[0].lng is not None
