@@ -3,6 +3,7 @@
 import json
 from src.llm import LLM
 from src.models import ParsedConstraint
+from src.agents.json_utils import extract_json
 
 SYSTEM_PROMPT = """你是将用户自然语言转为结构化旅行约束的解析器。
 
@@ -50,9 +51,9 @@ async def parse_agent(llm: LLM, raw_query: str, context: str | None = None) -> P
         input_text = f"对话历史（最近5轮）：\n{context}\n\n当前用户消息：{raw_query}"
     response = await llm.chat(SYSTEM_PROMPT, input_text)
     try:
-        data = json.loads(response)
-    except json.JSONDecodeError as e:
-        raise ValueError(f"LLM 返回非 JSON 输出: {response}") from e
+        data = extract_json(response)
+    except ValueError as e:
+        raise ValueError(f"解析失败: {e}") from e
 
     if data.get("ok") is False:
         raise ValueError(data.get("ask", "无法解析目的地"))

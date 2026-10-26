@@ -147,7 +147,7 @@ async def query_rewrite_node(state: TripState) -> dict:
     """Query 重写节点：合并历史为自包含 query"""
     logger.info(f"[{state.request_id}] 🔄 Query重写...")
     llm = LLM()
-    result = await query_rewrite(llm, state.raw_query, context=state.context)
+    result = await query_rewrite(llm, state.raw_query, history=state.context)
     return {"rewritten_query": result.query}
 
 
@@ -171,7 +171,19 @@ async def param_extract_node(state: TripState) -> dict:
         state.rewritten_query,
         accumulated_params=state.accumulated_params,
     )
-    return {"param_result": result, "accumulated_params": result.params}
+    # 把提取的参数填入 parsed，让下游 search/rag/plan 节点能继续工作
+    parsed = None
+    if result.complete:
+        from src.models import ParsedConstraint
+        parsed = ParsedConstraint(
+            dest=result.params.get("dest", ""),
+            days=result.params.get("days", 1),
+            budget_cny=result.params.get("budget_cny"),
+            start_date=result.params.get("start_date"),
+            members=result.params.get("members", ["成人"]),
+            interests=result.params.get("interests", []),
+        )
+    return {"parsed": parsed, "param_result": result, "accumulated_params": result.params}
 
 
 def route_by_intent(state: TripState) -> str:
