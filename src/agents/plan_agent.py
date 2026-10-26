@@ -1,7 +1,11 @@
 """行程规划 Agent — 使用 PlanAct 范式生成结构化逐日行程"""
 
 import json
+import logging
 from src.models import ParsedConstraint, Itinerary
+from src.agents.json_utils import extract_json
+
+logger = logging.getLogger("tripflow")
 
 SYSTEM_PROMPT = """你是旅行行程编排器。
 
@@ -46,23 +50,20 @@ SYSTEM_PROMPT = """你是旅行行程编排器。
 async def plan_agent(llm, parsed: ParsedConstraint, searches: dict,
                      knowledge: list, context: str | None = None,
                      previous_itinerary: Itinerary | None = None) -> Itinerary:
-    """生成行程规划（支持多轮对话上下文）"""
+    """生成行程规划（支持多轮对话上下文，含自动重试）"""
     # 精简攻略知识（只保留关键内容，缩短 prompt）
     knowledge_texts = []
     for k in knowledge:
         content = k.content if hasattr(k, 'content') else k.get('content', '')
         src = k.src if hasattr(k, 'src') else k.get('src', '')
-        # 截断过长的内容
         if len(content) > 150:
             content = content[:150] + '...'
         knowledge_texts.append(f"- {content} (来源: {src})")
 
-    # 精简搜索结果
     flights_text = '; '.join([f"{f['airline']} ¥{f['price_cny']}" for f in searches.get('flights', [])])
     hotels_text = '; '.join([f"{h['name']} ¥{h['price_cny_per_night']}/晚" for h in searches.get('hotels', [])])
     attractions_text = '; '.join([f"{a['name']} ¥{a.get('cost', 0)}" for a in searches.get('attractions', [])])
 
-    # 构建对话上下文块
     context_block = ""
     if context:
         context_block = f"""
@@ -80,7 +81,7 @@ async def plan_agent(llm, parsed: ParsedConstraint, searches: dict,
 {chr(10).join(prev_days)}
 """
 
-    context = f"""
+    user_prompt = f"""
 用户需求：
 - 目的地：{parsed.dest}
 - 天数：{parsed.days}天
@@ -98,6 +99,18 @@ async def plan_agent(llm, parsed: ParsedConstraint, searches: dict,
 攻略知识：
 {chr(10).join(knowledge_texts)}
 """
-    response = await llm.chat(SYSTEM_PROMPT, context)
-    data = json.loads(response)
-    return Itinerary(**data)
+
+    # 最多重试 2 次
+    last_error = None
+    for attempt in range(3):
+        try:
+            response = await llm.chat(SYSTEM_PROMPT, user_prompt)
+            data = extract_json(response)
+            return Itinerary(**data)
+        except (json.JSONDecodeError, ValueError, Exception) as e:
+            last_error = e
+            logger.warning(f"[plan_agent] 第{attempt + 1}次解析失败: {e}")
+            # 在重试 prompt 中追加错误提示
+            user_prompt += f"\n\n⚠️ 上次输出不符合 JSON 格式，请严格输出合法 JSON。错误: {e}"
+
+    raise ValueError(f"LLM 连续3次返回非 JSON 输出: {last_error}")
