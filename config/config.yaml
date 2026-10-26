@@ -16,7 +16,7 @@ memory:
   dialogue_ttl_sec: 1800
   dialogue_turns: 5
   temp_cache_ttl_sec: 300
-  embedding_model: text-embedding-3-small
+  embedding_model: qwen3.7-text-embedding
   embedding_dim: 768
 
 mock:
