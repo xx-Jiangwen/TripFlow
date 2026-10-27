@@ -54,7 +54,7 @@ def _extract_note_from_page(page, url, city) -> dict | None:
     if state:
         try:
             note = _note_from_initial_state(state, nid)
-        except (KeyError, TypeError):
+        except (KeyError, TypeError, AttributeError):
             note = None
 
     if note is None:
@@ -71,21 +71,34 @@ def _extract_note_from_page(page, url, city) -> dict | None:
 
 
 def _note_from_initial_state(state, nid):
-    """从 __INITIAL_STATE__.note 中提取"""
+    """从 __INITIAL_STATE__.note 中提取（对 None / 非 dict 中间值做防御）"""
     # 端到端结构：state["note"]["noteDetailMap"][nid]["note"]
-    note_map = state.get("note", {}).get("noteDetailMap", {})
-    if nid not in note_map:
+    note = state.get("note") if isinstance(state, dict) else {}
+    note_map = note.get("noteDetailMap", {}) if isinstance(note, dict) else {}
+    if not isinstance(note_map, dict) or nid not in note_map:
         raise KeyError(nid)
-    raw = note_map[nid].get("note", {})
+    entry = note_map[nid]
+    raw = entry.get("note", {}) if isinstance(entry, dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    user = raw.get("user", {})
+    if not isinstance(user, dict):
+        user = {}
+    interact = raw.get("interactInfo", {})
+    if not isinstance(interact, dict):
+        interact = {}
+    tag_list = raw.get("tagList", [])
+    if not isinstance(tag_list, list):
+        tag_list = []
     return {
         "title": raw.get("title", ""),
-        "author": raw.get("user", {}).get("nickname", ""),
+        "author": user.get("nickname", ""),
         "content": raw.get("desc", ""),
-        "tags": [t for t in raw.get("tagList", []) if isinstance(t, str)],
+        "tags": [t for t in tag_list if isinstance(t, str)],
         "stats": {
-            "likes": raw.get("interactInfo", {}).get("likedCount", 0),
-            "collections": raw.get("interactInfo", {}).get("collectedCount", 0),
-            "comments": raw.get("interactInfo", {}).get("commentCount", 0),
+            "likes": interact.get("likedCount", 0),
+            "collections": interact.get("collectedCount", 0),
+            "comments": interact.get("commentCount", 0),
         },
     }
 
@@ -138,7 +151,17 @@ class XiaohongshuSource(BaseSource):
                 detail = new_page(context)
                 try:
                     detail.goto(url, timeout=30000)
-                    detail.wait_for_load_state("networkidle", timeout=15000)
+                    # XHS 详情页有持久 websocket/analytics 连接，networkidle 永不 settle；
+                    # 改用 domcontentloaded + 软等待笔记内容就绪信号。
+                    detail.wait_for_load_state("domcontentloaded", timeout=15000)
+                    try:
+                        detail.wait_for_function(
+                            "() => window.__INITIAL_STATE__ !== undefined"
+                            " || document.querySelector('#detail-desc') !== null",
+                            timeout=8000,
+                        )
+                    except PlaywrightTimeout:
+                        pass  # 软信号：超时仍继续尝试 DOM 提取
                     time.sleep(random_delay())
                     note = _extract_note_from_page(detail, url, city)
                     if note and self.storage.collect(note):
