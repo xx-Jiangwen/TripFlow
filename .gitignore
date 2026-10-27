@@ -7,3 +7,7 @@ frontend/dist/
 *.egg-info/
 .claude/settings.local.json
 node_modules/
+
+# 采集的原始数据（不入库）
+data/raw/*
+!data/raw/.gitkeep
