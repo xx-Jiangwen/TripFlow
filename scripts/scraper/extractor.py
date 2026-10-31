@@ -11,9 +11,14 @@ def extract_note_id(url: str) -> str | None:
     return m.group(1) if m else None
 
 
+# 登录墙/风控墙 URL 特征：登录页、护照页、网站错误页、风控错误码
+_LEGAL_WALL_KEYWORDS = ("login", "passport", "signin", "website-login", "error_code")
+
+
 def is_login_wall(url: str) -> bool:
-    """判断 URL 是否被重定向到登录页"""
-    return any(k in url.lower() for k in ("login", "passport", "signin"))
+    """判断 URL 是否被重定向到登录页或风控错误页"""
+    lowered = url.lower()
+    return any(k in lowered for k in _LEGAL_WALL_KEYWORDS)
 
 
 def parse_stats(text: str) -> int:

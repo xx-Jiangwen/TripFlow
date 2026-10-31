@@ -136,15 +136,18 @@ class XiaohongshuSource(BaseSource):
         collected = []
         try:
             page.goto(search_url(city), timeout=30000)
+            # 等待首帧加载，给客户端/服务端二次重定向（登录墙、风控错误页）留出时间
+            page.wait_for_load_state("domcontentloaded", timeout=15000)
             time.sleep(random_delay())
 
-            # 登录墙检测
+            # 登录墙/风控墙检测：重定向到 website-login/error、含 login/passport/signin 的 URL 均视为被拦截
             if is_login_wall(page.url):
-                raise ScrapeAborted(f"{city}: 被重定向到登录页")
+                raise ScrapeAborted(f"{city}: 被重定向到登录页/风控页 ({page.url[:120]})")
 
             urls = _collect_note_urls(page, config.MAX_NOTES_PER_CITY)
             if not urls:
-                print(f"[{city}] 搜索页未找到笔记，可能被风控")
+                # 搜索页未找到笔记：可能是已加载成功但无结果，也可能是风控返回空壳页
+                print(f"[{city}] 搜索页未找到笔记，可能被风控（URL: {page.url[:120]}）")
                 return collected
 
             for url in urls:
