@@ -52,9 +52,10 @@ def main(argv=None) -> int:
             print(f"\n=== 开始采集: {city} ===")
             try:
                 notes = source.scrape_city(city, context)
-                storage.mark_city_scraped(city)
-                total += len(notes)
-                print(f"[{city}] 新增 {len(notes)} 篇")
+                if notes:
+                    storage.mark_city_scraped(city)
+                    total += len(notes)
+                    print(f"[{city}] 新增 {len(notes)} 篇")
             except ScrapeAborted as e:
                 print(f"[{city}] 采集中断: {e}")
             except Exception as e:

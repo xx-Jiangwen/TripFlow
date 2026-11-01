@@ -1,16 +1,12 @@
 """小红书采集器：Playwright 抓取搜索页与笔记详情页"""
+from datetime import datetime
 import time
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from scripts.scraper import config
 from scripts.scraper.browser import new_page, random_delay
-from scripts.scraper.extractor import (
-    build_note,
-    extract_note_id,
-    is_login_wall,
-    parse_stats,
-)
+from scripts.scraper.extractor import CST, extract_note_id, is_login_wall
 from scripts.scraper.sources.base import BaseSource, ScrapeAborted
 
 
@@ -63,11 +59,30 @@ def _extract_note_from_page(page, url, city) -> dict | None:
     if not note:
         return None
 
-    note["note_id"] = nid
-    note["url"] = url
-    note["city"] = city
-    note["source"] = "xiaohongshu"
-    return note
+    # 统一输出 spec 约定的笔记结构（note_id/url/title/author/content/tags/images/stats/collected_at/city/source）
+    return {
+        "note_id": nid,
+        "url": url,
+        "title": note.get("title", ""),
+        "author": note.get("author", ""),
+        "content": note.get("content", ""),
+        "tags": note.get("tags", []),
+        "images": note.get("images", []),
+        "stats": note.get("stats", {"likes": 0, "collections": 0, "comments": 0}),
+        "collected_at": datetime.now(CST).isoformat(timespec="seconds"),
+        "city": city,
+        "source": "xiaohongshu",
+    }
+
+
+def _extract_tags(tag_list):
+    tags = []
+    for t in tag_list or []:
+        if isinstance(t, str):
+            tags.append(t)
+        elif isinstance(t, dict) and t.get("name"):
+            tags.append(t["name"])
+    return tags
 
 
 def _note_from_initial_state(state, nid):
@@ -94,7 +109,7 @@ def _note_from_initial_state(state, nid):
         "title": raw.get("title", ""),
         "author": user.get("nickname", ""),
         "content": raw.get("desc", ""),
-        "tags": [t for t in tag_list if isinstance(t, str)],
+        "tags": _extract_tags(tag_list),
         "stats": {
             "likes": interact.get("likedCount", 0),
             "collections": interact.get("collectedCount", 0),
