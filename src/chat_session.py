@@ -25,6 +25,7 @@ class ChatSession(BaseModel):
     session_id: str
     user_id: str
     itinerary: Itinerary | None = None
+    accumulated_params: dict = {}  # 跨轮累积的旅行参数
 
     async def add_message(self, role: str, content: str):
         await _get_redis_store().push_dialogue(self.session_id, role, content)
@@ -40,6 +41,16 @@ class ChatSession(BaseModel):
         for m in raw:
             prefix = "用户" if m["role"] == "user" else "系统"
             content = m["content"][:200]  # 截断，避免过长
+            lines.append(f"{prefix}: {content}")
+        return "\n".join(lines)
+
+    async def get_history(self, limit: int = 3) -> str:
+        """取最近 N 轮对话作为纯文本历史。"""
+        raw = await _get_redis_store().get_dialogue(self.session_id, limit=limit * 2)
+        lines = []
+        for m in raw:
+            prefix = "用户" if m["role"] == "user" else "助手"
+            content = m["content"][:200]
             lines.append(f"{prefix}: {content}")
         return "\n".join(lines)
 

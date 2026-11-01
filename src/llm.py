@@ -1,10 +1,25 @@
 """统一 LLM 调用封装，支持 Claude / Qwen / OpenAI 切换"""
 
 import os
+from collections.abc import AsyncGenerator
 import yaml
 from dotenv import load_dotenv
+from pydantic import BaseModel
 
 load_dotenv()
+
+
+class ToolCall(BaseModel):
+    """工具调用，兼容 OpenAI tool_calls 格式"""
+    id: str | None = None
+    name: str
+    arguments: str  # JSON 字符串
+
+
+class LLMResponse(BaseModel):
+    """LLM 调用返回，支持纯文本回复和工具调用"""
+    content: str | None = None
+    tool_calls: list[ToolCall] | None = None
 
 
 class LLMConfig:
@@ -67,3 +82,68 @@ class LLM:
             temperature=self.cfg.temperature,
         )
         return response.choices[0].message.content
+
+    async def chat_with_tools(self, system: str, user: str, tools: list[dict] | None = None) -> LLMResponse:
+        """支持工具调用的对话。返回 LLMResponse，包含 content 或 tool_calls。"""
+        # OpenAI 请求参数：tools 会触发原生 JSON 响应
+        if self.cfg.api_type not in ("openai", "openai_compatible"):
+            raise ValueError(f"工具调用暂不支持 api_type: {self.cfg.api_type}")
+
+        from openai import AsyncOpenAI
+        client = AsyncOpenAI(api_key=self.cfg.api_key, base_url=self.cfg.base_url)
+
+        create_kwargs = dict(
+            model=self.cfg.model,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            max_tokens=self.cfg.max_tokens,
+            temperature=self.cfg.temperature,
+        )
+        if tools:
+            create_kwargs["tools"] = tools
+        response = await client.chat.completions.create(**create_kwargs)
+        msg = response.choices[0].message
+
+        tool_calls = None
+        if msg.tool_calls:
+            tool_calls = [
+                ToolCall(
+                    id=tc.id,
+                    name=tc.function.name,
+                    arguments=tc.function.arguments,
+                )
+                for tc in msg.tool_calls
+            ]
+        return LLMResponse(content=msg.content, tool_calls=tool_calls)
+
+    async def chat_stream(self, system: str, user: str) -> AsyncGenerator[str, None]:
+        """流式对话，逐块产出文本增量（未开启工具调用）。
+
+        Args:
+            system: 系统提示。
+            user: 用户消息。
+
+        Yields:
+            增量文本片段（content delta）。
+        """
+        if self.cfg.api_type not in ("openai", "openai_compatible"):
+            raise ValueError(f"流式暂不支持 api_type: {self.cfg.api_type}")
+
+        from openai import AsyncOpenAI
+        client = AsyncOpenAI(api_key=self.cfg.api_key, base_url=self.cfg.base_url)
+        stream = await client.chat.completions.create(
+            model=self.cfg.model,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            max_tokens=self.cfg.max_tokens,
+            temperature=self.cfg.temperature,
+            stream=True,
+        )
+        async for chunk in stream:
+            delta = chunk.choices[0].delta.content if chunk.choices else None
+            if delta:
+                yield delta
