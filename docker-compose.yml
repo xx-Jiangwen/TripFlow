@@ -1,7 +1,8 @@
 version: "3.8"
 services:
   redis:
-    image: redis:7-alpine
+    image: swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/redis:8.10.0
+    restart: unless-stopped
     ports: ["6379:6379"]
     volumes:
       - redis_data:/data
@@ -11,7 +12,8 @@ services:
       retries: 5
 
   mysql:
-    image: mysql:8
+    image: swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/mysql:8.4.11
+    restart: unless-stopped
     ports: ["3306:3306"]
     environment:
       MYSQL_ROOT_PASSWORD: tripflow
@@ -25,14 +27,25 @@ services:
       retries: 10
 
   es:
-    image: elasticsearch:8.11.0
+    image: swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/elasticsearch:8.19.19
+    restart: unless-stopped
     ports: ["9200:9200"]
     environment:
       discovery.type: single-node
       xpack.security.enabled: "false"
+      xpack.security.http.ssl.enabled: "false"
       ES_JAVA_OPTS: "-Xms512m -Xmx512m"
     volumes:
       - es_data:/usr/share/elasticsearch/data
+      - /home/xiaoxin/elasticsearch-analysis-ik-8.19.19.zip:/tmp/ik-plugin.zip
+    command: >
+      bash -c "
+        if [ ! -d /usr/share/elasticsearch/plugins/analysis-ik ]; then
+          echo 'Installing IK plugin...'
+          elasticsearch-plugin install -b file:///tmp/ik-plugin.zip
+        fi &&
+        /usr/local/bin/docker-entrypoint.sh
+      "
 
 volumes:
   redis_data:
