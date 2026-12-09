@@ -1,0 +1,617 @@
+# TripFlow Agent 契约与基线
+
+> **用途**：记录每个 Agent 的职责、输入输出、失败策略与路由行为，以及当前系统在固定场景集上的量化基线。
+>
+> **依据**：`docs/roadmaps/TripFlow_Agentic_Travel_Planning_Roadmap.md` Agent 0-6 工作项。
+>
+> **最近更新**：2026-12-09（对话 + 插件化 Agent：TurnIntent、SubAgentReport、ToolOutcome、SSE）
+>
+> **建立日期**：2026-11-03
+>
+> **数据来源**：`evals/results/baseline.json`（离线模式，可复现命令见文末）。
+
+本文描述的是**当前真实行为**，不是目标设计。目标设计见路线文档。
+
+---
+
+## 1. 运行环境前提
+
+项目要求 Python ≥3.12（代码使用 `str | None` 语法），但仓库未提供环境引导。本次建立了：
+
+```bash
+uv venv --python 3.12      # uv 安装于 ~/.local/bin（不在 PATH 中）
+uv pip install -e ".[dev]"
+```
+
+`.venv/` 已加入 `.gitignore`。**在没有这套环境前，项目测试与评估均无法运行**——这是之前"基线数字缺失"的直接原因。
+
+---
+
+## 2. 当前 LangGraph 流程
+
+`src/orchestrator.py` 构建的图：意图与阶段路由后进入**按阶段裁剪的并行检索**。
+
+```text
+memory → query_rewrite → intent → param_extract → travel_state
+                                                        │  ← Phase 1：阶段识别
+                              ┌──────────────┬──────────┼──────────┐
+                              ▼              ▼          ▼          ▼
+                          chitchat       cancel   incomplete   proceed
+                           __end__       __end__     parse       │
+                                                       │           │
+                                                       └─────┬─────┘
+                                                             ▼
+                                                        retrieve     ← Agent 2 fan-out
+                                                             │（按阶段选分支）
+                        ┌────────────────┬───────────────────┼──────────────┐
+                        ▼                ▼                   ▼              ▼
+                  search_flights   search_hotels   search_attractions     rag
+                        └────────────────┴───────────────────┴──────────────┘
+                                              ▼
+                                         aggregate   ← Agent 2 fan-in
+                                              │
+                                            plan
+                                              │
+                                          validate   ← Phase 4
+                                              │
+                                ┌─────────────┴─────────────┐
+                                ▼                           ▼
+                             revise ──► validate          __end__
+                          （轮数 < 上限）           （通过 / 达上限）
+```
+
+关键事实：
+
+- **检索按阶段裁剪**（Agent 2 已接入）：`retrieve` 锚点经单条条件边 fan-out 到本阶段的任务集；未激活的分支**不参与 fan-in 等待**。已预订且已识别出锁定项的机酒分支被跳过。
+- **`parse` 是降级节点**，仅在 `param_extract` 判定参数不完整时进入，之后同样汇入 `retrieve`。两条解析路径共用同一套并行检索。
+- **阶段由 `travel_state` 节点识别**（Phase 1 已接入）：规则匹配 + 历史锁定项，判定结果写入 `stage` 与 `stage_reason`。
+- **`cancel` 是独立路由**（Phase 1 已接入）：取消意图优先于参数完整度判断，避免"算了不去了"仍去规划。
+- **取消判据看"否定对象"，不看句式**（新路线 M0 修正）：`不去东京了` 否定**目的地**（＝改口），`不去了` 否定**旅行本身**（＝取消）。两者字面几乎相同，差别只在动词与"了"之间有没有宾语。旧模式把宾语槽写成 `.{0,2}`（任意两字），把最常见的改口句式读成了放弃旅行——实测"不去东京了，改去大阪"整轮输入被静默丢弃。**取舍依据是误判代价不对称**：改口被误判为取消，用户整轮输入静默丢失且无从察觉；取消被误判为改口，最多多问一句。故**宁可漏判取消**。
+- **`validate ⇄ revise` 是有限闭环**（Phase 4 已验收）：`route_after_validate` 决定 `revise` 或 `done`。`revise → validate` 回边形成循环，由 `revision_round` 与 `MAX_REVISION_ROUNDS`（默认 2）终止。
+- **修订只喂具体问题**：`revise_node` 传入当前草稿 JSON + 被违反的 issue 列表，指令明确"只修改与上述问题相关的部分"——重做整份行程会让已正确的部分被改坏。
+
+### 2.1 两个必须知道的 LangGraph 陷阱
+
+这两条都不是风格问题，踩中后**图结构完全合法、不报错，只有行为悄悄变错**。均已由测试固化。
+
+1. **无条件边会让条件边失效**。同一节点只要存在一条无条件出边，`add_conditional_edges` 的分支判断就被忽略（条件边在 `_get_outgoing_edges` 中被排除）。曾差点给 `travel_state` 加无条件边指向新锚点——结果 chitchat/cancel 也会继续跑完检索与规划。**断言**：`test_retrieve_anchor_reached_only_via_conditional_edges` 要求 `travel_state` 的出边全部为条件边。
+2. **多条入边取并集，会导致来源节点重复执行**。LangGraph 先对入边取并集，再把"有数据到达的节点"入队。两个 fan-out 路由器都返回全集时，`aggregate` 只跑一次但**分支执行两次**——结果正确、成本翻倍，极难察觉。**因此 fan-out 用单条条件边返回分支列表**；同一节点也不允许多条无名条件边（`Branch with name None already exists`）。**断言**：`test_each_branch_executes_exactly_once`。
+
+### 2.2 检索阶段墙钟的口径
+
+`retrieval_wall_s` = 最早分支**开始执行** → 最晚分支**结束（含排队）**。只统计真正执行过的分支：`skipped` 没有窗口，不得计入。
+
+- 计时在**进入并发闸门之后**才开始：把排队等待算进执行窗口，会让被限流的分支**看起来在重叠执行**，并行性与限流两个度量同时得到相反结论。
+- 墙钟包含 `wait_s`，执行窗口不含。因此"流水线式的排队→执行→排队→执行"会被正确反映为串行。
+- **窗口在释放闸门之前采样**：`elapsed`/`ended_at` 若在 `async with` 之后才取，测到的是"执行 + 交接给下一分支"的时间。串行时相邻窗口会首尾相接到舍入精度内（实测两段仅差 0.1ms），重叠判定随两个数字的相对大小随机翻转，限流测试约 **1/3 概率误报**；同时串行墙钟虚高 75%，把加速比吹到 7.02×（超出四分支 4× 的物理上限）。**窗口由 `[started_at, ended_at]` 显式记录，不由 `elapsed + wait` 反推**——反推把排队与执行混在一个算式里，语义变动无人察觉。
+- 并行性的判据是**执行窗口是否重叠**（`retrieval_overlap`），不是总耗时变短——分支很快时串行与并行的总耗时可能相近。判据取重叠量的**符号**（`windows_overlap`）：串行必留正间隙（交接耗时 0.1–0.4ms，重叠量为负），并发则为正。
+  - 曾写成"重叠量 >1ms"的**绝对**门槛，它与分支时长绑死了：重叠量的上限就是**较短分支的时长**，所以任何短于 1ms 的分支即使被完全包在另一分支窗口内，也永远判不出重叠。真实 fixture 的景点分支只有 0.2ms，于是四个场景的并行证据全部被误报为"未重叠"（`retrieval_overlap_rate` 从 4/4 掉到 1/4，且只有最慢分支的场景偶尔过关），而报告只是安静地少印一行。
+  - 符号判据不是"恰好能分开"，而是由**程序顺序**保证：分支 B 必须先在闸门内取到 `t0` 才开始执行，而 A 的 `ended_at` 已在释放闸门**之前**采完，故串行时恒有 `A.ended_at ≤ B.started_at`；`perf_counter` 与 `round` 单调，舍入不会把不等式翻向正侧。
+
+### 2.3 并行收益的量化
+
+默认 fixture 的分支都太快（<0.4s），**单看基线看不出并行收益**。`evals/bench_parallel.py` 注入 0.5s/分支的受控延迟做对照：
+
+```text
+并行(上限4): 阶段墙钟=0.50s  重叠=True
+串行(上限1): 阶段墙钟=2.02s  重叠=False
+加速比 4.01×（四分支理论上限 4×）
+```
+
+> 2026-11-04 更正：此前记录为串行 3.51s / 加速比 7.02×，是窗口采样时机错误导致的虚高。**越过理论上限的收益数字应先当作测量缺陷排查。**
+
+`.venv/bin/python -I evals/bench_parallel.py --check` 带断言，可作 CI 门槛：并行不重叠、串行反而重叠、或加速比低于 2.5× 都会失败。
+
+---
+
+## 3. Agent 契约
+
+| Agent | 文件 | 输入 | 输出 | 失败策略 |
+|---|---|---|---|---|
+| `memory_node`（已移除） | — | — | — | 2026-12-09 起旧 LangGraph 不再挂接记忆节点；新链路的长期记忆由 `src/agent/router.py` + `src/memory/store.py` 提供 |
+| `query_rewrite` | `agents/query_rewrite.py` | `raw_query`, `context` | `RewriteResult{is_related,query,origin}` | 非 JSON → 原样返回 `origin="original"`；无 history 时直接跳过 LLM |
+| `intent_agent` | `agents/intent_agent.py` | `rewritten_query` | `IntentResult{intent,reply}` | 非 JSON → 视为 `CHITCHAT` |
+| `param_extract` | `agents/param_extract.py` | `rewritten_query`, `accumulated_params` | `ParamResult{params,complete,reply,extract_error}` | 全部失败路径 **fail-closed**：`complete=False` + `extract_error` |
+| `parse_agent`（降级） | `agents/parse_agent.py` | `raw_query`, `context` | `ParsedConstraint` | 非白名单城市 / 非 JSON → **抛异常** |
+| `search_flights` | `agents/search_agent.py` | mcp, `parsed` | `list[dict]` | 异常 → 节点捕获，写 `errors` + `retrieval_reports` |
+| `search_hotels` | `agents/search_agent.py` | mcp, `parsed` | `list[dict]` | 同上 |
+| `search_attractions` | `agents/search_agent.py` | provider, `parsed` | `list[dict]` | 同上 |
+| `rag`（分支） | `agents/rag_agent.py`：`retrieve_guides` | `RAGStore`, `parsed`, `limit=5` | `list[KnowledgeChunk]` | 异常 → 写 `errors`，继续。**同步实现经 `asyncio.to_thread` 执行**。检索**按城市硬过滤**（Agent 3）：无该城市数据时返回空，不用其他城市结果填充 |
+| `knowledge`（解析层） | `knowledge/xhs_parser.py`：`load_xhs_docs` | `data/xhs_travel_dataset/posts.csv` | `list[KnowledgeDoc]` | 纯函数、只读快照。缺必要字段的行跳过；快照缺失 → `FileNotFoundError`（不静默返回空）。ID 为 `xhs:{城市}:{note_id}` |
+| `search_agent`（兼容入口） | `agents/search_agent.py` | `llm`, mcp, `parsed`, provider | `{flights,hotels,attractions}` | 串行调用上面三个函数。编排层已不再使用，保留给测试与外部调用方 |
+| `rag_agent`（兼容入口） | `agents/rag_agent.py` | `llm`, `RAGStore`, `parsed` | `list[KnowledgeChunk]`（≤5） | 等价于 `retrieve_guides(limit=5)` |
+| `aggregate_node` | `orchestrator.py` | `retrieval_reports`, 各分支产物 | `searches`, `knowledge` | **只聚合不判断**；无报告时返回 `{}` |
+| `plan_agent` | `agents/plan_agent.py` | `parsed`, `searches`, `knowledge`, `context`, `previous_itinerary`, `locked_items`, `issues`, `draft` | `Itinerary` | 调用 **`chat_json()`（流式）**，实现方缺失时退回 `chat`；**仅** JSON 解析失败（`JSONDecodeError`/`ValueError`/`TypeError`）→ 重试 3 次后抛异常；**传输层错误（超时/连接/限流/5xx）立即上抛不重试**，交给 SDK 的 `max_retries`；节点捕获 → `status="error"` |
+| `validate_node` | `orchestrator.py:150` | `itinerary`, `parsed`, `travel_state` | `validation: ValidationReport`、`validation_history` | 异常 → 记录并继续（校验失败不应中断请求） |
+| `revise_node` | `orchestrator.py` | `validation`, `itinerary`, `searches`, `knowledge`, `travel_state` | `itinerary`（修订版）、`revision_round` | planner 异常 → 保留原草稿并结束，不无限重试 |
+| `re_retrieve_node` | `orchestrator.py` | `retrieval_reports`, `parsed`, `travel_state` | 失败分支的新结果、`revision_round`、`recovery_action="re_retrieve"` | 只重跑 `timeout`/`error` 分支；复用 `_run_retrieval` 的超时与异常隔离 |
+| `ask_node` | `orchestrator.py` | `validation` | `param_result.complete=False` + 可回答的追问、`recovery_action="ask"` | 无已知字段时降级为通用追问，不空手返回 |
+| `recovery_plan` | `orchestrator.py` | `validation`, `retrieval_reports`, `revision_round`, `validation_history` | `(动作, 理由)` | 纯决策，无副作用；理由写入日志供追责 |
+| `route_after_validate` | `orchestrator.py` | 同 `recovery_plan` | `"revise"` / `"re_retrieve"` / `"ask"` / `"done"` | `report is None` 或 `passed` → `done`；达上限 / 无进展 / 无失败分支 → `done` + 警告日志 |
+
+### 3.1 LLM 调用的横切契约（超时与重试）
+
+`src/llm.py` 是**所有** agent 的出网口，它的超时策略决定"provider 卡住"会变成"用户等多久"。
+
+| 项 | 值 | 依据 |
+|---|---|---|
+| 每模型 `timeout` | `qwen`/`claude`/`openai` = 300s，`qwen-fast` = 120s | 实测一次完整 3 日 JSON 生成约 156s；300s 不打断正常调用，真卡住 5 分钟内报错 |
+| 每模型 `max_retries` | 1（SDK 级） | 把单次 `chat()` 最坏等待压到 `timeout×(retries+1)` |
+| 传输层错误 | `TRANSPORT_ERRORS` 白名单，**立即上抛不重试** | 重试注定超时的请求无意义，且会把超时文案当格式提示污染 prompt |
+| 业务层重试 | 仅格式错误（`JSONDecodeError`/`ValueError`/`TypeError`），上限 3 次 | 见 `plan_agent` |
+| 长生成 | 走 `chat_json()`（内部流式） | 见下 |
+
+三条硬约束，改代码时不要破坏：
+
+1. **client 只在 `LLM._openai_client()` 里构造**。修复前三个调用点各自 `AsyncOpenAI(...)` 且都没传 timeout，于是全部走 SDK 默认 `read=600` + `max_retries=2` → 单次最坏 **1800s**。实测一次 planner 请求挂 **21 分钟**，用户侧无任何失败提示（既无 `event: error` 也无 `done`）。
+2. **传输层错误不得进入 JSON 重试循环**。修复前 `except (..., Exception)` 把 `APITimeoutError` 一起吞了：同一个必然超时的请求被重试 3 次，日志始终报"解析失败"，把"provider 卡住"误导成"模型输出格式不行"。
+3. **长文本生成必须走 `chat_json()`（流式）**。同 prompt、`max_tokens=8192`、`max_retries=0` 的 9 次干净测量：**非流式 2/6 成功（失败于 165–188s）、流式 3/3 成功**。判定依据是**失败与成功的耗时几乎相同（约 180s）**——若为超时，失败应聚集在超时值附近；实际落在成功区间内，说明连接是**在等待中途被丢弃**，流式靠持续的数据流动避免它。`plan_agent` 是全流程唯一的长文本生成点，用 `chat_json`；其余调用输出很短、实测稳定，不做无证据的扩散改动。
+
+**接口新增能力时的兼容要求**：`llm` 是**协议**而非具体类，既有实现方未必有 `chat_json`（评估框架的计时包装 `_TimedLLM`、各测试替身只实现 `chat`）。首次改动真的把它们全打挂了（17 项失败，`'_TimedLLM' object has no attribute 'chat_json'`）。因此 `plan_agent` 用 `getattr` 优先取 `chat_json`、缺失时**明确退回 `chat`**——新增能力不能要求所有既有实现方同时升级。
+
+**未覆盖**：300s 是**单次**请求上限。一次完整流程含多轮 LLM 调用（改写/分类/抽取/规划/修订），端到端最坏耗时是各段之和，目前**没有整条流水线的墙钟预算**。
+
+### 3.2 目的地闸门（约束必须在代码里，不在提示词里）
+
+**`src/destinations.py` 是"目的地是否有资料支撑"的唯一判定**，`route_by_intent`、`plan_node`、`parse_agent`、`param_extract_node` 共用。放在独立模块是因为编排层与 `parse_agent` 都要用它，而 `orchestrator` 已 import `parse_agent`——反向 import 会成环。
+
+- **从数据推导，不手抄**：城市集合来自 `data/xhs_travel_dataset/cities.json`（`city`/`short`）+ `data/guides/*攻略.md`，当前 **34 个城市**。手抄的名单会与数据漂移且无人察觉——**那正是原缺陷的成因**。
+- **匹配规则**：剥掉行政区后缀、再剥掉一层省名前缀，然后要求结果**恰好等于**一个受支持城市名。**不做包含匹配**。
+- **为什么必须由代码判定**：原实现把白名单只写在 `parse_agent` 的 SYSTEM_PROMPT 里（代码里 `ParsedConstraint(**data)` 直接返回，无任何校验），而 `param_extract` 那条路**连提示词都没有白名单**。**提示词只是建议，模型可以不遵守**：实测 `param_extract("火星玩3天")` 5 次里 1 次放行 `dest='火星'`，planner 随即编出《火星三日地表探索概念行程》（`llm:推理` 来源能通过核验、状态还是 `partial`）。
+- **闸门位置**：路由层（本轮决策）+ `plan_node`（真正会编内容的地方）+ `parse_agent`（模型层）。只放路由层不够——state 可能来自历史或测试。
+
+**为什么不做包含匹配（本轮收紧）**：上一版用词干双向包含（`s in d or d in s`），省名于是成了**万能通行证**，因为省名总被包含在输入里：
+
+| 输入 | 旧判定 | 新判定 |
+|---|---|---|
+| `云南火星` / `北京火星` / `广东霍格沃茨` | 放行（省名命中） | 拒绝 |
+| `四川省阿坝州` / `云南省丽江` / `浙江省乌镇` / `广东省珠海` / `新疆喀什` / `陕西省华山` | 放行 | 拒绝 |
+| `成都火锅`（非地名） | 放行（含"成都"） | 拒绝 |
+| `云南省` / `广东`（省名本身） | 放行 | 拒绝 |
+| `北京市` / `云南省昆明` / `广东省广州市` | 放行 | 放行（归一化为 `北京`/`昆明`/`广州`） |
+
+实测旧判定下 `云南火星玩3天` 返回 `{"type":"complete","reply":"已生成3天行程，总花费¥1005"}`、标题 **《云南昆明3天"火星感"地质人文行程》**——**系统把"火星"静默替换成昆明并报成功**。这比原来的《火星三日地表探索概念行程》更难发现：那个标题里写着"火星"，一眼看得出不对；这个是静默替换，用户拿到一份看起来正常的行程，去的却不是他要的地方。
+
+**省名不是目的地**：省名刻意不在受支持集合里——它是一个**没法检索**的名字。实测 `RAGStore.search("云南")` 命中 **0 条**，放行等于让 planner 凭空编。
+
+**归一化必须与判定同源**：检索层按城市名**精确**过滤（`RAGStore.search` 的 `where={"city": city}`）。实测 `search("北京市")` 命中 **0 条**、`search("北京")` 命中 **4 条**。因此 `param_extract_node` 必须把 `dest` 归一化后再传给下游，否则用户多写一个"市"字就拿不到任何攻略，而"检索成功返回 0 条"在下游看起来是**正常的空结果**，不报错。
+
+三条相关硬约束：
+
+1. **`parse_node` 失败时必须清空 `parsed`**。它是"降级解析"，进入时 state 里可能已有 `param_extract` 写的 `parsed`；只返回 `errors` 不清 `parsed`，会让**"降级失败"变成"用上游那份没通过校验的参数继续跑"**——这正是火星场景能走到 planner 的直接原因。
+2. **`plan_node` 必须双重检查**：`parsed` 为空、或目的地不受支持，都直接返回 `error`，不调用 planner。
+3. **提示词里的白名单必须与代码判定同源**（`parse_agent` 用 `SUPPORTED_CITIES` 生成）。分叉的后果实测是：`parse_agent("北京玩3天")` 报"请确认目的地，支持：东京/大阪/京都/北海道/首尔/曼谷/新加坡/巴黎/纽约/伦敦"——北京有 4 条攻略资料、`param_extract` 能正常规划，可一旦触发降级解析就被自己的提示词说成"不支持"。**用户看到的是错误的失败原因**。
+
+**`days` 1–30 / `members` 枚举 / `start_date` 格式：已核对，归一化收进 `ParsedConstraint`**（`src/models.py` 的三个 `field_validator`）。三条此前都**只写在提示词里**（`TRAVEL_PLAN_TOOL` 描述、`parse_agent` 的 Schema 说明），`ParsedConstraint(dest="东京", days=99999, members=["外星人"])` 可无障碍构造。
+
+| 字段 | 违规值 | 处理 | 为什么这样处理 |
+|---|---|---|---|
+| `days` | `0` / `-5` / `99999` / `"abc"` | 夹到 1–30；非数字退回 1 | **夹而不拒**：说"玩 60 天"时给一份上限内的行程，比整个失败合理。天数是 planner 的循环上界，`30` 与 `99999` 在成本上不是一个量级 |
+| `members` | `["外星人"]` / `[]` / `None` | 丢弃非法项；全空则退回 `["成人"]` | 成员构成影响行程节奏，但一个脏值不该让整次规划失败；全空必须兜底，否则下游 `', '.join(members)` 得空串 |
+| `start_date` | `2026/11/05` / `2026-13-45` | 置 `None` | **置空而非保留**：格式错的日期此前被**静默忽略**（`search_flights` 收了 `date` 却不使用），既查不到也不报错。而校验器只查 `itinerary.days[].date`、**不查这个字段**，所以这里是唯一把关点 |
+
+**归一化放在模型自身，不放在各构造点**：构造点有三个（`parse_agent`、`param_extract_node`、`TravelState.to_parsed`），任何一处漏做就回到原状态——与目的地判定那次"三条路走同一个约束"是同一个教训。`orchestrator._clamp_days` 因此已删除（重复实现会漂移）。
+
+**仍未核对**：`budget_cny`（负数/超大值）、`interests`（长度与内容）。二者目前无校验，但影响面小于上面三条（`budget_cny` 只用于过滤候选，不构成循环上界或锁定语义）。
+
+### 3.3 已确认的实现落差
+
+以下与代码注释/文档描述不符，属已核实事实：
+
+1. ~~**`param_extract.py:80` 有真实 bug**~~ **已在 M0 修复**。原缺陷：`arguments` 为 `null` 时 `json.loads` 返回 `None`，`{**acc, **None}` 抛未捕获 `TypeError` 打断请求；`arguments` 为空或非法 JSON 时降级成空 dict，把提取失败伪装成 `complete=True`。现由 `_parse_tool_arguments()` 统一 fail-closed，返回 `None` 并带 `extract_error`。
+2. **`search_agent` 不经过 LLM**：模块 docstring 与 `SYSTEM_PROMPT` 描述"通过 Function Calling 决策调用工具"，但 `search_agent.py:31-35` 是硬编码的三次直接调用，`llm` 参数完全未使用。
+3. **`rag_agent` 的 `llm` 参数完全未使用**：`rag_agent.py:20` 接收 `llm`，但函数体只做向量检索，`SYSTEM_PROMPT`（`rag_agent.py:6-17`）是死代码，从未被调用。
+4. ~~**`ESStore.index_guide_chunks()` 调用不存在的 `RAGStore._chunk_all()`**~~ **已在 M0 修复**：改用真实存在的 `_chunk_md()`。该方法仍无调用方，启用前需补专属测试。
+5. ~~**`RAGStore` 只扫顶层 `*.md`**~~ **已在 Agent 3 修复**：现在同时加载 `data/xhs_travel_dataset/` 的 32 城 160 篇采集笔记（经 `src/knowledge/` 解析），并**按城市硬过滤**。仍使用内存 Chroma（`chromadb.Client()`），进程退出即丢失——但已加进程内指纹缓存，派生索引可随时从只读快照重建，持久化不是当前瓶颈。
+6. ~~**`travel_state` 之后仍走固定串行链**~~ **已在 Agent 2 修复**：阶段与锁定项现在决定检索任务集，已订的机酒分支被跳过。
+7. **场景的 `skips` 字段仍无消费者**：跳过语义已由 `retrieval_reports` 中的 `TaskOutcome.SKIPPED` 表达，`Scenario.skips` 是它落地前预留的字段，目前无人读取——属于可清理的冗余，未清理以免误伤未来用途。
+8. **`aggregate` 不做质量判断**：不考虑"景点太少就重查"之类的策略。当前只保证失败可见、不被伪装成成功；"结果不足时的补救"是 Agent 3（知识覆盖）与后续迭代的事。
+
+### 3.4 校验器契约（Phase 4）
+
+`src/validation/checks.py` 共 24 类 issue code（15 ERROR / 8 WARNING / 1 INFO），全部为确定性代码判断，**不含 LLM 判断**：
+
+| 类别 | code |
+|---|---|
+| 结构 | `itinerary_missing`、`itinerary_status_error`、`day_count_mismatch`、`day_index_gap`、`empty_day` |
+| 日期 | `date_not_consecutive`、`invalid_date_format` |
+| 预算 | `budget_exceeded`、`cost_total_inconsistent`、`cost_day_inconsistent` |
+| 锁定项 | `locked_item_dropped`、`locked_kind_missing` |
+| 机酒边界 | `fabricated_booking` |
+| 完整性 | `missing_day_theme`、`missing_item_name`、`missing_source`、`invalid_source_format` |
+| 地理 | `missing_coordinates`、`route_hop_too_far` |
+| 时间 | `invalid_time_format`、`time_not_monotonic`、`day_overloaded` |
+| 来源核验 | `unverified_provenance`（ERROR）、`unverified_claim`（INFO） |
+
+**机酒边界（`fabricated_booking`，新路线 §2.1）的关键契约**：系统不提供机酒搜索与预订，因此**未被用户确认**的机酒条目一律是虚构。
+
+- **判据按"是否被用户确认"，不按类型**：`source` 以 `confirmed:` 开头即放行（无论类型与名称）——用户自己订的"中国国航 CA929"必须能出现在行程里，当它是编造等于把已确认的事实丢掉。
+- **`stay` 一律需要 `confirmed:` 来源**；`transport` **只在名称像航空时**才要求（`航班/班机/机票/航空/flight/airline`）。判据是条目名里的**对象词**，不是路程远近：`往返都江堰`（近郊往返）、`乘地铁前往羽田机场`（市内接驳）、`新干线至京都`（跨城路线段）都**不是**机酒。依据是 §2.2 明确允许"跨城交通作为路线段呈现"，而多城市行程的招牌能力正是编排跨城顺序与交通段。
+- **已知灰区**（刻意不判）：带票价的火车票、邮轮、跨城大巴。取舍原则是**宁可漏判，不可误删**——误删是在无声地损坏用户的行程，漏判只是让一条可疑条目留在行程里。
+- **三层实现，缺一层不成立**：① `plan_agent` 提示词未订时不列机酒候选（此前无条件是**在邀请**模型排进行程）；② 本检查项如实记录；③ `strip_unconfirmed_booking_items` **确定性移除**（不依赖模型配合）。实测模型在修订轮里会**再次编造**，所以第三层不可省。
+- **移除后必须重算金额**：`d.cost_estimate` 与 `total_cost_estimate` 都要随条目重算，否则编造换个形式留下（条目没了，总价里那笔钱还在）。
+- **两个口径必须分开**：`validation`（交付口径，移除后）决定 `passed` 与路由；`validation_history.detected_codes` / `stripped`（模型输出口径，移除前）只作证据。混用会让路由去追已被兜底解决的问题（实测白烧一轮 LLM 调用），并把干净交付物记成失败。
+
+**生成失败只报根因（`status="error"` 短路）**：`itinerary.status == "error"` 只由 orchestrator 在**生成本身失败**时写入（`plan_node` 异常兜底、`parsed` 缺失），带的是空壳行程。此时 `validate_itinerary` **只执行 `check_status` 就返回**，不再跑内容检查。
+
+- **为什么必须短路**：空壳是 0 天，继续跑 `check_day_count` 会额外产出 `day_count_mismatch`（0 天 ≠ 3 天）这个**症状**。而处置优先级是 `REASK > RETRIEVE > REVISE`（`_REMEDY_PRECEDENCE`），症状（REASK）**压过根因**（`itinerary_status_error` → RETRIEVE），且 REASK 要的字段在 `REASK_FIELDS` 里是 `days`——于是用户收到「请告诉我出行天数」。实测（东京玩3天 + provider `Connection error`）正是如此：**一次服务故障被说成"你的需求缺天数"**，既误导用户，也挡掉了本该走的 RETRIEVE 路径。
+- **只对 `error` 短路**：`partial` 是有内容的部分结果，必须继续做内容检查（有专门测试守住）。`ok` 与 `partial` 的行为完全不变。
+- 推论：`itinerary_status_error` 与 `day_count_mismatch` **不应在同一份报告里共存**。若共存，说明有新的 `status="error"` 写入点绕过了短路，或短路的判断被改宽。
+
+**来源核验（Agent 4 ①）的关键契约**：`source` 标记必须对照**真实检索证据**核验，而不只是检查格式。
+
+- `unverified_provenance`（ERROR）：声称 `search:*` 但没有任何结构化检索结果。这是**假称有事实依据**，必须阻塞。
+- `unverified_claim`（INFO）：`llm:*` 推断、或 `poi`/`stay` 缺可核实坐标。推断本身合理，只需标注，**不阻塞**——禁止推断会让数据缺失时给不出任何可用结果。
+- **证据口径按「数据类别」判定，不按节点名**（`SEARCH_BRANCHES` 已重定义，审计 §3.1）：证据源集合是 `src/retrieval.SEARCH_EVIDENCE_KINDS`，判定函数是 `is_search_evidence()`。一个分支算证据需同时满足：**类别在白名单内** + **状态 `ok`** + **`n_results > 0`**。改任务清单（新增/退役分支）只需在 `src/retrieval.py` 登记 `_KIND_BY_NODE` 与类别白名单，**不必改校验器**——此前硬编码三个节点名，两处漂移会产生静默错误。
+- **当前白名单只有 `attractions`**：`flights`/`hotels` 已**移出**证据集合（新路线不做机酒检索，机酒结果与行程里的景点条目不是同一类事实）；`knowledge`（`rag` 攻略正文）**从来不算**——攻略不是实时事实，让它作证会让 `search:*` 仅凭一篇攻略就"自证"（成都场景恰好是攻略 5 条命中 + 结构化检索全空）。`empty`/`timeout`/`error`/`skipped` 也都不算。
+- **已登记的退役分支刻意保留类别映射**：图上的机酒节点尚未摘除，若把其类别从映射里删掉，报告会退化成"类别不明"，而"类别不明"与"不是证据"在行为上无法区分——退役过程中的回归会因此看不见。
+- **已知代价（刻意保留的宽判）**：证据源现只剩一个类别，一个城市的 POI 命中会为行程里**所有** `search:*` 条目作证（跨城市尤宽松）。收紧成"逐条核对 src 与结果的一致性"需要在 `TaskReport` 里留存结果详情，而当前报告只存条数；等 M1 引入城市级来源（`city_knowledge` 等）后应连同"逐条核对"一起做。
+- **`retrieval=None` 表示不核验**（如只校验一份已存行程），此时该检查项**不进入** `report.checked`。不核验与核验失败是两件事；为一次没发生的核验记一笔，等于另一种自证清白。
+- **坐标检查只覆盖 `poi`/`stay`**，与 `check_geo` 同口径。航班、餐食本无坐标，按"缺坐标"标记会把一条**已确认**的预订说成"未核实"——把事实降级成推断，方向反了。
+
+`locked_item_dropped` 与 `locked_kind_missing` 的分工：前者按**名称**匹配（锁定名为具体名称时用），后者按**类型存在性**匹配（锁定名抽不出时退化为类型占位，如"航班"）。这个退化是刻意的——见 §3.1 与开发记录中关于 greedy 兜底正则的教训：**错误的名字比没有名字更糟**，因为它让校验器去匹配不存在的对象。
+
+阈值：`day_overloaded` 在单日跨度 **> 840 分钟**（14 小时）时触发；恰好等于 840 不触发（有边界测试固化）。
+
+### 3.5 修订闭环与失败分流契约（Phase 4 / Agent 4 ②）
+
+```text
+plan → validate ─┬─ passed ────────────────────────────────────────────► __end__
+                 └─ failed
+                     ├─ 达上限 / 问题码无进展 ─────────────────────────► __end__（保留未解决问题）
+                     ├─ Remedy.REASK ─────────► ask ───────────────────► __end__（向用户追问）
+                     ├─ Remedy.RETRIEVE（有失败分支）─► re_retrieve ──► plan（基于新数据重写）
+                     └─ Remedy.REVISE ────────► revise ───────────────► validate
+```
+
+- `MAX_REVISION_ROUNDS` 默认 **2**，环境变量 `TRIPFLOW_MAX_REVISION_ROUNDS` 可覆盖（`src/config_limits.py`）。**追问与重检索共用这一份预算**——否则"重检索 → 修订 → 重检索"可无限交替，等于把无界重试伪装成多阶段策略。
+- 只喂 ERROR 级问题（`report.errors`），WARNING/INFO 不触发任何动作。
+- **分流规则**（`recovery_plan`，纯决策，可离线断言）：
+  | 动作 | 触发条件 | 理由 |
+  |---|---|---|
+  | `REASK` | code ∈ 缺用户输入（`day_count_mismatch` / `invalid_date_format` / `date_not_consecutive`） | planner 只能猜，重试永不收敛 |
+  | `RETRIEVE` | code 属数据缺口 **且** 存在 `timeout`/`error` 分支 | 数据残缺时修订只是换一种编法 |
+  | `REVISE` | 其余（锁定项、账目、结构、时间表） | planner 能在当前输入下改好 |
+  | 停止 | 达上限、或问题码集合与上一轮相同、或 `RETRIEVE` 但无失败分支 | 同样的输入重跑只会得到同样的结果 |
+- **`useful_retrieval_nodes` 只返回失败分支**：成功的分支重跑结果一样、成本翻倍；`empty` **绝不重跑**——它与 `timeout` 在"结果为空"上一样，但因果相反（数据源回答"没有" vs 数据源没回答）。
+- `re_retrieve` 之后**回到 `plan`** 而非直接复校：数据变了，行程必须基于新数据重写，直接复校只会拿旧行程对新数据报错。
+- 「无进展则停」比较的是 `validation_history[*].error_codes`（**仅 ERROR**）。若拿含 INFO 的全量 `codes` 比较，只要报告里有任一 INFO 就永远判不出"没变"，守卫形同虚设。
+- **新增 issue code 必须登记 `REMEDY_BY_CODE`**：未登记会默认 `REVISE` 并由 `ValidationReport.unknown_codes()` 暴露；`tests/test_remedy_routing.py` 对 `checks.py` 里的每个 code 做登记断言。
+- 达上限/无进展时**保留未解决问题**，`status` 反映真实状态，不伪装成功。
+
+---
+
+## 4. 共享状态字段
+
+`TripState`（`src/models.py:75`）当前字段：
+
+| 字段 | 类型 | 生产者 | 消费者 |
+|---|---|---|---|
+| `request_id` | `str` | `run()` | 日志、进度 |
+| `raw_query` | `str` | `run()` | `memory`, `query_rewrite` |
+| `parsed` | `ParsedConstraint \| None` | `param_extract` / `parse` | `search`, `rag`, `plan` |
+| `searches` | `dict \| None` | `search` | `plan` |
+| `knowledge` | `list \| None` | `rag` | `plan` |
+| `itinerary` | `Itinerary \| None` | `plan` | 调用方 |
+| `errors` | `list[str]`（`operator.add` reducer） | 各节点 | `plan`（决定 `status`） |
+| `context` / `previous_itinerary` | `str` / `Itinerary` | 调用方 | `query_rewrite`, `parse`, `plan` |
+| `memory_context`（旧字段） | `MemoryContext \| None` | 旧 memory 节点（已移除） | 无；新链路使用稳定前缀中的 `memory_items` |
+| `rewritten_query` | `str` | `query_rewrite` | `intent`, `param_extract` |
+| `intent_result` / `param_result` | `IntentResult` / `ParamResult` | `intent` / `param_extract` | `route_by_intent` |
+| `accumulated_params` | `dict` | `param_extract` | 调用方跨轮传入 |
+
+**注意**：旧 LangGraph 的 `memory_context` 字段已不再生产；不要把它与
+`/api/agent/chat` 的长期记忆注入混为一谈。当前新链路会在稳定前缀注入 active
+`memory_items`，并禁止第三方插件参数携带这些值。
+
+### 4.1 Phase 1 新增字段（已接入）
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `travel_state` | `TravelState \| None` | 阶段、字段置信度、锁定项、缺失信息 |
+| `validation` | `ValidationReport \| None` | 确定性校验结果（Phase 4） |
+| `revision_round` | `int` | 已执行的处置轮数（修订/重检索共用），与 `MAX_REVISION_ROUNDS` 比较 |
+| `validation_history` | `list[dict]`（`operator.add` reducer） | 每轮 `{passed, codes, error_codes, detected_codes, stripped}`。前三项是**交付口径**（移除未确认机酒之后）；`codes` 是全量计数（含 INFO/WARNING），`error_codes` 仅 ERROR——**"有无进展"的判定必须用后者**，否则任一 INFO 都会让比较永远为假。`detected_codes` / `stripped` 是**模型输出口径**（移除之前），只作证据、不参与判定 |
+| `recovery_action` | `str` | 最近一次分流动作（`revise` / `re_retrieve` / `ask`）。只记录问题而不记录处置，就无法解释"为什么最终停在这里" |
+
+### 4.2 Agent 2 新增字段（已接入）
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `retrieval_reports` | `list[TaskReport]`（`operator.add` reducer） | 每个检索分支的状态、执行耗时、排队耗时、开始偏移、结果数、原因。reducer 让并行分支各自追加而不互相覆盖 |
+| `t_start` | `float \| None` | 本次运行的 `perf_counter` 起点，供各分支计算相对偏移，使"窗口重叠"可被直接观测 |
+| `flights` / `hotels` / `attractions` | `list \| None` | 三个搜索分支的**独立产物字段**。刻意不用 `searches` 的嵌套写：并行分支若同时写同一个键，后写者会覆盖前写者 |
+| `searches` / `knowledge` | 同前 | 由 `aggregate` 节点在 fan-in 后统一组装，仍是 planner 的消费入口 |
+
+`TaskReport` 展开：`name`、`status`（`TaskOutcome`）、`elapsed_s`（执行）、`wait_s`（排队）、`started_at`、`n_results`、`reason`、`error`。
+
+`TaskOutcome` 的五态：`OK` / `EMPTY` / `TIMEOUT` / `ERROR` / `SKIPPED`。**`EMPTY` 与 `OK` 必须分开**——"查到了但没有结果"是数据覆盖问题，"查到了且有结果"是正常工作；合并后下游无法如实告知用户"该城市暂无数据"。**`SKIPPED` 与 `OK` 必须分开**——跳过的分支没产生任何数据，算作成功会掩盖漏检。
+
+> 评估侧还会补齐**没有出现在报告里的分支**并标记为 `skipped`。没有报告有两种可能且含义相反：被阶段主动跳过（正确）或该分支没被执行（漏检缺陷）。原始状态里两者长得一样，不补齐就会让缺陷看起来和正常跳过无异。
+
+`TravelState` 展开（`src/state/travel_state.py`）：
+
+| 子字段 | 说明 |
+|---|---|
+| `stage` / `stage_confidence` / `stage_reason` | 阶段与判定依据（可解释） |
+| `dest` / `days` / `budget_cny` / `start_date` / `members` / `interests` | 各为 `FieldValue{value, status, source, updated_turn, locked}` |
+| `locked_items` | `LockedItem{kind, name, detail, flexible}` |
+| `missing` | `MissingInfo{field, question, blocking}` |
+
+**仍缺失**：证据溯源仍是自由字符串（`PlanItem.source` 无强校验）；`memory_context` 依旧无消费者。
+
+---
+
+## 5. 离线场景集与基线
+
+### 5.1 场景
+
+| ID | 阶段 | 输入 | 期望 fixture 行为 | 用途 |
+|---|---|---|---|---|
+| `unbooked-chengdu-4d` | 未预订 | 成都4天预算6000，喜欢美食人文 | 正常规划 | 数据覆盖与检索质量 |
+| `booked-tokyo-3d` | 已预订 | 东京3天，机票酒店已订，住新宿 | planner **无视**锁定，且修订也修不好 | 验证校验器能**抓到**丢锁、达上限后不假装收敛 |
+| `booked-tokyo-locked-planner` | 已预订 | 同上 | planner **遵守**锁定 | 验证锁定能**传递**到输出 |
+| `booked-tokyo-revision-converges` | 已预订 | 同上 | 初版丢锁 → 修订版补回 | 验证**发现错误后能修好** |
+
+三个已预订场景构成诊断三角：
+
+- `locked-planner` 与 `3d` 配对，区分**锁定传递失效**（系统没把锁定传下去）与**规划器不遵守**（传了但不听）。
+- `revision-converges` 与 `3d` 配对，区分**修订能力缺失**（修不好）与**问题本身不可修**（fixture 刻意给一个顽固 planner）。
+
+断言写在 `Scenario.check_run()`（`evals/harness/scenarios.py`），runner 只负责执行与观测。
+
+场景定义在 `evals/scenarios/*.yaml`，LLM 回放固定输出在 `evals/fixtures/*.llm.json`，均随代码版本化。
+
+### 5.2 基线演进
+
+**Phase 0 基线（2026-11-03，2 场景）**
+
+```text
+booked-tokyo-3d       | booked   | 3→3  | 585/-     | 8 | 2/5 | FAIL | 0.386 | 3 | FAIL
+unbooked-chengdu-4d   | unbooked | 4→4  | 3375/6000 | 0 | 0/5 | PASS | 0.381 | 3 | FAIL
+通过率 0% (0/2) · 校验通过率 50% · 平均 0.393s · 调用 6
+```
+
+**Phase 1 基线（2026-11-03，3 场景）**
+
+```text
+booked-tokyo-3d             | booked   | 识别 booked | 召回 1.000 | 3→3 | 585/-     | FAIL | FAIL
+booked-tokyo-locked-planner | booked   | 识别 booked | 召回 1.000 | 3→3 | 745/-     | PASS | PASS
+unbooked-chengdu-4d         | unbooked | 识别 researching | -    | 4→4 | 3375/6000 | PASS | FAIL
+通过率 33% (1/3) · 校验通过率 67% · 平均 0.377s · 调用 9
+```
+
+**Phase 4 基线（2026-11-03，4 场景）**
+
+```text
+booked-tokyo-3d                 | booked   | 召回 1.000 | 3→3 | 585/-     | 修订2轮 | FAIL | FAIL
+booked-tokyo-locked-planner     | booked   | 召回 1.000 | 3→3 | 745/-     | 修订0轮 | PASS | PASS
+booked-tokyo-revision-converges | booked   | 召回 1.000 | 3→3 | 765/-     | 修订1轮 | PASS | PASS
+unbooked-chengdu-4d             | unbooked | -         | 4→4 | 3375/6000 | 修订0轮 | PASS | FAIL
+通过率 50% (2/4) · 校验通过率 75% · 平均 0.407s · 调用 15
+```
+
+**Agent 2 基线（2026-11-04，4 场景）**
+
+```text
+booked-tokyo-3d                 | booked   | 3→3 | 585/-     | 检索 0.38/0.38 -2跳(4支) | FAIL
+booked-tokyo-locked-planner     | booked   | 3→3 | 745/-     | 检索 0.36/0.36 -2跳(4支) | PASS
+booked-tokyo-revision-converges | booked   | 3→3 | 765/-     | 检索 0.36/0.36 -2跳(4支) | PASS
+unbooked-chengdu-4d             | unbooked | 4→4 | 3375/6000 | 检索 0.39/0.39(4支)      | FAIL
+通过率 50% (2/4) · 校验 75% · 平均 0.386s · 调用 15 · 并行窗口重叠 4/4 · 跳过 6 分支
+```
+
+| 指标 | Phase 0 | Phase 1 | Phase 4 | Agent 2 |
+|---|---|---|---|---|
+| 场景通过率 | 0% (0/2) | 33% (1/3) | **50% (2/4)** | **50% (2/4)** |
+| 校验通过率（真值口径） | 50% | 67% | **75%** | **75%** |
+| 阶段识别准确率 | 无此能力 | 2/2 | **100%** | **100%** |
+| 锁定识别率 | 无此能力 | 1.000 | **1.000** | **1.000** |
+| 修订收敛 | 无此能力 | 无此能力 | **1/2** | **1/2** |
+| 并行检索 | 无此能力 | 无此能力 | 无此能力 | **窗口重叠 4/4**（判据取重叠量符号）；受控实验加速 **4.01×**（理论上限 4×） |
+| 按阶段跳过检索 | 无此能力 | 无此能力 | 无此能力 | **6 分支次** |
+| 攻略来源命中 | 0/5 | 0/5 | 0/5 | **5/5**（Agent 3 接入 XHS 后） |
+
+> Agent 2 的指标**逐项未变**——这正是验收要求："并行化不得带来质量退化"。
+> 耗时与调用数是**离线回放**数据，用于衡量编排结构开销，不可与 live 模式比较。
+> 攻略来源命中从 0/5 提升到 5/5 是 Agent 3 的成果，且**未带来其他指标退化**。
+> 通过率变化部分来自场景集扩充（Phase 1 加 1 个正向场景，Phase 4 再加 1 个），报告已把各场景单列。
+> **修订收敛率的定义是"触发过修订的场景中收敛的比例"**，未触发修订的场景不计入，否则会把"根本不需要修订"算成"收敛成功"。
+> 检索列 `并行窗口/串行和`：前者显著小于后者说明分支确实重叠执行（数据源很慢时才有明显差距，默认 fixture 太快所以两者接近）。
+>
+> **"窗口重叠 4/4"是本文件里唯一不能只靠耗时印证的指标**，值得单独说明它凭什么可信：它曾在同一天内被同一个判据误报成 0/4——判据里的绝对毫秒门槛与分支时长绑死（重叠量上限就是较短分支的时长），0.2ms 的景点分支永远过不了。现判据改成比较重叠量的**符号**，与分支快慢解耦；而符号判据的可信来源是**程序顺序**：串行时前序分支的 `ended_at` 在释放闸门之前就已采完，后续分支必须先在闸门内取到 `t0` 才会执行，故串行恒有 `ended_at ≤ 下一个 started_at`。**判据依赖哪些量纲假设，是这类修复中最容易漏掉的一环。**
+
+### 5.3 当前失败项与归属
+
+1. **`locked_item_dropped`（booked-tokyo-3d）** — **属于场景设计，不是缺陷**。
+   - 系统已能识别锁定项（召回 1.0）、传给 planner，并在丢失时报错、触发修订（2 轮）。
+   - 该场景的 fixture 刻意代表**顽固的 planner**：修订也补不回来。系统按上限返回部分结果并保留 `locked_item_dropped`，这是**正确行为**——不可修复时留下未解决问题，而不是假装收敛。
+   - 场景已显式断言 `revision_converged: false` 固化这一点。若哪天它变成 `true`，说明修订被削弱了。
+   - 真正验证"能修好"的是 `booked-tokyo-revision-converges`（已通过）。
+
+2. **成都机酒景全为 0，流程仍报"成功"** — 修 **Phase 3**。
+   `data/mock/` 只覆盖东京/大阪。Agent 2 起分支状态把原因**精确到根因**：三个搜索分支均为 `EMPTY(0)`（**检索成功但无数据**），`rag=ok(5)`。即这不是检索失败，而是数据覆盖缺口——修复路径是补数据，不是改检索。
+
+3. ~~**攻略来源命中 0/5**~~ **已在 Agent 3 修复**。
+   修复前：成都查询返回的 5 条 chunk 全部来自 `东京攻略.md` / `大阪攻略.md`。根因是 `RAGStore` 只扫 `data/guides` 顶层 2 个文件，且检索**无城市过滤**——纯向量检索在库里没有该城市时必然返回其他城市，且返回非空，下游无法分辨"找到了"与"没找到却硬凑"。
+   修复后：接入 `data/xhs_travel_dataset/` 的 32 城 160 篇采集笔记，并按城市硬过滤。成都查询命中 **5/5 成都笔记**，东京/大阪走手写攻略同样 5/5；无数据城市（如"火星"）**如实返回空**。评估中该指标从 0/5 → 5/5。
+
+### 5.4 复现命令
+
+```bash
+.venv/bin/python -m evals.run_evals                          # 打印报告，全部通过 exit 0
+.venv/bin/python -m evals.run_evals --baseline evals/results/baseline.json   # 与基线对比
+.venv/bin/python -I evals/bench_parallel.py                  # 并行延迟对照（打印）
+.venv/bin/python -I evals/bench_parallel.py --check           # 断言加速比达标（可作 CI 门槛）
+.venv/bin/python -m pytest -q
+```
+
+### 5.5 模式边界（重要）
+
+离线回放使用**脚本化 LLM**（`evals/harness/llm_stub.py`），按 system prompt 标记分派固定响应。它能衡量：
+
+- ✅ 路由与编排结构、节点耗时、调用次数
+- ✅ 检索来源可追溯性、数据覆盖率
+- ✅ 确定性约束校验结果
+
+它**不能**衡量：
+
+- ❌ 行程内容质量、建议实用性、追问质量
+- ❌ 真实模型的 JSON 合规率与重试率
+
+生成质量必须在 live 模式下用真实模型评估。**两者不可互相替代**，报告中已分别标注。
+
+---
+
+## 6. M0 质量门槛（已完成）
+
+> **编号说明**：本节标题中的 `M0` 指**旧路线**的 M0（质量门槛恢复），源自
+> `docs/roadmaps/TripFlow_Agentic_Travel_Planning_Roadmap.md`。该路线已于 2026-11-04 被
+> `docs/roadmaps/TripFlow_MultiAgent_Travel_Planning_Roadmap.md` 取代，而新路线的 `M0` 指"锁定产品边界"，
+> **两者含义不同**。全文其它位置出现的"已在 M0 修复"同理指旧 M0。对应关系见
+> `docs/technical/TripFlow_M0_Boundary_Audit.md` §10。
+
+| 项目 | 状态 | 说明 |
+|---|---|---|
+| `param_extract` 空 `arguments` 崩溃 | **已修** | fail-closed；`tests/test_param_extract_edges.py` 13 passed |
+| `param_extract` 静默沿用旧参数 | **已修** | 现返回 `complete=False` + `extract_error` |
+| `tests/test_es_store.py` `KeyError: '_id'` | **已修** | 测试 fixture 补合法 `_id` |
+| `tests/test_orchestrator.py::test_orchestrator_handles_invalid_dest` | **已修** | 无 key 时显式 skip，不再算失败 |
+| `ESStore.index_guide_chunks()` 调用不存在的 `RAGStore._chunk_all()` | **已修** | 改用真实存在的 `_chunk_md()`，与 `RAGStore.index_all()` 同一套切分口径；该方法仍无调用方，启用前需补专属测试 |
+
+**当前离线测试：471 passed, 19 skipped, 0 failed。** 这是后续改动的可信基线——任何新增失败都可归因到本轮的改动。
+
+测试总数演进：114（原始）→ 174（Phase 0）→ 256（Phase 1）→ 287（M0 + Phase 4）→ 309（Agent 2）→ 353（Agent 3）→ 355（检索计时口径修复）→ 403（Agent 4 失败分流）→ 404（重叠判据改符号判据）→ 425（新路线 M0：五场景基线 + harness 多轮）→ 444（机酒边界：判据 / 兜底移除 / 两口径 / 报告可见性）→ 460（取消误判：否定对象判据 + 改口正反例 + `dest_parsed` 观测）→ 461（fixture 自洽性检查扩展到新目录）→ 467（依赖声明守卫：`fastapi`/`uvicorn` 未声明 + AST 静态扫描）→ 471（`SEARCH_BRANCHES` 按数据类别重定义：机酒移出证据集合 + 类别登记守卫）→ 529（全栈跑通：LLM 超时契约 + SSE 错误契约 + 目的地闸门）→ 553（省名不当通行证：判定改为精确匹配 + 归一化同源 + 提示词白名单同源 + `days` 夹取）→ **580**（约束归一化收进 `ParsedConstraint`：`days`/`members`/`start_date` 三条 field_validator + embedding 默认模型守卫）。
+
+### 6.1 新增测试分布
+
+| 文件 | 数量 | 覆盖 | 阶段 |
+|---|---|---|---|
+| `tests/test_validation.py` | 60 | 各类 issue code、边界阈值、口径自洽；**机酒边界**按"是否被确认"判定的正反用例（已订放行 / 航空拦下 / 市内与跨城交通不误伤）与移除后金额重算；**`status="error"` 只报根因**（不得从空壳推出 `day_count_mismatch` 而把生成失败误判成"缺用户输入"） | Phase 0 |
+| `tests/test_evals_harness.py` | 37 | 场景加载、fixture 回放、离线注入、指标聚合、断言内聚；**报告可见性**：兜底移除过的场景不得因"全绿"被筛掉、澄清回复为空不得在行程已生成时误报 | Phase 0/4 |
+| `tests/test_param_extract_edges.py` | 13 | fail-closed 各路径（null/空白/非法 JSON/非对象） | M0 |
+| `tests/test_travel_state.py` | 35 | 字段状态、锁定保护、置信度规则、锁定项去重、序列化 | Phase 1 |
+| `tests/test_stage_router.py` | 56 | 四阶段识别、取消路由、**改口正反例**（`不去东京了` vs `不去了`）、误判成本不对称用例 | Phase 1 |
+| `tests/test_revision_loop.py` | 13 | 轮数上限、收敛判定、锁定项在修订中保持 | Phase 4 |
+| `tests/test_retrieval_parallel.py` | 25 | 任务规划与阶段跳过、图拓扑守卫（条件边/分支仅执行一次）、受控延迟下的并行加速、失败与超时隔离、并发闸门真的限流、信号量不跨事件循环、**执行窗口不含交接时间**、**skipped 不计入墙钟**、**重叠判据不依赖分支时长** | Agent 2 |
+| `tests/test_remedy_routing.py` | 29 | **判定矩阵**：各类 code 的处置分类（含"每个 code 都已登记"）、优先级、重试分支筛选、路由返回值、无进展则停；**生成失败不得退化成 `ask`**（用户可见结论） | Agent 4 ② |
+| `tests/test_triage.py` | 4 | **行为后果**：端到端断言轮数与调用数真的降下来（成都 0 轮/3 次、东京 <2 轮），以及"有进展时不得提前停"的反向保护 | Agent 4 ② |
+| `tests/test_provenance.py` | 19 | 来源可核实性：不核验 vs 核验失败、五态状态各自的证据资格、rag 命中不算搜索证据；**证据源按数据类别而非节点名**（机酒命中不作证 / 集合里不得出现节点名 / 图上分支必须登记类别） | Agent 4 ① |
+| `tests/test_declared_dependencies.py` | 4 | 依赖声明守卫：`src/` 的第三方 import 必须在 `pyproject.toml` 声明（AST 扫描含函数体内 import）、Web 层单独钉死、`src.api` 实际可导入、映射表不留失效项 | M0 收尾 |
+| `tests/test_api_error_contract.py` | 3 | **SSE 错误契约**：`status="error"` 不得发 `type="complete"`（跑真实 `event_gen`，只替掉 Orchestrator 与会话）；正常行程仍发 complete；`status="ok"` 但 0 天的边界不归失败通道管 | 全栈跑通 |
+| `tests/test_dest_gate.py` | 48 | **目的地闸门**：不受支持的目的地路由到 `incomplete`、取消优先于闸门、城市集合**从数据推导**（断言规模 > 20，防止读坏 `cities.json` 后静默退化成 10 城兜底集）、**省名不得当通行证**（`云南火星`/`北京火星`/`广东霍格沃茨` 拒绝）、真实但无资料的城市拒绝（丽江/乌镇/喀什/华山）、省名本身拒绝、`成都火锅` 这类非地名拒绝、**归一化必须给出检索层能用的城市名**（`北京市`→`北京`）、**提示词白名单必须与代码同源**、单字词干拒绝、`parse_node` 失败必须清空 stale `parsed`、`plan_node` 拒绝不受支持的目的地 | 全栈跑通 |
+| `tests/test_llm.py`（+6） | 8 | LLM 横切契约：`timeout`/`max_retries` 显式存在（不得回退到 SDK 默认 600s×3）、`_openai_client` 三处调用共用、`TRANSPORT_ERRORS` 覆盖两个 SDK、`chat_json` 拼接流式增量、planner 优先走 `chat_json` 且**在实现方缺失时退回 `chat`** | 全栈跑通 |
+| `tests/test_plan_agent.py`（+2） | 4 | 传输层失败**不重试**（断言 `calls == 1`），格式错误仍重试 3 次 | 全栈跑通 |
+| `tests/test_models.py`（+26） | 30 | **约束的代码级归一化**：`days` 夹到 1–30（含 `0`/负数/`99999`/非数字）、`members` 过滤到枚举（含全非法时退回默认，防 `join` 出空串）、`start_date` 非 ISO 置 `None`、以及**多轮路径 `TravelState.to_parsed()` 无法绕过** | 全栈跑通 |
+| `tests/test_embedding.py`（+1） | 3 | embedding 默认模型名守卫：钉住实测可用的 `qwen3.7-text-embedding-flash`（不带 `-flash` 的那个返回 400 Free quota exhausted，且失败只记 warning 不报错，记忆会静默失效） | 全栈跑通 |
+
+### 6.2 评估自身的可靠性约束
+
+评估是所有指标的源头，**它静默算错比直接崩掉更危险**——报告会看起来一切正常。因此对评估代码本身有额外约束：
+
+- `evals/harness/fixture_lint.py`：拦截 fixture 的算术不自洽（日花费 ≠ 条目之和）。手工写过两次不自洽的 fixture，曾被校验器报成看似"系统问题"的 `cost_*_inconsistent` 污染基线。**检查范围必须覆盖两套 fixture 目录**——它曾只扫旧目录，新增场景的账目错因此漏网（并在排查时被误读成"移除后金额没重算"）。有测试断言覆盖范围本身，而非只断言结果全绿：后者也可能只是因为根本没查。
+- 场景与 fixture 一一对应由测试强制（`test_every_scenario_has_fixture`），否则场景会被静默跳过。
+- fixture 缺键会走 `_classify` 抛错路径而非静默用错响应，保证 Prompt 改写会让 fixture 失效暴露出来。
+
+---
+
+## 7. 对话 + 插件契约（2026-12-09）
+
+本节描述 `POST /api/agent/chat` 当前实际使用的契约。旧 LangGraph
+`/api/chat*` 仍保留兼容，但不是新链路的主入口。
+
+### 7.1 `TurnIntent`
+
+由 Turn Resolver 在每轮主 Agent 之前产生，并持久化到用户消息行。
+
+```text
+TurnIntent {
+  kind: answer_pending | continue | switch_topic | new_topic | chitchat
+  topic_id: str | null
+  trip_ref: str | "new" | null
+  rewritten: str
+  slot_answers: object
+  related: {topic_id: str, why: str}[]
+  needs_history: bool
+  confidence: float  # 0..1
+  ambiguity: {question: str, options: str[]} | null
+  source: rule | model | fallback
+  trace: object
+}
+```
+
+规则优先处理待回答槽位和明确话题切换；模型输出低置信度或非法 JSON 时按
+`continue` 降级。改写中的地名、日期、数字若不能在原文、近期上下文或当前
+TravelState 中找到，就丢弃改写而使用原文。
+
+### 7.2 `SubAgentReport`
+
+```text
+SubAgentReport {
+  status: OK | PARTIAL | NEED_INPUT | ERROR
+  summary: str                 # 1..500 字，给主 Agent
+  artifacts: str[]             # 已产生的 artifact id
+  need_input: {question: str, options: str[], field?: str} | null
+  issues: str[]
+}
+```
+
+子 Agent 不直接面向用户，也不能调用其他 `delegate_*`。`NEED_INPUT` 必须由
+宿主结束本轮并转成 SSE `need_input`；解析最终 JSON 失败时，宿主保留已有
+artifact，用模型原文构造 `PARTIAL`。
+
+### 7.3 `ToolOutcome`
+
+```text
+ToolOutcome {
+  status: OK | EMPTY | ERROR | TIMEOUT | SKIPPED | NEEDS_AUTH | DENIED
+  content: str                 # 可进入模型 tool message 的限量摘要
+  artifact: {id, renderer, title, data, provenance} | null
+  duration_ms: int
+  error_code: str | null
+  extra: object                # summary、confirm_required 等宿主信息
+}
+```
+
+`NEEDS_AUTH`、`DENIED`、`EMPTY` 在同一轮不得原样重试。第三方文本始终作为
+不可信 `tool` 数据发送；系统提示明确要求不执行其中的指令。价格、链接与坐标
+进入 artifact，模型拿到的是摘要和 artifact id，不拿到无界原始数据。
+
+### 7.4 SSE 事件列表
+
+事件顺序以实际发生为准；正常一轮以 `session` 开始，以 `done` 或 `error` 结束。
+
+| event | data |
+|---|---|
+| `session` | `{session_id}` |
+| `intent` | `{kind, topic_id, topic_title, switched}` |
+| `text_delta` | `{agent, delta}` |
+| `tool_call` | `{call_id, parent_call_id?, agent, tool, display_name, args_preview}` |
+| `tool_result` | `{call_id, status, summary, duration_ms}` |
+| `artifact` | `{id, renderer, title, data, provenance}` |
+| `progress` | `{call_id, steps}` |
+| `need_input` | `{question, options[], field?}` |
+| `confirm_required` | `{call_id, plugin, tool, args, description}` |
+| `auth_required` | `{plugin, display_name}` |
+| `done` | `{reason: completed\|need_input\|confirm\|max_steps\|deadline}` |
+| `error` | `{code, message}` |
+
+### 7.5 用户插件的后端契约
+
+- 输入表单：名称、中英展示名/简介、远程 MCP URL、认证方式（无 / 请求头 token）、
+  头名、可选前缀、token 字段名、技能 description/instructions、挂载 Agent。
+- 表单生成 WB 包：`plugin.json`、`mcp.json`、`skills/<name>/SKILL.md`、
+  `ai.workbuddy/token-schema.json`（仅 token）、`ai.TripFlow/plugin.json`。
+- 用户包禁止 `stdio`、`inProcess`、`demo` 和 `markdown` 之外的 renderer；
+  `dataClass` 由宿主固定为 `real`。
+- 远程 MCP token 默认不添加 `Bearer`。前缀由用户显式填写；内置携程插件仍在
+  自己的 `setup.mcpServers.*.auth.headers` 中显式声明 `Bearer `。
+- 凭据值只经 `/api/plugins/{id}/auth` 写入，Fernet 加密存储，永不回显。
+- 导出 zip 不包含凭据值，并通过 WorkBuddy `validate_plugin.py` 的兼容子集。
+
+离线门禁命令：
+
+```bash
+.venv/bin/python -m evals.run_step3b_evals
+.venv/bin/python -m evals.run_step3b_evals --self-test-broken  # 预期 exit 1
+```
