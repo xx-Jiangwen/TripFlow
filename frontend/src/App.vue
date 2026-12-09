@@ -1,308 +1,567 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { ApiError, apiFetch, apiRequest } from './api/client'
+import { parseSSEData, readSSE } from './api/sse'
+import MessageList from './components/chat/MessageList.vue'
+import MapPanel from './components/panels/MapPanel.vue'
+import PluginPanel from './components/panels/PluginPanel.vue'
+import PreferencesPanel from './components/panels/PreferencesPanel.vue'
+import TripsPanel from './components/panels/TripsPanel.vue'
+import AuthScreen from './components/shell/AuthScreen.vue'
+import Composer from './components/shell/Composer.vue'
+import HomeView from './components/shell/HomeView.vue'
+import PopMenu from './components/shell/PopMenu.vue'
+import Sidebar from './components/shell/Sidebar.vue'
+import Toast from './components/shell/Toast.vue'
+import TopBar from './components/shell/TopBar.vue'
+import {
+  beginUserTurn,
+  hydrateConversation,
+  reduceChatEvent,
+  stopChat,
+} from './stores/chat'
+import {
+  emptyChatState,
+  type Artifact,
+  type ChatItem,
+  type ConversationDetail,
+  type ConversationSummary,
+} from './types/chat'
+import { artifactMapPoints } from './utils/map'
+
+type View = 'home' | 'conversation' | 'preferences' | 'trips'
+interface User { user_id: string; email: string }
+interface PluginChoice { id: string; name: string; enabled: boolean }
+interface MemoryItem { id: string; updated_at?: string | null; status: string }
+
+const initialTheme = (): 'light' | 'dark' => {
+  try {
+    const saved = localStorage.getItem('tripflow.theme')
+    if (saved === 'light' || saved === 'dark') return saved
+  } catch {
+    // Storage may be disabled; following the system remains the safe default.
+  }
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+}
+
+const theme = ref<'light' | 'dark'>(initialTheme())
+document.documentElement.dataset.theme = theme.value
+watch(theme, (value) => {
+  document.documentElement.dataset.theme = value
+  try {
+    localStorage.setItem('tripflow.theme', value)
+  } catch {
+    // Theme still applies for this page even when persistence is unavailable.
+  }
+})
+
+const authReady = ref(false), authenticated = ref(false), user = ref<User | null>(null)
+const view = ref<View>('home')
+const currentId = ref<string | null>(null)
+const conversationTitle = ref('新建任务')
+const conversationLoading = ref(false)
+const conversations = ref<ConversationSummary[]>([])
+const conversationsLoading = ref(false)
+const searchQuery = ref('')
+const draft = ref('')
+const chatState = ref(emptyChatState())
+const locked = ref<Record<string, number>>({})
+const plugins = ref<PluginChoice[]>([])
+const pluginOpen = ref(false), pluginFocus = ref<string | null>(null)
+const moreOpen = ref(false)
+const mobileOpen = ref(false), sidebarCollapsed = ref(false)
+const mapArtifact = ref<Artifact | null>(null)
+const toast = ref('')
+const toastTone = ref<'neutral' | 'error'>('neutral')
+let controller: AbortController | null = null
+let searchTimer: ReturnType<typeof setTimeout> | null = null
+let toastTimer: ReturnType<typeof setTimeout> | null = null
+
+const title = computed(() => {
+  if (view.value === 'preferences') return '我的偏好'
+  if (view.value === 'trips') return '我的行程'
+  if (view.value === 'home') return '新建任务'
+  return conversationTitle.value
+})
+const mapPoints = computed(() => (mapArtifact.value ? artifactMapPoints(mapArtifact.value) : []))
+const mapTitle = computed(() => mapArtifact.value?.title || '地图')
+
+function showToast(message: string, tone: 'neutral' | 'error' = 'neutral') {
+  toast.value = message
+  toastTone.value = tone
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => (toast.value = ''), 2400)
+}
+
+async function loadAuth() {
+  try {
+    user.value = await apiRequest<User>('/api/auth/me')
+    authenticated.value = true
+    await Promise.all([loadConversations(), loadPlugins()])
+  } catch {
+    authenticated.value = false
+  } finally {
+    authReady.value = true
+  }
+}
+
+async function loadConversations() {
+  if (!authenticated.value) return
+  conversationsLoading.value = true
+  try {
+    const query = searchQuery.value.trim()
+    const data = await apiRequest<{ conversations: ConversationSummary[] }>(
+      `/api/agent/conversations${query ? `?q=${encodeURIComponent(query)}` : ''}`,
+    )
+    conversations.value = data.conversations
+  } catch (exc) {
+    if (!(exc instanceof ApiError && exc.status === 401)) {
+      showToast(exc instanceof Error ? exc.message : '对话列表加载失败', 'error')
+    }
+  } finally {
+    conversationsLoading.value = false
+  }
+}
+
+async function loadPlugins() {
+  try {
+    const data = await apiRequest<{ plugins: PluginChoice[] }>('/api/plugins')
+    plugins.value = data.plugins
+  } catch {
+    plugins.value = []
+  }
+}
+
+function handleAuthenticated(value: User) {
+  user.value = value
+  authenticated.value = true
+  searchQuery.value = ''
+  view.value = 'home'
+  currentId.value = null
+  conversationTitle.value = '新建任务'
+  chatState.value = emptyChatState()
+  Promise.all([loadConversations(), loadPlugins()])
+}
+
+function handleUnauthorized() {
+  controller?.abort()
+  authenticated.value = false
+  user.value = null
+  pluginOpen.value = false
+  mapArtifact.value = null
+}
+
+async function logout() {
+  controller?.abort()
+  try {
+    await apiRequest('/api/auth/logout', { method: 'POST' })
+  } catch {
+    // Session may already be expired; the local screen still returns to login.
+  }
+  authenticated.value = false
+  user.value = null
+  draft.value = draft.value
+  currentId.value = null
+  chatState.value = emptyChatState()
+}
+
+function newTask() {
+  controller?.abort()
+  controller = null
+  view.value = 'home'
+  currentId.value = null
+  conversationTitle.value = '新建任务'
+  chatState.value = emptyChatState()
+  locked.value = {}
+  mapArtifact.value = null
+  mobileOpen.value = false
+}
+
+async function openConversation(id: string) {
+  controller?.abort()
+  conversationLoading.value = true
+  view.value = 'conversation'
+  currentId.value = id
+  mapArtifact.value = null
+  mobileOpen.value = false
+  try {
+    const detail = await apiRequest<ConversationDetail>(`/api/agent/conversations/${encodeURIComponent(id)}`)
+    conversationTitle.value = detail.topics?.[0]?.title || detail.title || '对话'
+    chatState.value = hydrateConversation(detail)
+    draft.value = ''
+  } catch (exc) {
+    if (exc instanceof ApiError && exc.status === 404) {
+      newTask()
+      showToast('这个对话已不存在', 'error')
+    } else {
+      showToast(exc instanceof Error ? exc.message : '对话读取失败', 'error')
+    }
+  } finally {
+    conversationLoading.value = false
+  }
+}
+
+function search(value: string) {
+  searchQuery.value = value
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = setTimeout(loadConversations, 240)
+}
+
+async function renameConversation(id: string, value: string) {
+  try {
+    const result = await apiRequest<{ id: string; title: string }>(`/api/agent/conversations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: value }),
+    })
+    conversations.value = conversations.value.map((conversation) =>
+      conversation.id === id ? { ...conversation, title: result.title } : conversation,
+    )
+    if (currentId.value === id) conversationTitle.value = result.title
+  } catch (exc) {
+    showToast(exc instanceof Error ? exc.message : '重命名失败', 'error')
+  }
+}
+
+async function deleteConversation(id: string) {
+  if (!window.confirm('删除这个对话？对话消息和结果卡片会一并删除。')) return
+  try {
+    await apiRequest(`/api/agent/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    conversations.value = conversations.value.filter((conversation) => conversation.id !== id)
+    if (currentId.value === id) newTask()
+    showToast('对话已删除')
+  } catch (exc) {
+    showToast(exc instanceof Error ? exc.message : '删除失败', 'error')
+  }
+}
+
+function selectView(next: View) {
+  controller?.abort()
+  view.value = next
+  mapArtifact.value = null
+  pluginOpen.value = false
+  moreOpen.value = false
+  mobileOpen.value = false
+}
+
+function openPlugins(plugin?: string) {
+  pluginFocus.value = plugin || null
+  pluginOpen.value = true
+  mobileOpen.value = false
+  mapArtifact.value = null
+}
+
+async function runStream(
+  action: Record<string, unknown>,
+  options: { localUser?: string; lock?: { artifact_id: string; item_index: number } } = {},
+): Promise<boolean> {
+  if (controller) return false
+  if (options.localUser) {
+    chatState.value = beginUserTurn(chatState.value, options.localUser, currentId.value)
+  }
+  controller = new AbortController()
+  let completed = false
+  try {
+    const body: Record<string, unknown> = { ...action }
+    if (currentId.value) body.session_id = currentId.value
+    else if (action.lock) throw new Error('还没有可操作的对话')
+    const response = await apiFetch('/api/agent/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}))
+      const error = new ApiError(response.status, payload)
+      chatState.value = reduceChatEvent(chatState.value, 'error', {
+        code: error.code,
+        message: error.message,
+      })
+      return false
+    }
+    if (!response.body) throw new Error('服务没有返回对话内容')
+    await readSSE(response.body, (message) => {
+      const data = parseSSEData(message.data)
+      if (data !== null) chatState.value = reduceChatEvent(chatState.value, message.event, data)
+    })
+    completed = true
+    if (options.lock) locked.value = { ...locked.value, [options.lock.artifact_id]: options.lock.item_index }
+    return true
+  } catch (exc) {
+    if (exc instanceof DOMException && exc.name === 'AbortError') {
+      chatState.value = stopChat(chatState.value)
+    } else {
+      const message = exc instanceof Error ? exc.message : '请求失败'
+      chatState.value = reduceChatEvent(chatState.value, 'error', {
+        code: message.includes('session_store_unavailable') ? 'session_store_unavailable' : 'request_error',
+        message,
+      })
+    }
+    return false
+  } finally {
+    controller = null
+    if (chatState.value.sessionId) {
+      currentId.value = chatState.value.sessionId
+      if (conversationTitle.value === '新建任务') {
+        const first = chatState.value.feed.find((item) => item.kind === 'user')
+        conversationTitle.value = first?.kind === 'user' ? first.text.slice(0, 60) : '对话'
+      }
+    }
+    if (completed) {
+      await refreshSidebarAndRemembered()
+    }
+  }
+}
+
+async function sendMessage(text: string) {
+  const value = text.trim()
+  if (!value || chatState.value.busy) return
+  draft.value = ''
+  if (view.value !== 'conversation') view.value = 'conversation'
+  await runStream({ message: value }, { localUser: value })
+}
+
+async function answerNeedInput(value: string) {
+  const text = value.trim()
+  if (!text) return
+  chatState.value = {
+    ...chatState.value,
+    feed: chatState.value.feed.filter((item) => item.kind !== 'need_input'),
+  }
+  await runStream({ message: text }, { localUser: text })
+}
+
+async function answerConfirm(approve: boolean) {
+  const pending = [...chatState.value.feed].reverse().find((item) => item.kind === 'confirm')
+  if (!pending || pending.kind !== 'confirm') return
+  chatState.value = {
+    ...chatState.value,
+    feed: chatState.value.feed.filter((item) => item.kind !== 'confirm'),
+  }
+  await runStream(
+    { confirm: { call_id: pending.callId, approve } },
+    { localUser: approve ? '确认执行' : '取消执行' },
+  )
+}
+
+async function lockArtifact(value: { artifact_id: string; item_index: number }) {
+  if (!currentId.value || chatState.value.busy) return
+  await runStream({ lock: value }, { lock: value })
+}
+
+function stopGenerating() {
+  controller?.abort()
+  chatState.value = stopChat(chatState.value)
+}
+
+async function refreshSidebarAndRemembered() {
+  await loadConversations()
+  if (currentId.value) {
+    const current = conversations.value.find((conversation) => conversation.id === currentId.value)
+    if (current) conversationTitle.value = current.title
+  }
+  const remembered = [...chatState.value.feed]
+    .reverse()
+    .find((item) => item.kind === 'assistant' && item.text.includes('已记住'))
+  if (!remembered) return
+  try {
+    const data = await apiRequest<{ items: MemoryItem[] }>('/api/memory')
+    const item = data.items
+      .filter((row) => row.status === 'active')
+      .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')))[0]
+    if (item && !chatState.value.feed.some((entry) => entry.kind === 'undo' && entry.memoryId === item.id)) {
+      const entry: ChatItem = {
+        id: `undo-${item.id}-${Date.now()}`,
+        kind: 'undo',
+        memoryId: item.id,
+        text: '已记住这条偏好',
+      }
+      chatState.value = { ...chatState.value, feed: [...chatState.value.feed, entry] }
+    }
+  } catch {
+    // The acknowledgement remains usable even if the undo lookup is offline.
+  }
+}
+
+async function undoMemory(memoryId: string) {
+  try {
+    await apiRequest(`/api/memory/${encodeURIComponent(memoryId)}`, { method: 'DELETE' })
+    chatState.value = {
+      ...chatState.value,
+      feed: chatState.value.feed.filter((item) => !(item.kind === 'undo' && item.memoryId === memoryId)),
+    }
+    chatState.value = {
+      ...chatState.value,
+      feed: [
+        ...chatState.value.feed,
+        { id: `undo-done-${Date.now()}`, kind: 'notice', text: '已撤销这条偏好。', tone: 'success' },
+      ],
+    }
+  } catch (exc) {
+    showToast(exc instanceof Error ? exc.message : '撤销失败', 'error')
+  }
+}
+
+function toggleTheme() {
+  theme.value = theme.value === 'light' ? 'dark' : 'light'
+}
+
+async function share() {
+  try {
+    await navigator.clipboard.writeText(conversationTitle.value)
+    showToast('会话标题已复制')
+  } catch {
+    showToast('无法访问剪贴板', 'error')
+  }
+}
+
+function focusSearch() {
+  if (sidebarCollapsed.value) sidebarCollapsed.value = false
+  if (window.innerWidth <= 860) mobileOpen.value = true
+  showToast('在左侧搜索框中输入关键词')
+}
+
+onMounted(() => {
+  window.addEventListener('tripflow:unauthorized', handleUnauthorized)
+  loadAuth()
+})
+onUnmounted(() => {
+  window.removeEventListener('tripflow:unauthorized', handleUnauthorized)
+  controller?.abort()
+  if (searchTimer) clearTimeout(searchTimer)
+  if (toastTimer) clearTimeout(toastTimer)
+})
+</script>
+
 <template>
-  <div :class="['app-container', { started }]">
-    <!-- 首页 -->
-    <div v-if="!started" class="landing-wrapper">
-      <InputPanel
-        mode="landing"
-        :loading="loading"
-        :steps="steps"
-        :activeStep="activeStep"
-        :error="error"
-        @submit="handleSubmit"
-        @fill-example="handleSubmit"
+  <div v-if="!authReady" class="boot-screen">
+    <span class="boot-mark">T</span>
+    <p>正在打开 TripFlow…</p>
+  </div>
+  <AuthScreen v-else-if="!authenticated" @authenticated="handleAuthenticated" />
+  <div v-else class="app" :class="{ 'sidebar-collapsed': sidebarCollapsed }">
+    <Sidebar
+      :conversations="conversations"
+      :current-id="currentId"
+      :user-email="user?.email || ''"
+      :theme="theme"
+      :loading="conversationsLoading"
+      :query="searchQuery"
+      :mobile-open="mobileOpen"
+      @new-task="newTask"
+      @select="openConversation"
+      @search="search"
+      @plugins="openPlugins()"
+      @trips="selectView('trips')"
+      @preferences="selectView('preferences')"
+      @more="moreOpen = !moreOpen"
+      @theme="toggleTheme"
+      @logout="logout"
+      @rename="renameConversation"
+      @delete="deleteConversation"
+      @close="mobileOpen = false"
+    />
+    <button v-if="mobileOpen" type="button" class="scrim" aria-label="关闭导航" @click="mobileOpen = false" />
+
+    <main class="main">
+      <TopBar
+        :title="title"
+        :sidebar-collapsed="sidebarCollapsed"
+        :map-open="Boolean(mapArtifact)"
+        @menu="mobileOpen = true"
+        @search="focusSearch"
+        @share="share"
+        @toggle-sidebar="sidebarCollapsed = !sidebarCollapsed"
+        @toggle-map="mapArtifact = null"
       />
-    </div>
 
-    <!-- 对话中 -->
-    <template v-else>
-      <!-- 左侧面板：对话 -->
-      <section class="left-panel">
-        <ChatPanel
-          :messages="messages"
-          :loading="loading"
-          :steps="steps"
-          :activeStep="activeStep"
-          :agentProgress="agentProgress"
-          @send="handleSend"
-          @new-chat="handleNewChat"
-          @clear="handleClearSession"
+      <div class="workspace">
+        <div v-if="view === 'home'" class="main-content">
+          <HomeView @prompt="sendMessage" />
+          <Composer
+            v-model="draft"
+            :busy="chatState.busy"
+            :plugins="plugins"
+            @send="sendMessage"
+            @stop="stopGenerating"
+          />
+        </div>
+        <div v-else-if="view === 'conversation'" class="main-content">
+          <div v-if="conversationLoading" class="conversation-loading">
+            <span class="typing-dot" /><span class="typing-dot" /><span class="typing-dot" />
+            <p>正在恢复对话…</p>
+          </div>
+          <MessageList
+            v-else
+            :state="chatState"
+            :locked="locked"
+            @need-input="answerNeedInput"
+            @confirm="answerConfirm"
+            @auth="openPlugins"
+            @lock="lockArtifact"
+            @map="mapArtifact = $event"
+            @undo="undoMemory"
+          />
+          <Composer
+            v-model="draft"
+            :busy="chatState.busy"
+            :plugins="plugins"
+            compact
+            @send="sendMessage"
+            @stop="stopGenerating"
+          />
+        </div>
+        <div v-else-if="view === 'preferences'" class="page-shell"><PreferencesPanel /></div>
+        <div v-else class="page-shell"><TripsPanel /></div>
+        <MapPanel
+          v-if="mapArtifact"
+          :points="mapPoints"
+          :title="mapTitle"
+          @close="mapArtifact = null"
         />
-      </section>
+      </div>
+    </main>
 
-      <!-- 右侧面板：行程 + 地图 -->
-      <section class="right-panel">
-        <div class="itinerary-section">
-          <ItineraryCard :itinerary="itinerary" @poi-click="handlePOIClick" />
-        </div>
-        <div class="map-section" v-if="itinerary && allPOIItems.length > 0">
-          <ItineraryMap :items="allPOIItems" :activeItem="activePOI" />
-        </div>
-      </section>
-    </template>
+    <PluginPanel :open="pluginOpen" :focus-plugin="pluginFocus" @close="pluginOpen = false" />
+    <PopMenu
+      :open="moreOpen"
+      :theme="theme"
+      @theme="toggleTheme"
+      @logout="logout"
+      @close="moreOpen = false"
+    />
+    <Toast :message="toast" :tone="toastTone" />
   </div>
 </template>
 
-<script setup lang="ts">
-import { ref, computed, onUnmounted } from 'vue'
-import axios from 'axios'
-import type { Itinerary, PlanItem } from './types/itinerary'
-import type { ChatMessage, AgentStep } from './types/chat'
-import InputPanel from './components/InputPanel.vue'
-import ItineraryCard from './components/ItineraryCard.vue'
-import ItineraryMap from './components/ItineraryMap.vue'
-import ChatPanel from './components/ChatPanel.vue'
-
-const started = ref(false)
-const loading = ref(false)
-const sessionId = ref<string | null>(null)
-const messages = ref<ChatMessage[]>([])
-const itinerary = ref<Itinerary | null>(null)
-const activePOI = ref<PlanItem | null>(null)
-const error = ref<string | null>(null)
-const steps = ['解析意图', '搜索比价', '检索攻略', '生成行程']
-const activeStep = ref(0)
-const agentProgress = ref<AgentStep[]>([])
-let progressPollTimer: ReturnType<typeof setInterval> | null = null
-
-const allPOIItems = computed(() => {
-  return itinerary.value?.days.flatMap(d => d.items) ?? []
-})
-
-function buildAgentSteps(): AgentStep[] {
-  const names = ['Intent Analyst', 'Search Agent', 'Knowledge Agent', 'Planner Agent']
-  const descs = [
-    'Parsing your travel intent...',
-    'Scanning flights and hotels...',
-    'Retrieving travel guides...',
-    'Synthesizing daily itinerary...',
-  ]
-  const doneDescs = [
-    'Parsed: destination, budget, interests.',
-    'Flights, hotels & attractions found.',
-    'Top-rated spots and tips retrieved.',
-    'Itinerary ready!',
-  ]
-  return names.map((name, i) => ({
-    name,
-    desc: descs[i],
-    doneDesc: doneDescs[i],
-    status: i < activeStep.value ? 'done' : i === activeStep.value ? 'active' : 'pending',
-  }))
-}
-
-function generateRequestId(): string {
-  return `req_${Math.random().toString(36).substring(2, 10)}`
-}
-
-function startProgressPolling(requestId: string) {
-  stopProgressPolling()
-  // 初始化为 pending 状态
-  agentProgress.value = buildAgentSteps()
-  progressPollTimer = setInterval(async () => {
-    try {
-      const resp = await axios.get(`/api/progress/${requestId}`)
-      const steps = resp.data?.steps
-      if (steps && steps.length > 0) {
-        agentProgress.value = steps
-      }
-    } catch {
-      // 轮询失败静默处理
-    }
-  }, 500)
-}
-
-function stopProgressPolling() {
-  if (progressPollTimer) {
-    clearInterval(progressPollTimer)
-    progressPollTimer = null
-  }
-}
-
-onUnmounted(() => {
-  stopProgressPolling()
-})
-
-async function handleSubmit(query: string) {
-  started.value = true
-  await handleSend(query)
-}
-
-async function handleSend(query: string) {
-  // 立即回显用户消息
-  messages.value.push({ role: 'user', content: query })
-  loading.value = true
-  error.value = null
-  activeStep.value = 0
-
-  const requestId = generateRequestId()
-  startProgressPolling(requestId)
-
-  // 准备一个待填充的 assistant 消息（用于流式积累）
-  const aiMsg: ChatMessage = { role: 'assistant', content: '' }
-  messages.value.push(aiMsg)
-
-  const setAiContent = (text: string) => {
-    aiMsg.content = text
-    // 让前端实时滚动
-  }
-
-  try {
-    // SSE 流式请求
-    const resp = await fetch('/api/chat/stream', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        query,
-        session_id: sessionId.value,
-        request_id: requestId,
-      }),
-    })
-    if (!resp.ok || !resp.body) throw new Error('SSE 连接失败')
-    sessionId.value = sessionId.value // 若首次，由后端生成；这里用解析到的 session_id？后端没给。忽略，后续消息不带也行
-
-    const reader = resp.body.getReader()
-    const decoder = new TextDecoder('utf-8')
-    let buf = ''
-    let fullText = ''
-
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buf += decoder.decode(value, { stream: true })
-      // 按空行切分 SSE 事件
-      const events = buf.split('\n\n')
-      buf = events.pop() ?? ''
-      for (const ev of events) {
-        const lines = ev.split('\n')
-        let eventName = 'message'
-        let dataStr = ''
-        for (const line of lines) {
-          if (line.startsWith('event:')) eventName = line.slice(6).trim()
-          else if (line.startsWith('data:')) dataStr += line.slice(5).trim()
-        }
-        if (!dataStr) continue
-        let data: any
-        try { data = JSON.parse(dataStr) } catch { continue }
-
-        if (eventName === 'chunk') {
-          fullText += data.delta ?? ''
-          setAiContent(fullText)
-        } else if (eventName === 'done') {
-          if (data.session_id) sessionId.value = data.session_id
-          if (data.type === 'chitchat' || data.reply) {
-            setAiContent(data.reply ?? fullText)
-          }
-          if (data.type === 'complete' && data.itinerary) {
-            itinerary.value = data.itinerary as Itinerary
-            setAiContent(data.reply ?? fullText)
-          }
-          if (data.type === 'incomplete') {
-            setAiContent(data.reply ?? fullText)
-          }
-        }
-      }
-    }
-
-    activeStep.value = 4
-  } catch (e: any) {
-    const errMsg = e.message === 'SSE 连接失败' ? '服务器错误'
-      : /Failed to fetch/.test(e.message) ? '无法连接服务器，请确认后端已启动'
-      : '请求出错，请重试'
-    aiMsg.content = aiMsg.content || errMsg
-    error.value = errMsg
-  } finally {
-    loading.value = false
-    stopProgressPolling()
-    if (aiMsg.content) {
-      // 把最终 agentSteps 附到这个消息上
-      aiMsg.agentSteps = (agentProgress.value.length > 0 ? agentProgress.value : buildAgentSteps())
-        .map(s => ({ ...s, status: 'done' as const }))
-    } else {
-      aiMsg.agentSteps = buildAgentSteps().map(s => ({ ...s, status: 'done' as const }))
-    }
-  }
-}
-
-function handleNewChat() {
-  started.value = false
-  loading.value = false
-  sessionId.value = null
-  messages.value = []
-  itinerary.value = null
-  activePOI.value = null
-  error.value = null
-  activeStep.value = 0
-  agentProgress.value = []
-  stopProgressPolling()
-}
-
-function handleClearSession() {
-  sessionId.value = null
-  messages.value = []
-  itinerary.value = null
-  activePOI.value = null
-  error.value = null
-  activeStep.value = 0
-  agentProgress.value = []
-  stopProgressPolling()
-}
-
-function handlePOIClick(item: PlanItem) {
-  activePOI.value = item
-}
-</script>
-
 <style scoped>
-.app-container {
-  height: 100vh;
-  display: flex;
-  flex-direction: column;
-  background: var(--background);
-}
-
-.app-container.started {
-  flex-direction: row;
+.app {
+  display: grid;
+  width: 100%;
+  height: 100dvh;
+  grid-template-columns: var(--app-sidebar-w) minmax(0, 1fr);
   overflow: hidden;
+  background: var(--app-bg-content);
+  transition: grid-template-columns var(--app-dur-base) var(--app-ease-emphasized);
 }
-
-/* 首页 */
-.landing-wrapper {
-  flex: 1;
-  overflow-y: auto;
-}
-
-/* 对话中 */
-.left-panel {
-  width: 33.333%;
-  min-width: 320px;
-  max-width: 420px;
-  padding: 12px;
-  background: var(--surface);
-  border-right: 1px solid var(--outline-variant);
-  display: flex;
-  flex-direction: column;
-}
-
-.right-panel {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  padding: 12px 12px 12px 0;
-  overflow: hidden;
-}
-
-.itinerary-section {
-  flex: 1;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
-
-.map-section {
-  flex-shrink: 0;
-  margin-top: 8px;
-  background: var(--surface-container-lowest);
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--outline-variant);
+.app.sidebar-collapsed { grid-template-columns: 0 minmax(0, 1fr); }
+.app.sidebar-collapsed :deep(.sidebar) { border-right-color: transparent; }
+.main { display: flex; min-width: 0; height: 100%; flex-direction: column; background: var(--app-bg-content); }
+.workspace { display: flex; min-width: 0; min-height: 0; flex: 1; }
+.main-content { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; }
+.page-shell { min-width: 0; min-height: 0; flex: 1; }
+.scrim { display: none; }
+.boot-screen { display: grid; height: 100%; place-items: center; align-content: center; gap: 12px; background: var(--app-bg-page); color: var(--app-text-tertiary); font-size: 11px; }
+.boot-mark { display: grid; width: 42px; height: 42px; place-items: center; border-radius: 13px; background: var(--app-bg-strong); color: var(--app-text-inverse); font-size: 18px; font-weight: 600; }
+.conversation-loading { display: flex; flex: 1; align-items: center; justify-content: center; gap: 4px; color: var(--app-text-tertiary); font-size: 11px; }
+.conversation-loading p { margin-left: 6px; }
+.typing-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--app-text-tertiary); animation: bounce 1s infinite; }
+.typing-dot:nth-child(2) { animation-delay: .14s; }
+.typing-dot:nth-child(3) { animation-delay: .28s; }
+@keyframes bounce { 50% { opacity: .3; transform: translateY(-2px); } }
+@media (max-width: 860px) {
+  .app { display: block; }
+  .scrim { position: fixed; z-index: 90; inset: 0; display: block; background: rgba(0, 0, 0, .32); }
 }
 </style>
