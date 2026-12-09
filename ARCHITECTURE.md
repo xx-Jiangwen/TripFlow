@@ -1,6 +1,6 @@
 # TripFlow 技术架构文档
 
-> 最后更新：2026-08-07 | 对应版本：v0.3（混合记忆架构）
+> 最后更新：2026-12-09 | 对应版本：v0.4（对话 + 插件化 Agent）
 
 ---
 
@@ -12,7 +12,7 @@
 4. [系统架构](#4-系统架构)
 5. [数据流](#5-数据流)
 6. [Agent 架构](#6-agent-架构)
-7. [混合记忆架构](#7-混合记忆架构)
+7. [对话、记忆与插件存储层](#7-对话记忆与插件存储层)
 8. [数据模型](#8-数据模型)
 9. [前端架构](#9-前端架构)
 10. [API 契约](#10-api-契约)
@@ -64,23 +64,34 @@ TripFlow/
 ├── src/                            # 后端 Python 源码
 │   ├── __init__.py
 │   ├── api.py                      # FastAPI 应用（HTTP 端点）
-│   ├── chat_session.py             # 对话会话管理（Redis 存储）
+│   ├── chat_session.py             # 旧 /api/chat 的进程内兼容会话缓存
 │   ├── cli.py                      # CLI 入口
 │   ├── llm.py                      # LLM 调用封装层
 │   ├── mcp_server.py               # Mock MCP Server
 │   ├── models.py                   # Pydantic 数据模型
 │   ├── orchestrator.py             # LangGraph 状态机编排
-│   ├── rag_store.py                # RAG 知识库（Chroma/ES）
-│   ├── memory/                     # 记忆系统模块
-│   │   ├── __init__.py
-│   │   ├── models.py               # 记忆数据模型
-│   │   ├── embedding.py            # Embedding 抽象层
-│   │   ├── redis_store.py          # Redis 短期记忆
-│   │   ├── mysql_store.py          # MySQL 强事实 + 乐观锁
-│   │   ├── es_store.py             # ES 统一检索（BM25+向量）
-│   │   ├── memory_mq.py            # Redis Streams 消息队列
-│   │   ├── memory_orch.py          # 记忆编排器
-│   │   └── classifier.py           # 轻量状态变更分类器
+│   ├── rag_store.py                # RAG 攻略知识库
+│   ├── agent/                      # 主 Agent、子 Agent、Resolver、会话记录
+│   │   ├── loop.py                 # 工具循环、并发上限、确认闸门
+│   │   ├── resolver.py             # 每轮话题归属、改写与槽位回答
+│   │   ├── subagents.py            # SubAgentReport 与子 Agent 协议
+│   │   ├── store.py                # MySQL 会话、话题、待确认与 artifact
+│   │   └── transcript.py           # 五层上下文组装
+│   ├── plugin_host/                # WorkBuddy 兼容插件宿主
+│   │   ├── manifest.py             # WB 清单与 TripFlow 扩展校验
+│   │   ├── registry.py             # 内置/用户插件发现并按 Agent 挂载
+│   │   ├── runtime.py              # MCP in-process / streamable-http
+│   │   ├── security.py             # SSRF 校验、IP 固定连接、重定向检查
+│   │   ├── auth.py                 # 每用户加密凭据与启停状态
+│   │   ├── user_plugins.py         # 表单生成 WB 包、版本与导出
+│   │   └── outcome.py              # ToolOutcome、摘要与 artifact
+│   ├── memory/                     # MySQL 事实 + ES 派生检索索引
+│   │   ├── rules.py                # 确定性记忆类别与作用范围
+│   │   ├── store.py                # memory_items、纠错与候选晋升
+│   │   ├── search.py               # outbox worker 与三类 ES 索引
+│   │   └── extraction.py           # 回复后的 proposed-only 抽取
+│   ├── state/                      # TravelState、阶段与字段级更新
+│   └── trips/                      # 旅行工作区 API 与 MySQL store
 │   └── agents/
 │       ├── __init__.py
 │       ├── parse_agent.py          # 意图解析 Agent（ReAct）
@@ -241,6 +252,35 @@ TripFlow/
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
+### 4.1 对话 + 插件层（当前新增链路）
+
+旧 `/api/plan`、`/api/chat`、`/api/chat/stream` 保留兼容。新入口
+`POST /api/agent/chat` 使用持久化会话、Turn Resolver 与工具调用循环：
+
+```text
+登录用户
+  └─ POST /api/agent/chat (SSE, CSRF)
+       ├─ TurnResolver：规则优先；确定话题、改写、槽位回答、是否需要历史检索
+       ├─ 五层上下文：稳定前缀 / 当前状态 / 话题块 / 近期原文 / 本轮
+       ├─ AgentRunner
+       │    ├─ 主 Agent：直接插件工具、delegate_*、宿主 UI/记忆工具
+       │    ├─ transport / research：有界 LLM 工具循环
+       │    └─ trip_planner：适配现有 LangGraph Orchestrator
+       └─ PluginHost
+            ├─ Registry：内置包 + data/plugins/users/<principal>/<plugin>
+            ├─ Runtime：in-process / streamable-http MCP
+            ├─ ResultNormalizer：ToolOutcome + artifact
+            └─ AuthStore：MySQL 中加密的每用户凭据
+```
+
+主 Agent 只看到可直接调用工具和能力说明，不看到其他 Agent 的全部工具。
+子 Agent 不互相调用；它们只返回 `SubAgentReport`。写操作、`NEEDS_AUTH`、
+`NEED_INPUT` 与确认动作由宿主代码暂停或结束本轮，不依赖模型自觉。
+
+用户自定义插件只能生成远程 MCP 包。每次 HTTP 请求都会重新解析域名、拒绝
+任何非公网解析结果，并连接到已验证 IP；HTTP `Host` 与 TLS SNI 仍使用原域名，
+因此 DNS rebinding 不能把已校验连接改到私网。重定向目标执行同样的校验。
+
 ---
 
 ## 5. 数据流
@@ -372,62 +412,60 @@ TripState {
 }
 ```
 
+### 6.4 对话 Agent 契约
+
+- `TurnIntent` 固定话题关系类别：`answer_pending | continue | switch_topic |
+  new_topic | chitchat`。业务意图不预分类，由主 Agent 选择当前工具或
+  `delegate_*` 表达。
+- `SubAgentReport` 固定为 `{status, summary, artifacts, need_input, issues}`；
+  `NEED_INPUT` 由宿主立即结束本轮，不由主 Agent 决定是否忽略。
+- `ToolOutcome` 固定为 `{status, content, artifact, duration_ms, error_code}`，
+  状态集合为 `OK | EMPTY | ERROR | TIMEOUT | SKIPPED | NEEDS_AUTH | DENIED`。
+  原始工具数据进入 artifact，模型只收到限量摘要。
+- AgentRunner 对工具调用设步数、整轮截止时间、并发和 artifact 大小上限；
+  第三方工具结果始终作为不可信 `tool` 消息进入下一轮。
+
 ---
 
-## 7. 混合记忆架构
+## 7. 对话、记忆与插件存储层
 
-### 7.1 记忆分层
+### 7.1 唯一事实源与派生索引
 
-TripFlow 实现了生产级混合记忆架构，按数据类型和优先级分层存储：
+MySQL 是业务事实的唯一真相源；Elasticsearch 只保存可由 MySQL 全量重建的
+检索副本。Redis 不再承担事实或消息队列职责。
 
-| 层级 | 记忆类型 | 存储组件 | 优先级 | 准确性要求 |
-|------|----------|----------|--------|-----------|
-| L1 | 强事实结构化数据 | MySQL | 最高 | 100% 零容错 |
-| L2 | 半结构化长文本 | ES (BM25) | 高 | 关键字精确召回 |
-| L3 | 非结构化模糊语义 | ES (dense_vector) | 低 | 语义补充 |
-| L4 | 短期对话上下文 | Redis | 基础 | 连贯性保障 |
+| 层 | 内容 | 存储 | 写入方式 |
+|---|---|---|---|
+| 行程状态 | `TravelState`、锁定项、字段版本 | MySQL `trips` | 每轮同步，字段级置信度仲裁 |
+| 会话 | `conversations`、`conversation_messages`、`conversation_topics` | MySQL | 追加写，话题/轮次可追溯 |
+| artifact | 航班、酒店、POI、行程卡片原始数据 | MySQL `artifacts` | 工具返回时先落库再发 SSE |
+| 长期记忆 | `memory_items`（scope/category/source/status/evidence） | MySQL | 规则写 active；模型只能提 proposed |
+| 凭据与启停 | `plugin_credentials`、`plugin_user_state` | MySQL | Fernet 加密；按 `user_id + plugin_id` 隔离 |
+| 检索 | 对话消息、话题块、记忆 | ES `conv_messages` / `conv_topics` / `memory_items` | 同事务 outbox → worker |
 
-### 7.2 记忆模块结构
+### 7.2 Outbox 与重建
 
-```
-src/memory/
-├── models.py         # 记忆数据模型（UserProfile, MemoryDocument, SessionState, MemoryContext, MemoryEvent）
-├── embedding.py       # Embedding 抽象（768 维，OpenAI 兼容）
-├── redis_store.py     # Redis 短期记忆（对话缓存 + Session 状态机 + 临时缓存）
-├── mysql_store.py     # MySQL 强事实存储（用户画像 + 版本号乐观锁）
-├── es_store.py        # ES 统一检索（BM25 + 向量 kNN 混合，RRF 融合排序）
-├── memory_mq.py       # Redis Streams 消息队列（异步记忆更新事件）
-├── memory_orch.py     # 记忆编排器（主链路同步组装 + 旁路异步更新）
-└── classifier.py      # 轻量状态变更分类器（规则引擎，可升级为小模型）
-```
+```text
+MySQL business write ── same transaction ──► outbox
+                                               │
+                         lifecycle outbox worker
+                                               ▼
+                                      Elasticsearch indices
 
-### 7.3 记忆流转
-
-```
-主链路（同步，RT < 500ms）：
-  用户请求 → Redis(短期记忆) → MySQL(强事实) → ES(混合检索) → 优先级组装 → Prompt → LLM
-
-旁路（异步，事件驱动）：
-  用户输入 + LLM 输出 → Redis Streams (MQ) → 轻量分类器 → 异构存储更新
-
-一致性兜底：
-  L1: Session State 永远优先
-  L2: 关键数据同步写入 MySQL（不走 MQ）
-  L3: 双写 Redis 临时缓存（5min TTL）
-  L4: 版本号乐观锁
+scripts/reindex_from_mysql.py ───────────────┘ full rebuild
 ```
 
-### 7.4 记忆优先级
+ES 延迟不影响当前事实读取：最近轮次本来就在上下文原文中。ES 不可用时，
+`history_search` 返回 `ERROR`，不能用空结果伪装“没有找到”；其余对话与规划
+功能继续工作。
 
-```
-记忆读取优先级（从高到低）：
-  1. Session State（会话内最新状态，Redis）
-  2. Redis 临时缓存（双写兜底，5min TTL）
-  3. MySQL 强事实（用户画像）
-  4. ES 精确检索（BM25 结果）
-  5. ES 向量检索（语义补充）
-  6. Redis 对话缓存（基础上下文连贯性）
-```
+### 7.3 已移除的旧混合记忆路径
+
+2026-12-09 的实现删除了 `src/memory/` 下旧的 Redis Memories、Redis Streams
+MQ、正则分类器、ES 向量记忆写入、MySQL 用户画像 store 与 `memory_node`。
+旧 `user_profiles` 数据由迁移转入 `memory_items`，不再保留双写或影子索引。
+`conversation_messages`、`conversation_topics` 与 `memory_items` 的
+`user_id` 过滤由查询层强制附加。
 
 ---
 
@@ -643,7 +681,28 @@ const activeStep = ref(0)                     // 进度条位置
 }
 ```
 
-### 9.3 `GET /api/health`
+### 9.3 `POST /api/agent/chat` 与插件 API
+
+`POST /api/agent/chat` 接受 `message`、`confirm`、`lock` 三者之一，返回
+`text/event-stream`。事件包括 `session`、`intent`、`text_delta`、`tool_call`、
+`tool_result`、`artifact`、`progress`、`need_input`、`confirm_required`、
+`auth_required`、`done`、`error`。
+
+插件管理接口均要求登录和 `X-Requested-With: XMLHttpRequest`：
+
+- `GET /api/plugins`
+- `PUT /api/plugins/{id}/enabled`
+- `PUT|DELETE /api/plugins/{id}/auth`
+- `POST /api/plugins/{id}/test`
+- `POST /api/plugins/custom`
+- `PUT|DELETE /api/plugins/custom/{id}`
+- `POST /api/plugins/custom/{id}/test`
+- `GET /api/plugins/custom/{id}/export`
+
+凭据提交到 `/auth`，创建或编辑表单不接受凭据值，任何响应与导出 zip 都不回显
+凭据。
+
+### 9.4 `GET /api/health`
 
 ```json
 { "status": "ok" }
@@ -703,6 +762,22 @@ models:
     temperature: 0.3
 ```
 
+远程插件运行限制位于 `config/config.yaml`：
+
+```yaml
+plugins:
+  custom_max_per_user: 10
+  call_timeout_s: 30
+  result_max_bytes: 1000000
+  max_redirects: 5
+```
+
+对应环境变量为 `TRIPFLOW_CUSTOM_PLUGIN_MAX_PER_USER`、
+`TRIPFLOW_PLUGIN_CALL_TIMEOUT_S`、`TRIPFLOW_PLUGIN_RESULT_MAX_BYTES`、
+`TRIPFLOW_PLUGIN_MAX_REDIRECTS`。`TRIPFLOW_SSRF_ALLOW_LOOPBACK=1` 只在
+`TRIPFLOW_ENV=dev` 时允许全部解析结果为 loopback，供本地 MCP 集成测试使用；
+默认仍拒绝 loopback，生产环境永不生效。
+
 ### 11.2 扩展点
 
 | 扩展点 | 说明 | 改什么 |
@@ -720,28 +795,34 @@ models:
 ## 附录：启动方式
 
 ```bash
-# 1. 启动基础设施（Redis + MySQL + ES）
-docker-compose up -d redis mysql es
+# 1. 启动基础设施（Redis + MySQL + ES，含 IK 分词插件）
+#    这一步会：拉 IK 插件包 → 构建 ES 镜像 → 起三件套 → 等健康 → 建索引
+./scripts/dev_up.sh
 
-# 2. 初始化 ES 索引
-python scripts/init_es.py
-
-# 3. 索引攻略知识到 ES（迁移后首次运行）
+# 2. 索引攻略知识到 ES（迁移后首次运行）
 python -c "import asyncio; from src.rag_store import RAGStore; asyncio.run(RAGStore().index_all())"
 
-# 4. 后端（开发模式，热重载）
-cd /home/xiaoxin/TripFlow
+# 3. 后端（开发模式，热重载）
 uvicorn src.api:app --reload --port 8000
 
-# 5. 前端（开发模式，热重载）
-cd /home/xiaoxin/TripFlow/frontend
-npm run dev
+# 4. 前端（开发模式，热重载）
+cd frontend && npm run dev
 
-# 6. 运行测试
-cd /home/xiaoxin/TripFlow
-python -m pytest tests/ -v --tb=short -k "not (orchestrator_full or parse_agent_returns or plan_agent_returns or rag_agent_returns or search_agent_returns or llm_chat)"
+# 5. 运行测试
+python -m pytest tests/ -v --tb=short
 
-# 7. 构建前端
-cd /home/xiaoxin/TripFlow/frontend
-npx vite build
+# 6. 构建前端
+cd frontend && npx vite build
 ```
+
+### 基础设施版本（版本必须成对，勿单独升级）
+
+| 组件 | 版本 | 说明 |
+|------|------|------|
+| Elasticsearch | 8.19.23 | `-linuxarm64` 变体；ARM 机器上不要用无后缀 tag |
+| analysis-ik | 8.19.23 | **必须与 ES 完全同版本**，见 `Dockerfile` 注释 |
+| Python 客户端 | `elasticsearch>=8.19,<9` | 大版本必须与服务端一致，9.x 连 ES 8 会直接报错 |
+| Redis | 8.10.1-alpine | `-linuxarm64` 变体 |
+| MySQL | 8.4.11 | `-linuxarm64` 变体 |
+
+镜像源统一走华为 SWR（`swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/`）。
