@@ -587,7 +587,7 @@ ToolOutcome {
 | `intent` | `{kind, topic_id, topic_title, switched}` |
 | `text_delta` | `{agent, delta}` |
 | `tool_call` | `{call_id, parent_call_id?, agent, tool, display_name, args_preview}` |
-| `tool_result` | `{call_id, status, summary, duration_ms}` |
+| `tool_result` | `{call_id, status, summary, duration_ms, error_code?}` |
 | `artifact` | `{id, renderer, title, data, provenance}` |
 | `progress` | `{call_id, steps}` |
 | `need_input` | `{question, options[], field?}` |
@@ -615,3 +615,65 @@ ToolOutcome {
 .venv/bin/python -m evals.run_step3b_evals
 .venv/bin/python -m evals.run_step3b_evals --self-test-broken  # 预期 exit 1
 ```
+
+### 7.6 远端 MCP 超时、重试与错误映射
+
+`ai.TripFlow/plugin.json` 的 server 字段：
+
+| 字段 | 默认 | 语义 |
+|---|---:|---|
+| `stateless` | false | 服务无需 initialize/session；直接发送 JSON-RPC |
+| `hedge.intervalS` | 9 | 上一请求仍无数据时，启动下一个独立请求的间隔 |
+| `hedge.maxInFlight` | 4 | 最多独立请求数，范围 1–4 |
+| `hedge.totalS` | 45 | 所有 hedge 共享的总时限 |
+| `attemptTimeoutS` | 12 | 非 stateless 每次 initialize + list/call 的时限 |
+| `totalTimeoutS` | 45 | 非 stateless 所有尝试共享的总时限 |
+| `timeoutS` | 30 | 旧版单次调用超时，继续用于 in-process |
+
+`tools.<tool>.idempotent` 默认 false。stateless hedging 只用于 idempotent
+工具。宿主直接 POST：
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_info","arguments":{"query":"..."}}}
+```
+
+不发送 initialize，也不等待 session id。首个请求在 `intervalS` 后仍无数据时，
+启动新连接上的下一个请求，不取消早期请求；最多 `maxInFlight` 个，直到
+`totalS`。SSE 与 plain JSON 都接受，并转换为 `CallToolResult` 形态。
+
+HTTP 401/403、JSON-RPC `error`、`isError` 或首个有数据响应立即结束调用；
+认证错误映射 NEEDS_AUTH，其他错误映射 ERROR，均不继续 hedge。winner 到达后
+立即返回，loser 在后台有界取消；清理不能拖延回复。全部无数据时返回
+`TIMEOUT`，`extra.attempts` 是已启动请求数。日志只记录 launch、winner 和延迟，
+绝不记录 Authorization 或响应正文。
+
+非 stateless 服务继续使用 SDK initialize+call；只有 idempotent 工具在
+`attemptTimeoutS` 超时后重试，最多 3 次，受 `totalTimeoutS` 限制。
+
+### 7.7 结果缓存与额度保护
+
+工具可声明 `cache: {"ttlS": 1800}`，但仅 idempotent 工具有效，默认关闭。缓存为
+进程内 200 条总上限的 LRU，key 为：
+
+```text
+(user_id, plugin, tool, canonical_json(args_without_hidden_params))
+```
+
+`query` 仅 trim + 折叠空白，不做大小写或语义归一化。只缓存 `OK`；artifact id
+每次命中重新生成。缓存命中不访问插件，模型 content 带
+「[缓存结果，N 分钟前取得，价格可能已变化]」，artifact provenance 带
+`cached=true`、`cached_at` 和原 `fetched_at`。
+
+Agent chat 请求允许 `refresh: true`，且只能与 `message` 同时使用。它使本轮所有
+工具调用绕过缓存，成功后替换对应缓存条目。
+
+额度/限流错误保持 `ToolStatus.ERROR`，`error_code=quota_exceeded`。宿主按
+`(user_id, plugin)` 记住 30 分钟；期间直接返回同一结果，远端请求数为 0。Agent
+loop 还用每轮 plugin lock + blocked-plugin 表阻止同一轮第二次调用。成功调用、
+认证 PUT/DELETE、自定义插件编辑/删除都会 purge 该用户该插件的 cache 与 quota。
+配置键：`plugins.cache_max_entries`、`plugins.quota_ttl_s`。
+
+远端工具参数 schema 必须隐藏 `token` 和 `timeout`；凭据只由宿主授权层注入。
+纯 Markdown 结果的 artifact 数据必须逐字符保留，包括 U+200B、U+180E、U+00AD
+和所有链接/价格。JSON 顶层 `error` 非空时映射 ERROR；认证字样映射 NEEDS_AUTH，
+错误消息中的已存凭据与 token 形态内容必须脱敏。EMPTY 只表示真正空结果。

@@ -76,6 +76,7 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
           argsPreview: String(data.args_preview || ''),
           status: 'RUNNING',
           summary: '',
+          errorCode: null,
           progress: [],
         },
       })
@@ -93,10 +94,32 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
                   summary: String(data.summary || ''),
                   durationMs:
                     typeof data.duration_ms === 'number' ? data.duration_ms : item.step.durationMs,
+                  errorCode: data.error_code ? String(data.error_code) : item.step.errorCode,
                 },
               }
             : item,
         ),
+      }
+      if (
+        data.error_code === 'quota_exceeded' &&
+        !next.feed.some(
+          (item) =>
+            item.kind === 'notice' &&
+            item.text === '携程问道今日额度已用完，请明天再试。',
+        )
+      ) {
+        next = {
+          ...next,
+          feed: [
+            ...next.feed,
+            {
+              id: itemId('quota-notice'),
+              kind: 'notice',
+              text: '携程问道今日额度已用完，请明天再试。',
+              tone: 'neutral',
+            },
+          ],
+        }
       }
       break
     case 'progress': {
@@ -264,6 +287,7 @@ export function hydrateConversation(detail: ConversationDetail): ChatState {
         status: normalizeToolStatus(raw.status),
         summary: raw.summary || '',
         durationMs: typeof raw.duration_ms === 'number' ? raw.duration_ms : undefined,
+        errorCode: raw.error_code || null,
         progress: [],
         artifact: raw.artifact || undefined,
       }
@@ -276,6 +300,21 @@ export function hydrateConversation(detail: ConversationDetail): ChatState {
       } else {
         stepIndexes.set(step.callId, feed.length)
         feed.push({ id: itemId('tool'), kind: 'tool', step })
+      }
+      if (
+        raw.error_code === 'quota_exceeded' &&
+        !feed.some(
+          (item) =>
+            item.kind === 'notice' &&
+            item.text === '携程问道今日额度已用完，请明天再试。',
+        )
+      ) {
+        feed.push({
+          id: itemId('quota-notice'),
+          kind: 'notice',
+          text: '携程问道今日额度已用完，请明天再试。',
+          tone: 'neutral',
+        })
       }
     }
   }

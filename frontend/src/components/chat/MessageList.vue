@@ -14,6 +14,7 @@ const emit = defineEmits<{
   auth: [plugin: string]
   lock: [{ artifact_id: string; item_index: number }]
   map: [artifact: Artifact]
+  refresh: [artifact: Artifact]
   undo: [memoryId: string]
 }>()
 const scroller = ref<HTMLElement | null>(null)
@@ -65,6 +66,7 @@ function showExpiry(item: ChatItem): boolean {
           :locked="locked"
           @lock="emit('lock', $event)"
           @map="emit('map', $event)"
+          @refresh="emit('refresh', $event)"
         />
         <UserBubble v-else-if="display.item.kind === 'user'" :text="display.item.text" />
         <AssistantMessage v-else-if="display.item.kind === 'assistant'" :text="display.item.text" />
@@ -76,6 +78,7 @@ function showExpiry(item: ChatItem): boolean {
           :locked-index="locked[display.item.artifact.id]"
           @lock="emit('lock', $event)"
           @map="emit('map', $event)"
+          @refresh="emit('refresh', $event)"
         />
         <div v-else-if="display.item.kind === 'notice'" class="notice-line" :class="display.item.tone">
           {{ display.item.text }}

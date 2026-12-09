@@ -122,11 +122,20 @@
   "dataClass": "demo",
   "inProcess": { "flight-hotel": "plugins.flight_hotel_mock.server.server:mcp" },
   "servers": {
-    "flight-hotel": { "timeoutS": 20 }
+    "flight-hotel": {
+      "timeoutS": 20,
+      "attemptTimeoutS": 12,
+      "totalTimeoutS": 45
+    },
+    "wendao": {
+      "stateless": true,
+      "hedge": { "intervalS": 9, "maxInFlight": 4, "totalS": 45 }
+    }
   },
   "tools": {
     "search_flights": { "renderer": "flight-list", "summary": "count" },
-    "search_hotels":  { "renderer": "hotel-list",  "summary": "count" }
+    "search_hotels":  { "renderer": "hotel-list",  "summary": "count" },
+    "search_info":    { "renderer": "markdown", "summary": "text", "idempotent": true }
   }
 }
 ```
@@ -136,11 +145,19 @@
 | `mount` | 挂载到哪些 Agent：`main` / `transport` / `research` | 必填；未知 Agent 名 → 校验失败 |
 | `dataClass` | `real` / `demo`。`demo` 时宿主给每个 artifact 打 `provenance.demo=true`，UI 强制显示「演示数据」 | 默认 `real` |
 | `inProcess` | 服务名 → Python `module:attr`（FastMCP 对象），宿主以内存传输加载，不起子进程 | **仅内置插件可用**；用户插件出现即拒绝 |
-| `servers.<name>.timeoutS` | 单次调用超时 | 默认 30，上限 120 |
+| `servers.<name>.timeoutS` | 旧版单次调用超时；in-process 继续使用 | 默认 30，上限 120 |
+| `servers.<name>.attemptTimeoutS` | 每次远端尝试（含 initialize、list、call）的总时限；超时后必须丢弃该连接 | 默认 12，上限 120 |
+| `servers.<name>.totalTimeoutS` | 一次远端逻辑调用所有尝试共享的总时限 | 默认 45，上限 300；不得小于 attempt |
+| `servers.<name>.stateless` | 服务无需 initialize/session；直接 POST JSON-RPC 方法 | 默认 false；仅可与 idempotent 工具组合启用 hedging |
+| `servers.<name>.hedge.intervalS` | 无数据时启动下一个独立请求的间隔 | 默认 9 |
+| `servers.<name>.hedge.maxInFlight` | 同时最多独立请求数 | 默认 4，范围 1–4 |
+| `servers.<name>.hedge.totalS` | 所有 hedge 共享的总时限 | 默认 45，不得小于 interval |
 | `tools.<tool>.renderer` | artifact 用哪个前端组件 | 必须在内置 renderer 表内；缺省 `markdown` |
-| `tools.<tool>.extract` | 从 JSON 文本结果中取哪个顶层字段作为正文（为携程问道的 `result` 字段而设） | 可选 |
+| `tools.<tool>.extract` | 从 JSON 文本结果中取哪个顶层字段作为正文；纯 Markdown 服务不应配置 | 可选 |
 | `tools.<tool>.confirm` | 调用前需用户确认（写操作） | 默认 false |
 | `tools.<tool>.summary` | 给模型的摘要策略：`count`（只告诉模型条数与前 N 条要点）/ `text`（截断正文） | 默认 `text` |
+| `tools.<tool>.idempotent` | 只读、可安全重复调用；stateless hedging 与非 stateless attempt 重试都要求 true | 默认 false |
+| `tools.<tool>.cache` | `{ttlS}`；成功 OK 结果按用户缓存，off by default | 仅 idempotent=true；ttl 大于 0 |
 
 无此文件的 WB 包：视为 `mount:["main"]`、`dataClass:"real"`、全部 renderer=`markdown`。
 
@@ -158,7 +175,7 @@
 src/plugin_host/
   manifest.py    # 解析 + 校验 plugin.json / mcp.json / token-schema / ai.TripFlow
   registry.py    # 发现内置 plugins/ 与 data/plugins/users/<uid>/；启停状态
-  runtime.py     # MCP 会话池：in-process / stdio / streamable-http；list_tools、call_tool
+  runtime.py     # MCP runtime：in-process、SDK remote 与 stateless direct JSON-RPC hedge
   auth.py        # token 加密存储（Fernet，密钥来自 TRIPFLOW_SECRET_KEY）
   outcome.py     # MCP 结果 → ToolOutcome；状态映射；摘要；artifact 生成
   user_plugins.py# 表单 → 生成 WB 包（§9）
@@ -175,9 +192,13 @@ src/plugin_host/
 3 需要 token 但当前用户未授权 → NEEDS_AUTH（不建立连接，WB §2.5 语义）
 4 tools.<t>.confirm 且本轮未获确认 → 挂起，发 confirm_required（§7.5）
 5 用 inputSchema 校验参数（jsonschema）→ 不合法：ERROR(code=bad_arguments)，内容回给模型可自纠一次
-6 asyncio.wait_for(call, timeoutS) → 超时：TIMEOUT
-7 MCP isError=true / 传输异常 → ERROR（区分 transport 与 tool error）
-8 结果归一化 → OK 或 EMPTY（结构化结果为空列表 / 文本为空）
+6 若该 (user, plugin) 有未过期 quota 记录 → 直接返回同一 ERROR，不启动任何请求
+7 若工具声明 idempotent + cache.ttlS 且非 refresh：按 user/plugin/tool/规范化 args 查缓存；命中不启动请求
+8 stateless + idempotent：直接 POST {"jsonrpc":"2.0","id":N,"method":"tools/call",...}，不发送 initialize；首个请求无数据时每 hedge.intervalS 启动独立请求
+9 HTTP 401/403、JSON-RPC error、isError 或首个有数据响应均立即结束 hedge，不等待其他请求
+10 所有 hedge 在 hedge.totalS 内无数据 → TIMEOUT（extra.attempts=launched）
+11 非 stateless：保持 SDK initialize+call；仅 idempotent 且 attemptTimeoutS 超时可在新连接重试，最多 3 次，totalTimeoutS 为总上限
+12 结果归一化 → OK / EMPTY / ERROR / NEEDS_AUTH；仅 OK 写入缓存，成功清 quota
 ```
 
 `NEEDS_AUTH`、`DENIED`、`EMPTY` **不可重试**；AgentRunner 对它们的处理由代码决定（§7.4），模型拿到的 content 也明确写「不要重试」。
@@ -190,9 +211,22 @@ MCP `tools/call` 结果有 `content`（文本块）与 `structuredContent`（202
 |---|---|---|
 | 有 `structuredContent` | 原样 | 按 `summary` 策略生成：`count` → 「返回 3 条航班，最低 ¥1200（春秋航空 06:30）；完整列表已展示为卡片 A12」 |
 | 仅文本，配置了 `extract` | 解析 JSON 取该字段 | 截断到 `TOOL_CONTENT_MAX_CHARS`（默认 2000） |
-| 仅文本 | `{markdown: text}` | 同上 |
+| 仅文本（含纯 Markdown） | `{markdown: text}`，保留原始不可见字符、链接与价格 | 同上 |
+
+文本先尝试按 JSON 解析。若 JSON 对象含非空 `error`，不得进入 EMPTY：普通错误映射
+ERROR，出现 401/403、invalid/expired token、未授权、令牌等字样时映射 NEEDS_AUTH。
+错误消息必须移除 token 形态片段和已存凭据。只有空文本或空列表才是 EMPTY。
 
 模型 content 末尾统一附 `[artifact:A12 已展示给用户]`，提示模型无需复述全文、不要改写价格与链接。
+
+缓存命中重新生成 artifact id；provenance 增加 `cached:true`、`cached_at`（本次命中
+时间）、`fetched_at`（原始取得时间）。模型 content 增加
+「[缓存结果，N 分钟前取得，价格可能已变化]」。缓存 key 中 query 只做 trim 和
+空白折叠，不做大小写或语义归一化；token/timeout 等宿主隐藏参数在入 key 前移除。
+
+quota/rate-limit 错误统一识别为 `ERROR + error_code=quota_exceeded`。每个
+`(user, plugin)` 记住 30 分钟（默认，可配置），期间零远端请求直接返回同一结果；
+成功调用、认证变更和用户插件编辑/删除都 purge cache 与 quota。
 
 **工具名**：`<plugin>__<tool>`，非 `[A-Za-z0-9_]` 替换为 `_`，超 64 字符（OpenAI 限制）则截断加 4 位 hash；宿主保存反向映射。
 
@@ -200,8 +234,14 @@ MCP `tools/call` 结果有 `content`（文本块）与 `structuredContent`（202
 
 - in-process：进程启动时加载（cache-first），失败只让该插件缺席并在 `/api/plugins` 标 `load_error`（WB §2.2「单插件失败不影响全局」）。
 - stdio：首次调用时懒启动，进程常驻，崩溃后下一次调用重启一次，再失败标 `load_error`。
-- streamable-http：每用户每插件一个会话（token 不同），空闲 10 分钟关闭。
-- `list_tools` 结果按 (plugin, version) 缓存；插件升级（version 变化）才刷新——与 WB「只有 version 变化才触发更新」一致。
+- non-stateless streamable-http：每次尝试拥有独立 initialize+操作连接；尝试超时或
+  失败关闭该连接。
+- stateless streamable-http：完全绕过 MCP SDK session。`tools/call` 与 `/test` 的
+  `tools/list` 都直接 POST JSON-RPC，接受 SSE 或 plain JSON 响应。无数据时启动
+  hedge，不取消仍在运行的早期请求；winner 到达后立即返回，loser 在后台有界取消。
+  HTTP 认证失败、JSON-RPC error、isError 或已收到数据时不继续 hedge。
+- `list_tools` 对 stateless 服务直接 hedge；声明契约仍是离线启动和模型 schema 的
+  来源，`/test` 可执行同样的直连 tools/list 验证。
 
 ---
 
@@ -563,7 +603,7 @@ MySQL 业务写入 ── 同一事务写 outbox ──> 索引 worker（在 lif
 
 ### 11.1 `POST /api/agent/chat`（SSE）
 
-请求：`{session_id?, message?, confirm?:{call_id, approve}, lock?:{artifact_id, item_index}}`，三者恰有其一。
+请求：`{session_id?, message?, confirm?:{call_id, approve}, lock?:{artifact_id, item_index}, refresh?}`，前三者恰有其一；`refresh=true` 只能与 message 使用，并使本轮绕过结果缓存。
 
 事件：
 
@@ -572,7 +612,7 @@ MySQL 业务写入 ── 同一事务写 outbox ──> 索引 worker（在 lif
 | `session` | `{session_id}` | 首个事件 |
 | `text_delta` | `{agent, delta}` | 主 Agent 的文本流；子 Agent 文本不直接推 |
 | `tool_call` | `{call_id, parent_call_id?, agent, tool, display_name, args_preview}` | `parent_call_id` 指向其所属的 delegate 调用，前端可嵌套展示 |
-| `tool_result` | `{call_id, status, summary, duration_ms}` | |
+| `tool_result` | `{call_id, status, summary, duration_ms, error_code?}` | |
 | `artifact` | `{id, renderer, title, data, provenance:{plugin, tool, demo, fallback, source_url?}}` | |
 | `progress` | `{call_id, steps}` | trip_planner 内部步骤 |
 | `need_input` | `{question, options[], field?}` | 本轮结束 |

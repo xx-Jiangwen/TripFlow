@@ -19,6 +19,7 @@ the turn's rows into a ``TurnRecorder``; the API layer persists both.
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 import logging
@@ -356,7 +357,9 @@ class AgentRunner:
         return out, emitted
 
     async def _execute(self, call: dict[str, str], blocked: dict[str, ToolOutcome],
-                       empty_cache: dict[tuple[str, str], ToolOutcome], *, context: dict[str, Any],
+                       empty_cache: dict[tuple[str, str], ToolOutcome],
+                       blocked_plugins: dict[str, ToolOutcome],
+                       plugin_locks: dict[str, asyncio.Lock], *, context: dict[str, Any],
                        parent_call_id: str | None = None
                        ) -> tuple[ToolOutcome, Any, bool, list[ev.AgentEvent]]:
         """Returns (outcome, parsed_args, reached_plugin, nested_events)."""
@@ -432,6 +435,12 @@ class AgentRunner:
             prev = blocked[call["name"]]
             return (failure(prev.status, f"本轮已返回 {prev.status}（{prev.summary}）",
                             code="not_retried"), args, False, [])
+        entry = self.host.entry(call["name"]) if hasattr(self.host, "entry") else None
+        if entry is not None and entry.plugin in blocked_plugins:
+            previous = copy.deepcopy(blocked_plugins[entry.plugin])
+            previous.duration_ms = 0
+            previous.extra["quota_short_circuit"] = True
+            return previous, args, False, []
         key = (call["name"], _canonical(args))
         if key in empty_cache:
             return (failure(ToolStatus.EMPTY, "同样的参数本轮已查询过且没有结果",
@@ -444,15 +453,35 @@ class AgentRunner:
                 or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in call_params.values())
                 else {}
             )
-            outcome = await self.host.call(
-                call["name"], args, mount=self.mount, artifact_id=new_artifact_id(),
-                **extra_context,
-            )
+            if "refresh" in call_params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in call_params.values()
+            ):
+                extra_context["refresh"] = bool(context.get("refresh"))
+            plugin_name = entry.plugin if entry is not None else call["name"]
+            if hasattr(self.host, "quota_store"):
+                plugin_lock = plugin_locks.setdefault(plugin_name, asyncio.Lock())
+                async with plugin_lock:
+                    if plugin_name in blocked_plugins:
+                        previous = copy.deepcopy(blocked_plugins[plugin_name])
+                        previous.duration_ms = 0
+                        previous.extra["quota_short_circuit"] = True
+                        return previous, args, False, []
+                    outcome = await self.host.call(
+                        call["name"], args, mount=self.mount, artifact_id=new_artifact_id(),
+                        **extra_context,
+                    )
+            else:
+                outcome = await self.host.call(
+                    call["name"], args, mount=self.mount, artifact_id=new_artifact_id(),
+                    **extra_context,
+                )
         except Exception as exc:  # noqa: BLE001 - a host bug must not kill the turn
             logger.exception("[agent] host.call crashed for %s", call["name"])
             outcome = failure(ToolStatus.ERROR, f"工具执行异常（{type(exc).__name__}）", code="host_error")
         if outcome.status in (ToolStatus.NEEDS_AUTH, ToolStatus.DENIED):
             blocked[call["name"]] = outcome
+        elif outcome.error_code == "quota_exceeded" and entry is not None:
+            blocked_plugins[entry.plugin] = copy.deepcopy(outcome)
         elif outcome.status is ToolStatus.EMPTY:
             empty_cache[key] = outcome
         return outcome, args, True, []
@@ -472,8 +501,10 @@ class AgentRunner:
             for tool in tool_entries
         ] or None
         blocked: dict[str, ToolOutcome] = {}
+        blocked_plugins: dict[str, ToolOutcome] = {}
+        plugin_locks: dict[str, asyncio.Lock] = {}
         empty_cache: dict[tuple[str, str], ToolOutcome] = {}
-        failures: list[tuple[str, ToolStatus]] = []
+        failures: list[tuple[str, ToolStatus, str | None]] = []
         needs_auth: dict[str, str] = {}
         used_ids: set[str] = set()
         reply_text = ""
@@ -536,7 +567,8 @@ class AgentRunner:
                 async def run_one(c: dict[str, str]):
                     async with sem:
                         return c, *await self._execute(
-                            c, blocked, empty_cache, context=context,
+                            c, blocked, empty_cache, blocked_plugins, plugin_locks,
+                            context=context,
                             parent_call_id=c["id"],
                         )
 
@@ -565,16 +597,21 @@ class AgentRunner:
                                 status=str(nested_data.get("status") or "ERROR"),
                                 summary=str(nested_data.get("summary") or ""),
                                 duration_ms=int(nested_data.get("duration_ms") or 0),
+                                error_code=(
+                                    str(nested_data["error_code"])
+                                    if nested_data.get("error_code") else None
+                                ),
                             )
                         yield nested_event, nested_data
                     yield ev.TOOL_RESULT, {"call_id": c["id"], "status": str(outcome.status),
-                                           "summary": outcome.summary, "duration_ms": outcome.duration_ms}
+                                           "summary": outcome.summary, "duration_ms": outcome.duration_ms,
+                                           "error_code": outcome.error_code}
                     if outcome.artifact is not None:
                         self._artifact_ids.append(outcome.artifact.id)
                         if not outcome.extra.get("artifact_already_emitted"):
                             yield ev.ARTIFACT, {**outcome.artifact.to_event(), "call_id": c["id"]}
                     if outcome.status in (ToolStatus.TIMEOUT, ToolStatus.ERROR) and outcome.error_code != "bad_arguments":
-                        failures.append((self._display(c["name"]), outcome.status))
+                        failures.append((self._display(c["name"]), outcome.status, outcome.error_code))
                     if outcome.status is ToolStatus.NEEDS_AUTH:
                         entry = self.host.entry(c["name"]) if hasattr(self.host, "entry") else None
                         if entry is not None:
@@ -587,7 +624,8 @@ class AgentRunner:
                                   status=str(outcome.status),
                                   content=outcome.content, summary=outcome.summary,
                                   artifact_id=outcome.artifact.id if outcome.artifact else None,
-                                  duration_ms=outcome.duration_ms)
+                                  duration_ms=outcome.duration_ms,
+                                  error_code=outcome.error_code)
                 for c in normalized:
                     outcome, _, _ = results[c["id"]]
                     need = outcome.extra.get("need_input")
@@ -617,12 +655,14 @@ class AgentRunner:
 
         # Host-enforced disclosure of failed sources.
         missing = []
-        for display, status in failures:
+        for display, status, error_code in failures:
+            if error_code == "quota_exceeded":
+                continue
             keyword = ("超时",) if status is ToolStatus.TIMEOUT else ("失败", "出错", "错误")
-            if not any(k in reply_text for k in keyword) and (display, status) not in missing:
-                missing.append((display, status))
+            if not any(k in reply_text for k in keyword) and (display, status, error_code) not in missing:
+                missing.append((display, status, error_code))
         if missing:
-            parts = [f"{d}{'查询超时' if s is ToolStatus.TIMEOUT else '调用失败'}" for d, s in missing]
+            parts = [f"{d}{'查询超时' if s is ToolStatus.TIMEOUT else '调用失败'}" for d, s, _ in missing]
             notice = f"\n\n（系统提示：{'；'.join(parts)}，本次回复未包含这些来源的结果。）"
             recorder.assistant(notice)
             yield ev.TEXT_DELTA, {"agent": "host", "delta": notice}

@@ -34,8 +34,12 @@ def _float_env(name: str, default: float) -> float:
 class PluginSettings:
     custom_max_per_user: int = 10
     call_timeout_s: float = 30.0
+    attempt_timeout_s: float = 12.0
+    total_timeout_s: float = 45.0
     max_result_bytes: int = 1_000_000
     max_redirects: int = 5
+    cache_max_entries: int = 200
+    quota_ttl_s: float = 1800.0
 
 
 def plugin_settings() -> PluginSettings:
@@ -55,6 +59,14 @@ def plugin_settings() -> PluginSettings:
             "TRIPFLOW_PLUGIN_CALL_TIMEOUT_S",
             float(data.get("call_timeout_s", 30.0)),
         ),
+        attempt_timeout_s=_float_env(
+            "TRIPFLOW_PLUGIN_ATTEMPT_TIMEOUT_S",
+            float(data.get("attempt_timeout_s", 12.0)),
+        ),
+        total_timeout_s=_float_env(
+            "TRIPFLOW_PLUGIN_TOTAL_TIMEOUT_S",
+            float(data.get("total_timeout_s", 45.0)),
+        ),
         max_result_bytes=_int_env(
             "TRIPFLOW_PLUGIN_RESULT_MAX_BYTES",
             int(data.get("result_max_bytes", 1_000_000)),
@@ -62,5 +74,13 @@ def plugin_settings() -> PluginSettings:
         max_redirects=_int_env(
             "TRIPFLOW_PLUGIN_MAX_REDIRECTS",
             int(data.get("max_redirects", 5)),
+        ),
+        cache_max_entries=_int_env(
+            "TRIPFLOW_PLUGIN_CACHE_MAX_ENTRIES",
+            int(data.get("cache_max_entries", 200)),
+        ),
+        quota_ttl_s=_float_env(
+            "TRIPFLOW_PLUGIN_QUOTA_TTL_S",
+            float(data.get("quota_ttl_s", 1800.0)),
         ),
     )

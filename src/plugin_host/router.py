@@ -12,8 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.auth.router import _csrf
 from src.plugin_host.auth import AuthStore, CredentialStoreUnavailable
+from src.plugin_host.cache import purge_plugin_state
 from src.plugin_host.manifest import ManifestError
-from src.plugin_host.registry import get_registry_for_user
+from src.plugin_host.registry import get_registry_for_user, sanitize_tool_schema
 from src.plugin_host.runtime import list_remote_tools
 from src.plugin_host.security import RemoteURLRejected
 from src.plugin_host.settings import plugin_settings
@@ -158,7 +159,7 @@ async def _headers_for(manifest, auth_store: AuthStore, user_id: str) -> dict[st
 
 def _form_from_create(body: CustomPluginCreate) -> CustomPluginForm:
     settings = plugin_settings()
-    timeout_s = body.timeout_s or settings.call_timeout_s
+    timeout_s = body.timeout_s or settings.total_timeout_s
     return CustomPluginForm(
         name=body.name,
         display_name_zh=body.display_name.zh,
@@ -310,6 +311,7 @@ async def edit_custom_plugin(
         raise ValidationFailed("; ".join(exc.errors)) from None
     if auth_changed:
         await auth_store.delete_credentials(user_id, plugin_id)
+    purge_plugin_state(user_id, plugin_id)
     await get_registry_for_user(user_id, refresh=True)
     return _custom_response(updated)
 
@@ -323,6 +325,7 @@ async def delete_custom_plugin(
     await delete_user_plugin(user_id, plugin_id)
     await auth_store.delete_credentials(user_id, plugin_id)
     await auth_store.set_enabled(user_id, plugin_id, False)
+    purge_plugin_state(user_id, plugin_id)
     await get_registry_for_user(user_id, refresh=True)
     return {"id": plugin_id, "deleted": True}
 
@@ -346,11 +349,20 @@ async def test_custom_plugin(
                 headers = await _headers_for(manifest, auth_store, user_id)
                 if not headers:
                     raise PluginConnectionError("请先连接插件")
-            remote = await list_remote_tools(str(server.config["url"]), headers=headers)
+            remote = await list_remote_tools(
+                str(server.config["url"]),
+                headers=headers,
+                attempt_timeout_s=server.attempt_timeout_s,
+                total_timeout_s=server.total_timeout_s,
+                stateless=server.stateless,
+                hedge_interval_s=server.hedge_interval_s,
+                hedge_max_in_flight=server.hedge_max_in_flight,
+                hedge_total_s=server.hedge_total_s,
+            )
             tools.extend({
                 "name": tool.name,
                 "description": tool.description or tool.name,
-                "input_schema": dict(tool.input_schema or {}),
+                "input_schema": sanitize_tool_schema(tool.input_schema),
             } for tool in remote)
     except PluginConnectionError:
         raise
@@ -422,6 +434,7 @@ async def set_plugin_auth(
     if missing:
         raise ValidationFailed("缺少必填授权字段", details={"fields": missing})
     await auth_store.save_credentials(user_id, plugin_id, credentials)
+    purge_plugin_state(user_id, plugin_id)
     return {"id": plugin_id, "connected": True}
 
 
@@ -435,6 +448,7 @@ async def delete_plugin_auth(
     _plugin(registry, plugin_id)
     AuthStore._fernet()
     await auth_store.delete_credentials(user_id, plugin_id)
+    purge_plugin_state(user_id, plugin_id)
     return {"id": plugin_id, "connected": False}
 
 
@@ -459,14 +473,28 @@ async def test_plugin(
                     headers = await _headers_for(manifest, auth_store, user_id)
                     if not headers:
                         raise PluginConnectionError("请先连接插件")
-                remote = await list_remote_tools(str(server.config["url"]), headers=headers)
+                remote = await list_remote_tools(
+                    str(server.config["url"]),
+                    headers=headers,
+                    attempt_timeout_s=server.attempt_timeout_s,
+                    total_timeout_s=server.total_timeout_s,
+                    stateless=server.stateless,
+                    hedge_interval_s=server.hedge_interval_s,
+                    hedge_max_in_flight=server.hedge_max_in_flight,
+                    hedge_total_s=server.hedge_total_s,
+                )
                 tools.extend({
                     "name": tool.name,
                     "description": tool.description or tool.name,
+                    "input_schema": sanitize_tool_schema(tool.input_schema),
                 } for tool in remote)
             else:
                 tools.extend(
-                    {"name": entry.tool, "description": entry.description}
+                    {
+                        "name": entry.tool,
+                        "description": entry.description,
+                        "input_schema": sanitize_tool_schema(entry.input_schema),
+                    }
                     for entry in registry.entries.values() if entry.plugin == plugin_id
                 )
     except PluginConnectionError:

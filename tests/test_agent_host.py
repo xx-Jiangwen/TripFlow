@@ -39,6 +39,15 @@ def test_builtin_packages_validate_cleanly():
         assert m.skills and m.skills[0].description
     assert load_manifest(BUILTIN_ROOT / "flight-hotel-mock", builtin=True).demo is True
     assert load_manifest(BUILTIN_ROOT / "poi-search", builtin=True).demo is False
+    ctrip = load_manifest(BUILTIN_ROOT / "ctrip-wendao", builtin=True)
+    assert ctrip.servers["wendao"].attempt_timeout_s == 12
+    assert ctrip.servers["wendao"].total_timeout_s == 45
+    assert ctrip.servers["wendao"].stateless is True
+    assert ctrip.servers["wendao"].hedge_interval_s == 9
+    assert ctrip.servers["wendao"].hedge_max_in_flight == 4
+    assert ctrip.servers["wendao"].hedge_total_s == 45
+    assert ctrip.tools["search_info"].idempotent is True
+    assert ctrip.tools["search_info"].cache_ttl_s == 1800
 
 
 def test_wb_hello_toolkit_is_accepted_with_defaults():
@@ -96,6 +105,15 @@ _BAD_CASES = {
     "tf_bad_renderer": (_mutate("tf/tools/echo/renderer", "html"), "renderer"),
     "tf_bad_summary": (_mutate("tf/tools/echo/summary", "all"), "count/text"),
     "tf_timeout_too_long": (_mutate("tf/servers/svc/timeoutS", 600), "timeoutS"),
+    "tf_attempt_too_long": (_mutate("tf/servers/svc/attemptTimeoutS", 600), "attemptTimeoutS"),
+    "tf_total_too_small": (_mutate("tf/servers/svc/attemptTimeoutS", 100), "totalTimeoutS"),
+    "tf_bad_idempotent": (_mutate("tf/tools/echo/idempotent", "yes"), "idempotent"),
+    "tf_cache_not_idempotent": (_mutate("tf/tools/echo/cache", {"ttlS": 30}), "idempotent=true"),
+    "tf_bad_cache_ttl": (_mutate("tf/tools/echo/cache", {"ttlS": 0}), "ttlS"),
+    "tf_bad_stateless": (_mutate("tf/servers/svc/stateless", "yes"), "stateless"),
+    "tf_hedge_without_stateless": (_mutate("tf/servers/svc/hedge", {}), "stateless=true"),
+    "tf_bad_hedge_interval": (_mutate("tf/servers/svc/hedge", {"intervalS": 0}), "intervalS"),
+    "tf_bad_hedge_inflight": (_mutate("tf/servers/svc/hedge", {"maxInFlight": 5}), "maxInFlight"),
     "tf_inprocess_unknown_server": (_mutate("tf/inProcess", {"nope": "./server.py:mcp"}), "不是 mcp.json"),
     "tf_inprocess_escape": (_mutate("tf/inProcess", {"svc": "./../evil.py:mcp"}), "越出"),
 }

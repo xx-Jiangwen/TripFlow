@@ -71,6 +71,29 @@ describe('stream state reducer', () => {
     state = apply(state, 'done', { reason: 'max_steps' })
     expect(state.feed.some((item) => item.kind === 'notice' && item.text.includes('步骤上限'))).toBe(true)
   })
+
+  it('maps quota errors to a calm notice and preserves the error code', () => {
+    let state = beginUserTurn(emptyChatState(), '查航班', null)
+    state = apply(state, 'tool_call', {
+      call_id: 'q1', tool: 'ctrip_wendao__search_info', display_name: '携程问道',
+    })
+    state = apply(state, 'tool_result', {
+      call_id: 'q1',
+      status: 'ERROR',
+      error_code: 'quota_exceeded',
+      summary: '携程问道今日额度已用完，请明天再试',
+    })
+    const tool = state.feed.find((item) => item.kind === 'tool')
+    expect(tool?.kind === 'tool' && tool.step.errorCode).toBe('quota_exceeded')
+    expect(
+      state.feed.some(
+        (item) =>
+          item.kind === 'notice' &&
+          item.tone === 'neutral' &&
+          item.text === '携程问道今日额度已用完，请明天再试。',
+      ),
+    ).toBe(true)
+  })
 })
 
 describe('conversation hydration', () => {

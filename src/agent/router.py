@@ -91,6 +91,7 @@ class AgentChatRequest(BaseModel):
     message: str | None = Field(default=None, max_length=4000)
     confirm: ConfirmAction | None = None
     lock: LockAction | None = None
+    refresh: bool = False
 
     @model_validator(mode="after")
     def _exactly_one(self) -> "AgentChatRequest":
@@ -101,6 +102,8 @@ class AgentChatRequest(BaseModel):
             raise ValueError("message 不能为空")
         if self.lock is not None and not self.session_id:
             raise ValueError("lock 操作必须提供 session_id")
+        if self.refresh and self.message is None:
+            raise ValueError("refresh 只能与 message 一起使用")
         return self
 
 
@@ -157,6 +160,7 @@ def _step(call_id: str, name: str, args: Any, *, status_value: str,
           parent_call_id: str | None = None,
           display_name: str | None = None,
           args_preview: str | None = None,
+          error_code: str | None = None,
           artifact: dict[str, Any] | None = None) -> dict[str, Any]:
     preview = args_preview or (json.dumps(args, ensure_ascii=False) if args is not None else "")
     return {
@@ -169,6 +173,7 @@ def _step(call_id: str, name: str, args: Any, *, status_value: str,
         "status": status_value,
         "summary": summary,
         "duration_ms": duration_ms,
+        "error_code": error_code,
         "artifact": artifact,
     }
 
@@ -196,6 +201,7 @@ def _conversation_payload(data: dict[str, Any]) -> dict[str, Any]:
                 parent_call_id=meta.get("parent_call_id"),
                 display_name=str(meta.get("display_name") or ""),
                 args_preview=str(meta.get("args_preview") or ""),
+                error_code=str(meta["error_code"]) if meta.get("error_code") else None,
                 artifact=artifact,
             ))
             # Legacy turns predate persisted child rows. Their only recoverable
@@ -644,6 +650,7 @@ async def agent_chat(
         "user_text": message,
         "intent": resolution.intent.model_dump(mode="json") if resolution else None,
         "rewritten": resolution.intent.rewritten if resolution else message,
+        "refresh": req.refresh,
     }
 
     async def stream():
@@ -690,6 +697,7 @@ async def agent_chat(
                 yield ev.sse(ev.TOOL_RESULT, {
                     "call_id": req.confirm.call_id, "status": str(outcome.status),
                     "summary": outcome.summary, "duration_ms": outcome.duration_ms,
+                    "error_code": outcome.error_code,
                 })
             async for event, data in runner.run(messages, recorder, context=run_context):
                 if event == ev.NEED_INPUT:

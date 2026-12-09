@@ -12,9 +12,11 @@ const props = defineProps<{
 const emit = defineEmits<{
   lock: [{ artifact_id: string; item_index: number }]
   map: [artifact: Artifact]
+  refresh: [artifact: Artifact]
 }>()
 const expanded = ref(false)
 const children = computed(() => props.childrenByParent[props.step.callId] || [])
+const quota = computed(() => props.step.errorCode === 'quota_exceeded')
 const statusLabel: Record<string, string> = {
   RUNNING: '进行中',
   OK: '完成',
@@ -28,7 +30,7 @@ const statusLabel: Record<string, string> = {
 </script>
 
 <template>
-  <div class="tool-node" :class="`status-${step.status.toLowerCase()}`">
+  <div class="tool-node" :class="[`status-${step.status.toLowerCase()}`, { quota }]">
     <button
       type="button"
       class="tool-line"
@@ -41,10 +43,11 @@ const statusLabel: Record<string, string> = {
       <LoaderCircle v-if="step.status === 'RUNNING'" :size="14" class="spin" />
       <CircleCheck v-else-if="step.status === 'OK'" :size="14" />
       <Clock3 v-else-if="step.status === 'TIMEOUT' || step.status === 'EMPTY' || step.status === 'SKIPPED'" :size="14" />
+      <Clock3 v-else-if="quota" :size="14" />
       <ShieldAlert v-else-if="step.status === 'NEEDS_AUTH' || step.status === 'DENIED'" :size="14" />
       <CircleAlert v-else :size="14" />
       <span class="tool-name">{{ step.displayName }}</span>
-      <span class="tool-status">{{ statusLabel[step.status] || step.status }}</span>
+      <span class="tool-status">{{ quota ? '额度用完' : statusLabel[step.status] || step.status }}</span>
       <span v-if="step.durationMs != null" class="duration">{{ step.durationMs }} ms</span>
     </button>
     <div v-if="step.progress.length" class="progress-line">
@@ -64,6 +67,7 @@ const statusLabel: Record<string, string> = {
         :locked="locked"
         @lock="emit('lock', $event)"
         @map="emit('map', $event)"
+        @refresh="emit('refresh', $event)"
       />
     </div>
     <div v-if="step.artifact" class="artifact-wrap">
@@ -72,6 +76,7 @@ const statusLabel: Record<string, string> = {
         :locked-index="locked[step.artifact.id]"
         @lock="emit('lock', $event)"
         @map="emit('map', $event)"
+        @refresh="emit('refresh', $event)"
       />
     </div>
   </div>
@@ -91,6 +96,9 @@ const statusLabel: Record<string, string> = {
 .status-timeout .tool-line > svg, .status-error .tool-line > svg { color: var(--app-error); }
 .status-empty .tool-line > svg, .status-skipped .tool-line > svg { color: var(--app-warning); }
 .status-needs_auth .tool-line > svg, .status-denied .tool-line > svg { color: var(--app-warning); }
+.quota .tool-line { color: var(--app-text-secondary); }
+.quota .tool-line > svg { color: var(--app-warning); }
+.quota .tool-detail p { color: var(--app-text-secondary); }
 .spin { animation: spin 0.9s linear infinite; }
 .tool-detail { margin: 3px 0 7px 25px; color: var(--app-text-tertiary); font-size: 11px; }
 .tool-detail code { display: block; max-height: 100px; padding: 7px 8px; overflow: auto; border-radius: var(--app-radius-lg); background: var(--app-bg-hover); font: 11px/1.5 var(--app-font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
