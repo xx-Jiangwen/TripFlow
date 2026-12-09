@@ -7,7 +7,26 @@ frontend/dist/
 *.egg-info/
 .claude/settings.local.json
 node_modules/
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
 
 # 采集的原始数据（不入库）
 data/raw/*
 !data/raw/.gitkeep
+
+# 迁入的 XHS 数据集快照（488MB，不入库）
+data/xhs_travel_dataset/
+
+# 评估产物：保留冻结的基线，其余每次运行结果不入库
+evals/results/*
+!evals/results/baseline.json
+!evals/results/baseline.md
+
+# 本地构建 ES 镜像用的 IK 插件包（scripts/fetch_ik.sh 生成）
+docker/ik.zip
+docker/*.part
+
+# 本地启动脚本的运行日志与 pid
+logs/

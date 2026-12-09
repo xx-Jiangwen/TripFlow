@@ -1,0 +1,6 @@
+# 构建上下文只用来 COPY docker/ik.zip，其余一律排除：
+# 仓库里有 .venv、data/xhs_travel_dataset(488MB)、node_modules，不排掉的话
+# 每次 build 都要打包上传几百 MB 给 daemon。
+*
+!docker
+!docker/ik.zip

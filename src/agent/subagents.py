@@ -1,0 +1,115 @@
+"""Sub-agent protocol and planner adapter (design §7.4)."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+class NeedInput(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+    options: list[str] = Field(default_factory=list)
+    field: str | None = None
+
+
+class SubAgentReport(BaseModel):
+    status: Literal["OK", "PARTIAL", "NEED_INPUT", "ERROR"]
+    summary: str = Field(min_length=1, max_length=500)
+    artifacts: list[str] = Field(default_factory=list)
+    need_input: NeedInput | None = None
+    issues: list[str] = Field(default_factory=list)
+
+    @field_validator("summary")
+    @classmethod
+    def _summary_not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("summary 不能为空")
+        return value[:500]
+
+    @model_validator(mode="after")
+    def _need_input_has_question(self) -> "SubAgentReport":
+        if self.status == "NEED_INPUT" and self.need_input is None:
+            self.need_input = NeedInput(question=self.summary)
+        return self
+
+    def model_content(self) -> str:
+        """The only child result the main model sees: summary + references."""
+        payload = self.model_dump(exclude_none=True)
+        return "[DELEGATE] " + json.dumps(payload, ensure_ascii=False)
+
+
+@dataclass(frozen=True)
+class DelegateSpec:
+    name: str
+    target: str
+    description: str
+    arg_name: str
+    context_name: str
+
+    def openai_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description[:1024],
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        self.arg_name: {
+                            "type": "string",
+                            "description": "交给子 Agent 的完整、自洽任务描述",
+                        },
+                        self.context_name: {
+                            "type": "object",
+                            "description": "已确认的上下文与约束；只放本次任务需要的事实",
+                        },
+                    },
+                    "required": [self.arg_name],
+                },
+            },
+        }
+
+
+DELEGATE_SPECS = {
+    "transport": DelegateSpec("delegate_transport", "transport",
+                              "查询航班、火车、酒店等交通住宿信息，返回摘要和结果卡片",
+                              "task", "context"),
+    "research": DelegateSpec("delegate_research", "research",
+                             "查目的地攻略、景点 POI、当地玩法，返回摘要和结果卡片",
+                             "task", "context"),
+    "trip_planner": DelegateSpec("delegate_trip_planner", "trip_planner",
+                                 "根据已确认的目的地、天数、偏好生成逐日行程",
+                                 "request", "constraints"),
+}
+
+
+@dataclass
+class SubAgentExecution:
+    report: SubAgentReport
+    events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+
+
+def parse_report(text: str, *, artifacts: list[str], fallback_issues: list[str] | None = None) -> SubAgentReport:
+    """Parse the final JSON report; preserve produced artifacts on failure."""
+    raw = (text or "").strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, flags=re.S)
+    if fenced:
+        raw = fenced.group(1).strip()
+    try:
+        report = SubAgentReport.model_validate_json(raw)
+    except (ValueError, TypeError):
+        summary = (text or "子 Agent 未返回可解析报告").strip()[:500]
+        return SubAgentReport(
+            status="PARTIAL",
+            summary=summary,
+            artifacts=artifacts,
+            issues=list(fallback_issues or []) + ["子 Agent 报告不是合法 JSON，已保留已有结果"],
+        )
+    if artifacts:
+        report.artifacts = list(dict.fromkeys([*report.artifacts, *artifacts]))
+    return report

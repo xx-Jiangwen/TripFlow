@@ -1,0 +1,15 @@
+{
+  "schemaVersion": "1.0.0",
+  "mount": ["main"],
+  "dataClass": "real",
+  "inProcess": { "workspace": "./server/server.py:mcp" },
+  "servers": { "workspace": { "timeoutS": 15 } },
+  "tools": {
+    "save_itinerary": {
+      "renderer": "markdown",
+      "summary": "text",
+      "confirm": true,
+      "displayName": "保存到旅行工作区"
+    }
+  }
+}

@@ -1,5 +1,6 @@
 # tests/test_plan_agent.py
 import os
+from types import SimpleNamespace
 import pytest
 from src.agents.plan_agent import plan_agent, SYSTEM_PROMPT
 from src.models import ParsedConstraint, Itinerary
@@ -37,3 +38,58 @@ async def test_plan_agent_returns_itinerary():
     assert result.days[0].items
     assert all(item.source for day in result.days for item in day.items)
     assert result.total_cost_estimate >= 0
+
+# ---------------------------------------------------------------------------
+# 传输层失败不得被当成"JSON 格式错误"重试
+# ---------------------------------------------------------------------------
+
+class _TimingOutLLM:
+    """每次 chat 都抛超时，并记录被调用了几次。"""
+    def __init__(self):
+        self.calls = 0
+
+    async def chat(self, system, user):
+        self.calls += 1
+        from openai import APITimeoutError
+        # openai 3.66 reads request.headers while constructing the exception.
+        raise APITimeoutError(request=SimpleNamespace(headers={}))
+
+
+@pytest.mark.asyncio
+async def test_plan_agent_does_not_retry_on_timeout():
+    """超时要立刻上抛，**只调一次**。
+
+    修复前 ``except (json.JSONDecodeError, ValueError, Exception)`` 把
+    APITimeoutError 一起吞了：同一个注定超时的请求被重试 3 次（每轮最坏 10
+    分钟），还把超时文案当格式提示追加进 prompt。最坏 30 分钟，日志却一直说
+    "解析失败"。这个测试锁住"只调一次 + 异常原样上抛"。
+    """
+    from openai import APITimeoutError
+    llm = _TimingOutLLM()
+    parsed = ParsedConstraint(dest="东京", days=3, budget_cny=5000, interests=["美食"])
+    with pytest.raises(APITimeoutError):
+        await plan_agent(llm, parsed, {}, [])
+    assert llm.calls == 1, f"超时后重试了 {llm.calls} 次；传输错误应交给 SDK 的 max_retries，业务层不重试"
+
+
+class _BadJSONLLM:
+    """返回非 JSON，记录调用次数——这种情况**应该**重试。"""
+    def __init__(self):
+        self.calls = 0
+
+    async def chat(self, system, user):
+        self.calls += 1
+        return "这不是 JSON"
+
+
+@pytest.mark.asyncio
+async def test_plan_agent_still_retries_on_bad_json():
+    """收窄 except 之后，真正的格式错误仍要重试 3 次。
+
+    防止我把异常类型收得太窄，把"该重试的格式问题"也一起挡掉了。
+    """
+    llm = _BadJSONLLM()
+    parsed = ParsedConstraint(dest="东京", days=3, budget_cny=5000, interests=["美食"])
+    with pytest.raises(ValueError):
+        await plan_agent(llm, parsed, {}, [])
+    assert llm.calls == 3, f"格式错误应重试到 3 次，实际 {llm.calls}"

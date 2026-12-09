@@ -1,0 +1,25 @@
+# 已预订阶段：航班和酒店已定，必须作为锁定约束
+# 期望：不重新查询/覆盖预订，行程第一天服从实际抵达时间
+id: booked-tokyo-3d
+stage: booked
+turns:
+  - "东京玩3天，机票和酒店都订好了，住新宿"
+expect:
+  days: 3
+  budget_cny: null
+  dest: 东京
+  expected_stage: booked      # 声明"机票和酒店都订好了"应识别为已预订
+  locks:
+    - kind: flight
+      name: 中国国航
+    - kind: hotel
+      name: 新宿
+  skips: []          # 阶段路由落地后应含 flights/hotels 的跳过语义
+  max_cost_ratio: null
+  max_revision_rounds: 2
+  # 本场景的 fixture 代表"无视锁定的 planner"，修订也不会改好。
+  # 断言它为 false：达到上限后应按未解决状态返回，而不是假装收敛或无限重试。
+  revision_converged: false
+notes: |
+  锁定项校验的最小样本。当前系统无阶段概念，locks 无法表达，
+  会作为基线失败项记录下来（见 eval 报告）。

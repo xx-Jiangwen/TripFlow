@@ -1,0 +1,25 @@
+{
+  "_comment": "首次访日、城市未定。param_extract 拿不到必填的 dest/days，按契约返回 complete=false；旧解析器按白名单拒绝'日本'。fixture 记录的是**当前系统真实会收到的模型输出**，不是理想输出——评估要衡量现状，理想输出属于 M1 的实现目标。",
+  "query_rewrite": "我想去日本玩",
+  "intent": "{\"intent\": \"travel\", \"reply\": \"好的！\"}",
+  "param_extract": {
+    "content": null,
+    "tool_calls": [
+      {
+        "name": "travel_plan",
+        "arguments": {
+          "members": ["成人"],
+          "interests": []
+        }
+      }
+    ]
+  },
+  "parse": "{\"ok\": false, \"ask\": \"请确认目的地，支持：东京/大阪/京都/北海道/首尔/曼谷/新加坡/巴黎/纽约/伦敦\"}",
+  "rag": {
+    "answer": "",
+    "chunks": []
+  },
+  "plan": [
+    "{\"title\": \"无法生成行程\", \"total_cost_estimate\": 0, \"days\": []}"
+  ]
+}

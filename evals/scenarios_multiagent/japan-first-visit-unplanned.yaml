@@ -1,0 +1,37 @@
+# 新路线场景 1：首次访日、城市未定（M1 验收标准第 1 条）
+#
+# 路线文档验收原文：
+#   "对话'我想去日本玩'会返回城市熟悉程度等相关选择，而不是误生成完整行程。"
+#
+# 本场景存在的理由：这是新路线的**入口场景**。用户没有说城市、没有说天数，
+# 系统必须追问，而不是猜一个城市把行程生成出来。
+#
+# 当前预期行为（M0 基线，尚未实现 M1）：
+#   系统识别为 travel，但参数提取拿不到 dest/days → 走 incomplete 降级到旧
+#   解析器 → 旧解析器按白名单拒绝（"日本"不在白名单）→ 流程中止。
+#   缺陷：param_result.reply 为**空字符串**，用户什么也没收到，而"请确认目的地"
+#   被写进了 errors 日志。expect_asks_user 会抓住这一点。
+id: japan-first-visit-unplanned
+stage: exploring
+turns:
+  - "我想去日本玩"
+expect:
+  days: null
+  budget_cny: null
+  dest: null
+  # 刻意**不**声明 expected_stage：本场景测的是澄清通道，不是阶段识别。
+  # 曾经误写 `expected_stage: exploring`，把"没识别出阶段"（unknown）当成了
+  # 期望值——它使"阶段识别准确率"的分母变成 1 而分子恒为 0，报告里出现
+  # 一个 0% 的假指标。旧场景只在**误判代价大**的阶段上声明（如 booked），
+  # exploring 是兜底默认值，断言它没有信息量。
+  #
+  # 本场景的核心断言：系统**应当**给用户一句可读的追问。
+  # 未实现 M1 时该断言失败，即本场景是刻意的基线失败项。
+  expect_asks_user: true
+  # 不得生成行程：用户连城市都没定，生成任何行程都是猜测。
+  expect_no_itinerary: true
+  max_revision_rounds: 0
+notes: |
+  新路线 M1 入口场景。当前为基线失败项：系统返回空 reply 并中止，
+  未向用户追问城市/天数。M1 落地后应返回城市熟悉程度选择题。
+  由 docs/technical/TripFlow_M0_Boundary_Audit.md 记录该缺陷定性。

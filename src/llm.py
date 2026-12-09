@@ -1,7 +1,8 @@
 """统一 LLM 调用封装，支持 Claude / Qwen / OpenAI 切换"""
 
+import inspect
 import os
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel
@@ -22,12 +23,39 @@ class LLMResponse(BaseModel):
     tool_calls: list[ToolCall] | None = None
 
 
+def transport_errors() -> tuple[type[BaseException], ...]:
+    """各 SDK 的**传输层**异常：超时、连接失败、限流、5xx。
+
+    单独挑出来是因为调用方必须把它们和"模型输出格式不对"区分开。混在一起处理
+    会让"请求超时"被当成"JSON 没写对"去重试——重试的是同一个必然超时的请求，
+    还会把超时文案追加进 prompt,让下一轮更容易失败。见 plan_agent 的修订循环。
+
+    SDK 是惰性导入的（支持多种 provider），缺哪个就跳过哪个。
+    """
+    errs: list[type[BaseException]] = []
+    for mod_name in ("openai", "anthropic"):
+        try:
+            mod = __import__(mod_name)
+        except ImportError:
+            continue
+        for attr in ("APITimeoutError", "APIConnectionError", "APIStatusError"):
+            exc = getattr(mod, attr, None)
+            # 去重：两个 SDK 有各自的同名异常，但 anthropic 的部分异常继承自
+            # openai 的（同一个 class 对象）。重复项对 ``except`` 无影响，只是脏。
+            if isinstance(exc, type) and issubclass(exc, BaseException) and exc not in errs:
+                errs.append(exc)
+    return tuple(errs)
+
+
+TRANSPORT_ERRORS = transport_errors()
+
+
 class LLMConfig:
     """从 models.yaml 加载的模型配置"""
-    def __init__(self, config_path: str = "config/models.yaml"):
+    def __init__(self, config_path: str = "config/models.yaml", model_name: str | None = None):
         with open(config_path) as f:
             data = yaml.safe_load(f)
-        self.default_model = data["default_model"]
+        self.default_model = model_name or data["default_model"]
         model_cfg = data["models"][self.default_model]
         self.api_type = model_cfg["api_type"]
         self.model = model_cfg["model"]
@@ -36,6 +64,17 @@ class LLMConfig:
         self.max_tokens = model_cfg.get("max_tokens", 4096)
         self.temperature = model_cfg.get("temperature", 0.3)
         self.base_url = model_cfg.get("base_url", None)
+        # 超时必须是显式的。openai SDK 的默认值是 ``read=600`` 且 ``max_retries=2``，
+        # 即**单次 chat() 最坏 30 分钟**才抛错；不设的话一次卡住的请求会把整条
+        # 流水线（乃至整个测试套件）钉在那里，用户侧只看到"一直在生成"、没有任何
+        # 失败信息——实测挂过 21 分钟。300s 是留足余量的值：本仓库里 planner 的
+        # 一次完整 3 日 JSON 生成实测约 156s，正常调用不该被它打断，但真卡住时
+        # 5 分钟内必然报错。
+        #
+        # 重试只在**这一层**（SDK 级）做，业务层不再对传输错误重试——见
+        # ``TRANSPORT_ERRORS`` 与 plan_agent：重试注定超时的请求只是把等待乘以次数。
+        self.timeout = float(model_cfg.get("timeout", 300))
+        self.max_retries = int(model_cfg.get("max_retries", 1))
         if not self.api_key:
             raise ValueError(f"环境变量 {self.api_key_env} 未设置")
 
@@ -43,8 +82,77 @@ class LLMConfig:
 class LLM:
     """统一 LLM 接口"""
 
-    def __init__(self, config_path: str = "config/models.yaml"):
-        self.cfg = LLMConfig(config_path)
+    def __init__(self, config_path: str = "config/models.yaml", model_name: str | None = None):
+        self.cfg = LLMConfig(config_path, model_name)
+
+    async def chat_messages(self, messages: list[dict], tools: list[dict] | None = None,
+                            stream: bool = False, disable_thinking: bool = False,
+                            on_delta: Callable[[str], Awaitable[None] | None] | None = None,
+                            response_format: dict | None = None) -> LLMResponse:
+        """OpenAI-compatible chat completion over a full message list.
+
+        With ``stream=True`` text deltas are forwarded to ``on_delta`` as they
+        arrive, and ``tool_calls`` deltas (which the API splits across chunks by
+        ``index``: id and name once, arguments in fragments) are aggregated into
+        complete ``ToolCall`` objects. ``disable_thinking`` sends
+        ``enable_thinking: False`` — thinking tokens otherwise eat the output
+        budget on DashScope models (see memory: planner thinking starves output).
+        """
+        if self.cfg.api_type not in ("openai", "openai_compatible"):
+            raise ValueError(f"工具调用暂不支持 api_type: {self.cfg.api_type}")
+        client = self._openai_client()
+        kwargs = dict(model=self.cfg.model, messages=messages,
+                      max_tokens=self.cfg.max_tokens, temperature=self.cfg.temperature,
+                      stream=stream)
+        if tools:
+            kwargs["tools"] = tools
+        if disable_thinking:
+            kwargs["extra_body"] = {"enable_thinking": False}
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+        response = await client.chat.completions.create(**kwargs)
+        if not stream:
+            msg = response.choices[0].message
+            return LLMResponse(content=msg.content, tool_calls=[ToolCall(
+                id=tc.id, name=tc.function.name, arguments=tc.function.arguments)
+                for tc in (msg.tool_calls or [])] or None)
+        contents: list[str] = []
+        calls: dict[int, dict] = {}
+        async for chunk in response:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            if delta.content:
+                contents.append(delta.content)
+                if on_delta is not None:
+                    maybe = on_delta(delta.content)
+                    if inspect.isawaitable(maybe):
+                        await maybe
+            for tc in (delta.tool_calls or []):
+                item = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                if tc.id: item["id"] = tc.id
+                if tc.function:
+                    if tc.function.name: item["name"] += tc.function.name
+                    if tc.function.arguments: item["arguments"] += tc.function.arguments
+        return LLMResponse(content="".join(contents) or None,
+                           tool_calls=[ToolCall(**calls[i]) for i in sorted(calls)] or None)
+
+    def _openai_client(self):
+        """构造 OpenAI 兼容 client。
+
+        三个调用点（chat / chat_with_tools / chat_stream）**共用**此处，避免哪一处
+        漏传 timeout 就又变回"无限等待"——这正是本次修复前的状态：三处各自
+        ``AsyncOpenAI(...)``，没有一处设置超时。
+        """
+        from openai import AsyncOpenAI
+        kwargs = {
+            "api_key": self.cfg.api_key,
+            "timeout": self.cfg.timeout,
+            "max_retries": self.cfg.max_retries,
+        }
+        if self.cfg.base_url:
+            kwargs["base_url"] = self.cfg.base_url
+        return AsyncOpenAI(**kwargs)
 
     async def chat(self, system: str, user: str) -> str:
         if self.cfg.api_type == "anthropic":
@@ -54,9 +162,42 @@ class LLM:
         else:
             raise ValueError(f"不支持的 api_type: {self.cfg.api_type}")
 
+    async def chat_json(self, system: str, user: str) -> str:
+        """要**长文本**（如完整行程 JSON）时用这个，语义上等价于 ``chat``。
+
+        为什么需要它：非流式请求在长生成上会被中途掐断。实测同一 prompt、
+        `max_tokens=8192`、`max_retries=0`：
+
+        | 方式 | 成功 | 失败耗时 |
+        |---|---|---|
+        | 非流式 `chat` | **2/6** | 165–188s（均在成功耗时区间内） |
+        | 流式 `chat_stream` | **3/3** | — |
+
+        关键在于**失败与成功的耗时几乎一样**（约 180s）——所以不是超时，
+        而是**长时间无字节流动的连接被中途丢弃**。流式让数据持续流动，
+        因而稳定。这不是"优化"，是能不能出结果的区别：实测前端因此
+        反复拿不到行程。
+
+        因此长生成一律走流式再拼回完整文本；`temperature`/`max_tokens`
+        等参数与非流式一致，对调用方来说只是"同样的调用更可靠"。
+        """
+        if self.cfg.api_type not in ("openai", "openai_compatible"):
+            # 其它 provider 没有实测证据说明非流式不可靠，不擅自改变行为。
+            return await self.chat(system, user)
+
+        parts: list[str] = []
+        async for delta in self.chat_stream(system, user):
+            parts.append(delta)
+        return "".join(parts)
+
     async def _call_anthropic(self, system: str, user: str) -> str:
         import anthropic
-        client = anthropic.AsyncAnthropic(api_key=self.cfg.api_key)
+        # 同 openai 分支：不传 timeout 就走 SDK 的 600s 默认值，卡住时无任何反馈。
+        client = anthropic.AsyncAnthropic(
+            api_key=self.cfg.api_key,
+            timeout=self.cfg.timeout,
+            max_retries=self.cfg.max_retries,
+        )
         response = await client.messages.create(
             model=self.cfg.model,
             system=system,
@@ -67,11 +208,7 @@ class LLM:
         return response.content[0].text
 
     async def _call_openai(self, system: str, user: str) -> str:
-        from openai import AsyncOpenAI
-        kwargs = {"api_key": self.cfg.api_key}
-        if self.cfg.base_url:
-            kwargs["base_url"] = self.cfg.base_url
-        client = AsyncOpenAI(**kwargs)
+        client = self._openai_client()
         response = await client.chat.completions.create(
             model=self.cfg.model,
             messages=[
@@ -89,8 +226,7 @@ class LLM:
         if self.cfg.api_type not in ("openai", "openai_compatible"):
             raise ValueError(f"工具调用暂不支持 api_type: {self.cfg.api_type}")
 
-        from openai import AsyncOpenAI
-        client = AsyncOpenAI(api_key=self.cfg.api_key, base_url=self.cfg.base_url)
+        client = self._openai_client()
 
         create_kwargs = dict(
             model=self.cfg.model,
@@ -131,8 +267,7 @@ class LLM:
         if self.cfg.api_type not in ("openai", "openai_compatible"):
             raise ValueError(f"流式暂不支持 api_type: {self.cfg.api_type}")
 
-        from openai import AsyncOpenAI
-        client = AsyncOpenAI(api_key=self.cfg.api_key, base_url=self.cfg.base_url)
+        client = self._openai_client()
         stream = await client.chat.completions.create(
             model=self.cfg.model,
             messages=[

@@ -52,7 +52,7 @@ async def main():
     import sys
     if len(sys.argv) < 2:
         console.print("[yellow]用法: python -m src.cli \"你的旅行需求\"[/yellow]")
-        console.print("[dim]示例: python -m src.cli \"东京玩一周预算5000喜欢美食\"[/dim]")
+        console.print("[dim]示例: python -m src.cli \"大阪玩三天，喜欢美食和古着\"[/dim]")
         sys.exit(1)
 
     query = " ".join(sys.argv[1:])
@@ -62,7 +62,7 @@ async def main():
 
     with console.status("[bold green]正在处理..."):
         console.print("📝 解析意图...")
-        console.print("🔍 搜索比价...")
+        console.print("🔍 检索景点...")
         console.print("📚 检索攻略...")
         console.print("📋 生成行程...")
         result = await orch.run(query)

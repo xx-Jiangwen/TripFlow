@@ -1,0 +1,422 @@
+{
+  "generated_at": "2026-11-04T10:26:50",
+  "mode": "offline-scripted-llm",
+  "results": [
+    {
+      "scenario_id": "booked-tokyo-3d",
+      "stage": "booked",
+      "ok": false,
+      "error": null,
+      "dest": "东京",
+      "days_requested": 3,
+      "days_actual": 3,
+      "budget_cny": null,
+      "total_cost": 585.0,
+      "cost_ratio": null,
+      "flights": 0,
+      "hotels": 0,
+      "attractions": 8,
+      "rag_chunks": 5,
+      "rag_sources": [
+        "东京攻略.md",
+        "大阪攻略.md"
+      ],
+      "rag_relevant_sources": 2,
+      "itinerary_status": "ok",
+      "item_sources": {
+        "confirmed": 3,
+        "search": 5,
+        "rag": 3
+      },
+      "stage_detected": "booked",
+      "expected_stage": "booked",
+      "stage_reason": "匹配已预订表达：'机票和酒店都订好'",
+      "locks_detected": [
+        "flight:航班",
+        "hotel:酒店"
+      ],
+      "locks_expected": [
+        "flight:中国国航",
+        "hotel:新宿"
+      ],
+      "lock_recall": 1.0,
+      "validation_passed": false,
+      "validation_issue_codes": {
+        "locked_kind_missing": 1
+      },
+      "scenario_validation_passed": false,
+      "scenario_issue_codes": {
+        "locked_item_dropped": 1
+      },
+      "initial_issue_codes": {
+        "locked_kind_missing": 1
+      },
+      "revision_rounds": 2,
+      "revision_converged": false,
+      "retrieval_branches": [
+        {
+          "name": "search_flights",
+          "status": "skipped",
+          "n": 0,
+          "elapsed_s": 0.0,
+          "wait_s": 0.0,
+          "started_at": null,
+          "reason": "阶段判定无需检索"
+        },
+        {
+          "name": "search_hotels",
+          "status": "skipped",
+          "n": 0,
+          "elapsed_s": 0.0,
+          "wait_s": 0.0,
+          "started_at": null,
+          "reason": "阶段判定无需检索"
+        },
+        {
+          "name": "rag",
+          "status": "ok",
+          "n": 5,
+          "elapsed_s": 0.3762,
+          "wait_s": 0.0,
+          "started_at": 0.0286,
+          "reason": ""
+        },
+        {
+          "name": "search_attractions",
+          "status": "ok",
+          "n": 8,
+          "elapsed_s": 0.0003,
+          "wait_s": 0.0,
+          "started_at": 0.0287,
+          "reason": ""
+        }
+      ],
+      "retrieval_wall_s": 0.3762,
+      "retrieval_serial_sum_s": 0.3765,
+      "retrieval_overlap": true,
+      "elapsed_s": 0.412,
+      "node_timings": {
+        "llm_total": 0.0
+      },
+      "llm_calls": 5,
+      "llm_calls_by_agent": {
+        "intent": 1,
+        "param_extract": 1,
+        "plan": 3
+      },
+      "errors": [
+        "校验失败: locked_item_dropped",
+        "校验失败(真值口径): locked_item_dropped×1"
+      ]
+    },
+    {
+      "scenario_id": "booked-tokyo-locked-planner",
+      "stage": "booked",
+      "ok": true,
+      "error": null,
+      "dest": "东京",
+      "days_requested": 3,
+      "days_actual": 3,
+      "budget_cny": null,
+      "total_cost": 745.0,
+      "cost_ratio": null,
+      "flights": 0,
+      "hotels": 0,
+      "attractions": 8,
+      "rag_chunks": 5,
+      "rag_sources": [
+        "东京攻略.md",
+        "大阪攻略.md"
+      ],
+      "rag_relevant_sources": 2,
+      "itinerary_status": "ok",
+      "item_sources": {
+        "confirmed": 4,
+        "search": 5,
+        "rag": 3
+      },
+      "stage_detected": "booked",
+      "expected_stage": "booked",
+      "stage_reason": "匹配已预订表达：'机票和酒店都订好'",
+      "locks_detected": [
+        "flight:航班",
+        "hotel:酒店"
+      ],
+      "locks_expected": [
+        "flight:中国国航",
+        "hotel:新宿"
+      ],
+      "lock_recall": 1.0,
+      "validation_passed": true,
+      "validation_issue_codes": {},
+      "scenario_validation_passed": true,
+      "scenario_issue_codes": {},
+      "initial_issue_codes": {},
+      "revision_rounds": 0,
+      "revision_converged": null,
+      "retrieval_branches": [
+        {
+          "name": "search_flights",
+          "status": "skipped",
+          "n": 0,
+          "elapsed_s": 0.0,
+          "wait_s": 0.0,
+          "started_at": null,
+          "reason": "阶段判定无需检索"
+        },
+        {
+          "name": "search_hotels",
+          "status": "skipped",
+          "n": 0,
+          "elapsed_s": 0.0,
+          "wait_s": 0.0,
+          "started_at": null,
+          "reason": "阶段判定无需检索"
+        },
+        {
+          "name": "rag",
+          "status": "ok",
+          "n": 5,
+          "elapsed_s": 0.356,
+          "wait_s": 0.0,
+          "started_at": 0.0026,
+          "reason": ""
+        },
+        {
+          "name": "search_attractions",
+          "status": "ok",
+          "n": 8,
+          "elapsed_s": 0.0002,
+          "wait_s": 0.0,
+          "started_at": 0.0026,
+          "reason": ""
+        }
+      ],
+      "retrieval_wall_s": 0.356,
+      "retrieval_serial_sum_s": 0.3562,
+      "retrieval_overlap": true,
+      "elapsed_s": 0.364,
+      "node_timings": {
+        "llm_total": 0.0
+      },
+      "llm_calls": 3,
+      "llm_calls_by_agent": {
+        "intent": 1,
+        "param_extract": 1,
+        "plan": 1
+      },
+      "errors": []
+    },
+    {
+      "scenario_id": "booked-tokyo-revision-converges",
+      "stage": "booked",
+      "ok": true,
+      "error": null,
+      "dest": "东京",
+      "days_requested": 3,
+      "days_actual": 3,
+      "budget_cny": null,
+      "total_cost": 765.0,
+      "cost_ratio": null,
+      "flights": 0,
+      "hotels": 0,
+      "attractions": 8,
+      "rag_chunks": 5,
+      "rag_sources": [
+        "东京攻略.md",
+        "大阪攻略.md"
+      ],
+      "rag_relevant_sources": 2,
+      "itinerary_status": "ok",
+      "item_sources": {
+        "confirmed": 4,
+        "search": 5,
+        "rag": 3
+      },
+      "stage_detected": "booked",
+      "expected_stage": "booked",
+      "stage_reason": "匹配已预订表达：'机票和酒店都订好'",
+      "locks_detected": [
+        "flight:航班",
+        "hotel:酒店"
+      ],
+      "locks_expected": [
+        "flight:中国国航",
+        "hotel:新宿"
+      ],
+      "lock_recall": 1.0,
+      "validation_passed": true,
+      "validation_issue_codes": {},
+      "scenario_validation_passed": true,
+      "scenario_issue_codes": {},
+      "initial_issue_codes": {
+        "locked_kind_missing": 1
+      },
+      "revision_rounds": 1,
+      "revision_converged": true,
+      "retrieval_branches": [
+        {
+          "name": "search_flights",
+          "status": "skipped",
+          "n": 0,
+          "elapsed_s": 0.0,
+          "wait_s": 0.0,
+          "started_at": null,
+          "reason": "阶段判定无需检索"
+        },
+        {
+          "name": "search_hotels",
+          "status": "skipped",
+          "n": 0,
+          "elapsed_s": 0.0,
+          "wait_s": 0.0,
+          "started_at": null,
+          "reason": "阶段判定无需检索"
+        },
+        {
+          "name": "rag",
+          "status": "ok",
+          "n": 5,
+          "elapsed_s": 0.3436,
+          "wait_s": 0.0,
+          "started_at": 0.003,
+          "reason": ""
+        },
+        {
+          "name": "search_attractions",
+          "status": "ok",
+          "n": 8,
+          "elapsed_s": 0.0002,
+          "wait_s": 0.0,
+          "started_at": 0.003,
+          "reason": ""
+        }
+      ],
+      "retrieval_wall_s": 0.3436,
+      "retrieval_serial_sum_s": 0.3438,
+      "retrieval_overlap": true,
+      "elapsed_s": 0.353,
+      "node_timings": {
+        "llm_total": 0.0
+      },
+      "llm_calls": 4,
+      "llm_calls_by_agent": {
+        "intent": 1,
+        "param_extract": 1,
+        "plan": 2
+      },
+      "errors": []
+    },
+    {
+      "scenario_id": "unbooked-chengdu-4d",
+      "stage": "unbooked",
+      "ok": false,
+      "error": null,
+      "dest": "成都",
+      "days_requested": 4,
+      "days_actual": 4,
+      "budget_cny": 6000,
+      "total_cost": 3375.0,
+      "cost_ratio": 0.5625,
+      "flights": 0,
+      "hotels": 0,
+      "attractions": 0,
+      "rag_chunks": 5,
+      "rag_sources": [
+        "东京攻略.md",
+        "大阪攻略.md"
+      ],
+      "rag_relevant_sources": 0,
+      "itinerary_status": "ok",
+      "item_sources": {
+        "search": 9,
+        "llm": 3,
+        "rag": 1
+      },
+      "stage_detected": "researching",
+      "expected_stage": null,
+      "stage_reason": "已具备目的地和天数，按做攻略处理",
+      "locks_detected": [],
+      "locks_expected": [],
+      "lock_recall": null,
+      "validation_passed": true,
+      "validation_issue_codes": {},
+      "scenario_validation_passed": true,
+      "scenario_issue_codes": {},
+      "initial_issue_codes": {},
+      "revision_rounds": 0,
+      "revision_converged": null,
+      "retrieval_branches": [
+        {
+          "name": "rag",
+          "status": "ok",
+          "n": 5,
+          "elapsed_s": 0.4057,
+          "wait_s": 0.0,
+          "started_at": 0.0041,
+          "reason": ""
+        },
+        {
+          "name": "search_attractions",
+          "status": "empty",
+          "n": 0,
+          "elapsed_s": 0.0002,
+          "wait_s": 0.0,
+          "started_at": 0.0041,
+          "reason": ""
+        },
+        {
+          "name": "search_flights",
+          "status": "empty",
+          "n": 0,
+          "elapsed_s": 0.0001,
+          "wait_s": 0.0,
+          "started_at": 0.0044,
+          "reason": ""
+        },
+        {
+          "name": "search_hotels",
+          "status": "empty",
+          "n": 0,
+          "elapsed_s": 0.0001,
+          "wait_s": 0.0,
+          "started_at": 0.0044,
+          "reason": ""
+        }
+      ],
+      "retrieval_wall_s": 0.4057,
+      "retrieval_serial_sum_s": 0.4061,
+      "retrieval_overlap": true,
+      "elapsed_s": 0.415,
+      "node_timings": {
+        "llm_total": 0.0
+      },
+      "llm_calls": 3,
+      "llm_calls_by_agent": {
+        "intent": 1,
+        "param_extract": 1,
+        "plan": 1
+      },
+      "errors": [
+        "requires[flights] 为空",
+        "requires[hotels] 为空",
+        "requires[attractions] 为空"
+      ]
+    }
+  ],
+  "summary": {
+    "scenarios": 4,
+    "passed": 2,
+    "pass_rate": 0.5,
+    "avg_elapsed_s": 0.386,
+    "total_llm_calls": 15,
+    "validation_pass_rate": 0.75,
+    "stage_detection_accuracy": 1.0,
+    "lock_recall_avg": 1.0,
+    "revision_attempted": 2,
+    "revision_converged": 1,
+    "revision_convergence_rate": 0.5,
+    "retrieval_overlap_rate": 1.0,
+    "retrieval_skipped_total": 6
+  }
+}

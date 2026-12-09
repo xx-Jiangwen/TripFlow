@@ -1,54 +1,40 @@
-"""记忆系统数据模型"""
-from typing import Optional
-from pydantic import BaseModel
+"""Contracts for the MySQL-backed long-term memory store (design §8.6)."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+MemoryScope = Literal["global", "trip"]
+MemorySource = Literal["user_explicit", "user_confirmed", "inferred"]
+MemoryStatus = Literal["proposed", "active", "archived"]
 
 
-class UserProfile(BaseModel):
-    """用户画像 — MySQL 强事实"""
+class MemoryItem(BaseModel):
+    id: str
     user_id: str
-    dietary_restrictions: list[str] = []
-    travel_style: Optional[str] = None
-    budget_pref_cny: Optional[int] = None
-    interests: list[str] = []
-    travel_companions: list[str] = []
-    version: int = 0
+    scope: MemoryScope
+    trip_id: str | None = None
+    category: str
+    value: Any
+    source: MemorySource
+    status: MemoryStatus
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    updated_at: str | None = None
+    version: int = 1
 
 
-class MemoryDocument(BaseModel):
-    """ES 统一记忆文档"""
-    user_id: Optional[str] = None       # None = __system__（攻略知识）
-    content: str
-    doc_type: str                        # guide / history / note / preference
-    city: Optional[str] = None
-    tags: list[str] = []
-    embedding: Optional[list[float]] = None
-    confidence: float = 1.0
-    source: Optional[str] = None
+class MemoryProposal(BaseModel):
+    category: str = "note"
+    value: Any
+    evidence: str
 
 
-class SessionState(BaseModel):
-    """Redis Session 动态状态机"""
-    dest: Optional[str] = None
-    days: Optional[int] = None
-    budget_cny: Optional[int] = None
-    dietary: list[str] = []
-    constraints: list[str] = []
-    updated_at: float = 0.0
-
-
-class MemoryContext(BaseModel):
-    """主链路记忆组装结果"""
-    profile: Optional[UserProfile] = None
-    state: Optional[SessionState] = None
-    es_docs: list[MemoryDocument] = []
-    dialogue: str = ""
-
-
-class MemoryEvent(BaseModel):
-    """MQ 记忆更新事件"""
-    event_id: str
-    user_id: str
-    session_id: str
-    query: str
-    response: str
-    timestamp: float
+class MemoryCandidate(BaseModel):
+    id: str
+    category: str
+    value: Any
+    trip_ids: list[str]
+    memory_ids: list[str]
+    trip_count: int

@@ -1,0 +1,517 @@
+"""Elasticsearch derived indices and the transactional-outbox worker (design §8.7)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger("tripflow")
+
+ANALYZER = "zh_analyzer"
+IK_ANALYZER = "ik_max_word"
+FALLBACK_ANALYZER = "cjk"
+
+
+class SearchUnavailable(RuntimeError):
+    """Elasticsearch cannot answer a history/memory query right now."""
+
+
+def _json(value: Any) -> Any:
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return None
+    return value
+
+
+def index_names() -> dict[str, str]:
+    prefix = os.getenv("TRIPFLOW_ES_INDEX_PREFIX")
+    if prefix is None:
+        try:
+            import yaml
+
+            config = yaml.safe_load(
+                (Path(__file__).resolve().parents[2] / "config/config.yaml").read_text()
+            ) or {}
+            prefix = str((config.get("memory") or {}).get("es_index_prefix") or "")
+        except Exception:
+            prefix = ""
+    return {
+        "conv_messages": f"{prefix}conv_messages",
+        "conv_topics": f"{prefix}conv_topics",
+        "memory_items": f"{prefix}memory_items",
+    }
+
+
+def index_config() -> dict[str, float | int]:
+    try:
+        import yaml
+
+        config = yaml.safe_load(
+            (Path(__file__).resolve().parents[2] / "config/config.yaml").read_text()
+        ) or {}
+        memory = config.get("memory") or {}
+    except Exception:
+        memory = {}
+    return {
+        "interval_s": float(os.getenv(
+            "TRIPFLOW_INDEX_INTERVAL_S", memory.get("index_interval_sec", 0.4),
+        )),
+        "batch_size": int(os.getenv(
+            "TRIPFLOW_INDEX_BATCH_SIZE", memory.get("index_batch_size", 50),
+        )),
+        "max_attempts": int(os.getenv(
+            "TRIPFLOW_INDEX_MAX_ATTEMPTS", memory.get("index_max_attempts", 8),
+        )),
+    }
+
+
+def mapping_for(aggregate: str, tokenizer: str = IK_ANALYZER) -> dict[str, Any]:
+    settings = {
+        "number_of_shards": 1,
+        "number_of_replicas": 0,
+        "analysis": {
+            "analyzer": {
+                ANALYZER: {"type": "custom", "tokenizer": tokenizer},
+            },
+        },
+    }
+    common = {
+        "user_id": {"type": "keyword"},
+        "conversation_id": {"type": "keyword"},
+        "topic_id": {"type": "keyword"},
+        "trip_id": {"type": "keyword"},
+    }
+    if aggregate == "conv_messages":
+        properties = {
+            **common,
+            "turn_index": {"type": "integer"},
+            "seq": {"type": "integer"},
+            "role": {"type": "keyword"},
+            "content": {"type": "text", "analyzer": ANALYZER},
+            "created_at": {"type": "date"},
+        }
+    elif aggregate == "conv_topics":
+        properties = {
+            **common,
+            "title": {"type": "text", "analyzer": ANALYZER},
+            "content": {"type": "text", "analyzer": ANALYZER},
+            "status": {"type": "keyword"},
+            "last_turn_index": {"type": "integer"},
+            "updated_at": {"type": "date"},
+        }
+    elif aggregate == "memory_items":
+        properties = {
+            "user_id": {"type": "keyword"},
+            "memory_id": {"type": "keyword"},
+            "scope": {"type": "keyword"},
+            "trip_id": {"type": "keyword"},
+            "category": {"type": "keyword"},
+            "content": {"type": "text", "analyzer": ANALYZER},
+            "status": {"type": "keyword"},
+            "source": {"type": "keyword"},
+            "updated_at": {"type": "date"},
+        }
+    else:
+        raise ValueError(aggregate)
+    return {
+        "settings": settings,
+        "mappings": {"dynamic": "strict", "properties": properties},
+    }
+
+
+def _flatten_block(block: Any) -> str:
+    value = _json(block)
+    if not isinstance(value, dict):
+        return ""
+    parts: list[str] = []
+    for key in ("decisions", "rejected", "open_questions", "artifacts", "degraded_index"):
+        entries = value.get(key) or []
+        parts.extend(str(entry) for entry in entries)
+    return "\n".join(parts)
+
+
+def document_for(aggregate: str, row: dict[str, Any]) -> dict[str, Any]:
+    if aggregate == "conv_messages":
+        return {
+            "user_id": row["user_id"],
+            "conversation_id": row["conversation_id"],
+            "topic_id": row.get("topic_id"),
+            "trip_id": row.get("trip_id"),
+            "turn_index": int(row["turn_index"]),
+            "seq": int(row.get("seq") or 0),
+            "role": row["role"],
+            "content": row.get("content") or "",
+            "created_at": row.get("created_at"),
+        }
+    if aggregate == "conv_topics":
+        block = _json(row.get("block"))
+        title = row.get("title") or ""
+        content = f"{title}\n{_flatten_block(block)}".strip()
+        return {
+            "user_id": row["user_id"],
+            "conversation_id": row["conversation_id"],
+            "topic_id": row["topic_id"],
+            "trip_id": row.get("trip_id"),
+            "title": title,
+            "content": content,
+            "status": row.get("status") or "active",
+            "last_turn_index": int(row.get("last_turn_index") or 0),
+            "updated_at": row.get("updated_at"),
+        }
+    if aggregate == "memory_items":
+        return {
+            "user_id": row["user_id"],
+            "memory_id": row["id"],
+            "scope": row["scope"],
+            "trip_id": row.get("trip_id"),
+            "category": row["category"],
+            "content": f"{row['category']} {json.dumps(_json(row.get('value')), ensure_ascii=False)}",
+            "status": row["status"],
+            "source": row["source"],
+            "updated_at": row.get("updated_at"),
+        }
+    raise ValueError(aggregate)
+
+
+class ElasticSearchIndex:
+    def __init__(self, client: Any = None, *, names: dict[str, str] | None = None,
+                 tokenizer: str = IK_ANALYZER):
+        self.client = client
+        self.names = names or index_names()
+        self.tokenizer = tokenizer
+        self._initialized = False
+
+    @property
+    def es(self) -> Any:
+        if self.client is None:
+            from elasticsearch import AsyncElasticsearch
+
+            self.client = AsyncElasticsearch(
+                os.getenv("ES_URL", "http://localhost:9200"),
+                request_timeout=10,
+            )
+        return self.client
+
+    async def ensure_indices(self) -> None:
+        if self._initialized:
+            return
+        for aggregate, name in self.names.items():
+            if not await self.es.indices.exists(index=name):
+                try:
+                    await self.es.indices.create(
+                        index=name, **mapping_for(aggregate, self.tokenizer),
+                    )
+                except Exception:
+                    if self.tokenizer != FALLBACK_ANALYZER:
+                        logger.warning(
+                            "[search] IK analyzer unavailable; creating %s with cjk", name,
+                        )
+                        await self.es.indices.create(
+                            index=name,
+                            **mapping_for(aggregate, FALLBACK_ANALYZER),
+                        )
+                        self.tokenizer = FALLBACK_ANALYZER
+                    else:
+                        raise
+        self._initialized = True
+
+    async def upsert(self, aggregate: str, aggregate_id: str,
+                     document: dict[str, Any]) -> None:
+        await self.ensure_indices()
+        await self.es.index(
+            index=self.names[aggregate], id=str(aggregate_id), document=document,
+            refresh=False,
+        )
+
+    async def delete(self, aggregate: str, aggregate_id: str) -> None:
+        from elasticsearch import NotFoundError
+
+        await self.ensure_indices()
+        try:
+            await self.es.delete(
+                index=self.names[aggregate], id=str(aggregate_id), refresh=False,
+            )
+        except NotFoundError:
+            pass
+
+    async def refresh(self) -> None:
+        await self.ensure_indices()
+        for name in self.names.values():
+            await self.es.indices.refresh(index=name)
+
+    async def history_search(self, user_id: str, query: str, *,
+                             topic_id: str | None = None,
+                             limit: int = 10) -> list[dict[str, Any]]:
+        filters: list[dict[str, Any]] = [{"term": {"user_id": user_id}}]
+        if topic_id:
+            filters.append({"term": {"topic_id": topic_id}})
+        should = [{"match": {"content": {"query": query}}}] if query.strip() else []
+        request: dict[str, Any] = {
+            "index": self.names["conv_messages"],
+            "query": {"bool": {"filter": filters, "must": should}},
+            "size": limit,
+            "sort": (
+                [{"_score": {"order": "desc"}}, {"turn_index": {"order": "desc"}}]
+                if should else [{"turn_index": {"order": "desc"}}]
+            ),
+        }
+        try:
+            await self.ensure_indices()
+            response = await self.es.search(**request)
+        except Exception as exc:  # noqa: BLE001 - callers need ERROR, not empty
+            raise SearchUnavailable("history index unavailable") from exc
+        return [dict(hit.get("_source") or {}) for hit in response["hits"]["hits"]]
+
+    async def history_text(self, user_id: str, query: str, *,
+                           topic_id: str | None = None,
+                           limit: int = 10) -> str:
+        hits = await self.history_search(
+            user_id, query, topic_id=topic_id, limit=limit,
+        )
+        if not hits:
+            return "没有找到匹配的历史原文。"
+        lines = []
+        for hit in hits:
+            role = "用户" if hit.get("role") == "user" else "助手"
+            lines.append(
+                f"[第 {hit.get('turn_index')} 轮 · {role}] {hit.get('content') or ''}"
+            )
+        return "\n".join(lines)
+
+    async def topic_candidates(self, user_id: str, query: str,
+                               limit: int = 10) -> list[dict[str, Any]]:
+        try:
+            await self.ensure_indices()
+            response = await self.es.search(
+                index=self.names["conv_topics"],
+                query={
+                    "bool": {
+                        "filter": [{"term": {"user_id": user_id}}],
+                        "must": [{"match": {"content": {"query": query}}}],
+                    },
+                },
+                size=limit,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise SearchUnavailable("topic index unavailable") from exc
+        return [dict(hit.get("_source") or {}) for hit in response["hits"]["hits"]]
+
+    async def relevant_memory_ids(self, user_id: str, query: str,
+                                  limit: int = 12) -> list[str]:
+        try:
+            await self.ensure_indices()
+            response = await self.es.search(
+                index=self.names["memory_items"],
+                query={
+                    "bool": {
+                        "filter": [
+                            {"term": {"user_id": user_id}},
+                            {"term": {"status": "active"}},
+                        ],
+                        "must": [{"match": {"content": {"query": query}}}],
+                    },
+                },
+                size=limit,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise SearchUnavailable("memory index unavailable") from exc
+        return [
+            str((hit.get("_source") or {}).get("memory_id"))
+            for hit in response["hits"]["hits"]
+            if (hit.get("_source") or {}).get("memory_id")
+        ]
+
+    async def close(self) -> None:
+        if self.client is not None and hasattr(self.client, "close"):
+            await self.client.close()
+
+
+class OutboxWorker:
+    """Polling worker with bounded retries and an observable health flag."""
+
+    def __init__(self, pool: Any, search: ElasticSearchIndex, *,
+                 interval_s: float = 0.4, max_attempts: int = 8,
+                 batch_size: int = 50):
+        self.pool = pool
+        self.search = search
+        self.interval_s = interval_s
+        self.max_attempts = max_attempts
+        self.batch_size = batch_size
+        self.healthy = True
+        self.last_error: str | None = None
+        self._task: asyncio.Task | None = None
+        self._stop = asyncio.Event()
+        self._wake = asyncio.Event()
+        self._processing = 0
+
+    async def start(self) -> None:
+        if self._task is None:
+            self._stop.clear()
+            self._task = asyncio.create_task(self._run(), name="tripflow-search-outbox")
+
+    async def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
+    def notify(self) -> None:
+        self._wake.set()
+
+    async def wait_until_idle(self, timeout_s: float = 10.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while True:
+            remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+            processed = await self.process_once()
+            if not processed and self._processing == 0:
+                return
+            if remaining <= 0:
+                raise TimeoutError("outbox worker did not become idle")
+            await asyncio.sleep(0.02)
+
+    async def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self.process_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.healthy = False
+                self.last_error = f"{type(exc).__name__}: {exc}"[:2000]
+                logger.warning("[search] outbox worker tick failed: %s", type(exc).__name__)
+            try:
+                await asyncio.wait_for(self._wake.wait(), self.interval_s)
+            except asyncio.TimeoutError:
+                pass
+            self._wake.clear()
+
+    async def process_once(self) -> int:
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT id, aggregate, aggregate_id, op FROM outbox "
+                        "WHERE processed_at IS NULL AND attempts < %s "
+                        "ORDER BY id LIMIT %s FOR UPDATE SKIP LOCKED",
+                        (self.max_attempts, self.batch_size),
+                    )
+                    rows = list(await cur.fetchall())
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
+
+        for row in rows:
+            self._processing += 1
+            try:
+                await self._process_row(row)
+                async with self.pool.acquire() as conn:
+                    try:
+                        async with conn.cursor() as cur:
+                            await cur.execute(
+                                "UPDATE outbox SET processed_at=CURRENT_TIMESTAMP(3), "
+                                "attempts=attempts+1, last_error=NULL WHERE id=%s",
+                                (row["id"],),
+                            )
+                        await conn.commit()
+                    except BaseException:
+                        await conn.rollback()
+                        raise
+                self.healthy = True
+                self.last_error = None
+            except Exception as exc:  # noqa: BLE001 - retry later, bounded by attempts
+                message = f"{type(exc).__name__}: {exc}"[:2000]
+                async with self.pool.acquire() as conn:
+                    try:
+                        async with conn.cursor() as cur:
+                            await cur.execute(
+                                "UPDATE outbox SET attempts=attempts+1, last_error=%s "
+                                "WHERE id=%s",
+                                (message, row["id"]),
+                            )
+                        await conn.commit()
+                    except BaseException:
+                        await conn.rollback()
+                        raise
+                self.healthy = False
+                self.last_error = message
+                logger.warning(
+                    "[search] outbox %s failed: %s", row["id"], type(exc).__name__,
+                )
+            finally:
+                self._processing -= 1
+        return len(rows)
+
+    async def _process_row(self, row: dict[str, Any]) -> None:
+        aggregate = row["aggregate"]
+        aggregate_id = str(row["aggregate_id"])
+        if row["op"] == "delete":
+            await self.search.delete(aggregate, aggregate_id)
+            return
+        document = await self._load_document(aggregate, aggregate_id)
+        if document is None:
+            await self.search.delete(aggregate, aggregate_id)
+            return
+        await self.search.upsert(aggregate, aggregate_id, document)
+
+    async def _load_document(self, aggregate: str, aggregate_id: str) -> dict[str, Any] | None:
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    if aggregate == "conv_messages":
+                        await cur.execute(
+                            "SELECT id, user_id, conversation_id, topic_id, trip_id, "
+                            "turn_index, seq, role, content, created_at "
+                            "FROM conversation_messages WHERE id=%s",
+                            (aggregate_id,),
+                        )
+                    elif aggregate == "conv_topics":
+                        await cur.execute(
+                            "SELECT topic_id, user_id, conversation_id, trip_id, title, "
+                            "status, block, last_turn_index, updated_at "
+                            "FROM conversation_topics WHERE topic_id=%s",
+                            (aggregate_id,),
+                        )
+                    elif aggregate == "memory_items":
+                        await cur.execute(
+                            "SELECT id, user_id, scope, trip_id, category, value, "
+                            "source, status, updated_at FROM memory_items WHERE id=%s",
+                            (aggregate_id,),
+                        )
+                    else:
+                        raise ValueError(aggregate)
+                    row = await cur.fetchone()
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
+        return document_for(aggregate, dict(row)) if row else None
+
+
+@dataclass
+class SearchRuntime:
+    index: ElasticSearchIndex
+    worker: OutboxWorker
+
+    async def history_text(self, user_id: str, query: str,
+                           topic_id: str | None = None,
+                           limit: int = 10) -> str:
+        return await self.index.history_text(
+            user_id, query, topic_id=topic_id, limit=limit,
+        )
+
+    async def stop(self) -> None:
+        await self.worker.stop()
+        await self.index.close()

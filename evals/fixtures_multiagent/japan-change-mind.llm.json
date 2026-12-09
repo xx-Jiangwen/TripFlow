@@ -1,0 +1,25 @@
+{
+  "_comment": "多轮场景 fixture：`<agent>@N` 表示第 N 轮（0 起）用这个响应，未带 @N 的键在所有轮次通用。第 0 轮用户说『东京玩3天』→ 产出东京行程；第 1 轮改口『不去东京了，改去大阪』→ param_extract 正确提取 dest=大阪，路由层不再误判为取消，因此第 1 轮正常走完 plan/rag。注意 `plan` 只有一份（未带 @N）：两轮共用同一份东京行程输出，本场景测的是**路由与改口识别**，不是『第二轮内容真的换成了大阪』——后者属于 M5 的局部修改能力。`rag` 同理为空 chunks，避免检索噪声干扰这条断言。",
+  "query_rewrite@0": "东京玩3天",
+  "query_rewrite@1": "不去东京了，改去大阪",
+  "intent": "{\"intent\": \"travel\", \"reply\": \"好的！\"}",
+  "param_extract@0": {
+    "content": null,
+    "tool_calls": [
+      {"name": "travel_plan", "arguments": {"dest": "东京", "days": 3}}
+    ]
+  },
+  "param_extract@1": {
+    "content": null,
+    "tool_calls": [
+      {"name": "travel_plan", "arguments": {"dest": "大阪", "days": 3}}
+    ]
+  },
+  "rag": {
+    "answer": "",
+    "chunks": []
+  },
+  "plan": [
+    "{\"title\": \"东京3日行程\", \"total_cost_estimate\": 0, \"days\": [{\"day_index\": 1, \"theme\": \"浅草与上野\", \"cost_estimate\": 0, \"items\": [{\"type\": \"poi\", \"name\": \"浅草寺\", \"time\": \"09:00\", \"duration_min\": 90, \"cost\": 0, \"lat\": 35.7148, \"lng\": 139.7967, \"source\": \"search:osm\"}]}, {\"day_index\": 2, \"theme\": \"涩谷与原宿\", \"cost_estimate\": 0, \"items\": [{\"type\": \"poi\", \"name\": \"明治神宫\", \"time\": \"09:00\", \"duration_min\": 90, \"cost\": 0, \"lat\": 35.6764, \"lng\": 139.6993, \"source\": \"search:osm\"}]}, {\"day_index\": 3, \"theme\": \"上野与浅草\", \"cost_estimate\": 0, \"items\": [{\"type\": \"poi\", \"name\": \"上野公园\", \"time\": \"09:00\", \"duration_min\": 90, \"cost\": 0, \"lat\": 35.7141, \"lng\": 139.7744, \"source\": \"search:osm\"}]}]}"
+  ]
+}

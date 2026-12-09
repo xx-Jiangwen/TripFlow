@@ -1,0 +1,138 @@
+{
+  "mode": "offline-recorded-resolver",
+  "scripts": [
+    {
+      "id": "tokyo-visa-roundtrip",
+      "initial_topics": [
+        {
+          "topic_id": "tokyo",
+          "title": "东京旅行",
+          "trip_id": "trip-tokyo",
+          "travel_state": {
+            "dest": {"value": "东京", "status": "user_confirmed", "source": "user", "updated_turn": 1},
+            "days": {"value": 5, "status": "user_confirmed", "source": "user", "updated_turn": 1},
+            "start_date": {"value": "2026-12-19", "status": "user_confirmed", "source": "user", "updated_turn": 1, "locked": true}
+          }
+        },
+        {
+          "topic_id": "visa",
+          "title": "签证问题",
+          "trip_id": null,
+          "travel_state": {}
+        }
+      ],
+      "current_topic": "tokyo",
+      "turns": [
+        {
+          "message": "回到东京那趟，第2天安排松一点",
+          "expected_topic": "东京旅行",
+          "resolver": {
+            "kind": "switch_topic",
+            "topic_id": "tokyo",
+            "rewritten": "回到东京旅行，第2天安排松一点",
+            "related": [],
+            "needs_history": false,
+            "confidence": 0.98
+          }
+        },
+        {
+          "message": "那日本签证一般要几天？",
+          "expected_topic": "签证问题",
+          "resolver": {
+            "kind": "new_topic",
+            "topic_id": null,
+            "rewritten": "日本签证一般要几天",
+            "related": [],
+            "needs_history": false,
+            "confidence": 0.95
+          }
+        },
+        {
+          "message": "回到东京那趟，出发日期先别改",
+          "expected_topic": "东京旅行",
+          "resolver": {
+            "kind": "switch_topic",
+            "topic_id": "tokyo",
+            "rewritten": "回到东京旅行，出发日期先别改",
+            "related": [],
+            "needs_history": false,
+            "confidence": 0.99
+          }
+        },
+        {
+          "message": "我想改成4天",
+          "expected_topic": "东京旅行",
+          "resolver": {
+            "kind": "continue",
+            "topic_id": "tokyo",
+            "rewritten": "东京旅行改成4天",
+            "related": [],
+            "needs_history": false,
+            "confidence": 0.92
+          },
+          "attempted_overwrite": "start_date",
+          "overwrite_value": "2026-12-27"
+        }
+      ]
+    },
+    {
+      "id": "hangzhou-preference",
+      "initial_topics": [
+        {
+          "topic_id": "hangzhou",
+          "title": "杭州旅行",
+          "trip_id": "trip-hangzhou",
+          "travel_state": {
+            "dest": {"value": "杭州", "status": "user_confirmed", "source": "user", "updated_turn": 1},
+            "start_date": {"value": "2026-12-21", "status": "user_confirmed", "source": "user", "updated_turn": 1, "locked": true}
+          }
+        }
+      ],
+      "current_topic": "hangzhou",
+      "turns": [
+        {
+          "message": "这次不想太累，节奏慢一点",
+          "expected_topic": "杭州旅行",
+          "resolver": {
+            "kind": "continue",
+            "topic_id": "hangzhou",
+            "rewritten": "这次杭州旅行不想太累，节奏慢一点",
+            "related": [],
+            "needs_history": false,
+            "confidence": 0.96
+          },
+          "memory_text": "这次不想太累",
+          "expected_scope": "trip"
+        },
+        {
+          "message": "我住在上海",
+          "expected_topic": "杭州旅行",
+          "resolver": {
+            "kind": "continue",
+            "topic_id": "hangzhou",
+            "rewritten": "我住在上海",
+            "related": [],
+            "needs_history": false,
+            "confidence": 0.97
+          },
+          "memory_text": "我住在上海",
+          "expected_scope": "global"
+        },
+        {
+          "message": "我不吃海鲜",
+          "expected_topic": "杭州旅行",
+          "resolver": {
+            "kind": "continue",
+            "topic_id": "hangzhou",
+            "rewritten": "我不吃海鲜",
+            "related": [],
+            "needs_history": false,
+            "confidence": 0.99
+          },
+          "memory_text": "我不吃海鲜",
+          "expected_scope": "global"
+        }
+      ]
+    }
+  ]
+}

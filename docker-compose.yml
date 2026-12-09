@@ -1,7 +1,13 @@
-version: "3.8"
+# 本地开发三件套：Redis / MySQL / Elasticsearch(+IK)
+# 起法：./scripts/dev_up.sh   （会先拉 IK 插件包、构建镜像、等健康、建索引）
+# 或手动：./scripts/fetch_ik.sh && docker compose up -d --build
+
 services:
   redis:
-    image: swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/redis:8.10.0
+    # 必须用 `-linuxarm64` 后缀的 tag：不带后缀的 `redis:8.10.0` 在这台镜像源上
+    # 是**单架构 amd64** manifest（不是 multi-arch 索引），arm64 机器上会用 Rosetta
+    # 跑，慢且容易在 fork/内存映射上出怪问题。
+    image: swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/redis:8.10.1-alpine-linuxarm64
     restart: unless-stopped
     ports: ["6379:6379"]
     volumes:
@@ -12,7 +18,8 @@ services:
       retries: 5
 
   mysql:
-    image: swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/mysql:8.4.11
+    # 同上：`mysql:8.4.11` 在该源上是单架构 amd64；arm64 变体同版本同源。
+    image: swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/mysql:8.4.11-linuxarm64
     restart: unless-stopped
     ports: ["3306:3306"]
     environment:
@@ -27,25 +34,36 @@ services:
       retries: 10
 
   es:
-    image: swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/elasticsearch:8.19.19
+    # 本机已改用公共 ES（~/Developer/shared-services/elasticsearch，容器 shared-es，同样占用 9200）。
+    # 这里加 profile，默认 `docker compose up` 不再启动它，避免与公共 ES 抢 9200 端口。
+    # 回退到项目自带 ES：先停掉 shared-es，再 `docker compose --profile legacy-es up -d es`。
+    profiles: ["legacy-es"]
+    # 镜像由 Dockerfile 构建：ES 8.19.23 + IK 8.19.23（版本成对，见 Dockerfile 注释）
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        ES_IMAGE: ${ES_IMAGE:-swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/elasticsearch:8.19.23-linuxarm64}
+        IK_VERSION: ${IK_VERSION:-8.19.23}
+        IK_SHA256: ${IK_SHA256:-53450ae33d9d19d544354c616fa43f32667af25874a95c76e145172b8e32f254}
+    image: tripflow-es-ik:${IK_VERSION:-8.19.23}
     restart: unless-stopped
     ports: ["9200:9200"]
     environment:
       discovery.type: single-node
       xpack.security.enabled: "false"
       xpack.security.http.ssl.enabled: "false"
-      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+      # 本机 24G 内存，ES 8 给 1g 堆比 512m 稳；容器只跑这三个服务，余量充足
+      ES_JAVA_OPTS: "-Xms1g -Xmx1g"
     volumes:
       - es_data:/usr/share/elasticsearch/data
-      - /home/xiaoxin/elasticsearch-analysis-ik-8.19.19.zip:/tmp/ik-plugin.zip
-    command: >
-      bash -c "
-        if [ ! -d /usr/share/elasticsearch/plugins/analysis-ik ]; then
-          echo 'Installing IK plugin...'
-          elasticsearch-plugin install -b file:///tmp/ik-plugin.zip
-        fi &&
-        /usr/local/bin/docker-entrypoint.sh
-      "
+    healthcheck:
+      # 单节点无索引时 health=green，也会满足 wait_for_status=yellow
+      test: ["CMD-SHELL", "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 40s
 
 volumes:
   redis_data:

@@ -1,0 +1,40 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "ctrip-wendao",
+  "version": "1.0.0",
+  "description": "携程问道远程 MCP：查询机酒、火车、景点、攻略与旅行建议",
+  "author": { "name": "TripFlow" },
+  "keywords": ["ctrip", "wendao", "mcp", "travel"],
+  "extensions": {
+    "ai.workbuddy": {
+      "schemaVersion": "1.0.0",
+      "display": {
+        "displayName": { "zh": "携程问道", "en": "Ctrip Wendao" },
+        "description": { "zh": "连接携程问道查询旅行信息", "en": "Query travel information through Ctrip Wendao" }
+      },
+      "connectors": [
+        {
+          "id": "ctrip-wendao.wendao",
+          "name": "wendao",
+          "displayName": { "zh": "携程问道服务", "en": "Ctrip Wendao service" },
+          "description": { "zh": "提供 search_info 工具", "en": "Provides search_info" },
+          "provider": "ctrip",
+          "auth": { "type": "token" }
+        }
+      ],
+      "setup": {
+        "mcpServers": {
+          "wendao": {
+            "auth": {
+              "type": "token",
+              "schema": "./ai.workbuddy/token-schema.json",
+              "headers": {
+                "Authorization": { "field": "API_KEY", "prefix": "Bearer " }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
