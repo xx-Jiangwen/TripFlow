@@ -350,6 +350,18 @@ async function lockArtifact(value: { artifact_id: string; item_index: number }) 
   await runStream({ lock: value }, { lock: value })
 }
 
+async function refreshArtifact(_artifact: Artifact) {
+  if (chatState.value.busy) return
+  const previous = [...chatState.value.feed]
+    .reverse()
+    .find((item) => item.kind === 'user')
+  if (!previous || previous.kind !== 'user') return
+  await runStream(
+    { message: previous.text, refresh: true },
+    { localUser: previous.text },
+  )
+}
+
 function stopGenerating() {
   controller?.abort()
   chatState.value = stopChat(chatState.value)
@@ -501,6 +513,7 @@ onUnmounted(() => {
             @auth="openPlugins"
             @lock="lockArtifact"
             @map="mapArtifact = $event"
+            @refresh="refreshArtifact"
             @undo="undoMemory"
           />
           <Composer

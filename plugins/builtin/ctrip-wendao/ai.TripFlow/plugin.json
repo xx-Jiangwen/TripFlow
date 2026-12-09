@@ -2,13 +2,19 @@
   "schemaVersion": "1.0.0",
   "mount": ["transport"],
   "dataClass": "real",
-  "servers": { "wendao": { "timeoutS": 120 } },
+  "servers": {
+    "wendao": {
+      "stateless": true,
+      "hedge": { "intervalS": 9, "maxInFlight": 4, "totalS": 45 }
+    }
+  },
   "tools": {
     "search_info": {
       "renderer": "markdown",
-      "extract": "result",
       "summary": "text",
-      "displayName": "携程问道"
+      "displayName": "携程问道",
+      "idempotent": true,
+      "cache": { "ttlS": 1800 }
     }
   }
 }

@@ -38,7 +38,11 @@ from src.plugin_host.security import (
     validate_remote_url,
 )
 from src.plugin_host.outcome import ToolStatus
-from src.plugin_host.user_plugins import CustomPluginForm, create_user_plugin
+from src.plugin_host.user_plugins import (
+    CustomPluginForm,
+    create_user_plugin,
+    record_tool_contract,
+)
 from src.trips.errors import ValidationFailed
 from src.trips.router import get_principal
 from tests.agent_fakes import MCP_JSON, PLUGIN_JSON, ScriptedLLM, call, parse_sse, write_plugin
@@ -57,7 +61,11 @@ async def custom_server(monkeypatch):
     seen_headers: list[dict[str, str]] = []
 
     @server.tool()
-    async def search_places(query: str):
+    async def search_places(
+        query: str,
+        token: str = "",
+        timeout: int | None = None,
+    ):
         return {"markdown": f"found:{query}"}
 
     inner = server.streamable_http_app(
@@ -147,6 +155,9 @@ async def test_custom_plugin_crud_test_export_and_credential_delete(
             tested = await client.post("/api/plugins/custom/my-remote/test", headers=headers)
             assert tested.status_code == 200, tested.text
             assert [tool["name"] for tool in tested.json()["tools"]] == ["search_places"]
+            discovered = tested.json()["tools"][0]["input_schema"]
+            assert set(discovered["properties"]) == {"query"}
+            assert discovered["required"] == ["query"]
             assert any(
                 item.get("x-api-key") == "Token credential-value-that-must-not-export"
                 for item in headers_seen
@@ -506,7 +517,7 @@ async def test_token_package_has_empty_prefix_by_default(tmp_path, monkeypatch):
         skill_description="测试默认前缀",
         skill_instructions="调用工具。",
         mount="main",
-        timeout_s=5,
+        timeout_s=45,
     )
     package = await create_user_plugin("owner-prefix", form, builtin_names=set())
     extension = json.loads(
@@ -514,3 +525,9 @@ async def test_token_package_has_empty_prefix_by_default(tmp_path, monkeypatch):
     )["extensions"]["ai.workbuddy"]
     binding = extension["setup"]["mcpServers"]["remote"]["auth"]["headers"]["Authorization"]
     assert binding == {"field": "API_KEY", "prefix": ""}
+    record_tool_contract("owner-prefix", "empty-prefix", ["query"])
+    manifest = load_manifest(package.root, builtin=False)
+    assert manifest.servers["remote"].attempt_timeout_s == 12
+    assert manifest.servers["remote"].total_timeout_s == 45
+    assert manifest.servers["remote"].stateless is False
+    assert manifest.tools["query"].idempotent is False

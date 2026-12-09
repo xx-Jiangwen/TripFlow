@@ -31,6 +31,14 @@ MOUNTS = frozenset({"main", "transport", "research"})
 SUMMARY_STRATEGIES = frozenset({"count", "text"})
 DEFAULT_TIMEOUT_S = 30.0
 MAX_TIMEOUT_S = 120.0
+DEFAULT_ATTEMPT_TIMEOUT_S = 12.0
+DEFAULT_TOTAL_TIMEOUT_S = 45.0
+MAX_ATTEMPT_TIMEOUT_S = 120.0
+MAX_TOTAL_TIMEOUT_S = 300.0
+DEFAULT_HEDGE_INTERVAL_S = 9.0
+DEFAULT_HEDGE_MAX_IN_FLIGHT = 4
+DEFAULT_HEDGE_TOTAL_S = 45.0
+MAX_HEDGE_TOTAL_S = 300.0
 
 _NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,62}[a-z0-9])?$")
 _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$")
@@ -58,8 +66,14 @@ _TOKEN_SCHEMA_KEYS = {"title", "title_en", "description", "description_en", "doc
 _TOKEN_FIELD_KEYS = {"key", "label", "label_en", "type", "required", "placeholder",
                      "placeholder_en", "description", "description_en", "defaultValue"}
 _TF_KEYS = {"schemaVersion", "mount", "dataClass", "inProcess", "servers", "tools"}
-_TF_SERVER_KEYS = {"timeoutS"}
-_TF_TOOL_KEYS = {"renderer", "extract", "confirm", "summary", "displayName"}
+_TF_SERVER_KEYS = {
+    "timeoutS", "attemptTimeoutS", "totalTimeoutS", "stateless", "hedge",
+}
+_TF_HEDGE_KEYS = {"intervalS", "maxInFlight", "totalS"}
+_TF_TOOL_KEYS = {
+    "renderer", "extract", "confirm", "summary", "displayName", "idempotent", "cache",
+}
+_TF_CACHE_KEYS = {"ttlS"}
 
 
 class ManifestError(ValueError):
@@ -78,6 +92,8 @@ class ToolSpec:
     extract: str | None = None
     confirm: bool = False
     display_name: str | None = None
+    idempotent: bool = False
+    cache_ttl_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -86,6 +102,12 @@ class ServerSpec:
     type: str
     config: dict[str, Any]
     timeout_s: float = DEFAULT_TIMEOUT_S
+    attempt_timeout_s: float = DEFAULT_ATTEMPT_TIMEOUT_S
+    total_timeout_s: float = DEFAULT_TOTAL_TIMEOUT_S
+    stateless: bool = False
+    hedge_interval_s: float = DEFAULT_HEDGE_INTERVAL_S
+    hedge_max_in_flight: int = DEFAULT_HEDGE_MAX_IN_FLIGHT
+    hedge_total_s: float = DEFAULT_HEDGE_TOTAL_S
     in_process: str | None = None      # "module:attr" or "./file.py:attr"
     auth_type: str | None = None       # None | "token"
 
@@ -522,6 +544,49 @@ def _validate_tripflow(root: Path, servers: dict[str, dict], errors: list[str], 
         t = cfg.get("timeoutS", DEFAULT_TIMEOUT_S)
         if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 < t <= MAX_TIMEOUT_S:
             errors.append(f"{where}.timeoutS 必须在 (0, {MAX_TIMEOUT_S:g}] 内")
+        attempt = cfg.get("attemptTimeoutS", DEFAULT_ATTEMPT_TIMEOUT_S)
+        total = cfg.get("totalTimeoutS", DEFAULT_TOTAL_TIMEOUT_S)
+        if (isinstance(attempt, bool) or not isinstance(attempt, (int, float))
+                or not 0 < attempt <= MAX_ATTEMPT_TIMEOUT_S):
+            errors.append(
+                f"{where}.attemptTimeoutS 必须在 (0, {MAX_ATTEMPT_TIMEOUT_S:g}] 内"
+            )
+        if (isinstance(total, bool) or not isinstance(total, (int, float))
+                or not 0 < total <= MAX_TOTAL_TIMEOUT_S):
+            errors.append(
+                f"{where}.totalTimeoutS 必须在 (0, {MAX_TOTAL_TIMEOUT_S:g}] 内"
+            )
+        if (not isinstance(attempt, bool) and isinstance(attempt, (int, float))
+                and not isinstance(total, bool) and isinstance(total, (int, float))
+                and total < attempt):
+            errors.append(f"{where}.totalTimeoutS 不能小于 attemptTimeoutS")
+        stateless = cfg.get("stateless", False)
+        if not isinstance(stateless, bool):
+            errors.append(f"{where}.stateless 必须是布尔")
+        hedge = cfg.get("hedge")
+        if hedge is not None:
+            hedge_where = f"{where}.hedge"
+            if not stateless:
+                errors.append(f"{hedge_where} 只在 stateless=true 时可用")
+            if not _check_keys(hedge, _TF_HEDGE_KEYS, hedge_where, errors):
+                continue
+            interval = hedge.get("intervalS", DEFAULT_HEDGE_INTERVAL_S)
+            max_in_flight = hedge.get("maxInFlight", DEFAULT_HEDGE_MAX_IN_FLIGHT)
+            hedge_total = hedge.get("totalS", DEFAULT_HEDGE_TOTAL_S)
+            if (isinstance(interval, bool) or not isinstance(interval, (int, float))
+                    or not 0 < interval <= MAX_HEDGE_TOTAL_S):
+                errors.append(f"{hedge_where}.intervalS 必须在 (0, {MAX_HEDGE_TOTAL_S:g}] 内")
+            if (isinstance(max_in_flight, bool) or not isinstance(max_in_flight, int)
+                    or not 1 <= max_in_flight <= DEFAULT_HEDGE_MAX_IN_FLIGHT):
+                errors.append(f"{hedge_where}.maxInFlight 必须在 1–4 内")
+            if (isinstance(hedge_total, bool) or not isinstance(hedge_total, (int, float))
+                    or not 0 < hedge_total <= MAX_HEDGE_TOTAL_S):
+                errors.append(f"{hedge_where}.totalS 必须在 (0, {MAX_HEDGE_TOTAL_S:g}] 内")
+            if (not isinstance(interval, bool) and isinstance(interval, (int, float))
+                    and not isinstance(hedge_total, bool)
+                    and isinstance(hedge_total, (int, float))
+                    and hedge_total < interval):
+                errors.append(f"{hedge_where}.totalS 不能小于 intervalS")
     for tname, spec in (ext.get("tools") or {}).items():
         where = f"ai.TripFlow.tools.{tname}"
         if not _check_keys(spec, _TF_TOOL_KEYS, where, errors):
@@ -535,6 +600,19 @@ def _validate_tripflow(root: Path, servers: dict[str, dict], errors: list[str], 
             errors.append(f"{where}.summary 只能是 count/text")
         if not isinstance(spec.get("confirm", False), bool):
             errors.append(f"{where}.confirm 必须是布尔")
+        if not isinstance(spec.get("idempotent", False), bool):
+            errors.append(f"{where}.idempotent 必须是布尔")
+        cache = spec.get("cache")
+        if cache is not None:
+            cache_where = f"{where}.cache"
+            if not spec.get("idempotent", False):
+                errors.append(f"{cache_where} 只允许 idempotent=true 的工具")
+            if not _check_keys(cache, _TF_CACHE_KEYS, cache_where, errors):
+                continue
+            ttl = cache.get("ttlS")
+            if (isinstance(ttl, bool) or not isinstance(ttl, (int, float))
+                    or not 0 < ttl <= 7 * 24 * 3600):
+                errors.append(f"{cache_where}.ttlS 必须在 (0, 604800] 内")
         if "extract" in spec and not isinstance(spec["extract"], str):
             errors.append(f"{where}.extract 必须是字符串")
     return ext
@@ -565,18 +643,20 @@ def load_manifest(path: str | Path, *, builtin: bool = False) -> PluginManifest:
     tf_servers = ext.get("servers") or {}
     in_process = ext.get("inProcess") or {}
     server_specs = {
-        sname: ServerSpec(
-            name=sname, type=cfg["type"], config=cfg,
-            timeout_s=float((tf_servers.get(sname) or {}).get("timeoutS", DEFAULT_TIMEOUT_S)),
-            in_process=in_process.get(sname),
-            auth_type=((connectors.get(sname) or {}).get("auth") or {}).get("type"),
-        )
+        sname: _server_spec(sname, cfg, tf_servers.get(sname) or {}, in_process,
+                            connectors)
         for sname, cfg in servers.items()
     }
     tools = {
         tname: ToolSpec(renderer=spec.get("renderer", "markdown"), summary=spec.get("summary", "text"),
                         extract=spec.get("extract"), confirm=bool(spec.get("confirm", False)),
-                        display_name=spec.get("displayName"))
+                        display_name=spec.get("displayName"),
+                        idempotent=bool(spec.get("idempotent", False)),
+                        cache_ttl_s=(
+                            float(spec["cache"]["ttlS"])
+                            if isinstance(spec.get("cache"), dict)
+                            and "ttlS" in spec["cache"] else None
+                        ))
         for tname, spec in (ext.get("tools") or {}).items()
     }
     return PluginManifest(
@@ -591,4 +671,33 @@ def load_manifest(path: str | Path, *, builtin: bool = False) -> PluginManifest:
             if isinstance(bindings, dict)
         },
         warnings=warnings,
+    )
+
+
+def _server_spec(name: str, cfg: dict[str, Any], tripflow: dict[str, Any],
+                 in_process: dict[str, Any], connectors: dict[str, Any]) -> ServerSpec:
+    hedge = tripflow.get("hedge") or {}
+    return ServerSpec(
+        name=name,
+        type=cfg["type"],
+        config=cfg,
+        timeout_s=float(tripflow.get("timeoutS", DEFAULT_TIMEOUT_S)),
+        attempt_timeout_s=float(
+            tripflow.get("attemptTimeoutS", DEFAULT_ATTEMPT_TIMEOUT_S)
+        ),
+        total_timeout_s=float(
+            tripflow.get("totalTimeoutS", DEFAULT_TOTAL_TIMEOUT_S)
+        ),
+        stateless=bool(tripflow.get("stateless", False)),
+        hedge_interval_s=float(
+            hedge.get("intervalS", DEFAULT_HEDGE_INTERVAL_S)
+        ),
+        hedge_max_in_flight=int(
+            hedge.get("maxInFlight", DEFAULT_HEDGE_MAX_IN_FLIGHT)
+        ),
+        hedge_total_s=float(
+            hedge.get("totalS", DEFAULT_HEDGE_TOTAL_S)
+        ),
+        in_process=in_process.get(name),
+        auth_type=((connectors.get(name) or {}).get("auth") or {}).get("type"),
     )

@@ -160,7 +160,11 @@ def _tripflow_json(config: CustomPluginForm, tools: dict[str, Any] | None = None
         "schemaVersion": "1.0.0",
         "mount": [config.mount],
         "dataClass": "real",
-        "servers": {"remote": {"timeoutS": config.timeout_s}},
+        "servers": {"remote": {
+            "attemptTimeoutS": min(12.0, config.timeout_s),
+            "totalTimeoutS": config.timeout_s,
+            "stateless": False,
+        }},
         "tools": tools or {},
     }
 
@@ -263,7 +267,11 @@ def list_user_packages(user_id: str) -> list[UserPackage]:
                     skill_description=manifest.skills[0].description if manifest.skills else "",
                     skill_instructions=manifest.skills[0].body if manifest.skills else "",
                     mount=manifest.mounts[0],
-                    timeout_s=float((ext.get("servers") or {}).get("remote", {}).get("timeoutS", 30)),
+                    timeout_s=float(
+                        (ext.get("servers") or {}).get("remote", {}).get(
+                            "totalTimeoutS", 45,
+                        )
+                    ),
                 ),
             ))
         except Exception:
@@ -344,7 +352,11 @@ def record_tool_contract(user_id: str, name: str, tool_names: list[str]) -> None
     tools = ext.get("tools") if isinstance(ext.get("tools"), dict) else {}
     for tool in tool_names:
         if isinstance(tool, str) and tool.strip():
-            tools.setdefault(tool.strip(), {"renderer": "markdown", "summary": "text"})
+            tools.setdefault(tool.strip(), {
+                "renderer": "markdown",
+                "summary": "text",
+                "idempotent": False,
+            })
     ext["tools"] = tools
     path.write_text(json.dumps(ext, ensure_ascii=False, indent=2), encoding="utf-8")
     load_manifest(package.root, builtin=False)

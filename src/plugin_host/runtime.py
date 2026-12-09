@@ -20,48 +20,78 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import dataclasses
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
-from .outcome import ToolOutcome, ToolStatus, failure, normalize
+from .outcome import (
+    Artifact,
+    ToolOutcome,
+    ToolStatus,
+    failure,
+    is_auth_error,
+    is_quota_error,
+    normalize,
+    quota_failure,
+    redact_sensitive,
+)
 from .registry import PluginRegistry, ToolEntry
 from .security import RemoteURLRejected, secure_http_client, validate_remote_url
 from .settings import plugin_settings
+from .cache import get_quota_store, get_tool_result_cache
 
 logger = logging.getLogger("tripflow")
 
 # (server_obj, tool, args) -> CallToolResult. Injected by tests; default is MCP in-memory.
 CallFn = Callable[[Any, str, dict], Awaitable[Any]]
-REMOTE_IDLE_S = 600.0
-
-
 @dataclass(frozen=True)
 class RemoteServer:
     url: str
     headers: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
-@dataclass
-class _Worker:
-    task: asyncio.Task
-    ready: asyncio.Future
-    requests: asyncio.Queue
-    last_used: float
-    response_statuses: list[int]
-    expiry_task: asyncio.Task | None = None
+class RemoteAttemptsTimedOut(TimeoutError):
+    def __init__(self, attempts: int):
+        self.attempts = attempts
+        super().__init__(f"remote attempts timed out: {attempts}")
 
 
 class RemoteHTTPError(Exception):
     def __init__(self, status_code: int):
         self.status_code = status_code
         super().__init__(f"remote HTTP {status_code}")
+
+
+class DirectRPCProtocolError(Exception):
+    pass
+
+
+class _NoDirectData(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class _DirectAttempt:
+    finished_at: float
+    result: Any = None
+    error: BaseException | None = None
+    no_data: bool = False
+
+
+@dataclass(frozen=True)
+class _ToolListItem:
+    name: str
+    description: str
+    input_schema: dict[str, Any]
 
 
 def new_artifact_id() -> str:
@@ -78,168 +108,347 @@ async def call_in_memory(server_obj: Any, tool: str, args: dict) -> Any:
             return await session.call_tool(tool, args)
 
 
-class RemoteSessionPool:
-    """One MCP HTTP session per (user/plugin/version), closed after ten idle minutes."""
+async def _remote_session_call(server: RemoteServer, tool: str, args: dict) -> Any:
+    """Open, initialize and use one fresh MCP connection."""
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
 
-    def __init__(self, idle_s: float = REMOTE_IDLE_S):
-        self.idle_s = idle_s
-        self._workers: dict[tuple[str, str], _Worker] = {}
-        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
-        self._pool_lock = asyncio.Lock()
+    await validate_remote_url(server.url)
+    async with contextlib.AsyncExitStack() as stack:
+        async def check_status(response) -> None:
+            if response.status_code >= 400:
+                raise RemoteHTTPError(response.status_code)
 
-    async def _session_task(self, server: RemoteServer, worker_ready: asyncio.Future,
-                            requests: asyncio.Queue, response_statuses: list[int]) -> None:
-        from mcp import ClientSession
-        from mcp.client.streamable_http import streamable_http_client
+        client = await stack.enter_async_context(secure_http_client(
+            headers=server.headers,
+            max_redirects=plugin_settings().max_redirects,
+        ))
+        client.event_hooks["response"].append(check_status)
+        streams = await stack.enter_async_context(
+            streamable_http_client(server.url, http_client=client)
+        )
+        session = await stack.enter_async_context(ClientSession(streams[0], streams[1]))
+        await session.initialize()
+        if tool == "__tools__":
+            return await session.list_tools()
+        return await session.call_tool(tool, args)
 
+
+async def _remote_with_attempts(
+    operation: Callable[[], Awaitable[Any]],
+    *,
+    attempt_timeout_s: float,
+    total_timeout_s: float,
+    max_attempts: int,
+    label: str,
+) -> tuple[Any, int]:
+    """Run one operation with bounded attempts and a fixed total deadline."""
+    started = time.monotonic()
+    attempts = max(1, min(3, max_attempts))
+    for attempt in range(1, attempts + 1):
+        remaining = total_timeout_s - (time.monotonic() - started)
+        if remaining <= 0:
+            raise RemoteAttemptsTimedOut(attempt - 1)
+        attempt_deadline = min(attempt_timeout_s, remaining)
+        attempt_started = time.monotonic()
         try:
-            async with contextlib.AsyncExitStack() as stack:
-                async def record_status(response) -> None:
-                    response_statuses.append(response.status_code)
+            async with asyncio.timeout(attempt_deadline):
+                result = await operation()
+        except (asyncio.TimeoutError, TimeoutError):
+            elapsed = time.monotonic() - attempt_started
+            logger.info(
+                "[plugins] %s attempt %d/%d TIMEOUT after %.3fs (fresh connection)",
+                label, attempt, attempts, elapsed,
+            )
+            if attempt >= attempts:
+                raise RemoteAttemptsTimedOut(attempt) from None
+            continue
+        logger.info(
+            "[plugins] %s attempt %d/%d completed in %.3fs",
+            label, attempt, attempts, time.monotonic() - attempt_started,
+        )
+        return result, attempt
+    raise RemoteAttemptsTimedOut(attempts)
 
-                client = await stack.enter_async_context(secure_http_client(
-                    headers=server.headers,
-                    max_redirects=plugin_settings().max_redirects,
-                ))
-                client.event_hooks["response"].append(record_status)
-                streams = await stack.enter_async_context(
-                    streamable_http_client(server.url, http_client=client)
-                )
-                session = await stack.enter_async_context(ClientSession(streams[0], streams[1]))
-                await session.initialize()
-                if not worker_ready.done():
-                    worker_ready.set_result(session)
-                while True:
-                    request = await requests.get()
-                    if request is None:
-                        return
-                    tool, args, future = request
-                    if future.cancelled():
-                        continue
-                    try:
-                        if tool == "__tools__":
-                            result = await session.list_tools()
-                        else:
-                            result = await session.call_tool(tool, args)
-                        if not future.done():
-                            future.set_result(result)
-                    except Exception as exc:  # noqa: BLE001
-                        if not future.done():
-                            status = response_statuses[-1] if response_statuses else None
-                            future.set_exception(
-                                RemoteHTTPError(status) if status is not None and status >= 400 else exc
-                            )
-        except asyncio.CancelledError:
-            raise
-        except BaseException as exc:  # noqa: BLE001
-            if not worker_ready.done():
-                status = response_statuses[-1] if response_statuses else None
-                worker_ready.set_exception(
-                    RemoteHTTPError(status) if status is not None and status >= 400 else exc
-                )
-            else:
-                logger.warning("[plugins] remote session ended: %s", type(exc).__name__)
 
-    async def _worker(self, key: tuple[str, str], server: RemoteServer) -> _Worker:
-        lock = self._locks.setdefault(key, asyncio.Lock())
-        async with lock:
-            worker = self._workers.get(key)
-            if worker is None or worker.task.done():
-                ready: asyncio.Future = asyncio.get_running_loop().create_future()
-                requests: asyncio.Queue = asyncio.Queue()
-                statuses: list[int] = []
-                task = asyncio.create_task(self._session_task(server, ready, requests, statuses))
-                worker = _Worker(task=task, ready=ready, requests=requests,
-                                 last_used=time.monotonic(), response_statuses=statuses)
-                self._workers[key] = worker
-        await worker.ready
-        worker.last_used = time.monotonic()
-        return worker
-
-    async def _request(self, key: tuple[str, str], server: RemoteServer, tool: str, args: dict) -> Any:
-        # Validate before opening or reusing a session; PinnedHTTPTransport
-        # repeats this for every HTTP request, including redirects.
-        await validate_remote_url(server.url)
-        await self.close_idle()
-        worker = await self._worker(key, server)
-        future: asyncio.Future = asyncio.get_running_loop().create_future()
-        await worker.requests.put((tool, args, future))
-        worker.last_used = time.monotonic()
+def _parse_rpc_body(body: bytes, content_type: str) -> Any:
+    if not body:
+        raise _NoDirectData()
+    text = body.decode("utf-8")
+    if "text/event-stream" not in content_type.lower() and not text.lstrip().startswith(
+        ("event:", "data:")
+    ):
         try:
-            return await future
-        except BaseException:
-            if worker.task.done():
-                self._workers.pop(key, None)
-            raise
-        finally:
-            if self._workers.get(key) is worker and not worker.task.done():
-                self._schedule_expiry(key, worker)
+            return json.loads(text)
+        except ValueError as exc:
+            raise DirectRPCProtocolError("MCP 返回了非 JSON 响应") from exc
 
-    def _schedule_expiry(self, key: tuple[str, str], worker: _Worker) -> None:
-        if worker.expiry_task is not None and not worker.expiry_task.done():
-            worker.expiry_task.cancel()
-
-        async def expire() -> None:
-            await asyncio.sleep(self.idle_s)
-            if (self._workers.get(key) is worker
-                    and time.monotonic() - worker.last_used >= self.idle_s):
-                await self.close(key)
-
-        worker.expiry_task = asyncio.create_task(expire())
-
-    async def list_tools(self, server: RemoteServer, key: tuple[str, str] = ("probe", "probe")) -> list[Any]:
-        result = await self._request(key, server, "__tools__", {})
-        return list(result.tools)
-
-    async def call_tool(self, key: tuple[str, str], server: RemoteServer, tool: str, args: dict) -> Any:
-        return await self._request(key, server, tool, args)
-
-    async def close_idle(self) -> None:
-        now = time.monotonic()
-        expired = [key for key, worker in self._workers.items() if now - worker.last_used >= self.idle_s]
-        for key in expired:
-            await self.close(key)
-
-    async def close(self, key: tuple[str, str]) -> None:
-        worker = self._workers.pop(key, None)
-        if worker is None:
-            return
-        if (worker.expiry_task is not None and not worker.expiry_task.done()
-                and worker.expiry_task is not asyncio.current_task()):
-            worker.expiry_task.cancel()
-        if not worker.task.done():
-            await worker.requests.put(None)
-            with contextlib.suppress(Exception):
-                await worker.task
-        self._locks.pop(key, None)
-
-    async def close_all(self) -> None:
-        for key in list(self._workers):
-            await self.close(key)
+    data_lines: list[str] = []
+    for line in text.splitlines() + [""]:
+        if not line:
+            if data_lines:
+                payload = "\n".join(data_lines)
+                data_lines = []
+                try:
+                    decoded = json.loads(payload)
+                except ValueError:
+                    continue
+                if isinstance(decoded, dict):
+                    return decoded
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+    raise DirectRPCProtocolError("MCP SSE 响应中没有 JSON-RPC 数据")
 
 
-_remote_pool = RemoteSessionPool()
+def _rpc_error_result(error: Any):
+    from mcp import types
+
+    if isinstance(error, dict):
+        message = (
+            error.get("message")
+            or error.get("detail")
+            or json.dumps(error, ensure_ascii=False)
+        )
+    else:
+        message = str(error)
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=str(message))],
+        isError=True,
+    )
+
+
+def _tool_list_result(result: Any) -> list[_ToolListItem]:
+    if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+        raise DirectRPCProtocolError("tools/list 结果格式非法")
+    tools = []
+    for tool in result["tools"]:
+        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+            continue
+        tools.append(_ToolListItem(
+            name=tool["name"],
+            description=str(tool.get("description") or tool["name"]),
+            input_schema=dict(tool.get("inputSchema") or {}),
+        ))
+    return tools
+
+
+async def _direct_rpc_once(
+    server: RemoteServer,
+    method: str,
+    params: dict[str, Any],
+    request_id: int,
+) -> Any:
+    from mcp import types
+
+    headers = {
+        "accept": "application/json, text/event-stream",
+        "content-type": "application/json",
+        **server.headers,
+    }
+
+    async def check_status(response: Any) -> None:
+        if response.status_code >= 400:
+            raise RemoteHTTPError(response.status_code)
+
+    async with secure_http_client(
+        headers=headers,
+        max_redirects=plugin_settings().max_redirects,
+    ) as client:
+        client.event_hooks["response"].append(check_status)
+        response = await client.post(server.url, json={
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+            "params": params,
+        })
+        payload = _parse_rpc_body(
+            response.content,
+            response.headers.get("content-type", ""),
+        )
+    if not isinstance(payload, dict):
+        raise DirectRPCProtocolError("MCP 响应不是 JSON-RPC 对象")
+    error = payload.get("error")
+    if error is not None and error != "":
+        return _rpc_error_result(error)
+    result = payload.get("result")
+    if method == "tools/list":
+        return _tool_list_result(result)
+    if not isinstance(result, dict):
+        raise DirectRPCProtocolError("tools/call 结果格式非法")
+    try:
+        return types.CallToolResult.model_validate(result)
+    except ValueError as exc:
+        raise DirectRPCProtocolError("tools/call 结果格式非法") from exc
+
+
+_HEDGE_CLEANUP_TASKS: set[asyncio.Task] = set()
+
+
+def _schedule_direct_cleanup(tasks: Any) -> None:
+    pending = [task for task in tasks if not task.done()]
+    if isinstance(tasks, dict):
+        tasks.clear()
+    if not pending:
+        return
+
+    async def cleanup() -> None:
+        for task in pending:
+            task.cancel()
+        try:
+            async with asyncio.timeout(20.0):
+                await asyncio.gather(*pending, return_exceptions=True)
+        except TimeoutError:
+            for task in pending:
+                task.cancel()
+            logger.warning("[plugins] direct hedge cleanup exceeded 20s")
+
+    cleanup_task = asyncio.create_task(cleanup(), name="tripflow-hedge-cleanup")
+    _HEDGE_CLEANUP_TASKS.add(cleanup_task)
+    cleanup_task.add_done_callback(_HEDGE_CLEANUP_TASKS.discard)
+
+
+async def _hedged_direct_rpc(
+    server: RemoteServer,
+    method: str,
+    params: dict[str, Any],
+    *,
+    interval_s: float = 9.0,
+    max_in_flight: int = 4,
+    total_s: float = 45.0,
+    label: str,
+) -> tuple[Any, int]:
+    started = time.monotonic()
+    deadline = started + total_s
+    next_launch = started
+    launched = 0
+    tasks: dict[asyncio.Task, int] = {}
+
+    async def attempt(index: int) -> _DirectAttempt:
+        try:
+            result = await _direct_rpc_once(
+                server, method, params, request_id=index,
+            )
+            return _DirectAttempt(time.monotonic(), result=result)
+        except _NoDirectData:
+            return _DirectAttempt(time.monotonic(), no_data=True)
+        except BaseException as exc:
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return _DirectAttempt(time.monotonic(), error=exc)
+
+    try:
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                _schedule_direct_cleanup(tasks)
+                raise RemoteAttemptsTimedOut(launched)
+            if launched < max_in_flight and now >= next_launch:
+                launched += 1
+                task = asyncio.create_task(
+                    attempt(launched), name=f"tripflow-hedge-{label}-{launched}",
+                )
+                tasks[task] = launched
+                logger.info(
+                    "[plugins] %s hedge launch=%d at=%.3fs",
+                    label, launched, now - started,
+                )
+                next_launch += interval_s
+                continue
+            if not tasks:
+                await asyncio.sleep(max(0.0, min(next_launch, deadline) - now))
+                continue
+            timeout = max(
+                0.0,
+                min(next_launch, deadline) - time.monotonic(),
+            )
+            try:
+                async with asyncio.timeout(timeout):
+                    done, _ = await asyncio.wait(
+                        set(tasks), return_when=asyncio.FIRST_COMPLETED,
+                    )
+            except TimeoutError:
+                done = set()
+            if not done:
+                continue
+            completed: list[tuple[asyncio.Task, int, _DirectAttempt]] = []
+            for task in done:
+                index = tasks.pop(task)
+                completed.append((task, index, task.result()))
+            completed.sort(key=lambda item: item[2].finished_at)
+            for _task, index, completed_attempt in completed:
+                if completed_attempt.no_data:
+                    continue
+                if completed_attempt.error is not None:
+                    _schedule_direct_cleanup(tasks)
+                    raise completed_attempt.error
+                _schedule_direct_cleanup(tasks)
+                logger.info(
+                    "[plugins] %s hedge winner=%d latency=%.3fs launched=%d",
+                    label, index, completed_attempt.finished_at - started, launched,
+                )
+                return completed_attempt.result, launched
+    finally:
+        if tasks:
+            _schedule_direct_cleanup(tasks)
+
+
+async def wait_for_direct_hedge_cleanup(timeout_s: float = 20.0) -> None:
+    """Wait for bounded hedge cleanup; primarily useful in shutdown/tests."""
+    if not _HEDGE_CLEANUP_TASKS:
+        return
+    try:
+        async with asyncio.timeout(timeout_s):
+            await asyncio.gather(*list(_HEDGE_CLEANUP_TASKS), return_exceptions=True)
+    except TimeoutError:
+        return
 
 
 async def call_mcp_server(server_obj: Any, tool: str, args: dict, *,
                           session_key: tuple[str, str] | None = None) -> Any:
     if isinstance(server_obj, RemoteServer):
-        key = session_key or ("anonymous", server_obj.url)
-        return await _remote_pool.call_tool(key, server_obj, tool, args)
+        # A remote attempt always owns a fresh initialize+call connection.
+        # ``session_key`` remains in the signature for injected callers.
+        return await _remote_session_call(server_obj, tool, args)
     return await call_in_memory(server_obj, tool, args)
 
 
-async def list_remote_tools(url: str, *, headers: dict[str, str] | None = None) -> list[Any]:
-    await validate_remote_url(url)
-    key = (f"probe:{uuid.uuid4().hex}", url)
-    try:
-        return await _remote_pool.list_tools(RemoteServer(url, headers or {}), key=key)
-    finally:
-        await _remote_pool.close(key)
+async def list_remote_tools(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    attempt_timeout_s: float | None = None,
+    total_timeout_s: float | None = None,
+    stateless: bool = False,
+    hedge_interval_s: float = 9.0,
+    hedge_max_in_flight: int = 4,
+    hedge_total_s: float = 45.0,
+) -> list[Any]:
+    settings = plugin_settings()
+    if stateless:
+        result, _ = await _hedged_direct_rpc(
+            RemoteServer(url, headers or {}),
+            "tools/list",
+            {},
+            interval_s=hedge_interval_s,
+            max_in_flight=hedge_max_in_flight,
+            total_s=hedge_total_s,
+            label="tools/list",
+        )
+        return list(result)
+    result, _ = await _remote_with_attempts(
+        lambda: _remote_session_call(RemoteServer(url, headers or {}), "__tools__", {}),
+        attempt_timeout_s=attempt_timeout_s or settings.attempt_timeout_s,
+        total_timeout_s=total_timeout_s or settings.total_timeout_s,
+        max_attempts=3,
+        label="tools/list",
+    )
+    return list(result.tools)
 
 
 async def close_remote_sessions() -> None:
-    await _remote_pool.close_all()
+    """Drain active hedge cleanup tasks with a bounded wait."""
+    await wait_for_direct_hedge_cleanup()
 
 
 def _validate_args(schema: dict, args: Any) -> str | None:
@@ -259,16 +468,48 @@ def _validate_args(schema: dict, args: Any) -> str | None:
     return None
 
 
+def _cached_outcome(cached: Any, cache: Any, artifact_id: str) -> ToolOutcome:
+    age_minutes = max(0, int((cache.clock() - cached.fetched_monotonic) / 60))
+    content = re.sub(
+        r"\[artifact:[^\s;]+",
+        f"[artifact:{artifact_id}",
+        f"[缓存结果，{age_minutes} 分钟前取得，价格可能已变化]\n{cached.content}",
+    )
+    return ToolOutcome(
+        ToolStatus.OK,
+        content,
+        artifact=Artifact(
+            id=artifact_id,
+            renderer=cached.renderer,
+            title=cached.title,
+            data=copy.deepcopy(cached.data),
+            provenance={
+                **copy.deepcopy(cached.provenance),
+                "cached": True,
+                "cached_at": cache.utcnow().isoformat(),
+                "fetched_at": cached.fetched_at,
+            },
+        ),
+        duration_ms=0,
+        extra={"summary": f"缓存 · {age_minutes} 分钟前"},
+    )
+
+
 class PluginHost:
     def __init__(self, registry: PluginRegistry, *, call_fn: CallFn | None = None,
                  auth_store: Any = None, workspace_saver: Any = None,
-                 argument_filter: Callable[[str, Any], Awaitable[Any]] | None = None):
+                 argument_filter: Callable[[str, Any], Awaitable[Any]] | None = None,
+                 cache: Any = None, quota_store: Any = None):
         self.registry = registry
         self.call_fn = call_fn or call_mcp_server
         self._default_call = call_fn is None
         self.auth_store = auth_store
         self.workspace_saver = workspace_saver
         self.argument_filter = argument_filter
+        self.cache = cache if cache is not None else get_tool_result_cache()
+        self.quota_store = (
+            quota_store if quota_store is not None else get_quota_store()
+        )
 
     def tools_for(self, mount: str, user_id: str | None = None) -> list[ToolEntry]:
         return self.registry.tools_for(mount)
@@ -290,7 +531,8 @@ class PluginHost:
                    artifact_id: str | None = None,
                    user_id: str | None = None,
                    conversation_id: str | None = None,
-                   confirmed: bool = False) -> ToolOutcome:
+                   confirmed: bool = False,
+                   refresh: bool = False) -> ToolOutcome:
         started = time.monotonic()
 
         def ms() -> int:
@@ -343,15 +585,27 @@ class PluginHost:
             }
             return out
         call_args = dict(outgoing_args) if isinstance(outgoing_args, dict) else outgoing_args
-        if server is not None and server.auth_type == "token" and isinstance(call_args, dict):
-            # A stored credential is injected into the authorized header. The
-            # optional per-call token is only a fallback and must never reach
-            # transport debug logs when platform auth is already available.
-            call_args.pop("token", None)
+        if isinstance(entry.server_obj, RemoteServer) and isinstance(call_args, dict):
+            # Host-owned hidden parameters never reach cache keys or transport.
+            call_args.pop("timeout", None)
+            if server is not None and server.auth_type == "token":
+                call_args.pop("token", None)
         problem = _validate_args(entry.input_schema, call_args)
         if problem:
             return failure(ToolStatus.ERROR, f"参数不合法：{problem}。请修正参数后再调用一次。",
                            code="bad_arguments", duration_ms=ms())
+        if user_id:
+            remembered = self.quota_store.get(user_id, entry.plugin)
+            if remembered is not None:
+                remembered.duration_ms = 0
+                return remembered
+        cache_ttl = entry.spec.cache_ttl_s if entry.spec.idempotent else None
+        if user_id and cache_ttl and not refresh:
+            cached = self.cache.get(user_id, entry.plugin, entry.tool, call_args)
+            if cached is not None:
+                return _cached_outcome(
+                    cached, self.cache, artifact_id or new_artifact_id(),
+                )
         server_obj = entry.server_obj
         headers: dict[str, str] = {}
         if isinstance(server_obj, RemoteServer) and credentials:
@@ -363,6 +617,7 @@ class PluginHost:
                 if value:
                     headers[header] = f"{binding.get('prefix', '')}{value}"
             server_obj = dataclasses.replace(server_obj, headers={**server_obj.headers, **headers})
+        attempts_used = 1
         try:
             if (entry.plugin == "trip-workspace" and entry.tool == "save_itinerary"
                     and self.workspace_saver is not None):
@@ -378,20 +633,57 @@ class PluginHost:
                 return ToolOutcome(ToolStatus.OK, f"[OK] {summary}" +
                                    (f" [trip:{trip_id}]" if trip_id else ""),
                                    duration_ms=ms(), extra={"summary": summary, "trip_id": trip_id})
-            if self._default_call:
-                version = manifest.version if manifest else "0"
+            if (self._default_call and isinstance(server_obj, RemoteServer)
+                    and entry.stateless and entry.spec.idempotent):
+                raw, attempts_used = await _hedged_direct_rpc(
+                    server_obj,
+                    "tools/call",
+                    {"name": entry.tool, "arguments": call_args},
+                    interval_s=entry.hedge_interval_s,
+                    max_in_flight=entry.hedge_max_in_flight,
+                    total_s=entry.hedge_total_s,
+                    label=name,
+                )
+            elif isinstance(server_obj, RemoteServer):
+                async def remote_attempt():
+                    return await self.call_fn(server_obj, entry.tool, call_args)
+
+                raw, attempts_used = await _remote_with_attempts(
+                    remote_attempt,
+                    attempt_timeout_s=entry.attempt_timeout_s,
+                    total_timeout_s=entry.total_timeout_s,
+                    max_attempts=3 if entry.spec.idempotent else 1,
+                    label=name,
+                )
+            elif self._default_call:
                 raw = await asyncio.wait_for(
-                    call_mcp_server(server_obj, entry.tool, call_args,
-                                    session_key=(f"{entry.plugin}:{version}", user_id or "anonymous")),
+                    self.call_fn(server_obj, entry.tool, call_args),
                     entry.timeout_s,
                 )
             else:
                 raw = await asyncio.wait_for(self.call_fn(server_obj, entry.tool, call_args), entry.timeout_s)
+        except RemoteAttemptsTimedOut as exc:
+            attempts = exc.attempts
+            out = failure(
+                ToolStatus.TIMEOUT,
+                f"{entry.display_name} 的上游服务不稳定，{attempts} 次尝试均超时；"
+                "本次没有取得结果，请稍后重试",
+                code="timeout",
+                duration_ms=ms(),
+            )
+            out.extra["attempts"] = attempts
+            out.extra["timed_out_attempts"] = attempts
+            return out
         except (asyncio.TimeoutError, TimeoutError):
             logger.info("[plugins] %s TIMEOUT after %.1fs", name, entry.timeout_s)
-            return failure(ToolStatus.TIMEOUT,
-                           f"{entry.display_name} 在 {entry.timeout_s:g} 秒内未返回，本次没有取得结果",
-                           code="timeout", duration_ms=ms())
+            out = failure(
+                ToolStatus.TIMEOUT,
+                f"{entry.display_name} 在 {entry.timeout_s:g} 秒内未返回，本次没有取得结果",
+                code="timeout",
+                duration_ms=ms(),
+            )
+            out.extra["attempts"] = 1
+            return out
         except RemoteURLRejected as exc:
             logger.warning("[plugins] %s remote URL rejected: %s", name, str(exc))
             return failure(ToolStatus.ERROR, str(exc), code="ssrf_blocked", duration_ms=ms())
@@ -406,8 +698,23 @@ class PluginHost:
                            duration_ms=ms())
         if getattr(raw, "is_error", False) or getattr(raw, "isError", False):
             detail = " ".join(getattr(c, "text", "") or "" for c in (getattr(raw, "content", None) or []))
-            return failure(ToolStatus.ERROR, f"{entry.display_name} 执行失败：{detail.strip()[:300] or '未知错误'}",
-                           code="tool_error", duration_ms=ms())
+            detail = redact_sensitive(detail, (credentials or {}).values())
+            if is_quota_error(detail):
+                outcome = quota_failure(
+                    entry.display_name, detail,
+                    sensitive_values=tuple((credentials or {}).values()),
+                    duration_ms=ms(),
+                )
+                if user_id:
+                    self.quota_store.remember(user_id, entry.plugin, outcome)
+                return outcome
+            status = ToolStatus.NEEDS_AUTH if is_auth_error(detail) else ToolStatus.ERROR
+            return failure(
+                status,
+                f"{entry.display_name} 执行失败：{detail.strip()[:300] or '未知错误'}",
+                code="needs_auth" if status is ToolStatus.NEEDS_AUTH else "tool_error",
+                duration_ms=ms(),
+            )
         settings = plugin_settings()
         try:
             encoded_size = len(json.dumps(
@@ -427,11 +734,23 @@ class PluginHost:
             )
         try:
             outcome = normalize(raw, plugin=entry.plugin, tool=entry.tool, display_name=entry.display_name,
-                                spec=entry.spec, demo=entry.demo, artifact_id=artifact_id or new_artifact_id())
+                                spec=entry.spec, demo=entry.demo, artifact_id=artifact_id or new_artifact_id(),
+                                sensitive_values=tuple((credentials or {}).values()))
         except Exception as exc:  # noqa: BLE001
             logger.warning("[plugins] %s result normalisation failed: %s", name, type(exc).__name__)
             return failure(ToolStatus.ERROR, f"{entry.display_name} 返回了无法解析的结果", code="bad_result",
                            duration_ms=ms())
         outcome.duration_ms = ms()
+        if isinstance(server_obj, RemoteServer):
+            outcome.extra["attempts"] = attempts_used
+        if user_id and outcome.error_code == "quota_exceeded":
+            self.quota_store.remember(user_id, entry.plugin, outcome)
+        elif user_id and outcome.status is ToolStatus.OK:
+            self.quota_store.clear(user_id, entry.plugin)
+            if cache_ttl:
+                self.cache.put(
+                    user_id, entry.plugin, entry.tool, call_args, outcome,
+                    ttl_s=cache_ttl,
+                )
         logger.info("[plugins] %s %s %dms", name, outcome.status, outcome.duration_ms)
         return outcome

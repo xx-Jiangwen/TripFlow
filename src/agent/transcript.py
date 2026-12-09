@@ -325,10 +325,11 @@ class TurnRecorder:
                           "tool_calls": tool_calls or None, "summary": None})
 
     def tool(self, *, call_id: str, name: str, args: Any, status: str, content: str, summary: str,
-             artifact_id: str | None, duration_ms: int) -> None:
+             artifact_id: str | None, duration_ms: int, error_code: str | None = None) -> None:
         self.rows.append({"role": "tool", "content": content, "summary": summary,
                           "tool_calls": {"call_id": call_id, "name": name, "args": args, "status": status,
-                                         "artifact_id": artifact_id, "duration_ms": duration_ms}})
+                                         "artifact_id": artifact_id, "duration_ms": duration_ms,
+                                         "error_code": error_code}})
 
     def child_tool_call(self, *, call_id: str, parent_call_id: str, name: str,
                         display_name: str, args_preview: str) -> None:
@@ -357,7 +358,8 @@ class TurnRecorder:
         self._child_rows[call_id] = row
 
     def child_tool_result(self, *, call_id: str, parent_call_id: str,
-                          status: str, summary: str, duration_ms: int) -> None:
+                          status: str, summary: str, duration_ms: int,
+                          error_code: str | None = None) -> None:
         row = self._child_rows.get(call_id)
         if row is None:
             # A result without a preceding call still belongs in the reloaded
@@ -384,6 +386,7 @@ class TurnRecorder:
             "status": status,
             "duration_ms": duration_ms,
             "parent_call_id": parent_call_id,
+            "error_code": error_code,
         })
 
     @property

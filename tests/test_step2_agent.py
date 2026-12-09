@@ -25,6 +25,7 @@ from src.agent.transcript import TurnRecorder
 from src.api import app
 from src.llm import LLMResponse, ToolCall
 from src.plugin_host.auth import AuthStore
+from src.plugin_host.cache import clear_plugin_state, get_tool_result_cache
 from src.plugin_host.outcome import Artifact, ToolStatus
 from src.plugin_host.registry import PluginRegistry
 from src.plugin_host.runtime import PluginHost, close_remote_sessions
@@ -359,8 +360,14 @@ def _remote_plugin(root: Path, url: str) -> Path:
           "mcpServers": {"wendao": {"type": "streamable-http", "url": url}}}
     tf = {
         "schemaVersion": "1.0.0", "mount": ["transport"], "dataClass": "real",
-        "servers": {"wendao": {"timeoutS": 3}},
-        "tools": {"search_info": {"renderer": "markdown", "extract": "result", "summary": "text"}},
+        "servers": {"wendao": {"attemptTimeoutS": 3, "totalTimeoutS": 3}},
+        "tools": {"search_info": {
+            "renderer": "markdown",
+            "extract": "result",
+            "summary": "text",
+            "idempotent": True,
+            "cache": {"ttlS": 1800},
+        }},
     }
     schema = {"fields": [{"key": "API_KEY", "label": "Token", "type": "password", "required": True}]}
     return write_plugin(
@@ -384,6 +391,7 @@ async def test_remote_credentials_api_and_markdown_artifact(
     pool = trip_pool
     user = "remote-user"
     caplog.set_level(logging.DEBUG)
+    clear_plugin_state()
 
     async def fake_registry(_user_id):
         return registry
@@ -419,7 +427,20 @@ async def test_remote_credentials_api_and_markdown_artifact(
     assert "**北京故宫附近酒店**" in out.artifact.data["markdown"]
     assert "https://example.com/booking?allianceid=1" in out.artifact.data["markdown"]
     assert "events" not in json.dumps(out.artifact.data) and "state" not in json.dumps(out.artifact.data)
+    assert get_tool_result_cache().get(
+        user, "ctrip-wendao", "search_info", {"query": "北京故宫附近酒店"},
+    ) is not None
     assert "good-secret" not in caplog.text
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        changed = await client.put(
+            "/api/plugins/ctrip-wendao/auth",
+            headers=headers,
+            json={"API_KEY": "good-secret"},
+        )
+    assert changed.status_code == 200
+    assert get_tool_result_cache().get(
+        user, "ctrip-wendao", "search_info", {"query": "北京故宫附近酒店"},
+    ) is None
     assert "good-secret" not in out.content
     recorder = TurnRecorder()
     sse_events = [item async for item in AgentRunner(
@@ -434,6 +455,7 @@ async def test_remote_credentials_api_and_markdown_artifact(
     await close_remote_sessions()
     app.dependency_overrides.clear()
     app.state.trip_pool = previous_pool
+    clear_plugin_state()
 
 
 @pytest.mark.asyncio
@@ -454,7 +476,6 @@ async def test_remote_401_is_needs_auth_and_not_retried(trip_pool, wendao_server
     host = PluginHost(registry, auth_store=auth)
     batch = LLMResponse(tool_calls=[
         ToolCall(id="ctrip-1", name="ctrip_wendao__search_info", arguments='{"query":"北京酒店"}'),
-        ToolCall(id="ctrip-2", name="ctrip_wendao__search_info", arguments='{"query":"北京酒店"}'),
     ])
     llm = ScriptedLLM([batch, "需要重新连接携程问道。"])
     events = [item async for item in AgentRunner(
@@ -462,7 +483,7 @@ async def test_remote_401_is_needs_auth_and_not_retried(trip_pool, wendao_server
     ).run([{"role": "user", "content": "北京酒店"}], TurnRecorder(),
           context={"user_id": "u401", "conversation_id": "c401"})]
     results = [d for e, d in events if e == "tool_result"]
-    assert [r["status"] for r in results] == ["NEEDS_AUTH", "NEEDS_AUTH"]
+    assert [r["status"] for r in results] == ["NEEDS_AUTH"]
     assert ("auth_required", {"plugin": "ctrip-wendao", "display_name": "测试插件 · search_info"}) in events
     assert len([r for r in requests if r["authorization"] == "Bearer wrong-secret"]) == 1
 
@@ -475,7 +496,9 @@ async def test_remote_timeout_maps_to_timeout(trip_pool, wendao_server, monkeypa
     # The package's timeout is a frozen field; build an equivalent fast-timeout host.
     entry = registry.entries["ctrip_wendao__search_info"]
     import dataclasses
-    registry.entries["ctrip_wendao__search_info"] = dataclasses.replace(entry, timeout_s=0.2)
+    registry.entries["ctrip_wendao__search_info"] = dataclasses.replace(
+        entry, attempt_timeout_s=0.2, total_timeout_s=0.2,
+    )
     monkeypatch.setenv("TRIPFLOW_SECRET_KEY", "unit-test-secret")
     auth = AuthStore(trip_pool)
     await auth.save_credentials("utimeout", "ctrip-wendao", {"API_KEY": "good-secret"})

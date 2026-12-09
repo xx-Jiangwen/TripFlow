@@ -377,3 +377,40 @@ No frontend dependencies were added.
 - [custom-plugin-list-light-390x844.png](screens/custom-plugin-list-light-390x844.png)
 - [custom-plugin-list-dark-390x844.png](screens/custom-plugin-list-dark-390x844.png)
 
+---
+
+## 2026-12-09 addendum: cached results and quota notices
+
+### Files changed
+
+- `frontend/src/types/chat.ts`
+- `frontend/src/stores/chat.ts`
+- `frontend/src/stores/chat.test.ts`
+- `frontend/src/App.vue`
+- `frontend/src/components/cards/ArtifactCard.vue`
+- `frontend/src/components/chat/ToolNode.vue`
+- `frontend/src/components/chat/ToolSteps.vue`
+- `frontend/src/components/chat/MessageList.vue`
+- `frontend/src/components/cacheQuota.test.ts` (new)
+
+### Behavior
+
+- Artifact provenance now carries `cached`, `cached_at`, and `fetched_at`.
+- Cached cards show a neutral `缓存 · N 分钟前` badge. Its `重新查询` action finds
+  the last user question and sends it again with `refresh: true`.
+- Quota errors retain tool status ERROR and carry
+  `error_code=quota_exceeded`. The tool step renders a calm `额度用完` state rather
+  than the red error presentation.
+- Streaming quota results add a neutral assistant-area notice:
+  「携程问道今日额度已用完，请明天再试。」
+- Reloaded conversations preserve `error_code` and reconstruct the same calm
+  notice from persisted tool rows.
+- SSE `tool_result` now accepts `error_code`; existing events remain compatible.
+
+### Verification
+
+- Frontend: **30 tests passed** across 6 files.
+- New cache/quota component tests verify the cached age badge emits refresh and
+  quota renders as the calm tool notice.
+- `vue-tsc --noEmit` and the Vite production build pass.
+

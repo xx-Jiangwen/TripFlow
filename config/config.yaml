@@ -27,5 +27,9 @@ mock:
 plugins:
   custom_max_per_user: 10
   call_timeout_s: 30
+  attempt_timeout_s: 12
+  total_timeout_s: 45
   result_max_bytes: 1000000
   max_redirects: 5
+  cache_max_entries: 200
+  quota_ttl_s: 1800

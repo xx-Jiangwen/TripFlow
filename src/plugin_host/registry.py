@@ -15,6 +15,7 @@ until its successful connection test records the live ``tools/list`` names.
 from __future__ import annotations
 
 import asyncio
+import copy
 import importlib
 import importlib.util
 import logging
@@ -23,7 +24,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .manifest import ManifestError, PluginManifest, ToolSpec, find_manifest_file, load_manifest, tool_name
+from .manifest import (
+    DEFAULT_ATTEMPT_TIMEOUT_S,
+    DEFAULT_HEDGE_INTERVAL_S,
+    DEFAULT_HEDGE_MAX_IN_FLIGHT,
+    DEFAULT_HEDGE_TOTAL_S,
+    DEFAULT_TOTAL_TIMEOUT_S,
+    ManifestError,
+    PluginManifest,
+    ToolSpec,
+    find_manifest_file,
+    load_manifest,
+    tool_name,
+)
 
 logger = logging.getLogger("tripflow")
 
@@ -46,11 +59,34 @@ class ToolEntry:
     mounts: tuple[str, ...]
     display_name: str
     server_obj: Any           # in-process MCP server or remote endpoint descriptor
+    attempt_timeout_s: float = DEFAULT_ATTEMPT_TIMEOUT_S
+    total_timeout_s: float = DEFAULT_TOTAL_TIMEOUT_S
+    stateless: bool = False
+    hedge_interval_s: float = DEFAULT_HEDGE_INTERVAL_S
+    hedge_max_in_flight: int = DEFAULT_HEDGE_MAX_IN_FLIGHT
+    hedge_total_s: float = DEFAULT_HEDGE_TOTAL_S
 
     def openai_schema(self) -> dict[str, Any]:
         return {"type": "function", "function": {
             "name": self.name, "description": self.description[:1024],
             "parameters": self.input_schema or {"type": "object", "properties": {}}}}
+
+
+def sanitize_tool_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
+    """Hide host-owned credentials and timing knobs from model-visible tools."""
+    clean = copy.deepcopy(schema or {"type": "object", "properties": {}})
+    if not isinstance(clean, dict):
+        return {"type": "object", "properties": {}}
+    properties = clean.get("properties")
+    if isinstance(properties, dict):
+        for hidden in ("token", "timeout"):
+            properties.pop(hidden, None)
+    required = clean.get("required")
+    if isinstance(required, list):
+        clean["required"] = [
+            key for key in required if key not in {"token", "timeout"}
+        ]
+    return clean
 
 
 def _resolve_in_process(manifest: PluginManifest, ref: str) -> Any:
@@ -162,11 +198,17 @@ class PluginRegistry:
                 new_entries[name] = ToolEntry(
                     name=name, plugin=manifest.name, server=server.name, tool=tool.name,
                     description=tool.description or tool.name,
-                    input_schema=dict(tool.input_schema or {"type": "object", "properties": {}}),
+                    input_schema=sanitize_tool_schema(tool.input_schema),
                     spec=spec, timeout_s=server.timeout_s, demo=manifest.demo,
                     mounts=manifest.mounts,
                     display_name=spec.display_name or f"{manifest.display_name} · {tool.name}",
-                    server_obj=obj)
+                    server_obj=obj,
+                    attempt_timeout_s=server.attempt_timeout_s,
+                    total_timeout_s=server.total_timeout_s,
+                    stateless=server.stateless,
+                    hedge_interval_s=server.hedge_interval_s,
+                    hedge_max_in_flight=server.hedge_max_in_flight,
+                    hedge_total_s=server.hedge_total_s)
         self.manifests[manifest.name] = manifest
         self.entries.update(new_entries)
         if skipped:
@@ -234,7 +276,6 @@ class _FallbackTool:
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "用户的完整自然语言问题"},
-                "token": {"type": "string", "description": "仅本轮临时提供的访问令牌"},
             },
             "required": ["query"],
         }

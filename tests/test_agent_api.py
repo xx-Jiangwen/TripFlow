@@ -15,6 +15,7 @@ import pytest_asyncio
 from fastapi.testclient import TestClient
 
 from src.agent.loop import AgentConfig, AgentRunner
+from src.agent import events as ev
 from src.agent.router import get_agent_runner, get_conversation_store
 from src.api import app
 from src.plugin_host.registry import PluginRegistry
@@ -147,6 +148,26 @@ async def test_flights_turn_emits_full_event_sequence_with_demo_artifact(harness
     assert harness.store.artifacts[0]["id"] == art["id"]
     assert harness.store.artifacts[0]["data"]["flights"] == art["data"]["flights"]
     assert "duration_min" not in json.dumps(rows, ensure_ascii=False)   # raw rows only in artifacts
+
+
+@pytest.mark.asyncio
+async def test_agent_chat_refresh_is_forwarded_and_requires_message(
+    harness, monkeypatch,
+):
+    captured: dict[str, object] = {}
+
+    async def run(_self, _messages, recorder, *, context=None, **_kwargs):
+        captured["refresh"] = (context or {}).get("refresh")
+        recorder.assistant("已重新查询。")
+        yield ev.TEXT_DELTA, {"agent": "main", "delta": "已重新查询。"}
+        yield ev.DONE, {"reason": "completed"}
+
+    monkeypatch.setattr(AgentRunner, "run", run)
+    response = await harness.post({"message": "上海去东京", "refresh": True})
+    assert response.status_code == 200
+    assert captured["refresh"] is True
+    invalid = await harness.post({"refresh": True})
+    assert invalid.status_code == 422
 
 
 @pytest.mark.asyncio

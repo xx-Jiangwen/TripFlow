@@ -17,6 +17,7 @@ asked to add them.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -29,6 +30,15 @@ DEMO_NOTICE = "演示数据，非真实报价，不可作为预订依据"
 
 _LIST_KEYS = {"flight-list": ("flights", "条航班"), "hotel-list": ("hotels", "家酒店"),
               "poi-list": ("pois", "个地点")}
+_AUTH_FAILURE_MARKERS = (
+    "401", "403", "unauthorized", "forbidden", "token invalid", "invalid token",
+    "token expired", "access token expired", "authentication failed",
+    "未授权", "令牌", "授权失效", "token 无效", "token无效",
+)
+QUOTA_MARKERS = (
+    "daily limit", "limit exceeded", "quota", "rate limit",
+    "额度", "次数", "限流",
+)
 
 
 class ToolStatus(StrEnum):
@@ -89,6 +99,83 @@ def _texts(result: Any) -> list[str]:
     return [getattr(c, "text", "") or "" for c in (getattr(result, "content", None) or [])]
 
 
+def redact_sensitive(value: Any, secrets: tuple[str, ...] | list[str] = ()) -> str:
+    """Remove stored credentials and token-looking fragments from an error."""
+    text = str(value or "")
+    for secret in sorted({str(item) for item in secrets if str(item)}, key=len, reverse=True):
+        text = text.replace(secret, "[REDACTED]")
+    text = re.sub(
+        r"(?i)\b(Bearer|Token)\s+[A-Za-z0-9._~+/=-]{6,}",
+        r"\1 [REDACTED]",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\b(api[_-]?key|access[_-]?token|token)\b\s*[:=]\s*[\"']?[^\s,;}\"']+",
+        r"\1=[REDACTED]",
+        text,
+    )
+    text = re.sub(r"(?i)\bsk-[A-Za-z0-9_-]{8,}", "[REDACTED]", text)
+    return text
+
+
+def is_auth_error(message: str) -> bool:
+    lowered = message.casefold()
+    return any(marker in lowered for marker in _AUTH_FAILURE_MARKERS)
+
+
+def is_quota_error(message: str) -> bool:
+    lowered = message.casefold()
+    return any(marker.casefold() in lowered for marker in QUOTA_MARKERS)
+
+
+def quota_failure(
+    display_name: str,
+    upstream_message: str,
+    *,
+    sensitive_values: tuple[str, ...] | list[str] = (),
+    duration_ms: int = 0,
+) -> ToolOutcome:
+    message = redact_sensitive(upstream_message, sensitive_values).strip()
+    base = f"{display_name}今日额度已用完，请明天再试"
+    user_message = base
+    numbers = re.findall(r"\d+(?:\.\d+)?", message)
+    if numbers:
+        user_message += f"（上游信息：{message[:240]}）"
+    content = (
+        f"[ERROR] {user_message}。不要重试，本轮不要再次调用此工具；"
+        "请直接告诉用户今日额度已用完。"
+    )
+    return ToolOutcome(
+        ToolStatus.ERROR,
+        content,
+        duration_ms=duration_ms,
+        error_code="quota_exceeded",
+        extra={
+            "summary": user_message,
+            "quota_exceeded": True,
+            "quota_numbers": numbers,
+        },
+    )
+
+
+def _error_value(payload: Any) -> Any:
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if error is None or error == "" or error == {} or error == []:
+        return None
+    return error
+
+
+def _error_message(error: Any) -> str:
+    if isinstance(error, dict):
+        for key in ("message", "detail", "description", "code"):
+            if error.get(key):
+                return str(error[key])
+        return json.dumps(error, ensure_ascii=False)
+    return str(error)
+
+
 def _structured(result: Any) -> Any:
     for attr in ("structured_content", "structuredContent"):
         value = getattr(result, attr, None)
@@ -133,10 +220,42 @@ def _count_summary(renderer: str, data: dict) -> tuple[str, bool]:
 
 def normalize(result: Any, *, plugin: str, tool: str, display_name: str, spec: ToolSpec,
               demo: bool, artifact_id: str, duration_ms: int = 0,
-              content_max_chars: int = TOOL_CONTENT_MAX_CHARS) -> ToolOutcome:
+              content_max_chars: int = TOOL_CONTENT_MAX_CHARS,
+              sensitive_values: tuple[str, ...] | list[str] = ()) -> ToolOutcome:
     """Turn a successful (non-``isError``) MCP ``CallToolResult`` into an outcome."""
     structured = _structured(result)
-    text = "\n".join(t for t in _texts(result) if t).strip()
+    # Plain Markdown is user-visible data. Do not strip leading invisible
+    # characters or otherwise normalize the provider's text.
+    text = "\n".join(t for t in _texts(result) if t)
+
+    parsed_text: Any = None
+    if text:
+        try:
+            parsed_text = json.loads(text)
+        except ValueError:
+            parsed_text = None
+
+    structured_error = _error_value(structured)
+    text_error = _error_value(parsed_text)
+    if isinstance(structured, dict) and set(structured) == {"result"}:
+        inner = structured["result"]
+        structured_error = structured_error or _error_value(inner)
+    error = structured_error or text_error
+    if error is not None:
+        message = redact_sensitive(_error_message(error), sensitive_values)[:300]
+        if is_quota_error(message):
+            return quota_failure(
+                display_name, message,
+                sensitive_values=sensitive_values, duration_ms=duration_ms,
+            )
+        status = ToolStatus.NEEDS_AUTH if is_auth_error(message) else ToolStatus.ERROR
+        return failure(
+            status,
+            f"{display_name} 返回错误：{message or '上游服务未提供错误详情'}",
+            code="needs_auth" if status is ToolStatus.NEEDS_AUTH else "upstream_error",
+            duration_ms=duration_ms,
+        )
+
     if isinstance(structured, dict) and set(structured) == {"result"}:
         # FastMCP wraps primitive return values as {"result": value}.
         inner = structured["result"]

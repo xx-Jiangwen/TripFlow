@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { ExternalLink } from '@lucide/vue'
+import { ExternalLink, RefreshCw } from '@lucide/vue'
 import type { Artifact } from '../../types/chat'
 import { cardKindForRenderer } from '../../types/chat'
 import FlightListCard from './FlightListCard.vue'
@@ -13,6 +13,7 @@ const props = defineProps<{ artifact: Artifact; lockedIndex?: number }>()
 const emit = defineEmits<{
   lock: [{ artifact_id: string; item_index: number }]
   map: [artifact: Artifact]
+  refresh: [artifact: Artifact]
 }>()
 
 const kind = computed(() => cardKindForRenderer(props.artifact.renderer))
@@ -27,6 +28,13 @@ const source = computed(() => {
   return names[plugin] || plugin
 })
 const demo = computed(() => Boolean(props.artifact.provenance?.demo))
+const cached = computed(() => Boolean(props.artifact.provenance?.cached))
+const cacheAge = computed(() => {
+  const fetched = props.artifact.provenance?.fetched_at
+  if (!fetched) return 0
+  const time = Date.parse(fetched)
+  return Number.isFinite(time) ? Math.max(0, Math.floor((Date.now() - time) / 60000)) : 0
+})
 </script>
 
 <template>
@@ -40,6 +48,17 @@ const demo = computed(() => Boolean(props.artifact.provenance?.demo))
         </a>
       </div>
       <div class="badges">
+        <button
+          v-if="cached"
+          type="button"
+          class="badge cached"
+          title="重新查询"
+          @click="emit('refresh', artifact)"
+        >
+          <RefreshCw :size="10" />
+          缓存 · {{ cacheAge }} 分钟前
+          <span>重新查询</span>
+        </button>
         <span v-if="artifact.provenance?.fallback" class="badge warning">降级数据</span>
         <span class="badge">{{ source }}</span>
       </div>
@@ -81,5 +100,7 @@ h3 { margin: 0; overflow: hidden; font-size: 13px; font-weight: 600; text-overfl
 .badges { display: flex; flex: none; gap: 4px; }
 .badge { padding: 2px 7px; border-radius: var(--app-radius-pill); background: var(--app-bg-hover); color: var(--app-text-secondary); font-size: 10px; }
 .badge.warning { background: var(--app-demo-soft); color: var(--app-demo); }
+.badge.cached { display: inline-flex; align-items: center; gap: 3px; border: 0; background: var(--app-bg-hover); color: var(--app-text-secondary); }
+.badge.cached span { color: var(--app-link); font-weight: 600; }
 .artifact-card :deep(.markdown-card) { padding: 0 12px 12px; }
 </style>

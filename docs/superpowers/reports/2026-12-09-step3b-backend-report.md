@@ -26,7 +26,8 @@ Date: 2026-12-09
 - Updated the roadmap product boundary, `ARCHITECTURE.md`, and
   `docs/AGENT_CONTRACTS.md`.
 
-No commits were created. No frontend files were changed by this task.
+No commits were created. The initial backend delivery left frontend files
+unchanged; later addenda include the cached-result and quota UI.
 
 ## Files
 
@@ -396,3 +397,375 @@ the plugin from that user's in-memory registry.
 `source: "user"`, `builtin: false`, `enabled`, `connected`, `requires_auth`,
 `token_schema`, `tools` and `load_error`. Custom plugins never expose their
 token value in `mcp_url`, `token_schema`, errors or SSE.
+
+---
+
+## 2026-12-09 addendum: Ctrip Wendao flaky-upstream fix
+
+### Files changed
+
+- `src/plugin_host/runtime.py`
+- `src/plugin_host/outcome.py`
+- `src/plugin_host/manifest.py`
+- `src/plugin_host/registry.py`
+- `src/plugin_host/settings.py`
+- `src/plugin_host/user_plugins.py`
+- `src/plugin_host/router.py`
+- `config/config.yaml`
+- `plugins/builtin/ctrip-wendao/ai.TripFlow/plugin.json`
+- `plugins/builtin/ctrip-wendao/skills/ctrip-wendao/SKILL.md`
+- `tests/test_ctrip_resilience.py`
+- `tests/test_agent_host.py`
+- `tests/test_step2_agent.py`
+- `tests/test_step3b_user_plugins.py`
+- `docs/superpowers/specs/2026-12-08-chat-plugin-agent-design.md` §4.2, §5.1,
+  §5.2, §5.3, §5.4
+- `docs/AGENT_CONTRACTS.md` §7.6
+
+No commit or migration was created.
+
+### New manifest fields
+
+Server fields under `ai.TripFlow/plugin.json`:
+
+- `servers.<name>.attemptTimeoutS`: default 12 seconds, maximum 120. Covers the
+  entire fresh MCP attempt from initialize through list/call.
+- `servers.<name>.totalTimeoutS`: default 45 seconds, maximum 300; validated as
+  not less than the attempt timeout.
+- Existing `servers.<name>.timeoutS` remains the in-process/legacy timeout.
+
+Tool field:
+
+- `tools.<tool>.idempotent`: default false. Only true tools may retry after an
+  attempt timeout; retries are capped at three total attempts. Every retry owns a
+  fresh HTTP client, initialize, and MCP call.
+
+Ctrip Wendao now declares `attemptTimeoutS: 12`, `totalTimeoutS: 45`, and
+`search_info.idempotent: true`.
+
+Global custom-plugin defaults added to `config/config.yaml`:
+
+```yaml
+plugins:
+  attempt_timeout_s: 12
+  total_timeout_s: 45
+```
+
+Environment overrides are `TRIPFLOW_PLUGIN_ATTEMPT_TIMEOUT_S` and
+`TRIPFLOW_PLUGIN_TOTAL_TIMEOUT_S`. Generated user plugins use attempt
+`min(12, total)`, total from the existing `timeout_s` form field (default 45),
+and `idempotent: false`.
+
+### Behavior
+
+- Remote calls no longer wait on a pooled session whose initialize may hang.
+  Each attempt opens a fresh streamable-HTTP client and completes
+  initialize + operation under its own deadline.
+- Timeout logs include attempt number and elapsed time for every attempt.
+- Exhausted attempts return `TIMEOUT` with a visible unstable-upstream message,
+  and `ToolOutcome.extra.attempts` / `timed_out_attempts` contain the attempt
+  count.
+- HTTP 401/403, real error responses, successful bodies and non-timeout
+  exceptions never trigger retries.
+- JSON objects with non-empty `error` map to ERROR or NEEDS_AUTH instead of
+  EMPTY. Error messages redact stored credentials and token-shaped fragments.
+- Plain text, including leading U+200B, U+180E and U+00AD, is stored in
+  `artifact.data.markdown` without stripping or rewriting. Genuine empty text is
+  still EMPTY.
+- Model-visible remote schemas remove `token` and `timeout`. The discovered
+  schema returned by custom-plugin testing and `_FallbackTool` both use the
+  sanitized projection.
+- The Ctrip skill no longer tells the model to supply a token. It requires the
+  model to stop on NEEDS_AUTH, direct the user to the plugin panel, and never ask
+  for a token in chat. Its scope is limited to flights, hotels, trains,
+  attractions, visas and travel advice; prices/availability must come only from
+  tool output and links/prices remain unchanged.
+
+### Tests and validation
+
+- `tests/test_ctrip_resilience.py`: 11 passed against a local flaky
+  streamable-HTTP server. Coverage includes a hung first initialize, retry
+  success, three-attempt timeout, non-idempotent single attempt, HTTP 401
+  single request, JSON error/redaction, JSON auth error, empty vs plain
+  Markdown, zero-width preservation, tools/list retry, hidden schema fields,
+  and a normal AgentRunner reply after the first hung attempt.
+- Focused regression subset: 96 passed.
+- Full backend suite:
+
+```text
+724 passed, 2 skipped in 188.34s
+```
+
+- Step 3b offline eval: all five hard gates PASS, including routing 15/15.
+- Frontend: 27 tests passed; `npm run build` succeeded.
+- WorkBuddy validator:
+
+```text
+✅ Plugin "ctrip-wendao" is valid.
+✅ Plugin "validator-plugin" is valid.
+```
+
+The second result was run on a freshly exported custom package.
+
+### Deviations and notes
+
+- Remote tool calls intentionally use a fresh connection per attempt rather
+  than a reusable pool. This matches the measured stateless/flaky upstream and
+  keeps initialize inside the bounded attempt.
+- `tools/list` retries up to three times because it is intrinsically read-only;
+  it uses the configured global attempt/total defaults rather than a tool-level
+  idempotent flag.
+- The existing custom-plugin frontend field `timeout_s` remains for API
+  compatibility and maps to new total timeout. No frontend idempotency control
+  was added; discovered custom tools default to no retries.
+- The real endpoint was not called because no token was supplied. The local
+  server reproduces header-only 200 hangs, 401, plain Markdown, JSON errors and
+  initialize/list/call retry behavior.
+- Final development MySQL business tables were empty, so this task created no
+  development rows. Pre-existing development Elasticsearch documents
+  (`conv_messages=69`, `conv_topics=5`, `memory_items=1`) had no matching MySQL
+  rows; they were not created or deleted by this task and were left untouched.
+
+---
+
+## 2026-12-09 addendum 2: stateless direct-request hedging
+
+This supersedes the “fresh SDK attempt” behavior for stateless servers described
+in the previous addendum. Raw endpoint measurements showed that initialize and
+tools/call each independently hang, so the SDK session path was removed for
+stateless calls.
+
+### Files changed
+
+- `src/plugin_host/manifest.py`
+- `src/plugin_host/registry.py`
+- `src/plugin_host/runtime.py`
+- `src/plugin_host/router.py`
+- `src/plugin_host/user_plugins.py`
+- `plugins/builtin/ctrip-wendao/ai.TripFlow/plugin.json`
+- `tests/test_ctrip_hedged.py` (new)
+- `tests/test_agent_host.py`
+- `tests/test_step3b_user_plugins.py`
+- `docs/superpowers/specs/2026-12-08-chat-plugin-agent-design.md` §4.2, §5
+- `docs/AGENT_CONTRACTS.md` §7.6
+- this report
+
+The Ctrip skill and error normalization remain unchanged from the prior
+addendum. No commit or migration was created.
+
+### Manifest contract
+
+New server fields:
+
+- `stateless`: default false. When true and the called tool is idempotent, the
+  host sends `tools/call` directly without initialize or session id.
+- `hedge.intervalS`: default 9. A still-empty request causes another independent
+  request to launch after this interval.
+- `hedge.maxInFlight`: default 4, range 1–4.
+- `hedge.totalS`: default 45; all hedges share this deadline.
+
+`attemptTimeoutS` / `totalTimeoutS` remain for non-stateless SDK remote servers.
+`tools.<tool>.idempotent` remains mandatory for both hedging and retry.
+
+Ctrip Wendao now declares:
+
+```json
+{
+  "stateless": true,
+  "hedge": { "intervalS": 9, "maxInFlight": 4, "totalS": 45 }
+}
+```
+
+with `search_info.idempotent: true`. Generated custom plugins explicitly default
+to `stateless: false`, keep the non-stateless attempt/total fields, and discovered
+custom tools default to non-idempotent.
+
+### Runtime behavior
+
+- Stateless calls POST direct JSON-RPC with `Content-Type: application/json` and
+  `Accept: application/json, text/event-stream`.
+- No initialize, notifications, MCP protocol-version header or session id is
+  sent.
+- The first request launches immediately. If no complete answer has arrived,
+  another request starts on a new connection every `intervalS`, up to
+  `maxInFlight`, without cancelling earlier requests.
+- The first complete data response wins. SSE and plain JSON are both accepted and
+  converted to a `CallToolResult` so normalization/artifact behavior is shared.
+- HTTP 401/403, JSON-RPC error and `isError` terminate immediately and do not
+  launch or wait for more hedges.
+- Winner return does not await loser cleanup. Pending loser tasks are cancelled in
+  a tracked background task with a 20-second cleanup bound, covering the observed
+  17-second SDK teardown without delaying the response; shutdown waits for active
+  cleanup boundedly.
+- No answer within `hedge.totalS` maps to TIMEOUT with
+  `extra.attempts = launched`.
+- Logs contain only launch sequence/timing, winner index/latency and launched
+  count. Authorization headers and response bodies are never logged.
+- Stateless `/test` tools/list uses the same hedged direct path. Returned schemas
+  are still sanitized to hide `token` and `timeout`.
+
+### Acceptance evidence
+
+`tests/test_ctrip_hedged.py` contains 12 passing local ASGI-server tests:
+
+- first request hangs and second direct request wins (`attempts=2`, only two
+  `tools/call` requests, no initialize);
+- all requests hang, total deadline returns TIMEOUT with launched count;
+- HTTP 401 launches exactly one request and maps NEEDS_AUTH;
+- JSON-RPC error and JSON auth error are terminal and do not hedge;
+- a slow-cancelling loser does not delay the winning response, and no
+  tripflow hedge tasks remain after bounded cleanup;
+- SSE and plain JSON produce identical artifacts;
+- U+200B/U+180E/U+00AD, prices and m.ctrip.com links remain byte-for-byte;
+- stored Authorization is injected and never appears in outcome/artifact/logs;
+- stateless list and `/api/plugins/{id}/test` both use direct hedged tools/list;
+- the first stateless request hangs while the agent turn still completes with a
+  normal reply.
+
+Focused regression subset: **101 passed**.
+
+Full backend suite:
+
+```text
+740 passed, 2 skipped in 202.83s
+```
+
+Step 3b eval: all five hard gates PASS, routing 15/15.
+
+Frontend: 27 tests passed; production build succeeded.
+
+WorkBuddy validator:
+
+```text
+✅ Plugin "ctrip-wendao" is valid.
+```
+
+The exported custom package was also rechecked after adding the default
+`stateless: false` field and remains valid.
+
+### Deviations and notes
+
+- Hedged timing tests use a 0.35s interval rather than sub-100ms values because
+  creating the secure HTTPX client performs a one-time synchronous SSL/platform
+  setup (~0.2s) that perturbs very small event-loop timers. This setup cost is
+  immaterial versus the production 9s hedge interval.
+- Direct tools/list intentionally hedges without a tool-level idempotent flag
+  because listing tools is intrinsically read-only.
+- `call_fn` injection remains authoritative when tests replace the transport;
+  production hosting with no injected call function uses direct hedging.
+- The real endpoint was not called because no token was supplied. The user will
+  run the live smoke test.
+
+---
+
+## 2026-12-09 addendum 3: Ctrip quota protection and result cache
+
+### Files changed
+
+- `src/plugin_host/cache.py` (new)
+- `src/plugin_host/manifest.py`
+- `src/plugin_host/runtime.py`
+- `src/plugin_host/router.py`
+- `src/plugin_host/settings.py`
+- `src/agent/loop.py`
+- `src/agent/router.py`
+- `src/agent/transcript.py`
+- `config/config.yaml`
+- `plugins/builtin/ctrip-wendao/ai.TripFlow/plugin.json`
+- `tests/test_plugin_cache_quota.py` (new)
+- `tests/test_agent_api.py`
+- `tests/test_agent_host.py`
+- `tests/test_step2_agent.py`
+- `tests/test_ctrip_hedged.py`
+- `docs/superpowers/specs/2026-12-08-chat-plugin-agent-design.md` §4.2, §5, §11.1
+- `docs/AGENT_CONTRACTS.md` §7.4, §7.6, §7.7
+- this report
+
+No commit or migration was created.
+
+### Cache contract
+
+- Tool field: `tools.<tool>.cache: {"ttlS": 1800}`.
+- Cache is disabled unless the tool also declares `idempotent: true`.
+- Ctrip `search_info` uses a 1800-second TTL. Other built-in and custom tools are
+  unchanged and default off.
+- The process-local cache is a 200-entry total LRU (`plugins.cache_max_entries`),
+  with TTL from the tool declaration.
+- Key:
+
+```text
+(user_id, plugin, tool, canonical-JSON(args-without-token/timeout))
+```
+
+- Only `query` receives cache-specific normalization: trim and collapse
+  whitespace. It does not lowercase, fold semantically, or rewrite.
+- Only `OK` outcomes are cached. Errors, timeouts, empty results, auth failures,
+  denials and skips never enter the cache.
+- A hit creates a new artifact id, sets provenance
+  `cached=true`, `cached_at=<hit ISO UTC>`, `fetched_at=<original ISO UTC>`,
+  and prefixes model content with
+  `[缓存结果，N 分钟前取得，价格可能已变化]`.
+- Cache hits start zero hedges and make zero upstream requests.
+- `POST /api/agent/chat {message, refresh:true}` bypasses the cache for the
+  whole turn; a successful refresh replaces the cache entry.
+
+### Quota contract
+
+- Central markers live in `src/plugin_host/outcome.py`: `daily limit`,
+  `limit exceeded`, `quota`, `rate limit`, `额度`, `次数`, `限流`.
+- Quota remains `ToolStatus.ERROR` with `error_code=quota_exceeded`; no new SSE
+  status enum was needed.
+- User-facing summary starts with
+  `携程问道今日额度已用完，请明天再试`; if the redacted upstream text contains a
+  number, that upstream text is included. Model content explicitly says not to
+  retry or call the tool again this turn and to tell the user.
+- The quota memory is keyed by `(user_id, plugin)` for 1800 seconds
+  (`plugins.quota_ttl_s`). While active, calls return the same ERROR with
+  `extra.quota_short_circuit=true` and zero requests.
+- AgentRunner serializes calls to the same plugin within a turn and maintains a
+  blocked-plugin map. A second quota-hit call therefore cannot race into another
+  upstream request even if the model emits two calls in one batch.
+- A successful call clears quota. Auth PUT/DELETE and custom-plugin edit/delete
+  purge both quota and cache for that user/plugin.
+
+### Acceptance evidence
+
+- `test_cache_hit_zero_requests_normalizes_query_and_hidden_params`: one upstream
+  call, cached artifact/provenance, hidden token/timeout absent from requests and
+  key.
+- Per-user cache isolation: A/B/A produces exactly two upstream calls.
+- TTL expiry and refresh: refresh bypasses and replaces, then normal read uses the
+  replacement; injected monotonic/wall clock controls every assertion.
+- Only OK cached: repeated EMPTY results both hit upstream.
+- LRU bound and scoped purge.
+- Exact fake-server quota message
+  `Per-token daily limit exceeded (30).`: first ERROR, second call zero requests,
+  number retained, token absent.
+- Injected 30-minute clock: short-circuit persists at 29 minutes, expires at 31,
+  a successful call clears quota.
+- Same-turn double call: two tool calls to Ctrip produce one upstream request and
+  two quota results.
+- Auth credential PUT purges a cached entry.
+- Agent API forwards `refresh:true` into the turn context; refresh without
+  message is rejected.
+
+Final results:
+
+```text
+Focused backend acceptance set: 136 passed
+Full backend suite: 751 passed, 2 skipped in 186.90s
+Step 3b eval: all gates PASS
+WorkBuddy Ctrip validator: valid
+WorkBuddy exported custom package: valid
+```
+
+### Deviations and notes
+
+- Cache and quota are process-local by design for the current single-instance
+  MVP. Multi-instance deployments would need a shared store before precise
+  30-call quota coordination can be guaranteed.
+- Same-plugin calls in one AgentRunner turn are serialized only when the host
+  exposes quota state. This preserves the existing cross-plugin concurrency limit
+  while preventing quota race-through.
+- The real endpoint was not called; the exact quota server response and all cache
+  behavior were exercised with local fakes and injected clocks.

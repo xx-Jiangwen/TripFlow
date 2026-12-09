@@ -15,6 +15,9 @@ export interface Provenance {
   fallback?: boolean
   source_url?: string
   dataClass?: string
+  cached?: boolean
+  cached_at?: string
+  fetched_at?: string
 }
 
 export interface Artifact {
@@ -36,6 +39,7 @@ export interface ToolStep {
   status: ToolStatus
   summary: string
   durationMs?: number
+  errorCode?: string | null
   progress: string[]
   artifact?: Artifact
 }
@@ -116,6 +120,7 @@ export interface ConversationDetail {
       status: string
       summary?: string
       duration_ms?: number | null
+      error_code?: string | null
       artifact?: Artifact | null
     }>
     intent?: IntentTrace | null
