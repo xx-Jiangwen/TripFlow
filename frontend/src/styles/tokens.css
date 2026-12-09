@@ -1,0 +1,174 @@
+:root {
+  color-scheme: light;
+  --app-titlebar-h: 38px;
+  --app-statusbar-h: 22px;
+  --app-sidebar-w: 264px;
+  --app-detail-w: 340px;
+  --app-content-max: 784px;
+
+  --app-bg-content: #ffffff;
+  --app-bg-sidebar: #f7f7f7;
+  --app-bg-page: #f2f2f2;
+  --app-bg-hover: #f2f2f2;
+  --app-bg-selected: #f4f5f5;
+  --app-bg-card: #ffffff;
+  --app-bg-bubble: #f2f2f2;
+  --app-bg-strong: #1f1f1f;
+  --app-bg-input-slot: linear-gradient(180deg, #f0f0f0 0%, #f5f5f5 100%);
+
+  --app-text-primary: #1a1a1a;
+  --app-text-secondary: #5d5d5d;
+  --app-text-tertiary: #8a9099;
+  --app-text-disabled: rgba(0, 0, 0, 0.3);
+  --app-text-inverse: #ffffff;
+
+  --app-border: #e6e6e6;
+  --app-border-subtle: #ebebeb;
+  --app-border-solid: #dedede;
+  --app-focus-ring: 0 0 0 2px rgba(26, 121, 255, 0.1);
+
+  --app-brand: #00c29a;
+  --app-brand-hover: #40d1b3;
+  --app-brand-deep: #009273;
+  --app-brand-soft: #dff7f2;
+  --app-link: #0052d9;
+  --app-success: #0cbf5b;
+  --app-warning: #ff7800;
+  --app-error: #f64041;
+  --app-info: #2563eb;
+  --app-demo: #9b6500;
+  --app-demo-soft: #fff6df;
+
+  --app-radius-sm: 4px;
+  --app-radius-md: 6px;
+  --app-radius-lg: 8px;
+  --app-radius-xl: 12px;
+  --app-radius-2xl: 16px;
+  --app-radius-3xl: 20px;
+  --app-radius-4xl: 24px;
+  --app-radius-pill: 9999px;
+  --app-control-h: 32px;
+
+  --app-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.08);
+  --app-shadow-md: 0 2px 8px rgba(0, 0, 0, 0.12);
+  --app-shadow-lg: 0 4px 16px rgba(0, 0, 0, 0.16);
+  --app-shadow-float: 0 16px 32px -8px rgba(0, 0, 0, 0.03),
+    0 2px 4px -4px rgba(0, 0, 0, 0.06);
+
+  --app-dur-fast: 0.15s;
+  --app-dur-base: 0.2s;
+  --app-ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --app-ease-decelerate: cubic-bezier(0, 0, 0.2, 1);
+  --app-ease-emphasized: cubic-bezier(0.2, 0, 0, 1);
+  --app-font: "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    Roboto, "Helvetica Neue", sans-serif;
+  --app-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    monospace;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --app-bg-content: #1f1f1f;
+  --app-bg-sidebar: #1f1f1f;
+  --app-bg-page: #141414;
+  --app-bg-hover: rgba(255, 255, 255, 0.06);
+  --app-bg-selected: #292929;
+  --app-bg-card: #242424;
+  --app-bg-bubble: #292929;
+  --app-bg-strong: #f5f5f5;
+  --app-bg-input-slot: #292929;
+  --app-text-primary: #ffffff;
+  --app-text-secondary: rgba(255, 255, 255, 0.65);
+  --app-text-tertiary: #8f949c;
+  --app-text-disabled: rgba(255, 255, 255, 0.3);
+  --app-text-inverse: #141414;
+  --app-border: rgba(255, 255, 255, 0.14);
+  --app-border-subtle: rgba(255, 255, 255, 0.08);
+  --app-border-solid: rgba(255, 255, 255, 0.18);
+  --app-brand: #4cf0ce;
+  --app-brand-hover: #22cba8;
+  --app-brand-deep: #7cf0d8;
+  --app-brand-soft: #0e2520;
+  --app-link: #78a2ff;
+  --app-demo: #f6c76d;
+  --app-demo-soft: #302716;
+  --app-shadow-float: 0 16px 32px -8px rgba(0, 0, 0, 0.3);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  overflow: hidden;
+  background: var(--app-bg-page);
+  color: var(--app-text-primary);
+  font: 13px/1.55 var(--app-font);
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+textarea {
+  color: inherit;
+  font: inherit;
+}
+
+button {
+  border: 0;
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+a {
+  color: var(--app-link);
+}
+
+::selection {
+  background: var(--app-brand-soft);
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: var(--app-radius-pill);
+  background: rgba(100, 100, 100, 0.35);
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 100, 100, 0.55);
+  background-clip: content-box;
+}
+
+:focus-visible {
+  outline: none;
+  box-shadow: var(--app-focus-ring);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

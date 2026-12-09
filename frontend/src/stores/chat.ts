@@ -1,0 +1,302 @@
+import {
+  emptyChatState,
+  normalizeToolStatus,
+  type Artifact,
+  type ChatItem,
+  type ChatState,
+  type ConversationDetail,
+  type ToolStep,
+} from '../types/chat'
+
+let sequence = 0
+function itemId(prefix: string): string {
+  sequence += 1
+  return `${prefix}-${Date.now()}-${sequence}`
+}
+
+function object(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+function replacePending(feed: ChatItem[], kinds: ChatItem['kind'][]): ChatItem[] {
+  return feed.filter((item) => !kinds.includes(item.kind))
+}
+
+export function beginUserTurn(state: ChatState, text: string, sessionId: string | null): ChatState {
+  return {
+    ...state,
+    sessionId,
+    busy: true,
+    stopped: false,
+    error: null,
+    feed: [...state.feed, { id: itemId('user'), kind: 'user', text }],
+  }
+}
+
+export function reduceChatEvent(state: ChatState, event: string, payload: unknown): ChatState {
+  const data = object(payload)
+  let next: ChatState = { ...state }
+  const append = (item: ChatItem) => {
+    next = { ...next, feed: [...next.feed, item] }
+  }
+  switch (event) {
+    case 'session':
+      next.sessionId = String(data.session_id || state.sessionId || '') || null
+      break
+    case 'intent':
+      if (data.switched) {
+        const title = String(data.topic_title || data.topic_id || '新话题')
+        append({ id: itemId('intent'), kind: 'intent', text: `已切到：${title}` })
+      }
+      break
+    case 'text_delta': {
+      const delta = String(data.delta || '')
+      if (!delta) break
+      const feed = [...state.feed]
+      const last = feed[feed.length - 1]
+      if (last?.kind === 'assistant') {
+        feed[feed.length - 1] = { ...last, text: last.text + delta, agent: String(data.agent || last.agent || 'main') }
+      } else {
+        feed.push({ id: itemId('assistant'), kind: 'assistant', text: delta, agent: String(data.agent || 'main') })
+      }
+      next = { ...next, feed }
+      break
+    }
+    case 'tool_call':
+      append({
+        id: itemId('tool'),
+        kind: 'tool',
+        step: {
+          callId: String(data.call_id || itemId('call')),
+          parentCallId: data.parent_call_id ? String(data.parent_call_id) : null,
+          tool: String(data.tool || ''),
+          displayName: String(data.display_name || data.tool || '工具'),
+          argsPreview: String(data.args_preview || ''),
+          status: 'RUNNING',
+          summary: '',
+          progress: [],
+        },
+      })
+      break
+    case 'tool_result':
+      next = {
+        ...next,
+        feed: state.feed.map((item) =>
+          item.kind === 'tool' && item.step.callId === String(data.call_id)
+            ? {
+                ...item,
+                step: {
+                  ...item.step,
+                  status: normalizeToolStatus(data.status),
+                  summary: String(data.summary || ''),
+                  durationMs:
+                    typeof data.duration_ms === 'number' ? data.duration_ms : item.step.durationMs,
+                },
+              }
+            : item,
+        ),
+      }
+      break
+    case 'progress': {
+      const callId = String(data.call_id || '')
+      const progress = Array.isArray(data.steps)
+        ? data.steps.map((step) =>
+            step && typeof step === 'object'
+              ? String(
+                  (step as Record<string, unknown>).desc ||
+                  (step as Record<string, unknown>).name ||
+                  '',
+                )
+              : String(step),
+          ).filter(Boolean)
+        : []
+      next = {
+        ...next,
+        feed: state.feed.map((item) =>
+          item.kind === 'tool' && item.step.callId === callId
+            ? { ...item, step: { ...item.step, progress } }
+            : item,
+        ),
+      }
+      break
+    }
+    case 'artifact': {
+      const artifact = data as unknown as Artifact
+      const callId = String(data.call_id || '')
+      const existingIndex = state.feed.findIndex(
+        (item) => item.kind === 'tool' && item.step.callId === callId,
+      )
+      if (existingIndex >= 0) {
+        const feed = [...state.feed]
+        const item = feed[existingIndex]
+        if (item.kind === 'tool') {
+          feed[existingIndex] = { ...item, step: { ...item.step, artifact } }
+          next = { ...next, feed }
+          break
+        }
+      }
+      append({ id: itemId('artifact'), kind: 'artifact', artifact })
+      break
+    }
+    case 'need_input':
+      next = {
+        ...next,
+        feed: [
+          ...replacePending(state.feed, ['need_input', 'confirm']),
+          {
+            id: itemId('need-input'),
+            kind: 'need_input',
+            question: String(data.question || '请补充信息'),
+            options: Array.isArray(data.options) ? data.options.map(String) : [],
+            field: data.field ? String(data.field) : undefined,
+          },
+        ],
+      }
+      break
+    case 'confirm_required':
+      next = {
+        ...next,
+        feed: [
+          ...replacePending(state.feed, ['confirm', 'need_input']),
+          {
+            id: itemId('confirm'),
+            kind: 'confirm',
+            plugin: String(data.plugin || ''),
+            tool: String(data.tool || ''),
+            args: object(data.args),
+            callId: String(data.call_id || ''),
+          },
+        ],
+      }
+      break
+    case 'auth_required':
+      append({
+        id: itemId('auth'),
+        kind: 'auth',
+        plugin: String(data.plugin || ''),
+        displayName: String(data.display_name || data.plugin || '插件'),
+      })
+      break
+    case 'done': {
+      const reason = String(data.reason || 'completed')
+      let feed = state.feed
+      if (reason === 'max_steps' || reason === 'deadline') {
+        feed = [
+          ...feed,
+          {
+            id: itemId('notice'),
+            kind: 'notice',
+            text:
+              reason === 'max_steps'
+                ? '本轮已达到步骤上限，结果可能不完整。'
+                : '本轮处理超过时间上限，已停止，结果可能不完整。',
+            tone: 'neutral',
+          },
+        ]
+      }
+      next = { ...next, busy: false, feed }
+      break
+    }
+    case 'error': {
+      const code = String(data.code || '')
+      const message =
+        code === 'session_store_unavailable'
+          ? '会话存储暂时不可用，请稍后重试。'
+          : String(data.message || '本轮对话失败')
+      next = {
+        ...next,
+        busy: false,
+        error: message,
+        feed: [...state.feed, { id: itemId('error'), kind: 'notice', text: message, tone: 'error' }],
+      }
+      break
+    }
+    default:
+      break
+  }
+  return next
+}
+
+export function stopChat(state: ChatState): ChatState {
+  const hasStopped = state.feed.some(
+    (item) => item.kind === 'notice' && item.text === '已停止',
+  )
+  return {
+    ...state,
+    busy: false,
+    stopped: true,
+    feed: hasStopped
+      ? state.feed
+      : [...state.feed, { id: itemId('stopped'), kind: 'notice', text: '已停止', tone: 'neutral' }],
+  }
+}
+
+export function hydrateConversation(detail: ConversationDetail): ChatState {
+  const feed: ChatItem[] = []
+  const stepIndexes = new Map<string, number>()
+  for (const message of detail.messages) {
+    if (message.role === 'user') {
+      feed.push({
+        id: itemId('user'),
+        kind: 'user',
+        text: message.text,
+        intent: message.intent || null,
+      })
+      if (message.intent?.switched && message.intent.topic_title) {
+        feed.push({
+          id: itemId('intent'),
+          kind: 'intent',
+          text: `已切到：${String(message.intent.topic_title)}`,
+        })
+      }
+    } else if (message.role === 'assistant' && message.text.trim()) {
+      feed.push({ id: itemId('assistant'), kind: 'assistant', text: message.text })
+    }
+    for (const raw of message.tool_steps || []) {
+      const step: ToolStep = {
+        callId: raw.call_id,
+        parentCallId: raw.parent_call_id || null,
+        tool: raw.tool,
+        displayName: raw.display_name || raw.tool || '工具',
+        argsPreview: raw.args_preview || '',
+        status: normalizeToolStatus(raw.status),
+        summary: raw.summary || '',
+        durationMs: typeof raw.duration_ms === 'number' ? raw.duration_ms : undefined,
+        progress: [],
+        artifact: raw.artifact || undefined,
+      }
+      const existing = stepIndexes.get(step.callId)
+      if (existing !== undefined) {
+        const current = feed[existing]
+        if (current.kind === 'tool') {
+          feed[existing] = { id: current.id, kind: 'tool', step: { ...current.step, ...step } }
+        }
+      } else {
+        stepIndexes.set(step.callId, feed.length)
+        feed.push({ id: itemId('tool'), kind: 'tool', step })
+      }
+    }
+  }
+  if (detail.pending_need_input) {
+    feed.push({
+      id: itemId('need-input'),
+      kind: 'need_input',
+      question: detail.pending_need_input.question || '请补充信息',
+      options: detail.pending_need_input.options || [],
+      field: detail.pending_need_input.slot,
+    })
+  }
+  if (detail.pending_confirm) {
+    feed.push({
+      id: itemId('confirm'),
+      kind: 'confirm',
+      plugin: detail.pending_confirm.plugin,
+      tool: detail.pending_confirm.tool,
+      args: detail.pending_confirm.args || {},
+      callId: detail.pending_confirm.call_id,
+    })
+  }
+  return { ...emptyChatState(), sessionId: detail.id, feed }
+}

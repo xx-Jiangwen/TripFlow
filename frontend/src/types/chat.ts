@@ -1,13 +1,158 @@
-export interface AgentStep {
-  name: string
-  desc: string
-  doneDesc: string
-  status: 'done' | 'active' | 'pending'
-  thinking?: string
+export type ToolStatus =
+  | 'RUNNING'
+  | 'OK'
+  | 'EMPTY'
+  | 'ERROR'
+  | 'TIMEOUT'
+  | 'SKIPPED'
+  | 'NEEDS_AUTH'
+  | 'DENIED'
+
+export interface Provenance {
+  plugin?: string
+  tool?: string
+  demo?: boolean
+  fallback?: boolean
+  source_url?: string
+  dataClass?: string
 }
 
-export interface ChatMessage {
-  role: 'user' | 'assistant'
-  content: string
-  agentSteps?: AgentStep[]
+export interface Artifact {
+  id: string
+  renderer: string
+  title: string
+  data: Record<string, unknown>
+  provenance: Provenance
+  call_id?: string
+  turn_index?: number
+}
+
+export interface ToolStep {
+  callId: string
+  parentCallId: string | null
+  tool: string
+  displayName: string
+  argsPreview: string
+  status: ToolStatus
+  summary: string
+  durationMs?: number
+  progress: string[]
+  artifact?: Artifact
+}
+
+export interface IntentTrace {
+  kind?: string
+  topic_id?: string
+  topic_title?: string
+  switched?: boolean
+  rewritten?: string
+  [key: string]: unknown
+}
+
+export type ChatItem =
+  | { id: string; kind: 'user'; text: string; intent?: IntentTrace | null }
+  | { id: string; kind: 'assistant'; text: string; agent?: string }
+  | { id: string; kind: 'intent'; text: string }
+  | { id: string; kind: 'tool'; step: ToolStep }
+  | { id: string; kind: 'artifact'; artifact: Artifact }
+  | { id: string; kind: 'notice'; text: string; tone: 'neutral' | 'error' | 'success' }
+  | {
+      id: string
+      kind: 'need_input'
+      question: string
+      options: string[]
+      field?: string
+    }
+  | {
+      id: string
+      kind: 'confirm'
+      plugin: string
+      tool: string
+      args: Record<string, unknown>
+      callId: string
+    }
+  | { id: string; kind: 'auth'; plugin: string; displayName: string }
+  | { id: string; kind: 'undo'; memoryId: string; text?: string }
+
+export interface ChatState {
+  sessionId: string | null
+  busy: boolean
+  stopped: boolean
+  feed: ChatItem[]
+  error: string | null
+}
+
+export interface ConversationSummary {
+  id: string
+  title: string
+  updated_at: string
+  topic_count: number
+  has_pending: boolean
+}
+
+export interface ConversationTopic {
+  id: string
+  title: string
+  trip_id: string | null
+  status?: string
+}
+
+export interface ConversationDetail {
+  id: string
+  title: string
+  created_at?: string
+  updated_at?: string
+  messages: Array<{
+    id: string | number
+    role: string
+    text: string
+    summary?: string | null
+    tool_steps?: Array<{
+      call_id: string
+      parent_call_id?: string | null
+      tool: string
+      display_name?: string
+      args_preview?: string
+      status: string
+      summary?: string
+      duration_ms?: number | null
+      artifact?: Artifact | null
+    }>
+    intent?: IntentTrace | null
+    turn_index?: number
+    seq?: number
+  }>
+  topics: ConversationTopic[]
+  pending_need_input?: {
+    question?: string
+    options?: string[]
+    slot?: string
+  } | null
+  pending_confirm?: {
+    plugin: string
+    tool: string
+    args?: Record<string, unknown>
+    call_id: string
+  } | null
+}
+
+export function emptyChatState(): ChatState {
+  return { sessionId: null, busy: false, stopped: false, feed: [], error: null }
+}
+
+export function normalizeToolStatus(raw: unknown): ToolStatus {
+  const value = String(raw || 'ERROR').toUpperCase()
+  return (
+    ['RUNNING', 'OK', 'EMPTY', 'ERROR', 'TIMEOUT', 'SKIPPED', 'NEEDS_AUTH', 'DENIED'].includes(value)
+      ? value
+      : 'ERROR'
+  ) as ToolStatus
+}
+
+export function cardKindForRenderer(renderer: string): 'markdown' | 'flight' | 'hotel' | 'poi' | 'itinerary' {
+  if (renderer === 'flight-list') return 'flight'
+  if (renderer === 'hotel-list') return 'hotel'
+  if (renderer === 'poi-list') return 'poi'
+  if (renderer === 'itinerary') return 'itinerary'
+  return 'markdown'
 }
