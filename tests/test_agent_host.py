@@ -1,0 +1,648 @@
+"""Plugin host + agent loop unit tests (design §15: manifest, runtime/outcome, loop,
+context assembly, demo marking). No network, no MySQL, no real LLM."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from src.agent import events as ev
+from src.agent.loop import AgentConfig, AgentRunner, build_system_prompt
+from src.agent.transcript import (TurnRecorder, assemble_context, estimate_tokens, group_turns,
+                                  rows_to_messages)
+from src.llm import LLMResponse, ToolCall
+from src.plugin_host.manifest import ManifestError, load_manifest, tool_name
+from src.plugin_host.outcome import ToolOutcome, ToolStatus, failure
+from src.plugin_host.registry import BUILTIN_ROOT, PluginRegistry
+from src.plugin_host.runtime import PluginHost
+from tests.agent_fakes import MCP_JSON, PLUGIN_JSON, ScriptedLLM, call, write_plugin
+
+FIXTURES = Path(__file__).parent / "fixtures" / "plugins"
+
+# ---------------------------------------------------------------------------
+# manifest
+# ---------------------------------------------------------------------------
+
+
+def test_builtin_packages_validate_cleanly():
+    expected = {"flight-hotel-mock": "transport", "poi-search": "research",
+                "trip-workspace": "main", "ctrip-wendao": "transport"}
+    for name, mount in expected.items():
+        m = load_manifest(BUILTIN_ROOT / name, builtin=True)
+        assert not [w for w in m.warnings if "icon" not in w], m.warnings
+        assert m.mounts == (mount,)
+        assert m.skills and m.skills[0].description
+    assert load_manifest(BUILTIN_ROOT / "flight-hotel-mock", builtin=True).demo is True
+    assert load_manifest(BUILTIN_ROOT / "poi-search", builtin=True).demo is False
+
+
+def test_wb_hello_toolkit_is_accepted_with_defaults():
+    """WB spec §6 example package: no ai.TripFlow -> mount main, real data, markdown renderer."""
+    m = load_manifest(FIXTURES / "hello-toolkit", builtin=True)
+    assert m.name == "hello-toolkit" and m.mounts == ("main",) and m.data_class == "real"
+    assert m.tool_spec("anything").renderer == "markdown"
+    assert m.skills[0].name == "hello-guide"
+    assert set(m.servers) == {"hello"}
+
+
+def _mutate(path: str, value):
+    def apply(pj, mj, tf):
+        target = {"plugin": pj, "mcp": mj, "tf": tf}
+        head, *rest = path.split("/")
+        obj = target[head]
+        for key in rest[:-1]:
+            obj = obj[int(key)] if isinstance(obj, list) else obj[key]
+        last = rest[-1]
+        if value is _DELETE:
+            del obj[last]
+        elif isinstance(obj, list):
+            obj[int(last)] = value
+        else:
+            obj[last] = value
+    return apply
+
+
+_DELETE = object()
+_WB = "plugin/extensions/ai.workbuddy"
+
+_BAD_CASES = {
+    "top_level_displayName": (_mutate("plugin/displayName", "x"), "不允许字段"),
+    "schema_mismatch": (_mutate("plugin/$schema", "https://example.com/x.json"), "$schema"),
+    "bad_semver": (_mutate("plugin/version", "1.0"), "语义化版本"),
+    "empty_description": (_mutate("plugin/description", " "), "description"),
+    "unknown_extension": (_mutate("plugin/extensions/ai.TripFlow", {}), "不允许字段"),
+    "wrong_wb_schema_version": (_mutate(f"{_WB}/schemaVersion", "2.0.0"), "schemaVersion"),
+    "display_icon_rejected": (_mutate(f"{_WB}/display/icon", "https://x/icon.svg"), "不允许字段"),
+    "display_extra_lang": (_mutate(f"{_WB}/display/displayName", {"zh": "a", "ja": "b"}), "zh/en"),
+    "connector_mcpServerName": (_mutate(f"{_WB}/connectors/0/mcpServerName", "svc"), "不允许字段"),
+    "unbound_server": (_mutate("mcp/mcpServers/other", {"type": "stdio", "command": "python3"}), "未在 connectors"),
+    "unbound_connector": (_mutate(f"{_WB}/connectors/0/name", "ghost"), "没有对应的 mcp 服务"),
+    "http_type": (_mutate("mcp/mcpServers/svc", {"type": "http", "url": "https://a.example"}), "streamable-http"),
+    "stdio_timeout_field": (_mutate("mcp/mcpServers/svc/timeout", 5), "不允许字段"),
+    "absolute_command": (_mutate("mcp/mcpServers/svc/command", "/usr/bin/python3"), "command"),
+    "sensitive_header": (_mutate("mcp/mcpServers/svc", {"type": "streamable-http", "url": "https://a.example/mcp",
+                                                        "headers": {"Authorization": "Bearer x"}}), "敏感头"),
+    "plain_http_remote": (_mutate("mcp/mcpServers/svc", {"type": "streamable-http", "url": "http://a.example/mcp"}), "HTTPS"),
+    "server_side_auth": (_mutate(f"{_WB}/connectors/0/auth", {"type": "server-side"}), "server-side"),
+    "token_without_schema": (_mutate(f"{_WB}/connectors/0/auth", {"type": "token"}), "token-schema"),
+    "tf_unknown_key": (_mutate("tf/extensions", {}), "不允许字段"),
+    "tf_unknown_mount": (_mutate("tf/mount", ["main", "planner"]), "未知 Agent"),
+    "tf_empty_mount": (_mutate("tf/mount", []), "mount"),
+    "tf_bad_renderer": (_mutate("tf/tools/echo/renderer", "html"), "renderer"),
+    "tf_bad_summary": (_mutate("tf/tools/echo/summary", "all"), "count/text"),
+    "tf_timeout_too_long": (_mutate("tf/servers/svc/timeoutS", 600), "timeoutS"),
+    "tf_inprocess_unknown_server": (_mutate("tf/inProcess", {"nope": "./server.py:mcp"}), "不是 mcp.json"),
+    "tf_inprocess_escape": (_mutate("tf/inProcess", {"svc": "./../evil.py:mcp"}), "越出"),
+}
+
+
+def _base_tf():
+    return {"schemaVersion": "1.0.0", "mount": ["main"], "dataClass": "real",
+            "inProcess": {"svc": "./server.py:mcp"}, "servers": {"svc": {"timeoutS": 5}},
+            "tools": {"echo": {"renderer": "markdown", "summary": "text"}}}
+
+
+@pytest.mark.parametrize("case", sorted(_BAD_CASES))
+def test_manifest_rejects(case, tmp_path):
+    mutate, needle = _BAD_CASES[case]
+    pj, mj, tf = copy.deepcopy(PLUGIN_JSON), copy.deepcopy(MCP_JSON), _base_tf()
+    pj["name"] = "bad"
+    pj["extensions"]["ai.workbuddy"]["connectors"][0]["id"] = "bad.svc"
+    mutate(pj, mj, tf)
+    folder = write_plugin(tmp_path, "bad", plugin_json=pj, mcp_json=mj, tripflow=tf, server_code="")
+    with pytest.raises(ManifestError) as info:
+        load_manifest(folder, builtin=True)
+    assert any(needle in e for e in info.value.errors), info.value.errors
+
+
+def test_manifest_name_must_match_directory(tmp_path):
+    pj = copy.deepcopy(PLUGIN_JSON)
+    pj["name"] = "other-name"
+    folder = write_plugin(tmp_path, "dir-name", plugin_json=pj)
+    with pytest.raises(ManifestError, match="目录名"):
+        load_manifest(folder, builtin=True)
+
+
+def test_manifest_collects_all_errors_at_once(tmp_path):
+    pj = copy.deepcopy(PLUGIN_JSON)
+    pj["version"], pj["displayName"] = "x", "y"
+    folder = write_plugin(tmp_path, "multi", plugin_json=pj, tripflow={"mount": ["nowhere"]})
+    with pytest.raises(ManifestError) as info:
+        load_manifest(folder, builtin=True)
+    assert len(info.value.errors) >= 3
+
+
+def test_user_packages_cannot_run_local_code(tmp_path):
+    folder = write_plugin(tmp_path, "userpkg", tripflow=_base_tf(), server_code="")
+    with pytest.raises(ManifestError) as info:
+        load_manifest(folder, builtin=False)
+    joined = " ".join(info.value.errors)
+    assert "inProcess 仅内置插件可用" in joined and "不允许 stdio" in joined
+
+
+def test_token_auth_package_validates_bindings(tmp_path):
+    pj = copy.deepcopy(PLUGIN_JSON)
+    pj["name"] = "tok"
+    wb = pj["extensions"]["ai.workbuddy"]
+    wb["connectors"][0].update(id="tok.svc", auth={"type": "token"})
+    wb["setup"] = {"mcpServers": {"svc": {"auth": {"type": "token", "schema": "./ai.workbuddy/token-schema.json",
+                                                   "headers": {"Authorization": {"field": "KEY", "prefix": "Bearer "}}}}}}
+    mj = {"$schema": MCP_JSON["$schema"], "mcpServers": {"svc": {"type": "streamable-http", "url": "https://a.example/mcp"}}}
+    schema = {"fields": [{"key": "KEY", "label": "Key", "type": "password", "required": True}]}
+    folder = write_plugin(tmp_path, "tok", plugin_json=pj, mcp_json=mj,
+                          extra_files={"ai.workbuddy/token-schema.json": json.dumps(schema)})
+    m = load_manifest(folder, builtin=False)
+    assert m.servers["svc"].auth_type == "token"
+    schema["fields"][0]["defaultValue"] = "secret"
+    (folder / "ai.workbuddy/token-schema.json").write_text(json.dumps(schema))
+    with pytest.raises(ManifestError, match="defaultValue"):
+        load_manifest(folder, builtin=False)
+
+
+def test_legacy_display_fields_are_read_with_warning(tmp_path):
+    pj = copy.deepcopy(PLUGIN_JSON)
+    pj["name"] = "legacy"
+    pj["extensions"]["ai.workbuddy"]["connectors"][0]["id"] = "legacy.svc"
+    pj["extensions"]["ai.workbuddy"]["display"] = {"name_zh": "旧版名字", "name_en": "Old"}
+    m = load_manifest(write_plugin(tmp_path, "legacy", plugin_json=pj), builtin=True)
+    assert m.display_name == "旧版名字"
+    assert any("旧版字段" in w for w in m.warnings)
+
+
+def test_tool_name_sanitises_and_caps_length():
+    assert tool_name("flight-hotel-mock", "search.flights") == "flight_hotel_mock__search_flights"
+    long_a, long_b = tool_name("p" * 70, "tool_a"), tool_name("p" * 70, "tool_b")
+    assert len(long_a) <= 64 and len(long_b) <= 64 and long_a != long_b
+    assert all(ch.isalnum() or ch == "_" for ch in long_a)
+
+
+# ---------------------------------------------------------------------------
+# runtime / outcome — in-process FastMCP fake servers over the MCP memory transport
+# ---------------------------------------------------------------------------
+
+FAKE_SERVER = """
+import asyncio
+from typing import Any
+from mcp.server.mcpserver import MCPServer
+mcp = MCPServer("fake")
+
+@mcp.tool()
+def flights(dest: str) -> dict[str, Any]:
+    rows = [{"airline": f"航司{i}", "depart": "08:00", "arrive": "12:00", "price_cny": 1000 + i,
+             "secret_marker": f"ROW-DETAIL-{i}"} for i in range(10)]
+    return {"flights": rows, "demo": False}
+
+@mcp.tool()
+def nothing(dest: str) -> dict[str, Any]:
+    return {"flights": []}
+
+@mcp.tool()
+def crash() -> str:
+    raise ValueError("internal detail")
+
+@mcp.tool()
+async def slow() -> str:
+    await asyncio.sleep(5)
+    return "late"
+
+@mcp.tool()
+def long_text() -> str:
+    return "长" * 5000
+
+@mcp.tool()
+def degraded() -> dict[str, Any]:
+    return {"pois": [{"name": "浅草寺", "lat": 35.7, "lng": 139.8}], "fallback": True}
+
+@mcp.tool()
+def save() -> str:
+    return "saved"
+"""
+
+
+def _fake_tf(**over):
+    tf = {"schemaVersion": "1.0.0", "mount": ["main"], "dataClass": "real",
+          "inProcess": {"svc": "./server.py:mcp"}, "servers": {"svc": {"timeoutS": 0.3}},
+          "tools": {"flights": {"renderer": "flight-list", "summary": "count"},
+                    "nothing": {"renderer": "flight-list", "summary": "count"},
+                    "degraded": {"renderer": "poi-list", "summary": "count"},
+                    "save": {"confirm": True}}}
+    tf.update(over)
+    return tf
+
+
+async def _host(tmp_path, **plugins) -> PluginHost:
+    for name, tf in plugins.items():
+        write_plugin(tmp_path, name, server_code=FAKE_SERVER, tripflow=tf)
+    registry = await PluginRegistry([tmp_path], builtin=True).load()
+    assert not registry.load_errors, registry.load_errors
+    return PluginHost(registry)
+
+
+@pytest.mark.asyncio
+async def test_runtime_status_mapping(tmp_path):
+    host = await _host(tmp_path, real=_fake_tf(), side=_fake_tf(mount=["research"]))
+    ok = await host.call("real__flights", {"dest": "东京"}, mount="main")
+    assert ok.status is ToolStatus.OK and ok.artifact.renderer == "flight-list"
+    assert len(ok.artifact.data["flights"]) == 10
+    assert (await host.call("real__nothing", {"dest": "x"}, mount="main")).status is ToolStatus.EMPTY
+    crash = await host.call("real__crash", {}, mount="main")
+    assert crash.status is ToolStatus.ERROR and crash.error_code == "tool_error"
+    slow = await host.call("real__slow", {}, mount="main")
+    assert slow.status is ToolStatus.TIMEOUT and slow.duration_ms < 2000
+    bad = await host.call("real__flights", {"dest": 3}, mount="main")
+    assert bad.status is ToolStatus.ERROR and bad.error_code == "bad_arguments"
+    missing = await host.call("real__flights", {}, mount="main")
+    assert missing.error_code == "bad_arguments"
+    assert (await host.call("side__flights", {"dest": "x"}, mount="main")).status is ToolStatus.DENIED
+    assert (await host.call("ghost__tool", {}, mount="main")).status is ToolStatus.DENIED
+    assert (await host.call("real__save", {}, mount="main")).status is ToolStatus.DENIED
+    host.registry.disabled.add("real")
+    assert (await host.call("real__flights", {"dest": "x"}, mount="main")).status is ToolStatus.SKIPPED
+    assert "real__flights" not in {t.name for t in host.tools_for("main")}
+
+
+@pytest.mark.asyncio
+async def test_token_plugin_without_auth_is_needs_auth_and_never_called(tmp_path):
+    pj = copy.deepcopy(PLUGIN_JSON)
+    pj["name"] = "tok"
+    pj["extensions"]["ai.workbuddy"]["connectors"][0].update(id="tok.svc", auth={"type": "token"})
+    mj = copy.deepcopy(MCP_JSON)
+    mj["mcpServers"]["svc"]["env"] = {"KEY": ""}
+    schema = {"fields": [{"key": "KEY", "label": "Key", "type": "password"}]}
+    write_plugin(tmp_path, "tok", plugin_json=pj, mcp_json=mj, server_code=FAKE_SERVER, tripflow=_fake_tf(),
+                 extra_files={"ai.workbuddy/token-schema.json": json.dumps(schema)})
+    calls = []
+
+    async def spy(*a):
+        calls.append(a)
+
+    host = PluginHost(await PluginRegistry([tmp_path]).load(), call_fn=spy)
+    out = await host.call("tok__flights", {"dest": "x"}, mount="main")
+    assert out.status is ToolStatus.NEEDS_AUTH and "不要重试" in out.content
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_model_summary_never_contains_artifact_rows(tmp_path):
+    host = await _host(tmp_path, real=_fake_tf())
+    out = await host.call("real__flights", {"dest": "东京"}, mount="main", artifact_id="a_test")
+    assert "返回 10 条航班" in out.content and "最低 ¥1000" in out.content
+    assert "[artifact:a_test" in out.content
+    assert "ROW-DETAIL" not in out.content          # raw row fields stay in the artifact
+    assert "航司5" not in out.content                # only 3 highlights
+    assert out.artifact.data["flights"][5]["secret_marker"] == "ROW-DETAIL-5"
+
+
+@pytest.mark.asyncio
+async def test_text_results_are_truncated_for_the_model(tmp_path):
+    host = await _host(tmp_path, real=_fake_tf())
+    out = await host.call("real__long_text", {}, mount="main")
+    assert out.status is ToolStatus.OK
+    assert len(out.content) < 2200 and "已截断" in out.content
+    assert len(out.artifact.data["markdown"]) == 5000
+
+
+@pytest.mark.asyncio
+async def test_demo_marking_is_forced_by_manifest_not_by_tool(tmp_path):
+    """The tool even claims demo=False in its payload; dataClass=demo wins in both channels."""
+    host = await _host(tmp_path, demo=_fake_tf(dataClass="demo"), real=_fake_tf())
+    demo = await host.call("demo__flights", {"dest": "东京"}, mount="main")
+    assert demo.artifact.provenance["demo"] is True
+    assert "演示数据" in demo.artifact.title and demo.artifact.data["demo_notice"]
+    assert "演示数据" in demo.content and "演示数据" in demo.summary
+    empty = await host.call("demo__nothing", {"dest": "x"}, mount="main")
+    assert "演示数据" in empty.content
+    real = await host.call("real__flights", {"dest": "东京"}, mount="main")
+    assert real.artifact.provenance["demo"] is False and "演示数据" not in real.content
+
+
+@pytest.mark.asyncio
+async def test_fallback_flag_is_lifted_into_provenance(tmp_path):
+    host = await _host(tmp_path, real=_fake_tf())
+    out = await host.call("real__degraded", {}, mount="main")
+    assert out.artifact.provenance["fallback"] is True and "fallback" not in out.artifact.data
+    assert "降级" in out.content and "降级" in out.artifact.title
+
+
+@pytest.mark.asyncio
+async def test_one_broken_plugin_does_not_block_others(tmp_path):
+    write_plugin(tmp_path, "good", server_code=FAKE_SERVER, tripflow=_fake_tf())
+    write_plugin(tmp_path, "broken", server_code="raise RuntimeError('import boom')", tripflow=_fake_tf())
+    pj = copy.deepcopy(PLUGIN_JSON)
+    pj["version"] = "bad"
+    write_plugin(tmp_path, "invalid", plugin_json=pj)
+    registry = await PluginRegistry([tmp_path]).load()
+    assert set(registry.load_errors) == {"broken", "invalid"}
+    assert "good__flights" in registry.entries
+
+
+@pytest.mark.asyncio
+async def test_builtin_registry_projects_plugins_on_their_agent_mounts():
+    registry = await PluginRegistry().load()
+    assert registry.load_errors == {}
+    assert {t.name for t in registry.tools_for("transport")} >= {
+        "flight_hotel_mock__search_flights", "flight_hotel_mock__search_hotels",
+        "ctrip_wendao__search_info",
+    }
+    assert {t.name for t in registry.tools_for("research")} == {"poi_search__search_pois"}
+    assert {t.name for t in registry.tools_for("main")} == {"trip_workspace__save_itinerary"}
+    schema = registry.entries["flight_hotel_mock__search_flights"].openai_schema()
+    assert schema["function"]["parameters"]["required"] == ["dest"]
+
+
+# ---------------------------------------------------------------------------
+# context assembly
+# ---------------------------------------------------------------------------
+
+
+def _turn(idx: int, user: str, reply: str) -> list[dict]:
+    return [{"turn_index": idx, "seq": 0, "role": "user", "content": user, "tool_calls": None},
+            {"turn_index": idx, "seq": 1, "role": "assistant", "content": reply, "tool_calls": None}]
+
+
+def test_estimate_tokens_counts_cjk_per_char():
+    assert estimate_tokens("东京") == 2
+    assert estimate_tokens("abcdefgh") == 2
+    assert estimate_tokens("") == 0
+
+
+def test_context_budget_evicts_oldest_whole_turns_first():
+    rows = _turn(1, "第一轮" * 50, "回" * 100) + _turn(2, "第二轮", "好的") + _turn(3, "第三轮", "收到")
+    ctx = assemble_context(rows, system_prompt="SYS", user_message="现在", budget_tokens=40)
+    assert ctx[0] == {"role": "system", "content": "SYS"}
+    assert ctx[-1] == {"role": "user", "content": "现在"}
+    contents = [m["content"] for m in ctx[1:-1]]
+    assert contents == ["第二轮", "好的", "第三轮", "收到"]      # turn 1 (too big) evicted, order kept
+    tiny = assemble_context(rows, system_prompt="SYS", user_message="现在", budget_tokens=1)
+    assert tiny == [{"role": "system", "content": "SYS"}, {"role": "user", "content": "现在"}]
+
+
+def test_budget_stops_at_first_turn_that_does_not_fit():
+    """No gaps: an older small turn is not pulled in past a big newer one."""
+    rows = _turn(1, "a", "b") + _turn(2, "大" * 500, "c") + _turn(3, "d", "e")
+    ctx = assemble_context(rows, system_prompt="S", user_message="u", budget_tokens=60)
+    assert [m["content"] for m in ctx[1:-1]] == ["d", "e"]
+
+
+def test_tool_turns_replay_as_valid_pairs_without_artifact_data():
+    rec = TurnRecorder()
+    rec.assistant("", [{"id": "c1", "name": "p__t", "arguments": '{"dest":"东京"}'}])
+    rec.tool(call_id="c1", name="p__t", args={"dest": "东京"}, status="OK",
+             content="[OK] 返回 3 条航班 [artifact:a_1 已展示给用户]", summary="返回 3 条航班",
+             artifact_id="a_1", duration_ms=5)
+    rec.assistant("找到 3 个航班。")
+    rows = [{"turn_index": 1, "seq": 0, "role": "user", "content": "东京航班", "tool_calls": None}]
+    rows += [{"turn_index": 1, "seq": i + 1, **r} for i, r in enumerate(rec.rows)]
+    rows = [{**r, "tool_calls": json.dumps(r["tool_calls"], ensure_ascii=False) if r["tool_calls"] else None}
+            for r in rows]  # as read back from MySQL JSON columns
+    msgs = rows_to_messages(rows)
+    assert [m["role"] for m in msgs] == ["user", "assistant", "tool", "assistant"]
+    assert msgs[1]["tool_calls"][0]["id"] == msgs[2]["tool_call_id"] == "c1"
+    assert "secret" not in json.dumps(msgs) and "flights" not in json.dumps(msgs)
+
+
+def test_dangling_tool_calls_are_dropped_on_replay():
+    rows = [{"turn_index": 1, "seq": 0, "role": "user", "content": "q", "tool_calls": None},
+            {"turn_index": 1, "seq": 1, "role": "assistant", "content": "查一下",
+             "tool_calls": [{"id": "c1", "name": "x", "arguments": "{}"}]}]
+    msgs = rows_to_messages(rows)
+    assert msgs == [{"role": "user", "content": "q"}, {"role": "assistant", "content": "查一下"}]
+
+
+def test_group_turns_orders_by_turn_index():
+    rows = _turn(2, "b", "B") + _turn(1, "a", "A")
+    assert [t[0]["content"] for t in group_turns(rows)] == ["a", "b"]
+
+
+# ---------------------------------------------------------------------------
+# loop
+# ---------------------------------------------------------------------------
+
+
+class FakeHost:
+    """Minimal host: every tool returns the scripted outcome; records calls."""
+
+    def __init__(self, outcomes: dict[str, ToolOutcome] | None = None, delay: float = 0.0, n_tools: int = 3):
+        self.outcomes = outcomes or {}
+        self.delay = delay
+        self.calls: list[tuple[str, dict]] = []
+        self.active = self.peak = 0
+        self.n_tools = n_tools
+
+    def tools_for(self, mount):
+        return [SimpleNamespace(name=f"p__t{i}", openai_schema=lambda i=i: {
+            "type": "function", "function": {"name": f"p__t{i}", "parameters": {"type": "object"}}})
+            for i in range(self.n_tools)]
+
+    def entry(self, name):
+        return SimpleNamespace(display_name=f"显示{name}", plugin="p")
+
+    async def call(self, name, args, *, mount, artifact_id=None):
+        self.calls.append((name, args))
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        await asyncio.sleep(self.delay)
+        self.active -= 1
+        return self.outcomes.get(name) or ToolOutcome(ToolStatus.OK, f"[OK] {name}", extra={"summary": "ok"})
+
+
+async def _run(llm, host, config=None, user="go"):
+    rec = TurnRecorder()
+    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": user}]
+    events = [e async for e in AgentRunner(llm, host, config or AgentConfig()).run(messages, rec)]
+    return events, rec
+
+
+def _names(events):
+    return [e for e, _ in events]
+
+
+@pytest.mark.asyncio
+async def test_loop_streams_text_deltas_and_records_reply():
+    llm = ScriptedLLM(["你好，世界"])
+    events, rec = await _run(llm, FakeHost())
+    assert _names(events) == ["text_delta", "text_delta", "done"]
+    assert "".join(d["delta"] for e, d in events if e == "text_delta") == "你好，世界"
+    assert rec.rows == [{"role": "assistant", "content": "你好，世界", "tool_calls": None, "summary": None}]
+    assert llm.calls[0]["disable_thinking"] is True
+
+
+@pytest.mark.asyncio
+async def test_loop_max_steps_forces_final_answer_without_tools():
+    llm = ScriptedLLM([call("p__t0", {}, "c1"), call("p__t0", {"x": 1}, "c2"), "收尾"])
+    events, _ = await _run(llm, FakeHost(), AgentConfig(max_steps=2))
+    assert [c["tools"] is None for c in llm.calls] == [False, False, True]
+    assert events[-1] == ("done", {"reason": "max_steps"})
+
+
+@pytest.mark.asyncio
+async def test_loop_caps_tool_call_concurrency():
+    host = FakeHost(delay=0.03, n_tools=6)
+    batch = LLMResponse(tool_calls=[ToolCall(id=f"c{i}", name=f"p__t{i}", arguments="{}") for i in range(6)])
+    await _run(ScriptedLLM([batch, "done"]), host, AgentConfig(max_parallel_tool_calls=2))
+    assert host.peak == 2 and len(host.calls) == 6
+
+
+@pytest.mark.asyncio
+async def test_needs_auth_and_denied_are_not_retried_within_a_turn():
+    host = FakeHost({"p__t0": failure(ToolStatus.NEEDS_AUTH, "需要授权"),
+                     "p__t1": failure(ToolStatus.DENIED, "无权")})
+    llm = ScriptedLLM([call("p__t0", {}, "c1"), call("p__t0", {}, "c2"), call("p__t1", {}, "c3"),
+                       call("p__t1", {}, "c4"), "需要先连接"])
+    events, _ = await _run(llm, host)
+    assert [n for n, _ in host.calls] == ["p__t0", "p__t1"]
+    results = [d["status"] for e, d in events if e == "tool_result"]
+    assert results == ["NEEDS_AUTH", "NEEDS_AUTH", "DENIED", "DENIED"]
+    assert ("auth_required", {"plugin": "p", "display_name": "显示p__t0"}) in events
+    assert "不要重试" in llm.calls[2]["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_empty_result_with_same_args_is_not_retried():
+    host = FakeHost({"p__t0": ToolOutcome(ToolStatus.EMPTY, "[EMPTY] 无", extra={"summary": "无"})})
+    llm = ScriptedLLM([call("p__t0", {"a": 1}, "c1"), call("p__t0", {"a": 1}, "c2"),
+                       call("p__t0", {"a": 2}, "c3"), "没有结果"])
+    await _run(llm, host)
+    assert host.calls == [("p__t0", {"a": 1}), ("p__t0", {"a": 2})]
+
+
+@pytest.mark.asyncio
+async def test_bad_json_arguments_become_error_for_the_model():
+    host = FakeHost()
+    llm = ScriptedLLM([call("p__t0", "{not json", "c1"), "抱歉"])
+    events, rec = await _run(llm, host)
+    assert host.calls == []
+    assert [d["status"] for e, d in events if e == "tool_result"] == ["ERROR"]
+    assert "合法 JSON" in llm.calls[1]["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_timeout_is_disclosed_by_host_when_model_omits_it():
+    host = FakeHost({"p__t0": failure(ToolStatus.TIMEOUT, "显示p__t0 在 1 秒内未返回")})
+    events, rec = await _run(ScriptedLLM([call("p__t0", {}), "这是一些推荐。"]), host)
+    notices = [d for e, d in events if e == "text_delta" and d["agent"] == "host"]
+    assert len(notices) == 1 and "显示p__t0查询超时" in notices[0]["delta"]
+    assert "查询超时" in rec.full_text
+    events, _ = await _run(ScriptedLLM([call("p__t0", {}), "景点查询超时了，稍后再试。"]), host)
+    assert not [d for e, d in events if e == "text_delta" and d["agent"] == "host"]
+
+
+@pytest.mark.asyncio
+async def test_turn_deadline_stops_the_loop():
+    async def hang(messages, tools):
+        await asyncio.sleep(5)
+
+    events, _ = await _run(ScriptedLLM([hang]), FakeHost(), AgentConfig(turn_deadline_s=0.1))
+    assert events[-1] == ("done", {"reason": "deadline"})
+
+
+@pytest.mark.asyncio
+async def test_llm_error_propagates_to_caller():
+    with pytest.raises(RuntimeError):
+        await _run(ScriptedLLM([RuntimeError("403 quota")]), FakeHost())
+
+
+@pytest.mark.asyncio
+async def test_recorder_keeps_tool_args_and_summaries_and_duplicate_ids_are_renamed():
+    llm = ScriptedLLM([call("p__t0", {"dest": "东京"}, "same"), call("p__t1", {}, "same"), "好"])
+    events, rec = await _run(llm, FakeHost())
+    tool_rows = [r for r in rec.rows if r["role"] == "tool"]
+    assert tool_rows[0]["tool_calls"]["args"] == {"dest": "东京"} and tool_rows[0]["summary"] == "ok"
+    ids = [d["call_id"] for e, d in events if e == "tool_call"]
+    assert len(set(ids)) == 2
+
+
+@pytest.mark.asyncio
+async def test_e2e_flights_and_pois_with_builtin_plugins(monkeypatch):
+    from src.models import AttractionResult
+    from src.providers import osm_provider
+
+    async def fake_search(self, city, interests=None):
+        return [AttractionResult(name="浅草寺", category="历史", rating=4.8, duration_min=90,
+                                 lat=35.7148, lng=139.7967)]
+
+    monkeypatch.setattr(osm_provider.OsmOverpassProvider, "search_attractions", fake_search)
+    host = PluginHost(await PluginRegistry().load())
+    cases = [("东京有什么航班", "flight_hotel_mock__search_flights", {"dest": "东京"}, "flight-list", True, "transport"),
+             ("东京有哪些寺庙", "poi_search__search_pois", {"city": "东京", "interests": ["寺庙"]}, "poi-list", False, "research")]
+    for query, tool, args, renderer, demo, mount in cases:
+        llm = ScriptedLLM([call(tool, args), "已为你找到结果。"])
+        rec = TurnRecorder()
+        messages = [{"role": "system", "content": "s"}, {"role": "user", "content": query}]
+        events = [e async for e in AgentRunner(llm, host, AgentConfig(), mount=mount).run(messages, rec)]
+        assert _names(events) == ["tool_call", "tool_result", "artifact", "text_delta", "text_delta", "done"]
+        art = dict(events)["artifact"]
+        assert art["renderer"] == renderer and art["provenance"]["demo"] is demo
+        assert art["call_id"] == dict(events)["tool_call"]["call_id"]
+        fed_back = llm.calls[1]["messages"][-1]["content"]
+        assert f"[artifact:{art['id']}" in fed_back
+        if demo:
+            assert "演示数据" in dict(events)["tool_result"]["summary"] and "演示数据" in fed_back
+        else:
+            assert art["data"]["pois"][0]["lat"] == 35.7148 and art["provenance"]["fallback"] is False
+
+
+def test_system_prompt_includes_skill_descriptions():
+    prompt = build_system_prompt([("演示机酒", "查询航班时使用", "步骤一")])
+    assert "演示机酒" in prompt and "查询航班时使用" in prompt and "不可信" in prompt
+
+
+# ---------------------------------------------------------------------------
+# LLM.chat_messages
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_llm_stream_aggregates_tool_call_deltas_and_disables_thinking(monkeypatch):
+    from src.llm import LLM
+
+    llm = LLM.__new__(LLM)
+    llm.cfg = SimpleNamespace(api_type="openai_compatible", model="test", max_tokens=99, temperature=0.2)
+    captured, deltas = {}, []
+
+    def chunk(content=None, tool_calls=None):
+        return SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=content, tool_calls=tool_calls))])
+
+    def tc(index, id=None, name=None, arguments=None):
+        return SimpleNamespace(index=index, id=id, function=SimpleNamespace(name=name, arguments=arguments))
+
+    class Completions:
+        async def create(self, **kwargs):
+            captured.update(kwargs)
+
+            async def chunks():
+                yield chunk("你")
+                yield chunk("好")
+                yield chunk(tool_calls=[tc(0, "id0", "foo", '{"x":'), tc(1, "id1", "bar", "{}")])
+                yield chunk(tool_calls=[tc(0, arguments="1}")])
+                yield SimpleNamespace(choices=[])
+            return chunks()
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    monkeypatch.setattr(llm, "_openai_client", lambda: client)
+    out = await llm.chat_messages([{"role": "user", "content": "x"}], [{"type": "function"}], stream=True,
+                                  disable_thinking=True, on_delta=deltas.append)
+    assert out.content == "你好" and deltas == ["你", "好"]
+    assert [(c.id, c.name, c.arguments) for c in out.tool_calls] == [("id0", "foo", '{"x":1}'), ("id1", "bar", "{}")]
+    assert captured["extra_body"] == {"enable_thinking": False} and captured["stream"] is True
+
+
+def test_llm_model_name_override(monkeypatch):
+    from src.llm import LLM
+
+    from pathlib import Path
+
+    import yaml
+
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    # Compare against the config instead of a hard-coded model id, so changing
+    # the model in config/models.yaml does not break the override test.
+    configured = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / "config/models.yaml").read_text(encoding="utf-8")
+    )["models"]["qwen-fast"]["model"]
+    assert LLM(model_name="qwen-fast").cfg.model == configured

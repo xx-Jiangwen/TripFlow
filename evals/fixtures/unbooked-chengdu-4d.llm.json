@@ -1,0 +1,27 @@
+{
+  "_comment": "离线回放用的固定模型输出。算术自洽（每日=条目和，总计=每日和），使校验器的 cost_* 检查只在真实系统出错时触发。plan 为数组：解析失败会重试，末元素为成功响应。",
+  "query_rewrite": "帮我规划成都4天，预算6000，喜欢美食和人文",
+  "intent": "{\"intent\": \"travel\", \"reply\": \"好的！\"}",
+  "param_extract": {
+    "content": null,
+    "tool_calls": [
+      {
+        "name": "travel_plan",
+        "arguments": {
+          "dest": "成都",
+          "days": 4,
+          "budget_cny": 6000,
+          "members": ["成人"],
+          "interests": ["美食", "人文"]
+        }
+      }
+    ]
+  },
+  "rag": {
+    "answer": "成都美食与人文攻略摘要",
+    "chunks": []
+  },
+  "plan": [
+    "{\n  \"title\": \"成都4日美食人文之旅\",\n  \"total_cost_estimate\": 3375,\n  \"days\": [\n    {\"day_index\": 1, \"theme\": \"宽窄巷子与人民公园\", \"cost_estimate\": 1080, \"items\": [\n      {\"type\": \"poi\", \"name\": \"宽窄巷子\", \"time\": \"09:00\", \"duration_min\": 120, \"cost\": 0, \"lat\": 30.6695, \"lng\": 104.0556, \"source\": \"search:osm\"},\n      {\"type\": \"meal\", \"name\": \"宽窄巷子小吃\", \"time\": \"12:00\", \"duration_min\": 60, \"cost\": 80, \"lat\": 30.6695, \"lng\": 104.0556, \"source\": \"llm:推理\"},\n      {\"type\": \"poi\", \"name\": \"人民公园\", \"time\": \"14:00\", \"duration_min\": 90, \"cost\": 0, \"lat\": 30.6598, \"lng\": 104.0563, \"source\": \"search:osm\"},\n      {\"type\": \"stay\", \"name\": \"春熙路酒店\", \"time\": \"18:00\", \"duration_min\": 0, \"cost\": 1000, \"lat\": 30.6571, \"lng\": 104.0817, \"source\": \"search:mcp\"}\n    ]},\n    {\"day_index\": 2, \"theme\": \"武侯祠与锦里\", \"cost_estimate\": 1450, \"items\": [\n      {\"type\": \"poi\", \"name\": \"武侯祠\", \"time\": \"09:00\", \"duration_min\": 120, \"cost\": 50, \"lat\": 30.6457, \"lng\": 104.0472, \"source\": \"search:osm\"},\n      {\"type\": \"poi\", \"name\": \"锦里\", \"time\": \"14:00\", \"duration_min\": 120, \"cost\": 0, \"lat\": 30.6443, \"lng\": 104.0453, \"source\": \"search:osm\"},\n      {\"type\": \"meal\", \"name\": \"锦里小吃\", \"time\": \"17:00\", \"duration_min\": 60, \"cost\": 100, \"lat\": 30.6443, \"lng\": 104.0453, \"source\": \"rag:成都.md\"},\n      {\"type\": \"stay\", \"name\": \"春熙路酒店\", \"time\": \"19:00\", \"duration_min\": 0, \"cost\": 1300, \"lat\": 30.6571, \"lng\": 104.0817, \"source\": \"search:mcp\"}\n    ]},\n    {\"day_index\": 3, \"theme\": \"都江堰一日\", \"cost_estimate\": 545, \"items\": [\n      {\"type\": \"poi\", \"name\": \"都江堰景区\", \"time\": \"08:00\", \"duration_min\": 240, \"cost\": 90, \"lat\": 31.0025, \"lng\": 103.6175, \"source\": \"search:osm\"},\n      {\"type\": \"transport\", \"name\": \"往返都江堰\", \"time\": \"13:00\", \"duration_min\": 120, \"cost\": 55, \"lat\": null, \"lng\": null, \"source\": \"llm:推理\"},\n      {\"type\": \"stay\", \"name\": \"春熙路酒店\", \"time\": \"19:00\", \"duration_min\": 0, \"cost\": 400, \"lat\": 30.6571, \"lng\": 104.0817, \"source\": \"search:mcp\"}\n    ]},\n    {\"day_index\": 4, \"theme\": \"熊猫基地返程\", \"cost_estimate\": 300, \"items\": [\n      {\"type\": \"poi\", \"name\": \"成都大熊猫繁育研究基地\", \"time\": \"08:00\", \"duration_min\": 180, \"cost\": 55, \"lat\": 30.7333, \"lng\": 104.1450, \"source\": \"search:osm\"},\n      {\"type\": \"transport\", \"name\": \"返程航班\", \"time\": \"14:00\", \"duration_min\": 180, \"cost\": 245, \"lat\": null, \"lng\": null, \"source\": \"llm:推理\"}\n    ]}\n  ]\n}"
+  ]
+}

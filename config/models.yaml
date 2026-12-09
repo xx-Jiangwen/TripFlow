@@ -1,5 +1,13 @@
 default_model: qwen
 
+# timeout / max_retries 是**每次请求**的超时与 SDK 级重试次数。
+# 不配的话走 openai SDK 默认的 read=600 且 max_retries=2，即单次调用最坏 30
+# 分钟才报错；实测 planner 请求挂过 21 分钟且用户侧无任何失败提示。
+# 300s 的依据：本仓库一次完整 3 日行程 JSON 生成实测约 156s，正常调用不会被
+# 打断，但真卡住时 5 分钟内必然抛错。max_retries=1 而非 SDK 默认的 2，是为了
+# 把最坏等待压到 timeout×(retries+1)=600s；业务层不要再对传输错误重试
+# （见 plan_agent 的修订循环）。
+
 models:
   claude:
     api_type: anthropic
@@ -7,22 +15,28 @@ models:
     api_key_env: ANTHROPIC_API_KEY
     max_tokens: 4096
     temperature: 0.3
+    timeout: 300
+    max_retries: 1
 
   qwen:
     api_type: openai_compatible
-    model: qwen3.7-plus
+    model: qwen4-max
     api_key_env: DASHSCOPE_API_KEY
     base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
-    max_tokens: 8192
+    max_tokens: 30720
     temperature: 0.3
+    timeout: 300
+    max_retries: 1
 
   qwen-fast:
     api_type: openai_compatible
-    model: qwen-turbo
+    model: qwen4-max   # was qwen-turbo (429 rate limit); name kept so agents.yaml needs no change
     api_key_env: DASHSCOPE_API_KEY
     base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
     max_tokens: 4096
     temperature: 0.3
+    timeout: 120
+    max_retries: 1
 
   openai:
     api_type: openai
@@ -30,3 +44,5 @@ models:
     api_key_env: OPENAI_API_KEY
     max_tokens: 4096
     temperature: 0.3
+    timeout: 300
+    max_retries: 1

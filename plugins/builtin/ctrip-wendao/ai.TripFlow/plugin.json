@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "1.0.0",
+  "mount": ["transport"],
+  "dataClass": "real",
+  "servers": { "wendao": { "timeoutS": 120 } },
+  "tools": {
+    "search_info": {
+      "renderer": "markdown",
+      "extract": "result",
+      "summary": "text",
+      "displayName": "携程问道"
+    }
+  }
+}

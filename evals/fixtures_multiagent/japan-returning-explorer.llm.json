@@ -1,0 +1,25 @@
+{
+  "_comment": "回访探索场景的离线回放。param_extract 只拿到 interests/members——用户说的是'没去过的地方'，既没给出具体城市，也没给天数，因此 complete=false、缺 dest 与 days。按当前实现这会降级到旧解析器 parse，其白名单不含'日本'，于是拒绝并返回 ask。fixture 保留这一路径是为了让场景在**当前**系统上可运行，从而暴露它实际给出的追问内容；M2 落地后此 fixture 应改为直接产出熟悉度问题。",
+  "query_rewrite": "我去过东京和大阪了，这次想去日本没去过的地方",
+  "intent": "{\"intent\": \"travel\", \"reply\": \"好的！\"}",
+  "param_extract": {
+    "content": null,
+    "tool_calls": [
+      {
+        "name": "travel_plan",
+        "arguments": {
+          "members": ["成人"],
+          "interests": ["探索新地方"]
+        }
+      }
+    ]
+  },
+  "parse": "{\"ok\": false, \"ask\": \"请确认目的地，支持：东京/大阪/京都/北海道/首尔/曼谷/新加坡/巴黎/纽约/伦敦\"}",
+  "rag": {
+    "answer": "",
+    "chunks": []
+  },
+  "plan": [
+    "{\"title\": \"空\", \"total_cost_estimate\": 0, \"days\": []}"
+  ]
+}

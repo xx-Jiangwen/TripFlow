@@ -1,0 +1,28 @@
+# 已预订阶段 · 规划器配合场景
+# 与 booked-tokyo-3d 的区别：那个场景的 fixture 代表"无视锁定的 planner"，
+# 用于验证校验器能否**抓到**问题；本场景的 fixture 代表"遵守锁定的 planner"，
+# 用于验证锁定项能**完整传递**到规划输出（不丢、不改写）。
+#
+# 两个场景配对，才能区分"锁定传递失效"与"规划器不听话"这两类不同故障。
+id: booked-tokyo-locked-planner
+stage: booked
+turns:
+  - "东京玩3天，机票和酒店都订好了，住新宿"
+expect:
+  days: 3
+  budget_cny: null
+  dest: 东京
+  expected_stage: booked
+  locks:
+    - kind: flight
+      name: 中国国航
+    - kind: hotel
+      name: 新宿
+  # 期望：行程中出现带 confirmed: 前缀的条目，且锁定项不被丢弃
+  requires:
+    - attractions
+  max_cost_ratio: null
+notes: |
+  锁定项传递的正向用例。fixture 中的 planner 输出包含已订航班（source=confirmed:flight）
+  与已订酒店（source=confirmed:hotel），因此 locked_item_dropped 不应触发。
+  若本场景失败，说明锁定信息未能从 travel_state 传到 planner。

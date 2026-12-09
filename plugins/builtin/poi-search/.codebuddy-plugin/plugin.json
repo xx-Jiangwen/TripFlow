@@ -1,0 +1,26 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "poi-search",
+  "version": "1.0.0",
+  "description": "按城市与兴趣查询景点 POI（OpenStreetMap），返回带坐标的地点列表",
+  "author": { "name": "TripFlow" },
+  "keywords": ["travel", "poi", "map"],
+  "extensions": {
+    "ai.workbuddy": {
+      "schemaVersion": "1.0.0",
+      "display": {
+        "displayName": { "zh": "景点搜索", "en": "POI Search" },
+        "description": { "zh": "查询目的地的景点、博物馆、公园等地点，带地图坐标", "en": "Find attractions, museums and parks with map coordinates" }
+      },
+      "connectors": [
+        {
+          "id": "poi-search.poi",
+          "name": "poi",
+          "displayName": { "zh": "景点搜索服务", "en": "POI search service" },
+          "description": { "zh": "提供 search_pois 工具", "en": "Provides search_pois" },
+          "provider": "TripFlow-osm"
+        }
+      ]
+    }
+  }
+}

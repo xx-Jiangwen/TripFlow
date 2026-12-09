@@ -1,0 +1,902 @@
+"""Trip 工作区的 MySQL 持久化层（Store/Repository）。
+
+依据 docs/technical/TripFlow_Core_Travel_Workspace_Technical_Design.md §3/§4。
+本层只做 SQL 与行映射，**不含 HTTP 逻辑，也不做跨资源的业务判断**——
+归属校验等放在 Service，因为它需要组合多个 Store 调用。
+
+## 一、排序：为什么用"整组重写"而不是"区间平移"
+
+``itinerary_items`` 上有 ``UNIQUE(day_id, sort_order)``，``itinerary_days`` 上有
+``UNIQUE(trip_id, day_index)``，而插入/移动/删除都要改动一组顺序。
+
+难点在于 **MySQL 的唯一约束是逐语句检查的**（InnoDB 没有可延迟约束），
+所以"把 3 号挪到 1 号位置、其余后移"不能逐条 UPDATE：改第一条时就会撞上
+第二条尚未更新的旧值。
+
+早期写法是"算出要平移的区间、把加号版本与减号版本配对执行"，它**极易写错**：
+加号必须配 ``ORDER BY ... DESC``、减号必须配 ``ASC``，配反了只在特定数据形状下
+才撞唯一键，表现为偶发报错、极难归因；而且平移量要与列类型匹配——``day_index``
+是 ``SMALLINT UNSIGNED``（上限 65535），拿 item 用的 2_000_000 去平移它会直接
+越界报错。
+
+现在统一走 ``renormalize_day_sort`` / ``renormalize_trip_days``：**先整组挪到
+高位区，再按目标顺序逐个落位**。之所以不可能撞唯一键：落位时新值都在
+``[0, n)``，而尚未落位的行都还在 ``>= _SHIFT`` 的高位区，两个区间不相交。
+这个论证与数据形状无关，因此不需要"想清楚会不会撞"。
+
+## 二、事务：每条路径都必须结束事务
+
+连接池把连接放回池里之前**不会**替调用方结束事务。一个开着的事务会把
+元数据锁（以及行锁）一直带在连接上——症状是**另一个**请求的 DDL/TRUNCATE
+卡住不动，排查方向会被引到那条无辜的语句上（实测：``TRUNCATE TABLE trips``
+等了 8 秒以上，而持锁的是一条 ``Sleep`` 状态的池内连接）。
+
+所以本模块的写入方法统一是"提交成功才标记 committed，否则退出时回滚"，
+读取方法也显式 rollback。见 ``_rollback_quietly``。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import time, timedelta
+from typing import Any, Iterable
+
+from src.trips.errors import Conflict
+
+logger = logging.getLogger("tripflow")
+
+# 重排用的临时平移量。安全性依赖两点：
+#  1. 送入的序号被 schema 限制在 schemas.MAX_SORT_ORDER 以内（且该类上界
+#     由 ``tests/test_trip_service.py::test_index_bounds_stay_below_the_shift``
+#     与列宽对齐——改了这里就要同步改那里）；
+#  2. 平移到 2_000_000 起，仍在 INT UNSIGNED 上限（4294967295）之内且不与
+#     任何合法输入值重叠，因此"整组平移"这一步不可能撞唯一约束。
+_SHIFT = 2_000_000
+
+# day_index 在 001 迁移里是 SMALLINT UNSIGNED（上限 65535），因此天的平移量
+# 必须小得多。取值约束：schemas.MAX_DAY_INDEX + _DAY_SHIFT < 65535。
+_DAY_SHIFT = 30_000
+
+
+async def _rollback_quietly(conn) -> None:
+    """结束连接上的事务（若有）。已提交的连接上是空操作。
+
+    回滚本身的失败不向外抛：此时通常连接已经断开，而真正要报的错是调用方
+    那条语句的错——用一个次生异常盖掉它只会让日志更难读。
+    """
+    try:
+        await conn.rollback()
+    except Exception as e:  # pragma: no cover - 连接已断时才会走到
+        logger.debug("[trips] 回滚失败（连接可能已断开）: %s", e)
+
+
+def _fetch_row(row: Any) -> dict | None:
+    """行映射。``None`` 必须原样返回 ``None``。
+
+    **不要**把它写成 ``dict(row) if row is not None else {}``：返回空字典会让
+    上层的 ``if row is None: raise NotFound`` **永远不成立**，于是"不存在"
+    "别人的旅行"全都变成返回一个空对象——接口不报 404，越权查别人的数据也
+    不报 404，而是静默给出空结果。
+    """
+    return dict(row) if row is not None else None
+
+
+def _trip_row(row: dict | None) -> dict | None:
+    """Trip 行映射：把 JSON 列解回 Python 列表。
+
+    写入时 ``destinations`` 由 ``json.dumps`` 序列化（Store 不懂领域类型），
+    读取时必须对称地解回来。少这一步，接口返回的是字符串
+    ``'["东京", "大阪"]'`` 而不是数组，而响应模型声明的是 ``list[str]``——
+    校验失败或字段静默错型，客户端拿到的东西和契约不一致。
+    """
+    if row is None:
+        return None
+    out = dict(row)
+    raw = out.get("destinations")
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            # 落库值不可解析说明有别的写入方绕过本层。如实降级成空列表并记日志，
+            # 而不是让整个列表接口 500。
+            logger.warning("[trips] destinations 不是合法 JSON，按空列表处理")
+            parsed = []
+        out["destinations"] = parsed if isinstance(parsed, list) else []
+    return out
+
+
+def _time_text(value: Any) -> str | None:
+    """Normalize MySQL ``TIME`` values to the API's HH:MM[:SS] contract.
+
+    aiomysql returns MySQL TIME columns as ``datetime.timedelta``. Pydantic's
+    response validation rejects that value for a ``time`` field, turning a
+    successful read into HTTP 500. The store owns row mapping, so normalize it
+    once here instead of exposing backend-driver types to the HTTP layer.
+    """
+    if value is None:
+        return None
+    if isinstance(value, timedelta):
+        total = int(value.total_seconds())
+        if total < 0 or total >= 86_400:
+            raise ValueError("itinerary time is outside a single day")
+        hours, remainder = divmod(total, 3_600)
+        minutes, seconds = divmod(remainder, 60)
+    elif isinstance(value, time):
+        hours, minutes, seconds = value.hour, value.minute, value.second
+    elif isinstance(value, str):
+        try:
+            parsed = time.fromisoformat(value)
+        except ValueError:
+            return value
+        hours, minutes, seconds = parsed.hour, parsed.minute, parsed.second
+    else:
+        return str(value)
+    suffix = f":{seconds:02d}" if seconds else ""
+    return f"{hours:02d}:{minutes:02d}{suffix}"
+
+
+def _item_row(row: dict | None) -> dict | None:
+    if row is None:
+        return None
+    out = dict(row)
+    out["start_time"] = _time_text(out.get("start_time"))
+    out["end_time"] = _time_text(out.get("end_time"))
+    return out
+
+
+class TripStore:
+    """Trip 及其子资源的 SQL 访问。所有方法都是协程。
+
+    连接池由调用方注入并负责生命周期（FastAPI lifespan 创建/关闭）。
+    **不要每个请求建池**：技术稿 §12 把它列为已知风险，代价是每次请求一次
+    完整的 TCP 握手 + 认证 + 服务端线程分配。
+    """
+
+    def __init__(self, pool) -> None:
+        self.pool = pool
+
+    # ------------------------------------------------------------------
+    # 通用
+    # ------------------------------------------------------------------
+
+    async def _fetchone(self, sql: str, args: Iterable = ()) -> dict | None:
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    return await self._fetch_on(cur, sql, args)
+            finally:
+                # 读也要结束事务：池不会替你结束，留在连接上的读事务会把
+                # SHARED_READ 元数据锁带回去，让无关的 DDL/TRUNCATE 卡住。
+                await _rollback_quietly(conn)
+
+    async def _fetchall(self, sql: str, args: Iterable = ()) -> list[dict]:
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute(sql, tuple(args))
+                    return [dict(r) for r in await cur.fetchall()]
+            finally:
+                await _rollback_quietly(conn)
+
+    @staticmethod
+    async def _fetch_on(cur, sql: str, args: Iterable = ()) -> dict | None:
+        """在**已有游标**上取一行。
+
+        写事务内部要用它，而不是 ``_fetchone``——后者会再从池里取一条连接，
+        在事务中途多占一条连接（最坏情况把池取空后自己等自己）。
+        """
+        await cur.execute(sql, tuple(args))
+        return _fetch_row(await cur.fetchone())
+
+    async def _execute(self, sql: str, args: Iterable = ()) -> int:
+        """单语句执行，返回受影响行数。单语句本身即原子，不需要显式事务。"""
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute(sql, tuple(args))
+                    n = cur.rowcount
+                await conn.commit()
+                return n
+            finally:
+                await _rollback_quietly(conn)
+
+    # ------------------------------------------------------------------
+    # Trip
+    # ------------------------------------------------------------------
+
+    async def create_trip(self, *, trip_id: str, user_id: str, data: dict) -> dict:
+        await self._execute(
+            "INSERT INTO trips (trip_id, user_id, title, destinations, "
+            "start_date, end_date, notes, version) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,1)",
+            (
+                trip_id, user_id, data["title"],
+                json.dumps(data.get("destinations") or [], ensure_ascii=False),
+                data.get("start_date"), data.get("end_date"),
+                data.get("notes"),
+            ),
+        )
+        return await self.get_trip(trip_id, user_id)
+
+    async def list_trips(self, user_id: str) -> list[dict]:
+        rows = await self._fetchall(
+            "SELECT * FROM trips WHERE user_id=%s AND archived_at IS NULL "
+            "ORDER BY updated_at DESC",
+            (user_id,),
+        )
+        return [_trip_row(r) for r in rows]
+
+    async def get_trip(self, trip_id: str, user_id: str) -> dict | None:
+        # 归属写进 WHERE 而不是取出来再比对：让"别人的旅行"在 SQL 层就查不到，
+        # 不依赖调用方记得做那次比较。
+        return _trip_row(await self._fetchone(
+            "SELECT * FROM trips WHERE trip_id=%s AND user_id=%s "
+            "AND archived_at IS NULL",
+            (trip_id, user_id),
+        ))
+
+    async def update_trip(self, *, trip_id: str, user_id: str, fields: dict,
+                          expected_version: int) -> dict | None:
+        """带乐观锁的部分更新。``fields`` 只含要改的列。
+
+        版本不匹配返回 ``None``（由 Service 翻成 VersionConflict）——
+        Store 不抛领域错误，它只回答"改到了没有"。
+        """
+        if not fields:
+            # 没有任何字段要改时不能拼出 "SET " 这种非法 SQL。
+            # 但**仍要校验版本**：客户端提交一个过期版本、恰巧没改任何东西，
+            # 也应该收到 409 而不是 200，否则它会以为自己的基点是新的。
+            row = await self._fetchone(
+                "SELECT version FROM trips WHERE trip_id=%s AND user_id=%s "
+                "AND archived_at IS NULL",
+                (trip_id, user_id),
+            )
+            if row is None or row["version"] != expected_version:
+                return None
+            return await self.get_trip(trip_id, user_id)
+
+        sets, args = [], []
+        for col, val in fields.items():
+            sets.append(f"{col}=%s")
+            args.append(val)
+        args.extend([trip_id, user_id, expected_version])
+        n = await self._execute(
+            f"UPDATE trips SET {', '.join(sets)}, version=version+1 "
+            "WHERE trip_id=%s AND user_id=%s AND version=%s AND archived_at IS NULL",
+            args,
+        )
+        if n == 0:
+            return None
+        return await self.get_trip(trip_id, user_id)
+
+    async def archive_trip(self, *, trip_id: str, user_id: str,
+                           expected_version: int) -> bool:
+        """软删除。
+
+        首期选软删除而非级联硬删：误删一趟旅行会连带丢掉它的全部行程与
+        资料，那是不可恢复的。归档后所有读取接口都看不到它（WHERE 子句
+        里统一带 ``archived_at IS NULL``）。
+        """
+        n = await self._execute(
+            "UPDATE trips SET archived_at=CURRENT_TIMESTAMP(3), version=version+1 "
+            "WHERE trip_id=%s AND user_id=%s AND version=%s AND archived_at IS NULL",
+            (trip_id, user_id, expected_version),
+        )
+        return n > 0
+
+    async def trip_exists(self, trip_id: str, user_id: str) -> bool:
+        return await self.get_trip(trip_id, user_id) is not None
+
+    # ------------------------------------------------------------------
+    # Day
+    # ------------------------------------------------------------------
+
+    async def list_days(self, trip_id: str) -> list[dict]:
+        return await self._fetchall(
+            "SELECT * FROM itinerary_days WHERE trip_id=%s ORDER BY day_index ASC",
+            (trip_id,),
+        )
+
+    async def get_day(self, day_id: str, trip_id: str) -> dict | None:
+        return await self._fetchone(
+            "SELECT * FROM itinerary_days WHERE day_id=%s AND trip_id=%s",
+            (day_id, trip_id),
+        )
+
+    @staticmethod
+    async def _day_ids(cur, trip_id: str) -> list[str]:
+        """按当前 day_index 取有序的 day_id 列表。"""
+        await cur.execute(
+            "SELECT day_id FROM itinerary_days WHERE trip_id=%s ORDER BY day_index ASC",
+            (trip_id,),
+        )
+        return [r["day_id"] for r in await cur.fetchall()]
+
+    @staticmethod
+    async def renormalize_trip_days(cur, trip_id: str,
+                                    ordered_ids: list[str]) -> None:
+        """把 ``ordered_ids`` 的顺序写成 day_index = 1..n。
+
+        两阶段：先整组平移到高位区（``ORDER BY day_index DESC``，每行的新值都
+        落在尚未占用的区间），再逐个落位。落位时新值在 ``1..n``、未落位的行
+        都在 ``>= _DAY_SHIFT``，两个区间不相交，因此**不存在**撞
+        ``UNIQUE(trip_id, day_index)`` 的可能——这个论证与数据形状无关。
+        """
+        if not ordered_ids:
+            return
+        await cur.execute(
+            "UPDATE itinerary_days SET day_index=day_index+%s "
+            "WHERE trip_id=%s ORDER BY day_index DESC",
+            (_DAY_SHIFT, trip_id),
+        )
+        for pos, day_id in enumerate(ordered_ids, start=1):
+            await cur.execute(
+                "UPDATE itinerary_days SET day_index=%s "
+                "WHERE day_id=%s AND trip_id=%s",
+                (pos, day_id, trip_id),
+            )
+
+    async def create_day(self, *, day_id: str, trip_id: str, data: dict) -> dict:
+        """创建一天。``day_index`` 不传则追加到末尾。"""
+        committed = False
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    ids = await self._day_ids(cur, trip_id)
+                    idx = data.get("day_index")
+                    if idx is None:
+                        idx = len(ids) + 1
+                    if idx < 1 or idx > len(ids) + 1:
+                        raise Conflict(
+                            f"day_index {idx} 超出范围（当前 {len(ids)} 天，"
+                            f"可选 1..{len(ids) + 1}）",
+                            details={"max_day_index": len(ids) + 1},
+                        )
+                    await cur.execute(
+                        "INSERT INTO itinerary_days (day_id, trip_id, day_date, "
+                        "day_index, notes, version) VALUES (%s,%s,%s,%s,%s,1)",
+                        # 先落在高位区，随后的 renormalize 会把整组写成 1..n。
+                        # 直接插在 idx 上会与"当前占着 idx 的那天"撞唯一键。
+                        (day_id, trip_id, data.get("day_date"), _DAY_SHIFT,
+                         data.get("notes")),
+                    )
+                    ids.insert(idx - 1, day_id)
+                    await self.renormalize_trip_days(cur, trip_id, ids)
+                await conn.commit()
+                committed = True
+            finally:
+                if not committed:
+                    await _rollback_quietly(conn)
+        return await self.get_day(day_id, trip_id)
+
+    async def update_day(self, *, day_id: str, trip_id: str, fields: dict,
+                         expected_version: int | None) -> dict | None:
+        """更新日期/备注，或把这一天移动到新的 day_index。"""
+        move_to = fields.pop("day_index", None)
+        committed = False
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    row = await self._fetch_on(
+                        cur,
+                        "SELECT day_index, version FROM itinerary_days "
+                        "WHERE day_id=%s AND trip_id=%s",
+                        (day_id, trip_id),
+                    )
+                    if row is None:
+                        return None
+                    if expected_version is not None and row["version"] != expected_version:
+                        return None
+
+                    moved = False
+                    if move_to is not None:
+                        ids = await self._day_ids(cur, trip_id)
+                        if day_id not in ids:
+                            return None
+                        cur_pos = ids.index(day_id) + 1        # 1 起的当前位置
+                        if move_to < 1 or move_to > len(ids):
+                            raise Conflict(
+                                f"day_index {move_to} 超出范围（1..{len(ids)}）",
+                                details={"max_day_index": len(ids)},
+                            )
+                        if move_to != cur_pos:
+                            ids.remove(day_id)
+                            ids.insert(move_to - 1, day_id)
+                            await self.renormalize_trip_days(cur, trip_id, ids)
+                            moved = True
+
+                    # 位置变化也算一次修改（顺序是用户可见的状态），因此同样 +1；
+                    # 只有位置没变且没有字段要改时才什么都不做。
+                    if fields:
+                        sets, args = [], []
+                        for col, val in fields.items():
+                            sets.append(f"{col}=%s")
+                            args.append(val)
+                        args.extend([day_id, trip_id])
+                        await cur.execute(
+                            f"UPDATE itinerary_days SET {', '.join(sets)}, "
+                            "version=version+1 WHERE day_id=%s AND trip_id=%s",
+                            tuple(args),
+                        )
+                    elif moved:
+                        await cur.execute(
+                            "UPDATE itinerary_days SET version=version+1 "
+                            "WHERE day_id=%s AND trip_id=%s",
+                            (day_id, trip_id),
+                        )
+                await conn.commit()
+                committed = True
+            finally:
+                if not committed:
+                    await _rollback_quietly(conn)
+        return await self.get_day(day_id, trip_id)
+
+    async def delete_day(self, *, day_id: str, trip_id: str,
+                         expected_version: int | None) -> bool:
+        """删除一天及其全部项目，并把其后各天的 day_index 补位。
+
+        级联行为在 API 文档中已明确（技术稿 §5.2）：项目随日删除。
+        挂在被删日之上的**资料不删**，只解除关联（见 001 迁移里
+        ``fk_docs_day ON DELETE SET NULL`` 的注释）。
+        """
+        committed = False
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    row = await self._fetch_on(
+                        cur,
+                        "SELECT version FROM itinerary_days "
+                        "WHERE day_id=%s AND trip_id=%s",
+                        (day_id, trip_id),
+                    )
+                    if row is None:
+                        return False
+                    if expected_version is not None and row["version"] != expected_version:
+                        return False
+                    await cur.execute(
+                        "DELETE FROM itinerary_days WHERE day_id=%s AND trip_id=%s",
+                        (day_id, trip_id),
+                    )
+                    # 删除后重编号：留空洞会让"追加到末尾"算出偏大的序号。
+                    ids = await self._day_ids(cur, trip_id)
+                    await self.renormalize_trip_days(cur, trip_id, ids)
+                await conn.commit()
+                committed = True
+            finally:
+                if not committed:
+                    await _rollback_quietly(conn)
+        return True
+
+    # ------------------------------------------------------------------
+    # Item
+    # ------------------------------------------------------------------
+
+    async def list_items(self, trip_id: str, day_id: str | None = None) -> list[dict]:
+        if day_id:
+            rows = await self._fetchall(
+                "SELECT * FROM itinerary_items WHERE trip_id=%s AND day_id=%s "
+                "ORDER BY sort_order ASC",
+                (trip_id, day_id),
+            )
+        else:
+            rows = await self._fetchall(
+                "SELECT * FROM itinerary_items WHERE trip_id=%s "
+                "ORDER BY day_id ASC, sort_order ASC",
+                (trip_id,),
+            )
+        return [_item_row(row) for row in rows]
+
+    async def get_item(self, item_id: str, trip_id: str) -> dict | None:
+        return _item_row(await self._fetchone(
+            "SELECT * FROM itinerary_items WHERE item_id=%s AND trip_id=%s",
+            (item_id, trip_id),
+        ))
+
+    @staticmethod
+    async def _item_ids(cur, day_id: str) -> list[str]:
+        """按当前 sort_order 取有序的 item_id 列表。"""
+        await cur.execute(
+            "SELECT item_id FROM itinerary_items WHERE day_id=%s "
+            "ORDER BY sort_order ASC",
+            (day_id,),
+        )
+        return [r["item_id"] for r in await cur.fetchall()]
+
+    @staticmethod
+    async def renormalize_day_sort(cur, day_id: str,
+                                   ordered_ids: list[str]) -> None:
+        """把 ``ordered_ids`` 的顺序写成 sort_order = 0..n-1。
+
+        两阶段：先整组平移到高位区（``ORDER BY sort_order DESC``），再逐个
+        落位。落位时新值在 ``[0, n)``、未落位的行都在 ``>= _SHIFT``，两个
+        区间不相交，因此不可能撞 ``UNIQUE(day_id, sort_order)``。
+
+        实现"重排"时用它，而不是"算出要平移的区间再配对加减"：后者要求
+        加号配 DESC、减号配 ASC，方向配反只在特定数据形状下才报唯一键冲突，
+        是最难归因的一类偶发缺陷。
+
+        **不连带改 version**：被顺带挪动的其他项目不是用户改的那个对象，
+        提升它们的 version 会让别的客户端凭旧版本号提交时莫名其妙收到 409。
+        代价是"重排本身不受乐观锁保护"（顺序是当日共享状态，逐项目版本号
+        本来也保护不了它），这是有意的取舍。
+        """
+        if not ordered_ids:
+            return
+        await cur.execute(
+            "UPDATE itinerary_items SET sort_order=sort_order+%s "
+            "WHERE day_id=%s ORDER BY sort_order DESC",
+            (_SHIFT, day_id),
+        )
+        for pos, item_id in enumerate(ordered_ids):
+            await cur.execute(
+                "UPDATE itinerary_items SET sort_order=%s "
+                "WHERE item_id=%s AND day_id=%s",
+                (pos, item_id, day_id),
+            )
+
+    async def create_item(self, *, item_id: str, trip_id: str, day_id: str,
+                          data: dict) -> dict | None:
+        """在指定日内创建项目。``sort_order`` 不传则追加到当日末尾。"""
+        committed = False
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    # 归属校验：day 必须属于该 trip。放在事务内，避免校验与
+                    # 写入之间被另一个请求删掉这一天（TOCTOU）。
+                    if await self._fetch_on(
+                        cur,
+                        "SELECT day_id FROM itinerary_days "
+                        "WHERE day_id=%s AND trip_id=%s",
+                        (day_id, trip_id),
+                    ) is None:
+                        return None
+                    ids = await self._item_ids(cur, day_id)
+                    pos = data.get("sort_order")
+                    if pos is None:
+                        pos = len(ids)
+                    if pos > len(ids):
+                        raise Conflict(
+                            f"sort_order {pos} 超出范围（当日可插入 0..{len(ids)}）",
+                            details={"max_sort_order": len(ids)},
+                        )
+                    cols = ["item_id", "trip_id", "day_id", "item_type", "title",
+                            "start_time", "end_time", "duration_min", "place_name",
+                            "address", "lat", "lng", "notes", "sort_order"]
+                    vals = [item_id, trip_id, day_id,
+                            data.get("item_type") or "note", data["title"],
+                            data.get("start_time"), data.get("end_time"),
+                            data.get("duration_min"), data.get("place_name"),
+                            data.get("address"), data.get("lat"), data.get("lng"),
+                            data.get("notes"),
+                            # 临时高位；落位由 renormalize_day_sort 统一做。
+                            _SHIFT]
+                    await cur.execute(
+                        f"INSERT INTO itinerary_items ({', '.join(cols)}) "
+                        f"VALUES ({', '.join(['%s'] * len(cols))})",
+                        tuple(vals),
+                    )
+                    ids.insert(pos, item_id)
+                    await self.renormalize_day_sort(cur, day_id, ids)
+                await conn.commit()
+                committed = True
+            finally:
+                if not committed:
+                    await _rollback_quietly(conn)
+        return await self.get_item(item_id, trip_id)
+
+    async def update_item(self, *, item_id: str, trip_id: str, fields: dict,
+                          expected_version: int | None) -> dict | None:
+        """更新项目字段。``sort_order`` 变化时按"重排"处理，不是直接改数字。"""
+        new_sort = fields.pop("sort_order", None)
+        committed = False
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    row = await self._fetch_on(
+                        cur,
+                        "SELECT day_id, sort_order, version FROM itinerary_items "
+                        "WHERE item_id=%s AND trip_id=%s",
+                        (item_id, trip_id),
+                    )
+                    if row is None:
+                        return None
+                    if expected_version is not None and row["version"] != expected_version:
+                        return None
+
+                    if fields:
+                        sets, args = [], []
+                        for col, val in fields.items():
+                            sets.append(f"{col}=%s")
+                            args.append(val)
+                        args.extend([item_id, trip_id])
+                        await cur.execute(
+                            f"UPDATE itinerary_items SET {', '.join(sets)}, "
+                            "version=version+1 WHERE item_id=%s AND trip_id=%s",
+                            tuple(args),
+                        )
+                    else:
+                        await cur.execute(
+                            "UPDATE itinerary_items SET version=version+1 "
+                            "WHERE item_id=%s AND trip_id=%s",
+                            (item_id, trip_id),
+                        )
+
+                    if new_sort is not None and new_sort != row["sort_order"]:
+                        ids = await self._item_ids(cur, row["day_id"])
+                        if item_id in ids:
+                            cur_pos = ids.index(item_id)
+                            # 位置超出当日项数时夹到末尾：客户端"拖到最后"常按
+                            # 过期列表算出偏大的位置，那属于正常竞争，不该 500。
+                            want = min(new_sort, len(ids) - 1)
+                            if want != cur_pos:
+                                ids.remove(item_id)
+                                ids.insert(want, item_id)
+                                await self.renormalize_day_sort(
+                                    cur, row["day_id"], ids
+                                )
+                await conn.commit()
+                committed = True
+            finally:
+                if not committed:
+                    await _rollback_quietly(conn)
+        return await self.get_item(item_id, trip_id)
+
+    async def delete_item(self, *, item_id: str, trip_id: str,
+                          expected_version: int | None) -> bool:
+        committed = False
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    row = await self._fetch_on(
+                        cur,
+                        "SELECT day_id, version FROM itinerary_items "
+                        "WHERE item_id=%s AND trip_id=%s",
+                        (item_id, trip_id),
+                    )
+                    if row is None:
+                        return False
+                    if expected_version is not None and row["version"] != expected_version:
+                        return False
+                    await cur.execute(
+                        "DELETE FROM itinerary_items WHERE item_id=%s AND trip_id=%s",
+                        (item_id, trip_id),
+                    )
+                    # 删除后补位：当日 sort_order 保持 0..n-1 连续，否则
+                    # 后续插入的"追加到末尾"会算出偏大的位置。
+                    ids = await self._item_ids(cur, row["day_id"])
+                    await self.renormalize_day_sort(cur, row["day_id"], ids)
+                await conn.commit()
+                committed = True
+            finally:
+                if not committed:
+                    await _rollback_quietly(conn)
+        return True
+
+    async def move_item(self, *, item_id: str, trip_id: str, target_day_id: str,
+                        position: int | None) -> dict | None:
+        """把项目移动到另一天（或同一天的另一位置）。单一事务。
+
+        技术稿 §5.2 要求"验证归属、调整来源和目标 sort_order、更新
+        day_id/trip_id，提交后返回最新版本"。失败必须不留半完成状态——
+        所以全程在一个事务内，任何一步异常都整体回滚。
+        """
+        committed = False
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    item = await self._fetch_on(
+                        cur,
+                        "SELECT day_id FROM itinerary_items "
+                        "WHERE item_id=%s AND trip_id=%s",
+                        (item_id, trip_id),
+                    )
+                    if item is None:
+                        return None
+                    if await self._fetch_on(
+                        cur,
+                        "SELECT day_id FROM itinerary_days "
+                        "WHERE day_id=%s AND trip_id=%s",
+                        (target_day_id, trip_id),
+                    ) is None:
+                        return None
+
+                    src_day = item["day_id"]
+
+                    if target_day_id == src_day:
+                        ids = await self._item_ids(cur, src_day)
+                        cur_pos = ids.index(item_id)
+                        want = (len(ids) - 1 if position is None
+                                else min(position, len(ids) - 1))
+                        if want != cur_pos:
+                            ids.remove(item_id)
+                            ids.insert(want, item_id)
+                            await self.renormalize_day_sort(cur, src_day, ids)
+                        await cur.execute(
+                            "UPDATE itinerary_items SET version=version+1 "
+                            "WHERE item_id=%s AND trip_id=%s",
+                            (item_id, trip_id),
+                        )
+                    else:
+                        # 跨日：先落到目标日的高位区。直接带着来源日的
+                        # sort_order 换 day_id 会撞目标日已有的 0..m-1。
+                        await cur.execute(
+                            "UPDATE itinerary_items SET day_id=%s, sort_order=%s, "
+                            "version=version+1 WHERE item_id=%s AND trip_id=%s",
+                            (target_day_id, _SHIFT, item_id, trip_id),
+                        )
+                        tgt = await self._item_ids(cur, target_day_id)
+                        tgt.remove(item_id)
+                        want = (len(tgt) if position is None
+                                else min(position, len(tgt)))
+                        tgt.insert(want, item_id)
+                        await self.renormalize_day_sort(cur, target_day_id, tgt)
+                        # 来源日补位
+                        src = await self._item_ids(cur, src_day)
+                        await self.renormalize_day_sort(cur, src_day, src)
+                await conn.commit()
+                committed = True
+            finally:
+                if not committed:
+                    await _rollback_quietly(conn)
+        return await self.get_item(item_id, trip_id)
+
+    # ------------------------------------------------------------------
+    # TravelDocument
+    # ------------------------------------------------------------------
+
+    async def list_documents(self, trip_id: str, *, category: str | None = None,
+                             day_id: str | None = None,
+                             mask_confirmation: bool = True) -> list[dict]:
+        """按 Trip 列出资料，可按分类/日期筛选。
+
+        ``mask_confirmation`` 默认 True：确认号是敏感字段，列表接口不回显
+        （技术稿 §12「资料字段含订单确认码 → 响应仅返回必要字段」）。
+        单条详情才取真实值。
+        """
+        sql = "SELECT * FROM travel_documents WHERE trip_id=%s"
+        args: list[Any] = [trip_id]
+        if category:
+            sql += " AND category=%s"
+            args.append(category)
+        if day_id:
+            sql += " AND day_id=%s"
+            args.append(day_id)
+        sql += " ORDER BY COALESCE(event_start, created_at) ASC, created_at ASC"
+        rows = await self._fetchall(sql, args)
+        if mask_confirmation:
+            for r in rows:
+                r["confirmation_code"] = None
+        return rows
+
+    async def get_document(self, document_id: str, trip_id: str) -> dict | None:
+        return await self._fetchone(
+            "SELECT * FROM travel_documents WHERE document_id=%s AND trip_id=%s",
+            (document_id, trip_id),
+        )
+
+    async def count_documents(self, trip_id: str) -> int:
+        row = await self._fetchone(
+            "SELECT COUNT(*) AS c FROM travel_documents WHERE trip_id=%s", (trip_id,)
+        )
+        return int(row["c"]) if row else 0
+
+    async def create_document(self, *, document_id: str, trip_id: str,
+                              data: dict) -> dict | None:
+        committed = False
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    # 可选关联的归属校验：day/item 若存在，必须属于同一个 Trip。
+                    # 这是技术稿 §4.1「引用的子对象必须属于同一个 Trip」的落点。
+                    if data.get("day_id") and await self._fetch_on(
+                        cur,
+                        "SELECT day_id FROM itinerary_days "
+                        "WHERE day_id=%s AND trip_id=%s",
+                        (data["day_id"], trip_id),
+                    ) is None:
+                        return None
+                    if data.get("item_id") and await self._fetch_on(
+                        cur,
+                        "SELECT item_id FROM itinerary_items "
+                        "WHERE item_id=%s AND trip_id=%s",
+                        (data["item_id"], trip_id),
+                    ) is None:
+                        return None
+                    cols = ["document_id", "trip_id", "day_id", "item_id", "category",
+                            "title", "event_start", "event_end", "address", "url",
+                            "confirmation_code", "notes"]
+                    vals = [document_id, trip_id, data.get("day_id"),
+                            data.get("item_id"), data.get("category") or "other",
+                            data["title"], data.get("event_start"), data.get("event_end"),
+                            data.get("address"), data.get("url"),
+                            data.get("confirmation_code"), data.get("notes")]
+                    await cur.execute(
+                        f"INSERT INTO travel_documents ({', '.join(cols)}) "
+                        f"VALUES ({', '.join(['%s'] * len(cols))})",
+                        tuple(vals),
+                    )
+                await conn.commit()
+                committed = True
+            finally:
+                if not committed:
+                    await _rollback_quietly(conn)
+        return await self.get_document(document_id, trip_id)
+
+    async def update_document(self, *, document_id: str, trip_id: str, fields: dict,
+                              expected_version: int) -> dict | None:
+        committed = False
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    if not fields:
+                        # 没有字段要改也必须校验版本，理由同 update_trip：
+                        # 过期基点不能因为"这次什么都没改"而拿到 200。
+                        row = await self._fetch_on(
+                            cur,
+                            "SELECT version FROM travel_documents "
+                            "WHERE document_id=%s AND trip_id=%s",
+                            (document_id, trip_id),
+                        )
+                        if row is None or row["version"] != expected_version:
+                            return None
+                        result = await self.get_document(document_id, trip_id)
+                        await conn.commit()
+                        committed = True
+                        return result
+                    # 改关联时同样要校验归属，否则可以把资料挂到别的 Trip
+                    # 的日程上（跨 Trip 错误关联，技术稿 §12 列为风险）。
+                    for key, table in (("day_id", "itinerary_days"),
+                                       ("item_id", "itinerary_items")):
+                        if fields.get(key) and await self._fetch_on(
+                            cur,
+                            f"SELECT {key} FROM {table} "
+                            f"WHERE {key}=%s AND trip_id=%s",
+                            (fields[key], trip_id),
+                        ) is None:
+                            return None
+                    sets, args = [], []
+                    for col, val in fields.items():
+                        sets.append(f"{col}=%s")
+                        args.append(val)
+                    args.extend([document_id, trip_id, expected_version])
+                    await cur.execute(
+                        f"UPDATE travel_documents SET {', '.join(sets)}, "
+                        "version=version+1 WHERE document_id=%s AND trip_id=%s "
+                        "AND version=%s",
+                        tuple(args),
+                    )
+                    if cur.rowcount == 0:
+                        return None
+                await conn.commit()
+                committed = True
+            finally:
+                if not committed:
+                    await _rollback_quietly(conn)
+        return await self.get_document(document_id, trip_id)
+
+    async def delete_document(self, *, document_id: str, trip_id: str,
+                              expected_version: int | None) -> bool:
+        committed = False
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    if expected_version is None:
+                        await cur.execute(
+                            "DELETE FROM travel_documents "
+                            "WHERE document_id=%s AND trip_id=%s",
+                            (document_id, trip_id),
+                        )
+                    else:
+                        await cur.execute(
+                            "DELETE FROM travel_documents WHERE document_id=%s "
+                            "AND trip_id=%s AND version=%s",
+                            (document_id, trip_id, expected_version),
+                        )
+                    n = cur.rowcount
+                await conn.commit()
+                committed = True
+            finally:
+                if not committed:
+                    await _rollback_quietly(conn)
+        return n > 0

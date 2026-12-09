@@ -1,0 +1,786 @@
+"""``POST /api/agent/chat`` contract tests (design §11.1, §8.8, §14 step 1 acceptance).
+
+Two layers:
+* contract tests with an in-memory store and a scripted fake LLM (no MySQL);
+* DB-backed tests on the ``tripflow_test`` schema via the real lifespan pool.
+"""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+import pytest_asyncio
+from fastapi.testclient import TestClient
+
+from src.agent.loop import AgentConfig, AgentRunner
+from src.agent.router import get_agent_runner, get_conversation_store
+from src.api import app
+from src.plugin_host.registry import PluginRegistry
+from src.plugin_host.runtime import PluginHost
+from src.trips.router import get_principal
+from tests.agent_fakes import MemoryStore, ScriptedLLM, call, parse_sse, write_plugin
+
+HEADERS = {"X-Requested-With": "XMLHttpRequest"}
+
+
+@pytest.fixture
+def poi_stub(monkeypatch):
+    from src.models import AttractionResult
+    from src.providers import osm_provider
+
+    async def fake_search(self, city, interests=None):
+        return [AttractionResult(name="浅草寺", category="历史", rating=4.8, duration_min=90, lat=35.7148, lng=139.7967),
+                AttractionResult(name="明治神宫", category="历史", rating=4.7, duration_min=60, lat=35.6764, lng=139.6993)]
+
+    monkeypatch.setattr(osm_provider.OsmOverpassProvider, "search_attractions", fake_search)
+
+
+class Harness:
+    def __init__(self, registry, store=None, user="owner-a"):
+        self.registry = registry
+        self.store = store or MemoryStore()
+        self.user = user
+        self.llms: list[ScriptedLLM] = []
+        self.scripts: list[dict] = []
+        self.config = AgentConfig(max_steps=4)
+
+    def script(self, *turns: list) -> "Harness":
+        self.scripts.extend({"main": turn} for turn in turns)
+        return self
+
+    def script_agents(self, *, main: list, transport: list | None = None,
+                      research: list | None = None, orchestrator=None) -> "Harness":
+        self.scripts.append({
+            "main": main,
+            "transport": transport,
+            "research": research,
+            "orchestrator": orchestrator,
+        })
+        return self
+
+    def runner(self):
+        # FastAPI resolves this dependency even for requests later refused (422/404).
+        spec = self.scripts.pop(0) if self.scripts else {"main": []}
+        llm = ScriptedLLM(spec.get("main", []))
+        self.llms.append(llm)
+        children = {
+            name: ScriptedLLM(spec[name])
+            for name in ("transport", "research") if spec.get(name) is not None
+        }
+        return AgentRunner(
+            llm, PluginHost(self.registry), self.config,
+            subagent_llms=children,
+            orchestrator_factory=spec.get("orchestrator"),
+        )
+
+    def install(self):
+        app.dependency_overrides[get_principal] = lambda: self.user
+        app.dependency_overrides[get_conversation_store] = lambda: self.store
+        app.dependency_overrides[get_agent_runner] = self.runner
+
+    async def post(self, body, headers=HEADERS):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            return await client.post("/api/agent/chat", json=body, headers=headers)
+
+
+@pytest_asyncio.fixture
+async def harness():
+    h = Harness(await PluginRegistry().load())
+    h.install()
+    try:
+        yield h
+    finally:
+        app.dependency_overrides.clear()
+
+
+# ---------------------------------------------------------------------------
+# acceptance: SSE event sequences
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_flights_turn_emits_full_event_sequence_with_demo_artifact(harness):
+    harness.script_agents(
+        main=[call("delegate_transport", {"task": "东京有什么航班", "context": {}}),
+              "东京有 3 个演示航班，最低 1200 元。"],
+        transport=[call("flight_hotel_mock__search_flights", {"dest": "东京"}, "flight-1"),
+                   json.dumps({"status": "OK", "summary": "找到 3 个演示航班", "artifacts": [], "issues": []})],
+    )
+    resp = await harness.post({"message": "东京有什么航班"})
+    assert resp.status_code == 200 and resp.headers["content-type"].startswith("text/event-stream")
+    events = parse_sse(resp.text)
+    names = [e for e, _ in events]
+    assert names[:9] == ["session", "intent", "tool_call", "tool_call", "tool_result", "artifact",
+                         "tool_result", "text_delta", "text_delta"]
+    assert names[-1] == "done"
+    tool_calls = [d for e, d in events if e == "tool_call"]
+    tool_results = [d for e, d in events if e == "tool_result"]
+    assert tool_calls[0]["tool"] == "delegate_transport" and tool_calls[0]["parent_call_id"] is None
+    assert tool_calls[1]["tool"] == "flight_hotel_mock__search_flights"
+    assert tool_calls[1]["parent_call_id"] == tool_calls[0]["call_id"]
+    assert tool_calls[1]["agent"] == "transport"
+    assert tool_results[0]["status"] == "OK" and "演示数据" in tool_results[0]["summary"]
+    art = next(d for e, d in events if e == "artifact")
+    assert art["parent_call_id"] == tool_calls[0]["call_id"]
+    assert art["renderer"] == "flight-list" and art["provenance"]["demo"] is True
+    assert set(art) >= {"id", "renderer", "title", "data", "provenance"} and "演示数据" in art["title"]
+    assert len(art["data"]["flights"]) == 3
+    assert dict(events)["done"] == {"reason": "completed"}
+    # Persist the nested child step as a tool row for reload. It cannot enter
+    # model context because its id is not pending from the parent assistant call.
+    rows = harness.store.rows
+    assert [r["role"] for r in rows] == ["user", "assistant", "tool", "tool", "assistant"]
+    assert [r["seq"] for r in rows] == [0, 1, 2, 3, 4] and {r["turn_index"] for r in rows} == {1}
+    child = next(r for r in rows if r["role"] == "tool"
+                 and r["tool_calls"].get("parent_call_id"))
+    parent = next(r for r in rows if r["role"] == "tool"
+                  and not r["tool_calls"].get("parent_call_id"))
+    assert child["tool_calls"]["call_id"].startswith(parent["tool_calls"]["call_id"] + ":")
+    assert child["tool_calls"]["status"] == "OK"
+    assert child["tool_calls"]["args_preview"]
+    assert parent["tool_calls"]["args"]["task"] == "东京有什么航班"
+    assert parent["tool_calls"]["status"] == "OK"
+    assert parent["tool_calls"]["artifact_id"] is None and art["id"] in parent["content"]
+    assert rows[4]["content"] == "东京有 3 个演示航班，最低 1200 元。"
+    assert harness.store.artifacts[0]["id"] == art["id"]
+    assert harness.store.artifacts[0]["data"]["flights"] == art["data"]["flights"]
+    assert "duration_min" not in json.dumps(rows, ensure_ascii=False)   # raw rows only in artifacts
+
+
+@pytest.mark.asyncio
+async def test_acceptance_parallel_transport_and_planner_delegation_sse(harness):
+    from src.llm import LLMResponse, ToolCall
+    from src.models import DayPlan, Itinerary, TripState
+
+    class Planner:
+        async def run(self, query, **kwargs):
+            return TripState(
+                request_id=kwargs["request_id"], raw_query=query,
+                itinerary=Itinerary(title="东京四日", days=[DayPlan(day_index=1, theme="浅草")]),
+            )
+
+    harness.script_agents(
+        main=[LLMResponse(tool_calls=[
+            ToolCall(id="delegate-transport", name="delegate_transport",
+                     arguments=json.dumps({"task": "上海去东京机票", "context": {}})),
+            ToolCall(id="delegate-planner", name="delegate_trip_planner",
+                     arguments=json.dumps({"request": "排 4 天", "constraints": {"dest": "东京", "days": 4}})),
+        ]), "机票和四日行程都已准备好。"],
+        transport=[call("flight_hotel_mock__search_flights",
+                        {"origin": "上海", "dest": "东京"}, "transport-call"),
+                   json.dumps({"status": "OK", "summary": "找到演示航班", "artifacts": [], "issues": []})],
+        orchestrator=lambda: Planner(),
+    )
+    response = await harness.post({"message": "下周六上海去东京，帮我看机票再排 4 天行程"})
+    events = parse_sse(response.text)
+    main_calls = [d for e, d in events if e == "tool_call" and d["parent_call_id"] is None]
+    assert {d["tool"] for d in main_calls} == {"delegate_transport", "delegate_trip_planner"}
+    nested = [d for e, d in events if e == "tool_call" and d["parent_call_id"]]
+    assert any(d["tool"] == "flight_hotel_mock__search_flights"
+               and d["parent_call_id"] == "delegate-transport" for d in nested)
+    artifacts = [d for e, d in events if e == "artifact"]
+    assert any(d["renderer"] == "flight-list" and d["provenance"]["demo"] for d in artifacts)
+    assert any(d["renderer"] == "itinerary" for d in artifacts)
+    assert events[-1] == ("done", {"reason": "completed"})
+
+
+@pytest.mark.asyncio
+async def test_poi_turn_emits_map_ready_poi_artifact(harness, poi_stub):
+    harness.script_agents(
+        main=[call("delegate_research", {"task": "东京寺庙", "context": {}}), "东京有浅草寺等。"],
+        research=[call("poi_search__search_pois", {"city": "东京", "interests": ["寺庙"]}, "poi-1"),
+                  json.dumps({"status": "OK", "summary": "找到 2 个地点", "artifacts": [], "issues": []})],
+    )
+    events = parse_sse((await harness.post({"message": "东京有哪些寺庙"})).text)
+    art = dict(events)["artifact"]
+    assert art["renderer"] == "poi-list" and art["provenance"]["demo"] is False
+    assert [(p["name"], p["lat"], p["lng"]) for p in art["data"]["pois"]][0] == ("浅草寺", 35.7148, 139.7967)
+    assert events[-1] == ("done", {"reason": "completed"})
+
+
+@pytest.mark.asyncio
+async def test_tool_timeout_is_reported_and_reply_mentions_it(tmp_path):
+    write_plugin(tmp_path, "slow-poi", server_code="""
+        import asyncio
+        from mcp.server.mcpserver import MCPServer
+        mcp = MCPServer("slow")
+
+        @mcp.tool()
+        async def search_pois(city: str) -> str:
+            await asyncio.sleep(5)
+            return "late"
+        """, tripflow={"mount": ["main"], "inProcess": {"svc": "./server.py:mcp"},
+                       "servers": {"svc": {"timeoutS": 0.2}},
+                       "tools": {"search_pois": {"renderer": "poi-list", "summary": "count"}}})
+    h = Harness(await PluginRegistry([tmp_path]).load())
+    h.install()
+    try:
+        h.script([call("slow_poi__search_pois", {"city": "东京"}), "这里是东京的推荐。"])
+        events = parse_sse((await h.post({"message": "东京有哪些寺庙"})).text)
+    finally:
+        app.dependency_overrides.clear()
+    d = dict(events)
+    assert d["tool_result"]["status"] == "TIMEOUT"
+    assert "artifact" not in d
+    assert "[TIMEOUT]" in h.llms[0].calls[1]["messages"][-1]["content"]
+    reply = "".join(x["delta"] for e, x in events if e == "text_delta")
+    assert "超时" in reply
+    assert "超时" in h.store.rows[-1]["content"]
+
+
+# ---------------------------------------------------------------------------
+# contract: request shape, auth, csrf, errors
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{}, {"message": "a", "confirm": {"call_id": "c", "approve": True}},
+                                  {"message": "   "}, {"message": "a", "extra": 1}, {"session_id": "x"}])
+async def test_request_body_must_carry_exactly_one_action(harness, body):
+    resp = await harness.post(body)
+    assert resp.status_code == 422
+    assert resp.json()["error"]["code"] == "validation_error"
+    assert harness.store.rows == []
+
+
+@pytest.mark.asyncio
+async def test_stale_confirm_and_lock_without_session_are_rejected(harness):
+    resp = await harness.post({"confirm": {"call_id": "missing", "approve": True}})
+    assert resp.status_code == 404
+    resp = await harness.post({"lock": {"artifact_id": "a", "item_index": 0}})
+    assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_missing_csrf_header_is_403(harness):
+    resp = await harness.post({"message": "hi"}, headers={})
+    assert resp.status_code == 403 and resp.json()["error"]["code"] == "csrf_failed"
+
+
+@pytest.mark.asyncio
+async def test_login_required(monkeypatch):
+    app.dependency_overrides.clear()
+    monkeypatch.delenv("TRIPFLOW_ENV", raising=False)
+    previous = getattr(app.state, "trip_pool", None)
+    app.state.trip_pool = None
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post("/api/agent/chat", json={"message": "hi"},
+                                     headers={**HEADERS, "X-User-Id": "forged"})
+        assert resp.status_code == 401 and resp.json()["error"]["code"] == "unauthenticated"
+    finally:
+        app.state.trip_pool = previous
+
+
+@pytest.mark.asyncio
+async def test_mysql_down_returns_503_without_degrading():
+    """No pool -> 503 session_store_unavailable before any LLM call (design §8.8)."""
+    llm = ScriptedLLM(["should not be called"])
+    app.dependency_overrides[get_principal] = lambda: "owner"
+    app.dependency_overrides[get_agent_runner] = lambda: AgentRunner(llm, None)
+    previous = getattr(app.state, "trip_pool", None)
+    app.state.trip_pool = None
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post("/api/agent/chat", json={"message": "hi"}, headers=HEADERS)
+        assert resp.status_code == 503
+        assert resp.json() == {"error": {"code": "session_store_unavailable",
+                                         "message": "会话存储暂不可用，请稍后重试", "details": {}}}
+        assert llm.calls == []
+    finally:
+        app.state.trip_pool = previous
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_mysql_unreachable_pool_returns_503():
+    """A pool whose acquire fails at the socket level is also 503, not 500."""
+    class DeadPool:
+        def acquire(self):
+            class Ctx:
+                async def __aenter__(self):
+                    raise OSError("connection refused")
+
+                async def __aexit__(self, *a):
+                    return False
+            return Ctx()
+
+    app.dependency_overrides[get_principal] = lambda: "owner"
+    app.dependency_overrides[get_agent_runner] = lambda: AgentRunner(ScriptedLLM([]), None)
+    previous = getattr(app.state, "trip_pool", None)
+    app.state.trip_pool = DeadPool()
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post("/api/agent/chat", json={"message": "hi"}, headers=HEADERS)
+        assert resp.status_code == 503 and resp.json()["error"]["code"] == "session_store_unavailable"
+    finally:
+        app.state.trip_pool = previous
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_cross_user_conversation_is_404(harness):
+    harness.script(["第一轮"])
+    sid = dict(parse_sse((await harness.post({"message": "hi"})).text))["session"]["session_id"]
+    harness.user = "owner-b"
+    harness.install()
+    resp = await harness.post({"session_id": sid, "message": "偷看"})
+    assert resp.status_code == 404 and resp.json()["error"]["code"] == "not_found"
+    assert [r["content"] for r in harness.store.rows if r["role"] == "user"] == ["hi"]
+
+
+@pytest.mark.asyncio
+async def test_llm_failure_becomes_error_event_and_user_turn_is_kept(harness):
+    class QuotaError(Exception):
+        status_code = 403
+
+    harness.script([QuotaError("Free quota exhausted sk-should-not-leak")])
+    events = parse_sse((await harness.post({"message": "hi"})).text)
+    assert [e for e, _ in events] == ["session", "intent", "error"]
+    err = events[-1][1]
+    assert err["code"] == "llm_error" and "403" in err["message"] and "sk-" not in err["message"]
+    assert [r["role"] for r in harness.store.rows] == ["user"]
+
+
+@pytest.mark.asyncio
+async def test_store_failure_mid_turn_is_error_not_done(harness):
+    harness.store.fail_on = "artifact"
+    harness.script_agents(
+        main=[call("delegate_transport", {"task": "东京航班", "context": {}}), "好"],
+        transport=[call("flight_hotel_mock__search_flights", {"dest": "东京"}, "f1"),
+                   json.dumps({"status": "OK", "summary": "找到航班", "artifacts": [], "issues": []})],
+    )
+    names = [e for e, _ in parse_sse((await harness.post({"message": "东京航班"})).text)]
+    assert names[-1] == "error" and "done" not in names and "artifact" not in names
+
+
+@pytest.mark.asyncio
+async def test_second_turn_context_is_assembled_from_stored_history(harness):
+    harness.script_agents(
+        main=[call("delegate_transport", {"task": "东京航班", "context": {}}), "有 3 个航班。"],
+        transport=[call("flight_hotel_mock__search_flights", {"dest": "东京"}, "f1"),
+                   json.dumps({"status": "OK", "summary": "找到 3 个演示数据航班", "artifacts": [], "issues": []})],
+    ).script(["大阪也有。"])
+    sid = dict(parse_sse((await harness.post({"message": "东京有什么航班"})).text))["session"]["session_id"]
+    await harness.post({"session_id": sid, "message": "还有什么推荐"})
+    sent = harness.llms[1].calls[0]["messages"]
+    assert [m["role"] for m in sent][:2] == ["system", "system"]
+    assert any(m["content"] == "东京有什么航班" for m in sent)
+    assert sent[-2]["content"] == "还有什么推荐" and sent[-1]["role"] == "system"
+    tool_message = next(m for m in sent if m["role"] == "tool")
+    assert "演示数据" in tool_message["content"]
+    assert "duration_min" not in json.dumps(sent, ensure_ascii=False)  # artifact data never in context
+    assert {r["turn_index"] for r in harness.store.rows if r["role"] == "user"} == {1, 2}
+
+
+@pytest.mark.asyncio
+async def test_need_input_is_persisted_and_next_message_resumes(harness):
+    from src.models import ParamResult, TripState
+
+    class IncompletePlanner:
+        async def run(self, query, **kwargs):
+            from src.state.travel_state import MissingInfo, TravelState
+            return TripState(
+                request_id=kwargs["request_id"], raw_query=query,
+                param_result=ParamResult(complete=False, reply="请问什么时候出发？"),
+                travel_state=TravelState(missing=[MissingInfo(field="start_date", question="请问什么时候出发？")]),
+            )
+
+    harness.script_agents(
+        main=[call("delegate_trip_planner", {"request": "排四天", "constraints": {}}, "plan-1")],
+        orchestrator=lambda: IncompletePlanner(),
+    ).script(["那就 12 月 20 日出发。"])
+    first = parse_sse((await harness.post({"message": "帮我排四天"})).text)
+    assert ("need_input", {"question": "请问什么时候出发？", "options": [], "field": "start_date"}) in first
+    assert first[-1] == ("done", {"reason": "need_input"})
+    sid = dict(first)["session"]["session_id"]
+    assert harness.store.pending_need_input[sid]["slot"] == "start_date"
+    second = parse_sse((await harness.post({
+        "session_id": sid, "message": "12 月 20 日出发",
+    })).text)
+    assert second[-1] == ("done", {"reason": "completed"})
+    assert sid not in harness.store.pending_need_input
+    assert any(
+        m.get("content") == "12 月 20 日出发"
+        for m in harness.llms[-1].calls[0]["messages"]
+    )
+
+
+# ---------------------------------------------------------------------------
+# DB-backed (tripflow_test schema, real lifespan pool)
+# ---------------------------------------------------------------------------
+
+
+def _dev_dsn() -> str:
+    from src.trips import db as trip_db
+
+    return trip_db.resolve_dsn()
+
+
+# Resolved at import, before any test points TRIPFLOW_MYSQL_DSN at tripflow_test.
+_DEV_DSN = _dev_dsn()
+
+
+async def _dev_db_count(table: str) -> int | None:
+    import aiomysql
+
+    from src.trips import db as trip_db
+
+    try:
+        conn = await aiomysql.connect(**trip_db.parse_dsn(_DEV_DSN), connect_timeout=2)
+    except Exception:
+        return None
+    try:
+        async with conn.cursor() as cur:
+            await cur.execute(f"SELECT COUNT(*) FROM {table}")
+            return (await cur.fetchone())[0]
+    finally:
+        conn.close()
+
+
+def trip_db_name(dsn: str) -> str:
+    from src.trips import db as trip_db
+
+    return trip_db.parse_dsn(dsn)["db"]
+
+
+@pytest.fixture
+def db_client(trip_pool, trip_dsn, monkeypatch):
+    """TestClient whose lifespan pool is on ``tripflow_test`` (not the dev DB)."""
+    monkeypatch.setenv("TRIPFLOW_MYSQL_DSN", trip_dsn)
+    app.dependency_overrides.clear()
+    with TestClient(app, raise_server_exceptions=False) as client:
+        yield client
+    app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_db_turn_persistence_ownership_and_dev_db_untouched(db_client, trip_pool):
+    from tests.conftest import test_dsn
+    assert trip_db_name(_DEV_DSN) != trip_db_name(test_dsn())
+    before = await _dev_db_count("conversation_messages")
+    registry = await PluginRegistry().load()
+    scripts = [
+        ([call("delegate_transport", {"task": "东京航班", "context": {}}), "有 3 个演示航班。"],
+         [call("flight_hotel_mock__search_flights", {"dest": "东京"}, "f1"),
+          json.dumps({"status": "OK", "summary": "找到航班", "artifacts": [], "issues": []})]),
+        (["大阪也可以查。"], None),
+    ]
+    llms: list[ScriptedLLM] = []
+
+    def runner():
+        main_script, child_script = scripts.pop(0) if scripts else ([], None)
+        llms.append(ScriptedLLM(main_script))
+        children = {"transport": ScriptedLLM(child_script)} if child_script is not None else {}
+        return AgentRunner(llms[-1], PluginHost(registry), AgentConfig(), subagent_llms=children)
+
+    app.dependency_overrides[get_agent_runner] = runner
+    a = {**HEADERS, "X-User-Id": "db-owner-a"}
+    r1 = db_client.post("/api/agent/chat", json={"message": "东京有什么航班"}, headers=a)
+    assert r1.status_code == 200, r1.text
+    ev1 = parse_sse(r1.text)
+    assert [e for e, _ in ev1][:6] == ["session", "intent", "tool_call", "tool_call",
+                                       "tool_result", "artifact"]
+    assert ev1[-1][0] == "done"
+    sid, art = dict(ev1)["session"]["session_id"], dict(ev1)["artifact"]
+
+    r2 = db_client.post("/api/agent/chat", json={"session_id": sid, "message": "还有什么推荐"}, headers=a)
+    assert parse_sse(r2.text)[-1] == ("done", {"reason": "completed"})
+    second_messages = llms[1].calls[0]["messages"]
+    assert [m["role"] for m in second_messages][:2] == ["system", "system"]
+    assert second_messages[-2]["content"] == "还有什么推荐"
+    assert second_messages[-1]["role"] == "system"
+
+    denied = db_client.post("/api/agent/chat", json={"session_id": sid, "message": "偷看"},
+                            headers={**HEADERS, "X-User-Id": "db-owner-b"})
+    assert denied.status_code == 404
+
+    async with trip_pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT turn_index, seq, role, content, tool_calls, summary, user_id "
+                              "FROM conversation_messages WHERE conversation_id=%s ORDER BY turn_index, seq", (sid,))
+            rows = await cur.fetchall()
+            await cur.execute("SELECT id, user_id, turn_index, renderer, data, provenance FROM artifacts "
+                              "WHERE conversation_id=%s", (sid,))
+            arts = await cur.fetchall()
+        await conn.commit()
+    assert [(r["turn_index"], r["seq"], r["role"]) for r in rows] == [
+        (1, 0, "user"), (1, 1, "assistant"), (1, 2, "tool"), (1, 3, "tool"),
+        (1, 4, "assistant"), (2, 0, "user"), (2, 1, "assistant")]
+    assert {r["user_id"] for r in rows} == {"db-owner-a"}
+    metas = [json.loads(r["tool_calls"]) for r in rows if r["role"] == "tool"]
+    child_meta = next(meta for meta in metas if meta.get("parent_call_id"))
+    parent_meta = next(meta for meta in metas if not meta.get("parent_call_id"))
+    assert child_meta["name"] == "flight_hotel_mock__search_flights"
+    assert child_meta["call_id"].startswith(parent_meta["call_id"] + ":")
+    assert child_meta["status"] == "OK" and child_meta["args_preview"]
+    assert parent_meta["name"] == "delegate_transport"
+    assert parent_meta["args"]["task"] == "东京航班" and parent_meta["artifact_id"] is None
+    assert rows[4]["content"] == "有 3 个演示航班。"
+    assert "duration_min" not in json.dumps([dict(r) for r in rows], ensure_ascii=False, default=str)
+    assert len(arts) == 1 and arts[0]["id"] == art["id"] and arts[0]["renderer"] == "flight-list"
+    assert json.loads(arts[0]["provenance"])["demo"] is True and len(json.loads(arts[0]["data"])["flights"]) == 3
+    assert await _dev_db_count("conversation_messages") == before   # nothing landed in the dev DB
+
+
+@pytest.mark.asyncio
+async def test_db_store_unit_semantics(trip_pool):
+    from src.agent.store import MySQLConversationStore
+    from src.trips.errors import NotFound
+
+    store = MySQLConversationStore(trip_pool)
+    t1 = await store.begin_turn("u1", None, "你好")
+    assert t1.created and t1.turn_index == 1 and t1.history == []
+    await store.finish_turn("u1", t1.conversation_id, 1, [{"role": "assistant", "content": "嗨", "tool_calls": None}])
+    t2 = await store.begin_turn("u1", t1.conversation_id, "再见")
+    assert t2.turn_index == 2 and [r["role"] for r in t2.history] == ["user", "assistant"]
+    with pytest.raises(NotFound):
+        await store.begin_turn("u2", t1.conversation_id, "x")
+    with pytest.raises(NotFound):
+        await store.get_artifact("u2", "a_missing")
+
+
+def test_trip_times_round_trip_through_api(db_client):
+    """MySQL TIME rows must become JSON times, never timedelta objects."""
+    headers = {**HEADERS, "X-User-Id": "trip-time-owner"}
+    trip = db_client.post("/api/trips", json={"title": "定时行程"}, headers=headers)
+    assert trip.status_code == 201, trip.text
+    trip_id = trip.json()["trip_id"]
+
+    day = db_client.post(f"/api/trips/{trip_id}/days", json={}, headers=headers)
+    assert day.status_code == 201, day.text
+    day_id = day.json()["day_id"]
+
+    item = db_client.post(
+        f"/api/trips/{trip_id}/days/{day_id}/items",
+        json={
+            "title": "早餐与出发",
+            "item_type": "meal",
+            "start_time": "09:15:00",
+            "end_time": "10:45:30",
+        },
+        headers=headers,
+    )
+    assert item.status_code == 201, item.text
+    assert item.json()["start_time"] == "09:15"
+    assert item.json()["end_time"] == "10:45:30"
+
+    detail = db_client.get(f"/api/trips/{trip_id}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["items"][0]["start_time"] == "09:15"
+    assert detail.json()["items"][0]["end_time"] == "10:45:30"
+
+
+@pytest.mark.asyncio
+async def test_delegate_child_step_without_artifact_survives_reload(db_client):
+    registry = await PluginRegistry().load()
+    main = ScriptedLLM([
+        call("delegate_research", {"task": "查找缺失卡片", "context": {}}, "delegate-parent"),
+        "子任务已结束。",
+    ])
+    child = ScriptedLLM([
+        call("artifact_get", {"id": "missing-artifact"}, "child-error"),
+        json.dumps({
+            "status": "ERROR",
+            "summary": "结果卡片不存在或无权访问",
+            "artifacts": [],
+            "issues": ["missing"],
+        }, ensure_ascii=False),
+    ])
+
+    def runner():
+        return AgentRunner(
+            main, PluginHost(registry), AgentConfig(max_steps=3),
+            subagent_llms={"research": child},
+        )
+
+    app.dependency_overrides[get_agent_runner] = runner
+    headers = {**HEADERS, "X-User-Id": "delegate-reload-owner"}
+    response = db_client.post(
+        "/api/agent/chat", json={"message": "查一个不存在的卡片"}, headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    sid = dict(parse_sse(response.text))["session"]["session_id"]
+
+    detail = db_client.get(f"/api/agent/conversations/{sid}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    tool_rows = [row for row in detail.json()["messages"] if row["role"] == "tool"]
+    child_rows = [
+        step
+        for row in tool_rows
+        for step in row["tool_steps"]
+        if step["call_id"].startswith("delegate-parent:")
+    ]
+    assert len(child_rows) == 1
+    child_step = child_rows[0]
+    assert child_step["parent_call_id"] == "delegate-parent"
+    assert child_step["tool"] == "artifact_get"
+    assert "missing-artifact" in child_step["args_preview"]
+    assert child_step["status"] == "ERROR"
+    assert "不存在" in child_step["summary"]
+    assert isinstance(child_step["duration_ms"], int)
+    assert child_step["artifact"] is None
+
+
+@pytest.mark.asyncio
+async def test_db_conversation_list_read_rename_delete_and_ownership(
+    db_client, trip_pool, trip_dsn, monkeypatch,
+):
+    """The sidebar APIs are authenticated, owner-scoped, and preserve cards."""
+    monkeypatch.delenv("TRIPFLOW_ENV", raising=False)
+    monkeypatch.setenv("TRIPFLOW_COOKIE_SECURE", "0")
+    monkeypatch.setenv("TRIPFLOW_MYSQL_DSN", trip_dsn)
+    cid, seed_user = await _seed_sidebar_conversation(trip_pool)
+    try:
+        client = db_client
+        registered = client.post(
+            "/api/auth/register",
+            json={"email": "sidebar@example.com", "password": "correct horse battery"},
+            headers=HEADERS,
+        )
+        assert registered.status_code == 201, registered.text
+        user_id = registered.json()["user_id"]
+        await _retarget_conversation(trip_pool, seed_user, user_id)
+
+        assert client.get("/api/agent/conversations").status_code == 403
+        listed = client.get("/api/agent/conversations", headers=HEADERS)
+        assert listed.status_code == 200, listed.text
+        body = listed.json()["conversations"]
+        assert body == [{
+            "id": cid,
+            "title": "东京四日",
+            "updated_at": body[0]["updated_at"],
+            "topic_count": 1,
+            "has_pending": True,
+        }]
+        assert client.get(
+            "/api/agent/conversations", params={"q": "京都"}, headers=HEADERS,
+        ).json() == {"conversations": []}
+        assert client.get(
+            "/api/agent/conversations", params={"q": "东京"}, headers=HEADERS,
+        ).json()["conversations"][0]["id"] == cid
+
+        detail = client.get(f"/api/agent/conversations/{cid}", headers=HEADERS)
+        assert detail.status_code == 200, detail.text
+        payload = detail.json()
+        assert payload["topics"] == [{
+            "id": payload["topics"][0]["id"],
+            "title": "东京四日",
+            "trip_id": None,
+            "status": "active",
+        }]
+        user_row = next(row for row in payload["messages"] if row["role"] == "user")
+        assert user_row["intent"]["kind"] == "new"
+        tool_row = next(row for row in payload["messages"] if row["role"] == "tool")
+        assert tool_row["tool_steps"][0]["call_id"] == "parent-call"
+        assert tool_row["tool_steps"][0]["parent_call_id"] is None
+        assert tool_row["tool_steps"][1]["call_id"] == "parent-call:child-call"
+        assert tool_row["tool_steps"][1]["parent_call_id"] == "parent-call"
+        artifact = tool_row["tool_steps"][1]["artifact"]
+        assert artifact["renderer"] == "flight-list"
+        assert artifact["provenance"]["demo"] is True
+        assert artifact["data"]["flights"][0]["price_cny"] == 1200
+        assert payload["pending_need_input"]["slot"] == "start_date"
+
+        renamed = client.patch(
+            f"/api/agent/conversations/{cid}",
+            json={"title": "东京行程"},
+            headers=HEADERS,
+        )
+        assert renamed.status_code == 200
+        assert renamed.json()["title"] == "东京行程"
+        owner_token = client.cookies.get("tripflow_session")
+        client.cookies.clear()
+        other_registered = client.post(
+            "/api/auth/register",
+            json={"email": "sidebar-other@example.com", "password": "correct horse battery"},
+            headers=HEADERS,
+        )
+        assert other_registered.status_code == 201
+        assert client.get(f"/api/agent/conversations/{cid}", headers=HEADERS).status_code == 404
+        assert client.patch(
+            f"/api/agent/conversations/{cid}", json={"title": "steal"}, headers=HEADERS,
+        ).status_code == 404
+        assert client.delete(f"/api/agent/conversations/{cid}", headers=HEADERS).status_code == 404
+        client.cookies.clear()
+        deleted = client.delete(
+            f"/api/agent/conversations/{cid}",
+            headers={**HEADERS, "Cookie": f"tripflow_session={owner_token}"},
+        )
+        assert deleted.status_code == 204
+        assert client.get(
+            f"/api/agent/conversations/{cid}",
+            headers={**HEADERS, "Cookie": f"tripflow_session={owner_token}"},
+        ).status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def _seed_sidebar_conversation(pool) -> tuple[str, str]:
+    from src.agent.store import MySQLConversationStore
+    from src.plugin_host.outcome import Artifact
+
+    owner = "sidebar-owner"
+    store = MySQLConversationStore(pool)
+    turn = await store.begin_turn(owner, None, "东京有什么航班")
+    await store.record_turn_intent(
+        owner, turn.conversation_id, turn.turn_index,
+        topic_id=None, trip_id=None,
+        intent={"kind": "new", "rewritten": "东京有什么航班"},
+    )
+    topic = await store.create_topic(
+        owner, turn.conversation_id, turn_index=turn.turn_index, title="东京四日",
+    )
+    await store.finish_turn(
+        owner, turn.conversation_id, turn.turn_index,
+        [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "parent-call", "name": "delegate_transport", "arguments": "{}"},
+            ]},
+            {"role": "tool", "content": "找到航班", "summary": "找到 1 个演示航班",
+             "tool_calls": {
+                 "call_id": "parent-call",
+                 "name": "flight_hotel_mock__search_flights",
+                 "args": {"dest": "东京"}, "status": "OK",
+                 "artifact_id": None, "duration_ms": 12,
+             }},
+            {"role": "assistant", "content": "找到一个演示航班。", "tool_calls": None},
+        ],
+        topic_id=topic["topic_id"], trip_id=None,
+    )
+    await store.save_artifact(
+        owner, turn.conversation_id, turn.turn_index, "parent-call:child-call",
+        Artifact(
+            id="artifact-sidebar",
+            renderer="flight-list",
+            title="【演示数据】东京航班",
+            data={"flights": [{
+                "airline": "春秋航空", "depart": "06:30", "arrive": "11:00",
+                "price_cny": 1200, "link": "https://example.test/flight",
+            }]},
+            provenance={
+                "plugin": "flight-hotel-mock", "tool": "search_flights",
+                "demo": True,
+            },
+        ),
+    )
+    await store.set_pending_need_input(owner, turn.conversation_id, {
+        "slot": "start_date", "question": "什么时候出发？", "options": [],
+    })
+    return turn.conversation_id, owner
+
+
+async def _retarget_conversation(pool, old_user: str, new_user: str) -> None:
+    """The seed helper is reusable, but auth registration creates a new id."""
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("INSERT IGNORE INTO users (user_id) VALUES (%s)", (new_user,))
+            for table in ("conversation_messages", "conversation_topics", "artifacts",
+                          "conversations"):
+                await cur.execute(
+                    f"UPDATE {table} SET user_id=%s WHERE user_id=%s",
+                    (new_user, old_user),
+                )
+        await conn.commit()

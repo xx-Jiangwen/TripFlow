@@ -13,11 +13,19 @@ memory:
   redis_url: redis://localhost:6379/0
   mysql_dsn: mysql+aiomysql://root:tripflow@localhost:3306/tripflow
   es_url: http://localhost:9200
+  es_index_prefix: ""
+  index_interval_sec: 0.4
+  index_batch_size: 50
+  index_max_attempts: 8
   dialogue_ttl_sec: 1800
   dialogue_turns: 5
   temp_cache_ttl_sec: 300
-  embedding_model: qwen3.7-text-embedding
-  embedding_dim: 768
 
 mock:
   data_dir: data/mock
+
+plugins:
+  custom_max_per_user: 10
+  call_timeout_s: 30
+  result_max_bytes: 1000000
+  max_redirects: 5

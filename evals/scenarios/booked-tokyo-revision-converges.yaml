@@ -1,0 +1,30 @@
+# 已预订阶段 · 修订收敛场景
+# fixture 的 plan 是两元素数组：
+#   [0] 初版：**丢掉**已订航班（模拟 planner 不听话）
+#   [1] 修订版：按校验问题补回航班
+# 期望：系统在校验失败后自动定向修订并收敛，最终 PASS。
+#
+# 本场景验证 Phase 4 的核心价值——不只是"发现错误"，而是"发现后能修好"。
+# 若它失败，说明修订闭环未生效或未收敛。
+id: booked-tokyo-revision-converges
+stage: booked
+turns:
+  - "东京玩3天，机票和酒店都订好了，住新宿"
+expect:
+  days: 3
+  budget_cny: null
+  dest: 东京
+  expected_stage: booked
+  locks:
+    - kind: flight
+      name: 中国国航
+    - kind: hotel
+      name: 新宿
+  requires:
+    - attractions
+  max_cost_ratio: null
+  max_revision_rounds: 2
+  revision_converged: true    # 本场景的核心断言：失败后必须修订成功
+notes: |
+  修订闭环的收敛用例。初版行程缺航班 → 校验报 locked_item_dropped →
+  定向修订补回 → 复校通过。最终应 PASS 且 revision_round >= 1。

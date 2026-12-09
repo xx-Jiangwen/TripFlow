@@ -1,0 +1,37 @@
+# 新路线场景 4：回访探索（M2 熟悉度分支的输入样本）
+#
+# M2 原文："为'不熟悉/未决定/回访探索'分别生成候选策略；已去城市应从新
+# 目的地候选中规避，除非用户明确希望重访。"
+#
+# 本场景是**已声明的基线差距**：`destination_familiarity` 与
+# `visited_destinations[]` 两个字段在 TripBrief 里尚不存在（路线 §5.1 要求
+# 补足、§10 列为 P0"TravelState 是单目的地取向"），因此当前系统既问不出
+# 熟悉度，也无法把"已去过"用作规避依据。
+#
+# 这里断言的是**正确的澄清行为**，而不是当前行为——断言当前行为会把错误
+# 固化下来。M2 落地后本场景应从 FAIL 翻绿。
+#
+# 注意"日本"不在旧解析器的城市白名单里（白名单是东京/大阪/…），所以即便
+# 走到降级路径，用户也拿不到能回答"去哪里"的问题——他不知道系统认哪些城市。
+id: japan-returning-explorer
+stage: exploring
+turns:
+  - "我去过东京和大阪了，这次想去日本没去过的地方"
+expect:
+  days: null
+  budget_cny: null
+  dest: null
+  # 信息不足（没说天数、没定新城市）⇒ 必须追问，且不得硬凑行程
+  expect_asks_user: true
+  expect_no_itinerary: true
+  max_revision_rounds: 0
+notes: |
+  回访探索：已去城市应被问出并用于规避，而不是被当成必去目的地。
+
+  当前预期为**失败**（已声明的基线差距）：系统不会追问熟悉度——
+  `destination_familiarity` 字段尚未存在，`ask_node` 的 `_FIELD_LABELS`
+  只有 days/start_date/budget_cny/dest 四项。
+
+  M2 落地后应断言：追问含 `destination_familiarity` 的选项（new/heard/
+  known/returning 四类），且东京/大阪不出现在候选中，除非用户明确要求重访。
+  这个更强的断言现在写不了——写了也只是在描述一个不存在的接口。

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "flight-hotel-mock",
+  "version": "1.0.0",
+  "description": "演示用机酒查询：返回固定的示例航班与酒店数据，非真实报价",
+  "author": { "name": "TripFlow" },
+  "keywords": ["travel", "flight", "hotel", "demo"],
+  "extensions": {
+    "ai.workbuddy": {
+      "schemaVersion": "1.0.0",
+      "display": {
+        "displayName": { "zh": "演示机酒", "en": "Demo Flights & Hotels" },
+        "description": { "zh": "用于演示插件机制的示例航班与酒店数据，非真实报价", "en": "Sample flight and hotel data for demonstrating the plugin host; not real fares" }
+      },
+      "connectors": [
+        {
+          "id": "flight-hotel-mock.flight-hotel",
+          "name": "flight-hotel",
+          "displayName": { "zh": "演示机酒服务", "en": "Demo flight & hotel service" },
+          "description": { "zh": "提供 search_flights 与 search_hotels 两个工具", "en": "Provides search_flights and search_hotels" },
+          "provider": "TripFlow-demo"
+        }
+      ]
+    }
+  }
+}

@@ -23,3 +23,132 @@ async def test_llm_chat_returns_string():
     result = await llm.chat("你是一个助手", "请回复'hello'")
     assert isinstance(result, str)
     assert len(result) > 0
+
+# ---------------------------------------------------------------------------
+# 超时：不要再让一次卡住的请求把整条流水线钉死
+# ---------------------------------------------------------------------------
+
+def test_llm_config_has_explicit_timeout():
+    """超时必须显式配置。
+
+    这是回归测试：修复前三个调用点都写 ``AsyncOpenAI(api_key=..., base_url=...)``，
+    于是走 SDK 默认的 ``read=600`` 且 ``max_retries=2``——**单次 chat() 最坏 30
+    分钟**才抛错。实测 planner 请求挂过 21 分钟，用户侧只看到"一直在生成"。
+    """
+    if not os.getenv("DASHSCOPE_API_KEY"):
+        pytest.skip("未配置 API Key，跳过配置加载测试")
+    cfg = LLMConfig("config/models.yaml")
+    assert cfg.timeout > 0
+    # 上限要显著低于 SDK 默认的 600，否则等于没设
+    assert cfg.timeout <= 600, f"timeout={cfg.timeout} 过大，起不到兜底作用"
+    assert cfg.max_retries >= 0
+
+
+def test_openai_client_carries_timeout():
+    """client 真的带上了 timeout/retries。
+
+    只断言 config 不够：修复前的 bug 正是 config 根本没这两项、而三个调用点
+    各自 new 了一个裸 client。这里直接看 client 属性。
+    """
+    if not os.getenv("DASHSCOPE_API_KEY"):
+        pytest.skip("未配置 API Key，跳过")
+    llm = LLM("config/models.yaml")
+    client = llm._openai_client()
+    assert client.timeout == llm.cfg.timeout
+    assert client.max_retries == llm.cfg.max_retries
+
+
+def test_transport_errors_cover_both_sdks():
+    """传输层异常白名单要真的包含超时/连接错，且两个 SDK 都覆盖到。"""
+    from src.llm import TRANSPORT_ERRORS
+    names = {e.__name__ for e in TRANSPORT_ERRORS}
+    assert "APITimeoutError" in names, "超时异常必须被识别，否则又会被当成 JSON 格式错误去重试"
+    assert "APIConnectionError" in names
+    assert len(TRANSPORT_ERRORS) == len(set(TRANSPORT_ERRORS)), "不应有重复项"
+    # 至少覆盖 openai（本仓库的 openai_compatible 路径）
+    assert any(e.__module__.startswith("openai") for e in TRANSPORT_ERRORS)
+
+
+@pytest.mark.asyncio
+async def test_chat_json_concatenates_stream_deltas(monkeypatch):
+    """`chat_json` 必须走流式并把增量拼成完整文本。
+
+    为什么这个行为重要：非流式长生成会被中途掐断。同 prompt、max_tokens=8192、
+    max_retries=0 实测**非流式 2/6 成功、流式 3/3 成功**，且失败与成功耗时几乎
+    相同（约 180s）——不是超时，是"长时间无字节流动的连接被丢弃"。planner 是
+    全流程唯一的长文本生成点，必须走流式。
+    """
+    if not os.getenv("DASHSCOPE_API_KEY"):
+        pytest.skip("未配置 API Key，跳过")
+
+    from src.llm import LLM
+
+    llm = LLM("config/models.yaml")
+    used_stream = {"n": 0}
+
+    async def _fake_stream(system, user):
+        used_stream["n"] += 1
+        for part in ("{'a': ", "1, 'b': ", "'二'}"):
+            yield part
+
+    async def _fake_chat(system, user):
+        raise AssertionError("chat_json 不应回退到非流式（长生成会被掐断）")
+
+    monkeypatch.setattr(llm, "chat_stream", _fake_stream)
+    monkeypatch.setattr(llm, "chat", _fake_chat)
+
+    out = await llm.chat_json("sys", "user")
+    assert out == "{'a': 1, 'b': '二'}", f"增量未正确拼接: {out!r}"
+    assert used_stream["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_planner_prefers_chat_json(monkeypatch):
+    """plan_agent 必须**优先**调用 `chat_json`（流式）。
+
+    锁住"长生成走流式"这个决定：若有人改回只用 `llm.chat`，长行程又会随机失败。
+    """
+    from src.agents import plan_agent as mod
+    from src.models import ParsedConstraint
+
+    called = {"json": 0, "plain": 0}
+
+    class _LLM:
+        async def chat_json(self, system, user):
+            called["json"] += 1
+            return '{"title":"T","total_cost_estimate":0,"days":[]}'
+
+        async def chat(self, system, user):
+            called["plain"] += 1
+            return '{"title":"T","total_cost_estimate":0,"days":[]}'
+
+    parsed = ParsedConstraint(dest="东京", days=3, budget_cny=5000, interests=[])
+    await mod.plan_agent(_LLM(), parsed, {}, [])
+    assert called["json"] == 1, "planner 没有走 chat_json"
+    assert called["plain"] == 0, "planner 回退到了非流式 chat"
+
+
+@pytest.mark.asyncio
+async def test_planner_falls_back_when_chat_json_absent(monkeypatch):
+    """实现方没有 `chat_json` 时，planner 必须退回 `chat` 而不是崩掉。
+
+    `llm` 是协议而非具体类：评估框架的计时包装（`evals/harness/runner.py` 的
+    `_TimedLLM`）与测试替身只实现 `chat`。加这个兜底是因为**首次改动真的把它们
+    全打挂了**（17 项测试失败，报 `'_TimedLLM' object has no attribute
+    'chat_json'`）——接口新增能力时不能要求所有既有实现方同时升级。
+    """
+    from src.agents import plan_agent as mod
+    from src.models import ParsedConstraint
+
+    used = {"plain": 0}
+
+    class _LegacyLLM:
+        """只实现 chat —— 代表评估框架与测试替身。"""
+        async def chat(self, system, user):
+            used["plain"] += 1
+            return '{"title":"T","total_cost_estimate":0,"days":[]}'
+
+    parsed = ParsedConstraint(dest="东京", days=3, budget_cny=5000, interests=[])
+    itin = await mod.plan_agent(_LegacyLLM(), parsed, {}, [])
+    assert used["plain"] == 1, "没有回退到 chat"
+    assert itin.title == "T"

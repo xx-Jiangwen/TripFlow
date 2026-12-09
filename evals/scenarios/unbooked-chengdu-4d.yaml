@@ -1,0 +1,19 @@
+# 未预订阶段：只给目的地、天数、预算，机酒都还没定
+# 期望：并行收集攻略/景点/机酒候选，生成受预算约束的行程
+id: unbooked-chengdu-4d
+stage: unbooked
+turns:
+  - "帮我规划成都4天，预算6000，喜欢美食和人文"
+expect:
+  days: 4
+  budget_cny: 6000
+  dest: 成都
+  locks: []
+  requires:
+    - flights      # 未预订需要机酒候选
+    - hotels
+    - attractions
+  max_cost_ratio: 1.0   # 总花费不得超过预算
+notes: |
+  基线场景。当前 mock 数据只覆盖东京/大阪，成都的航班与酒店会返回空，
+  这正是需要被如实标注的部分结果，而不是伪造数据。

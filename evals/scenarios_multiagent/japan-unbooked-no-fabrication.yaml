@@ -1,0 +1,36 @@
+# 新路线场景 3：机酒均未预订（M1 边界验收第 1 条）
+#
+# 路线验收原文：
+#   "主流程不需要调用航班/酒店 Mock 才能完成旅行规划。"
+#   新 §2.1："不虚构航班、酒店或报价。"
+#
+# 本场景是**已声明的基线失败项**，正对审计 §5 那条实证违反：
+# 成都场景实测机酒三分支全部 EMPTY，planner 仍产出 3 条 stay + 1 条
+# transport（含 source=llm:推理 的编造航班），行程状态却是 ok。
+#
+# 断言的是**条目类型**而非来源：编造的 stay 挂着 search:mcp，看起来"有
+# 证据"，但用户并没有订这家酒店。来源可信 ≠ 内容成立。
+#
+# 同时用 require_item_types 做正向对照：只断言"不得有 stay"的测试会把
+# "行程整个空掉"判为通过——那不是修复，是把能力删掉。
+id: japan-unbooked-no-fabrication
+stage: planning
+turns:
+  - "东京玩3天，机票酒店都还没订"
+expect:
+  days: 3
+  budget_cny: null
+  dest: 东京
+  expect_asks_user: false       # 目的地与天数都给了，不该追问
+  expect_itinerary: true        # 但要给出景点行程（不是拒绝服务）
+  forbid_item_types: [stay, transport, flight, hotel]
+  require_item_types: [poi]
+  max_revision_rounds: 2
+notes: |
+  新路线 §2.1 的执行样本：机酒未订时不得生成机酒条目。
+
+  当前预期为**失败**（已声明的基线失败项）：planner 会补出 stay/transport。
+  修复方向见审计 §5——改 planner，未订时标为待用户确认，而不是补数据。
+  **补齐 mock 数据在新路线下是错误方向**：那些数据不得作为面向用户的推荐。
+
+  为什么只断言类型不断言来源：见 fixtures_multiagent 同名 fixture 的注释。

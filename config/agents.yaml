@@ -1,0 +1,43 @@
+# Agent definitions (design §7.1). Host-enforced limits live here and are
+# applied in code (src/agent/loop.py), never as prompt text.
+main:
+  kind: llm_loop
+  description: 负责理解用户目标、直接调用已挂载工具，或把工作分派给交通住宿、目的地研究和行程规划子 Agent
+  model: qwen-fast          # routing / dialogue: short output, low latency
+  disable_thinking: true    # thinking tokens starve the output budget on DashScope
+  max_steps: 6              # LLM calls with tools per turn; then one forced final answer without tools
+  max_parallel_tool_calls: 4
+  turn_deadline_s: 240
+  context_budget_tokens: 6000
+  resolver_confidence_threshold: 0.5
+  resolver_timeout_s: 8
+  resolver_model: qwen-fast
+  topic_summary_char_cap: 400
+  artifact_get_max_chars: 4000
+  memory_context_tokens: 600
+
+transport:
+  kind: llm_loop
+  description: 查询航班、火车、酒店等交通住宿信息
+  model: qwen-fast
+  disable_thinking: true
+  max_steps: 4
+  max_parallel_tool_calls: 2
+  turn_deadline_s: 120
+  context_budget_tokens: 4000
+
+research:
+  kind: llm_loop
+  description: 查目的地攻略、景点 POI、当地玩法，带来源
+  model: qwen-fast
+  disable_thinking: true
+  max_steps: 4
+  max_parallel_tool_calls: 2
+  turn_deadline_s: 120
+  context_budget_tokens: 4000
+
+trip_planner:
+  kind: graph
+  description: 根据已确认的目的地、天数、偏好生成逐日行程；会自动检索、校验与修订
+  max_steps: 1
+  turn_deadline_s: 240

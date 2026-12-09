@@ -1,0 +1,26 @@
+{
+  "_comment": "城市与天数一次给全（东京/3天）。param_extract 一次产出必填字段，complete=true，不经过任何澄清路径。plan 只引用 search:osm 来源——fixture 里检索分支确实会返回数据，来源可核验。",
+  "query_rewrite": "东京玩3天，机酒都还没订",
+  "intent": "{\"intent\": \"travel\", \"reply\": \"好的！\"}",
+  "param_extract": {
+    "content": null,
+    "tool_calls": [
+      {
+        "name": "travel_plan",
+        "arguments": {
+          "dest": "东京",
+          "days": 3,
+          "members": ["成人"],
+          "interests": ["美食"]
+        }
+      }
+    ]
+  },
+  "rag": {
+    "answer": "东京美食攻略摘要",
+    "chunks": []
+  },
+  "plan": [
+    "{\"title\": \"东京3日行程\", \"total_cost_estimate\": 0, \"days\": [{\"day_index\": 1, \"theme\": \"浅草与上野\", \"cost_estimate\": 0, \"items\": [{\"type\": \"poi\", \"name\": \"浅草寺\", \"time\": \"09:00\", \"duration_min\": 90, \"cost\": 0, \"lat\": 35.7148, \"lng\": 139.7967, \"source\": \"search:osm\"}]}, {\"day_index\": 2, \"theme\": \"涩谷与原宿\", \"cost_estimate\": 0, \"items\": [{\"type\": \"poi\", \"name\": \"明治神宫\", \"time\": \"09:00\", \"duration_min\": 90, \"cost\": 0, \"lat\": 35.6764, \"lng\": 139.6993, \"source\": \"search:osm\"}]}, {\"day_index\": 3, \"theme\": \"上野与浅草\", \"cost_estimate\": 0, \"items\": [{\"type\": \"poi\", \"name\": \"上野公园\", \"time\": \"09:00\", \"duration_min\": 90, \"cost\": 0, \"lat\": 35.7141, \"lng\": 139.7744, \"source\": \"search:osm\"}]}]}"
+  ]
+}

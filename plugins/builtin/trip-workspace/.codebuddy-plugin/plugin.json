@@ -1,0 +1,26 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "trip-workspace",
+  "version": "1.0.0",
+  "description": "把已生成的行程保存到当前用户的旅行工作区",
+  "author": { "name": "TripFlow" },
+  "keywords": ["trip", "workspace", "itinerary"],
+  "extensions": {
+    "ai.workbuddy": {
+      "schemaVersion": "1.0.0",
+      "display": {
+        "displayName": { "zh": "旅行工作区", "en": "Trip Workspace" },
+        "description": { "zh": "保存行程到当前登录用户的旅行工作区", "en": "Save an itinerary to the current user's trip workspace" }
+      },
+      "connectors": [
+        {
+          "id": "trip-workspace.workspace",
+          "name": "workspace",
+          "displayName": { "zh": "旅行工作区", "en": "Trip workspace" },
+          "description": { "zh": "提供 save_itinerary 工具", "en": "Provides save_itinerary" },
+          "provider": "TripFlow"
+        }
+      ]
+    }
+  }
+}

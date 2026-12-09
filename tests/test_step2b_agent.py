@@ -1,0 +1,455 @@
+"""Step 2b acceptance: resolver, topic layering, summaries, and artifact_get."""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+
+import httpx
+import pytest
+import pytest_asyncio
+
+from src.agent.builtin_tools import artifact_get
+from src.agent.intent import RelatedTopic, TurnIntent
+from src.agent.loop import AgentConfig, AgentRunner
+from src.agent.resolver import ResolverConfig, TurnResolver, guard_rewrite
+from src.agent.router import get_agent_runner
+from src.agent.store import MySQLConversationStore
+from src.agent.topics import (
+    degraded_index_lines,
+    schedule_topic_summary,
+    summarize_topic,
+    wait_background_summaries,
+)
+from src.agent.transcript import TurnRecorder, assemble_topic_context
+from src.api import app
+from src.plugin_host.outcome import Artifact
+from src.plugin_host.registry import PluginRegistry
+from src.plugin_host.runtime import PluginHost
+from tests.agent_fakes import ScriptedLLM, call, parse_sse
+
+HEADERS = {"X-Requested-With": "XMLHttpRequest"}
+
+
+@pytest_asyncio.fixture
+async def api_pool(trip_pool):
+    previous = getattr(app.state, "trip_pool", None)
+    app.state.trip_pool = trip_pool
+    app.dependency_overrides.clear()
+    try:
+        yield trip_pool
+    finally:
+        app.dependency_overrides.clear()
+        app.state.trip_pool = previous
+
+
+def _resolver_json(kind: str = "continue", *, topic_id=None, rewritten="",
+                   confidence: float = 0.9, related=None, needs_history=False) -> str:
+    return json.dumps({
+        "kind": kind,
+        "topic_id": topic_id,
+        "rewritten": rewritten,
+        "related": related or [],
+        "needs_history": needs_history,
+        "confidence": confidence,
+    }, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_pending_date_short_answer_is_rule_only_and_template_rewritten(trip_pool):
+    store = MySQLConversationStore(trip_pool)
+    user = "resolver-date"
+    first = await store.begin_turn(user, None, "我想去成都")
+    topic = await store.create_topic(
+        user, first.conversation_id, turn_index=first.turn_index,
+        title="成都旅行", destination="成都",
+    )
+    await store.finish_turn(
+        user, first.conversation_id, first.turn_index,
+        [{"role": "assistant", "content": "多久去？", "tool_calls": None, "summary": None}],
+        topic_id=topic["topic_id"], trip_id=topic["trip_id"],
+    )
+    await store.set_pending_need_input(user, first.conversation_id, {
+        "topic_id": topic["topic_id"], "slot": "start_date",
+        "question": "多久去", "options": [],
+    })
+    second = await store.begin_turn(user, first.conversation_id, "12.21号")
+    model = ScriptedLLM([])
+    resolved = await TurnResolver(store, model).resolve(
+        user, first.conversation_id,
+        message="12.21号", turn_index=second.turn_index, history=second.history,
+    )
+
+    assert model.calls == []
+    assert resolved.intent.kind == "answer_pending"
+    assert resolved.intent.slot_answers == {"start_date": "2026-12-21"}
+    assert resolved.intent.rewritten == "我想 2026-12-21 出发去成都"
+    context = await store.current_context(user, first.conversation_id)
+    state = context["travel_state"]
+    assert state["start_date"]["value"] == "2026-12-21"
+    assert state["start_date"]["status"] == "user_provided"
+    assert await store.get_pending_need_input(user, first.conversation_id) is None
+
+
+@pytest.mark.asyncio
+async def test_multi_topic_ambiguity_pauses_and_choice_keeps_tokyo_state(api_pool):
+    trip_pool = api_pool
+    for route in list(app.router.routes):
+        if getattr(route, "path", None) == "/api/agent/chat":
+            break
+    registry = await PluginRegistry().load()
+    scripts = [
+        (_resolver_json("new_topic", rewritten="我想下周六去东京玩5天"), "东京五日计划已记下。"),
+        (_resolver_json("continue"), "第一天去浅草。"),
+        (_resolver_json("continue"), "第二天去上野。"),
+        (_resolver_json("continue"), "第三天去银座。"),
+        (_resolver_json("continue"), "第四天去台场。"),
+        (_resolver_json("new_topic"), "签证通常需要几个工作日。"),
+        (_resolver_json("continue"), "还需要申请表和照片。"),
+        (None, "已回到东京行程。"),
+        (_resolver_json("new_topic"), ""),
+        (None, "已另开杭州行程。"),
+    ]
+    resolver_models: list[ScriptedLLM] = []
+    main_models: list[ScriptedLLM] = []
+
+    def runner():
+        resolver_reply, main_reply = scripts.pop(0)
+        resolver_model = ScriptedLLM([] if resolver_reply is None else [resolver_reply])
+        main_model = ScriptedLLM([] if not main_reply else [main_reply])
+        resolver_models.append(resolver_model)
+        main_models.append(main_model)
+        return AgentRunner(
+            main_model, PluginHost(registry), AgentConfig(),
+            resolver_llm=resolver_model,
+        )
+
+    app.dependency_overrides[get_agent_runner] = runner
+    headers = {**HEADERS, "X-User-Id": "multi-topic"}
+    messages = [
+        "我想下周六去东京玩5天", "第一天浅草", "第二天上野", "第三天银座", "第四天台场",
+        "日本签证要多久", "还需要什么材料", "回到东京那趟",
+        "换成杭州", "另开",
+    ]
+    responses = []
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            sid = None
+            for message in messages:
+                body = {"message": message}
+                if sid:
+                    body["session_id"] = sid
+                response = await client.post("/api/agent/chat", headers=headers, json=body)
+                assert response.status_code == 200, response.text
+                events = parse_sse(response.text)
+                responses.append(events)
+                sid = sid or dict(events)["session"]["session_id"]
+    finally:
+        app.dependency_overrides.clear()
+
+    assert resolver_models[7].calls == []
+    assert main_models[8].calls == []
+    ambiguity = responses[8]
+    assert [name for name, _ in ambiguity] == ["session", "intent", "need_input", "done"]
+    assert dict(ambiguity)["need_input"] == {
+        "question": "换成杭州，还是另开一趟？",
+        "options": ["替换", "另开"],
+        "field": "topic_mode",
+    }
+    assert dict(ambiguity)["done"] == {"reason": "need_input"}
+
+    async with trip_pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT turn_index, topic_id, trip_id, role, intent FROM conversation_messages "
+                "WHERE conversation_id=%s ORDER BY turn_index, seq", (sid,),
+            )
+            rows = list(await cur.fetchall())
+            await cur.execute(
+                "SELECT topic_id, title, trip_id FROM conversation_topics "
+                "WHERE conversation_id=%s ORDER BY created_at", (sid,),
+            )
+            topics = list(await cur.fetchall())
+            await cur.execute(
+                "SELECT trip_id, travel_state FROM trips WHERE trip_id IN "
+                "(SELECT trip_id FROM conversation_topics WHERE conversation_id=%s)", (sid,),
+            )
+            trips = list(await cur.fetchall())
+        await conn.commit()
+    assert all(row["topic_id"] for row in rows)
+    user_rows = [row for row in rows if row["role"] == "user"]
+    assert all(row["intent"] for row in user_rows)
+    tokyo = next(topic for topic in topics if topic["title"].startswith("东京"))
+    visa = next(topic for topic in topics if topic["title"] == "签证问题")
+    hangzhou = next(topic for topic in topics if topic["title"].startswith("杭州"))
+    assert {row["topic_id"] for row in rows if 1 <= row["turn_index"] <= 5} == {tokyo["topic_id"]}
+    assert {row["topic_id"] for row in rows if 6 <= row["turn_index"] <= 7} == {visa["topic_id"]}
+    assert {row["topic_id"] for row in rows if 8 <= row["turn_index"] <= 9} == {tokyo["topic_id"]}
+    assert {row["topic_id"] for row in rows if row["turn_index"] == 10} == {hangzhou["topic_id"]}
+    assert hangzhou["trip_id"] and hangzhou["trip_id"] != tokyo["trip_id"]
+    by_trip = {
+        row["trip_id"]: (
+            json.loads(row["travel_state"]) if isinstance(row["travel_state"], str)
+            else row["travel_state"]
+        ) for row in trips
+    }
+    tokyo_state = by_trip[tokyo["trip_id"]]
+    assert tokyo_state["dest"]["value"] == "东京"
+    assert tokyo_state["start_date"]["value"] == "2026-12-19"
+    assert by_trip[hangzhou["trip_id"]]["dest"]["value"] == "杭州"
+
+    # Rule 4 never writes the new destination into the current trip.
+    assert sum(
+        1 for state in by_trip.values()
+        for key in ("dest", "start_date", "members")
+        if state.get(key, {}).get("status") == "user_confirmed"
+        and state[key].get("updated_turn") in (9, 10)
+    ) == 0
+
+
+@pytest.mark.asyncio
+async def test_low_confidence_and_invalid_json_fall_back_and_still_stream(api_pool):
+    trip_pool = api_pool
+    store = MySQLConversationStore(trip_pool)
+    registry = await PluginRegistry().load()
+    cases = [
+        _resolver_json("new_topic", rewritten="伪造大阪", confidence=0.2),
+        "{not json",
+    ]
+    for index, resolver_output in enumerate(cases):
+        turn = await store.begin_turn(f"fallback-{index}", None, "先聊聊")
+        resolved = await TurnResolver(
+            store, ScriptedLLM([resolver_output]),
+            ResolverConfig(confidence_threshold=0.5),
+        ).resolve(
+            f"fallback-{index}", turn.conversation_id,
+            message="先聊聊", turn_index=turn.turn_index, history=turn.history,
+        )
+        assert resolved.intent.kind == "continue"
+        assert resolved.intent.source == "fallback"
+
+    def runner():
+        return AgentRunner(
+            ScriptedLLM(["仍然可以正常回复。"]), PluginHost(registry), AgentConfig(),
+            resolver_llm=ScriptedLLM([_resolver_json("new_topic", confidence=0.1)]),
+        )
+
+    app.dependency_overrides[get_agent_runner] = runner
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            response = await client.post(
+                "/api/agent/chat",
+                headers={**HEADERS, "X-User-Id": "fallback-api"},
+                json={"message": "先聊聊"},
+            )
+    finally:
+        app.dependency_overrides.clear()
+    names = [name for name, _ in parse_sse(response.text)]
+    assert "text_delta" in names and names[-1] == "done"
+
+
+def test_rewrite_guard_rejects_entity_not_in_context(caplog):
+    rewritten, rejected = guard_rewrite(
+        "那大阪那趟也帮我看看", "那趟呢", [], [], date(2026, 12, 9),
+    )
+    assert rewritten == "那趟呢"
+    assert "大阪" in rejected
+    assert "rewrite_rejected" in caplog.text
+
+
+def _row(turn: int, seq: int, role: str, content: str, *, topic: str | None = None,
+         tool_calls=None) -> dict:
+    return {
+        "turn_index": turn, "seq": seq, "role": role, "content": content,
+        "topic_id": topic, "tool_calls": tool_calls, "summary": None,
+    }
+
+
+def test_context_layer_order_budget_eviction_and_no_raw_artifact_data():
+    rows = [
+        _row(1, 0, "user", "东京第一轮", topic="tokyo"),
+        _row(1, 1, "assistant", "东京回答一", topic="tokyo"),
+        _row(2, 0, "user", "签证问题", topic="visa"),
+        _row(2, 1, "assistant", "签证回答", topic="visa"),
+        _row(3, 0, "user", "东京第三轮", topic="tokyo"),
+        _row(3, 1, "assistant", "东京回答三", topic="tokyo"),
+        _row(4, 0, "user", "东京第四轮", topic="tokyo",
+             tool_calls={"artifact_id": "a1"}),
+        _row(4, 1, "assistant", "[artifact:a1 已展示]", topic="tokyo"),
+    ]
+    intent = TurnIntent(
+        kind="continue", topic_id="tokyo", rewritten="东京第四轮，也看艺术馆",
+        related=[RelatedTopic(topic_id="visa", why="入境要求")], source="model",
+    )
+    assembly = assemble_topic_context(
+        rows,
+        system_prompt="stable-prefix",
+        user_message="也看艺术馆",
+        intent=intent,
+        current_topic={
+            "topic_id": "tokyo", "title": "东京旅行", "status": "active",
+            "last_turn_index": 4, "trip_id": "t1",
+            "travel_state": {"dest": {"value": "东京", "status": "user_provided"}},
+            "block": {"topic_id": "tokyo", "title": "东京旅行", "turn_ranges": [[3, 4]],
+                      "decisions": ["选了美术馆路线"], "rejected": [],
+                      "open_questions": [], "artifacts": []},
+        },
+        topics=[
+            {"topic_id": "tokyo", "title": "东京旅行", "status": "active",
+             "last_turn_index": 4, "trip_id": "t1", "block": None},
+            {"topic_id": "visa", "title": "签证问题", "status": "active",
+             "last_turn_index": 2, "trip_id": None,
+             "block": {"topic_id": "visa", "title": "签证问题", "turn_ranges": [[2, 2]],
+                       "decisions": ["准备了申请表"], "rejected": [],
+                       "open_questions": [], "artifacts": []}},
+        ],
+        travel_state={"dest": {"value": "东京", "status": "user_provided"}},
+        artifact_cards=[{"id": "a1", "title": "东京结果", "renderer": "poi-list"}],
+        budget_tokens=90,
+    )
+    assert assembly.evicted_current_rows
+    assert 1 not in assembly.included_turns and 3 in assembly.included_turns
+    serialized = json.dumps(assembly.messages, ensure_ascii=False)
+    assert "冲突时以状态为准" in serialized
+    assert "准备了申请表" in serialized
+    assert "- a1 | 东京结果" in serialized
+    assert "也看艺术馆" in serialized and "TurnIntent" in serialized
+    assert "secret_payload" not in serialized and '"data"' not in serialized
+    state_position = next(i for i, m in enumerate(assembly.messages) if "冲突时以状态为准" in m["content"])
+    block_position = next(i for i, m in enumerate(assembly.messages) if "准备了申请表" in m["content"])
+    raw_position = next(i for i, m in enumerate(assembly.messages) if m["content"] == "东京第三轮")
+    assert state_position < block_position < raw_position
+
+
+@pytest.mark.asyncio
+async def test_topic_blocks_merge_ranges_strip_state_and_refuse_stale_write(trip_pool):
+    old_rows = [
+        _row(3, 0, "user", "东京方案 A"),
+        _row(9, 0, "user", "东京方案定稿"),
+    ]
+    new_rows = [
+        _row(15, 0, "user", "再回到东京的路线"),
+        _row(16, 0, "assistant", "把东京路线放进第二天"),
+    ]
+    topic = {
+        "topic_id": "topic-summary", "title": "东京旅行", "trip_id": "trip-1",
+        "block": {
+            "topic_id": "topic-summary", "title": "东京旅行", "trip_id": "trip-1",
+            "turn_ranges": [[3, 3], [9, 9]], "decisions": ["选东京路线"],
+            "rejected": [], "open_questions": [], "artifacts": [], "summary_version": 0,
+        },
+        "summary_version": 0,
+    }
+    llm = ScriptedLLM([json.dumps({
+        "decisions": ["东京路线改为第二天", "保留银座购物"],
+        "rejected": ["取消大阪购物"],
+        "open_questions": [],
+    }, ensure_ascii=False)])
+    result = await summarize_topic(
+        llm, topic=topic, evicted_rows=old_rows + new_rows,
+        travel_state={"dest": {"value": "东京", "status": "user_provided"}},
+    )
+    assert result.block is not None
+    assert result.block.turn_ranges == [[3, 3], [9, 9], [15, 16]]
+    assert "东京" not in json.dumps(
+        {k: getattr(result.block, k) for k in ("decisions", "rejected", "open_questions")},
+        ensure_ascii=False,
+    )
+    store = MySQLConversationStore(trip_pool)
+    user = "summary-owner"
+    turn = await store.begin_turn(user, None, "东京摘要")
+    created = await store.create_topic(
+        user, turn.conversation_id, turn_index=turn.turn_index,
+        title="东京旅行", destination="东京",
+    )
+    assert await store.save_topic_block(
+        user, turn.conversation_id, created["topic_id"],
+        result.block.model_dump(mode="json"), expected_version=0,
+    )
+    assert not await store.save_topic_block(
+        user, turn.conversation_id, created["topic_id"],
+        result.block.model_dump(mode="json"), expected_version=0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_topic_summary_failure_degrades_to_index_and_does_not_throw(trip_pool):
+    result = await summarize_topic(
+        ScriptedLLM([RuntimeError("summary down")]),
+        topic={"topic_id": "t", "title": "东京", "trip_id": None},
+        evicted_rows=[_row(2, 0, "user", "东京第一天探店。")],
+        travel_state=None,
+    )
+    assert result.block is None
+    assert result.index_lines == ["第 2 轮：东京第一天探店。"]
+    assert degraded_index_lines([_row(2, 0, "user", "东京第一天探店。")]) == result.index_lines
+
+    store = MySQLConversationStore(trip_pool)
+    user = "summary-failure"
+    turn = await store.begin_turn(user, None, "东京探店")
+    created = await store.create_topic(
+        user, turn.conversation_id, turn_index=turn.turn_index,
+        title="东京旅行", destination="东京",
+    )
+    schedule_topic_summary(
+        store, ScriptedLLM([RuntimeError("summary down")]),
+        user_id=user, conversation_id=turn.conversation_id,
+        topic=created,
+        evicted_rows=[_row(1, 0, "user", "东京第一天探店。")],
+        travel_state={"dest": {"value": "东京", "status": "user_provided"}},
+    )
+    await wait_background_summaries()
+    context = await store.resolver_context(user, turn.conversation_id)
+    block = next(topic for topic in context.topics if topic["topic_id"] == created["topic_id"])["block"]
+    assert block["degraded_index"] == ["第 1 轮：东京第一天探店。"]
+
+
+@pytest.mark.asyncio
+async def test_artifact_get_own_and_foreign_have_no_existence_leak(trip_pool):
+    store = MySQLConversationStore(trip_pool)
+    owner = "artifact-owner"
+    turn = await store.begin_turn(owner, None, "结果卡片")
+    artifact = Artifact(
+        id="artifact-own", renderer="poi-list", title="东京地点",
+        data={"pois": [{"name": "浅草寺", "secret_payload": "x" * 6000}]},
+        provenance={"plugin": "poi-search", "tool": "search_pois", "demo": False},
+    )
+    await store.save_artifact(owner, turn.conversation_id, turn.turn_index, "call", artifact)
+
+    own = await artifact_get(
+        artifact.id, user_id=owner, conversation_id=turn.conversation_id,
+        getter=store.get_artifact_for_conversation, max_chars=500,
+    )
+    foreign = await artifact_get(
+        artifact.id, user_id="foreign-user", conversation_id=turn.conversation_id,
+        getter=store.get_artifact_for_conversation, max_chars=500,
+    )
+    assert own.status == "OK" and "浅草寺" in own.content
+    assert "摘录已截断" in own.content and len(own.content) < 1000
+    assert foreign.status == "ERROR"
+    assert "不存在" in foreign.content and "浅草寺" not in foreign.content
+
+    from src.plugin_host.outcome import ToolStatus
+    from src.llm import LLMResponse, ToolCall
+    model = ScriptedLLM([
+        LLMResponse(tool_calls=[ToolCall(
+            id="get-1", name="artifact_get",
+            arguments=json.dumps({"id": artifact.id}),
+        )]),
+        "已读取卡片。",
+    ])
+    recorder = TurnRecorder()
+    events = [item async for item in AgentRunner(
+        model, PluginHost(await PluginRegistry().load()), AgentConfig(),
+        artifact_getter=store.get_artifact_for_conversation,
+    ).run(
+        [{"role": "user", "content": "打开卡片"}],
+        recorder,
+        context={"user_id": owner, "conversation_id": turn.conversation_id},
+    )]
+    assert any(name == "tool_result" and data["status"] == ToolStatus.OK
+               for name, data in events)

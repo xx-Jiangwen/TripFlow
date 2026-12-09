@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "1.0.0",
+  "mount": ["transport"],
+  "dataClass": "demo",
+  "inProcess": { "flight-hotel": "./server/server.py:mcp" },
+  "servers": { "flight-hotel": { "timeoutS": 10 } },
+  "tools": {
+    "search_flights": { "renderer": "flight-list", "summary": "count", "displayName": "演示机酒 · 航班" },
+    "search_hotels": { "renderer": "hotel-list", "summary": "count", "displayName": "演示机酒 · 酒店" }
+  }
+}

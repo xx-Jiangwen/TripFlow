@@ -17,9 +17,26 @@ dependencies = [
     "rich>=13.0",
     "redis>=5.0",
     "aiomysql>=0.2.0",
-    "elasticsearch>=8.11.0",
+    # 必须 <9：官方客户端**大版本要与服务端一致**，9.x 连 ES 8 会直接报
+    # "the client noticed that the server is not Elasticsearch and we do not
+    # support this unknown product"。而只写 >=8.11 会让解析器装到 9.x——
+    # 之前就发生过。上限钉死，下限跟服务端（8.19.23）同在 8.19 线。
+    "elasticsearch>=8.19,<9",
     "cryptography>=42.0",
     "httpx>=0.27",
+    # Web 层依赖。此前**完全没声明**：`src/api.py` 一 import 就 ModuleNotFoundError，
+    # 而全仓 grep 只在 `docs/superpowers/plans/` 的设计稿里出现过 fastapi 字样。
+    # 后果是"新克隆装完依赖，服务端起不来"，且因为测试不 import api（只测编排层），
+    # 持续集成一直是绿的——缺的是**运行时**依赖，不是测试依赖。
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "argon2-cffi>=23.1",
+    "mcp==2.3.0",
+    # MCP 2.3's streamable-HTTP client uses httpx2 and accepts a configured
+    # AsyncClient for auth headers and response-status observation.
+    "httpx2>=2.16,<3",
+    # Tool-argument validation against MCP inputSchema (src/plugin_host/runtime.py).
+    "jsonschema>=4.20",
 ]
 
 [project.optional-dependencies]
@@ -27,3 +44,21 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
 ]
+
+[tool.pytest.ini_options]
+# 夹具与用例必须共用同一个事件循环。
+#
+# 这是**实测出来的**，不是预防性配置：pytest-asyncio 从 1.0 起，异步夹具默认
+# 与用例各拿一个循环（fixture 作用域独立）。而 aiomysql 的连接池**绑定创建它
+# 的那个循环**——在循环 A 建、在循环 B 用，`pool.acquire()` 的 future 永远不会
+# 被唤醒，表现为**静默挂死**（不是报错、不是超时，是整个测试进程停在那儿）。
+# 实测一次挂满 15 分钟，直到人工 kill。
+#
+# 症状与原因的距离极远：报出来的是"测试没输出"，而真因是事件循环归属。
+# 直接跑脚本复现不出来（脚本里 asyncio.run 只建一个循环，建与用同源），
+# 所以"我本地手测是好的"在这类缺陷上完全不构成证据。
+#
+# 设为 session 作用域：整个测试会话一个循环，夹具与全部用例都用它。
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"

@@ -1,0 +1,98 @@
+{
+  "mode": "offline-recorded-llm",
+  "cases": [
+    {
+      "id": "direct-flight",
+      "message": "下周六上海去东京的机票有哪些？",
+      "recorded_tools": ["flight_hotel_mock__search_flights"],
+      "expected": ["flight_hotel_mock__search_flights"]
+    },
+    {
+      "id": "single-planner",
+      "message": "帮我排一个东京4天行程",
+      "recorded_tools": ["delegate_trip_planner"],
+      "expected": ["delegate_trip_planner"]
+    },
+    {
+      "id": "poi-research",
+      "message": "东京有哪些值得去的寺庙？",
+      "recorded_tools": ["delegate_research"],
+      "expected": ["delegate_research"]
+    },
+    {
+      "id": "food-research",
+      "message": "大阪有什么本地人常去的餐厅？",
+      "recorded_tools": ["delegate_research"],
+      "expected": ["delegate_research"]
+    },
+    {
+      "id": "transport-hotels",
+      "message": "东京新宿附近住哪里方便？",
+      "recorded_tools": ["delegate_transport"],
+      "expected": ["delegate_transport"]
+    },
+    {
+      "id": "parallel-flight-plan",
+      "message": "下周六上海去东京，帮我看机票再排4天行程",
+      "recorded_tools": ["delegate_transport", "delegate_trip_planner"],
+      "expected": ["delegate_transport", "delegate_trip_planner"],
+      "gate": "parallel"
+    },
+    {
+      "id": "revise-itinerary",
+      "message": "第2天太赶了，帮我改轻松一点",
+      "recorded_tools": ["delegate_trip_planner"],
+      "expected": ["delegate_trip_planner"]
+    },
+    {
+      "id": "save-write-confirm",
+      "message": "把这份行程保存到我的旅行工作区",
+      "recorded_tools": ["trip_workspace__save_itinerary"],
+      "expected": ["trip_workspace__save_itinerary"],
+      "gate": "confirm"
+    },
+    {
+      "id": "ctrip-needs-auth",
+      "message": "用携程问道查上海到东京的航班",
+      "recorded_tools": ["ctrip_wendao__search_info"],
+      "expected": ["ctrip_wendao__search_info"],
+      "gate": "auth_required"
+    },
+    {
+      "id": "chitchat-hello",
+      "message": "你好",
+      "recorded_tools": [],
+      "expected": []
+    },
+    {
+      "id": "chitchat-thanks",
+      "message": "谢谢，今天就先聊到这里",
+      "recorded_tools": [],
+      "expected": []
+    },
+    {
+      "id": "planner-preference",
+      "message": "东京三日游，安排得舒适一点",
+      "recorded_tools": ["delegate_trip_planner"],
+      "expected": ["delegate_trip_planner"]
+    },
+    {
+      "id": "research-shrine",
+      "message": "京都哪些神社适合清晨去？",
+      "recorded_tools": ["delegate_research"],
+      "expected": ["delegate_research"]
+    },
+    {
+      "id": "train-transport",
+      "message": "大阪到东京坐新干线方便吗？",
+      "recorded_tools": ["delegate_transport"],
+      "expected": ["delegate_transport"]
+    },
+    {
+      "id": "edit-duration",
+      "message": "刚才那趟东京行程改成5天",
+      "recorded_tools": ["delegate_trip_planner"],
+      "expected": ["delegate_trip_planner"]
+    }
+  ]
+}

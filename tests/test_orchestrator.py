@@ -18,6 +18,10 @@ async def test_orchestrator_full_pipeline():
     assert result.itinerary.status in ("ok", "partial")
 
 
+@pytest.mark.skipif(
+    not os.getenv("ANTHROPIC_API_KEY") and not os.getenv("DASHSCOPE_API_KEY") and not os.getenv("OPENAI_API_KEY"),
+    reason="需要 LLM API key 才能运行端到端测试",
+)
 @pytest.mark.asyncio
 async def test_orchestrator_handles_invalid_dest():
     """测试无效目的地降级"""
