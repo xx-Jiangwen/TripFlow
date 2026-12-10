@@ -1,7 +1,7 @@
 # tests/test_search_agent.py
 import os
 import pytest
-from src.agents.search_agent import search_agent
+from src.agents.search_agent import search_agent, search_flights
 from src.mcp_server import MockMCPServer
 from src.models import ParsedConstraint
 
@@ -39,3 +39,22 @@ async def test_search_agent_returns_categories_with_mock_provider():
     assert "attractions" in result
     assert len(result["attractions"]) > 0
     assert result["attractions"][0]["name"]
+
+
+@pytest.mark.asyncio
+async def test_flight_search_uses_parsed_origin():
+    class RecordingMock(MockMCPServer):
+        def __init__(self):
+            super().__init__()
+            self.flight_args = None
+
+        def search_flights(self, origin, dest, date=None):
+            self.flight_args = (origin, dest, date)
+            return super().search_flights(origin, dest, date)
+
+    mcp = RecordingMock()
+    parsed = ParsedConstraint(
+        dest="成都", origin="杭州", days=5, start_date="2026-12-14",
+    )
+    await search_flights(mcp, parsed)
+    assert mcp.flight_args == ("杭州", "成都", "2026-12-14")

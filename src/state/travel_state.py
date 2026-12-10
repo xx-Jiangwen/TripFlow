@@ -118,6 +118,7 @@ class TravelState(BaseModel):
 
     # 核心字段，各自带状态
     dest: FieldValue = Field(default_factory=FieldValue)
+    origin: FieldValue = Field(default_factory=FieldValue)
     days: FieldValue = Field(default_factory=FieldValue)
     budget_cny: FieldValue = Field(default_factory=FieldValue)
     start_date: FieldValue = Field(default_factory=FieldValue)
@@ -166,6 +167,7 @@ class TravelState(BaseModel):
 
         return ParsedConstraint(
             dest=self.get("dest", ""),
+            origin=self.get("origin"),
             days=self.get("days", 1),
             budget_cny=self.get("budget_cny"),
             start_date=self.get("start_date"),

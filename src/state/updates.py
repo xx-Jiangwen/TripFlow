@@ -26,7 +26,9 @@ _ORDER: dict[FieldStatus, int] = {
     FieldStatus.BOOKED: 5,
 }
 
-TRACKED_FIELDS = ("dest", "days", "budget_cny", "start_date", "members", "interests")
+TRACKED_FIELDS = (
+    "dest", "origin", "days", "budget_cny", "start_date", "members", "interests",
+)
 
 
 @dataclass

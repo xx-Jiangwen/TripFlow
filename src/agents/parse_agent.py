@@ -27,6 +27,7 @@ SYSTEM_PROMPT = f"""你是将用户自然语言转为结构化旅行约束的解
 Schema:
 {{
   "dest": "城市名(必须在支持白名单)",
+  "origin": "出发城市|null",
   "days": int(1-30),
   "budget_cny": int|null,
   "start_date": "YYYY-MM-DD|null",

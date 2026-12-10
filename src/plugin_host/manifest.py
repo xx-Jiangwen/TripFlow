@@ -71,7 +71,8 @@ _TF_SERVER_KEYS = {
 }
 _TF_HEDGE_KEYS = {"intervalS", "maxInFlight", "totalS"}
 _TF_TOOL_KEYS = {
-    "renderer", "extract", "confirm", "summary", "displayName", "idempotent", "cache",
+    "renderer", "extract", "confirm", "summary", "displayName", "idempotent",
+    "cache", "inputSchema",
 }
 _TF_CACHE_KEYS = {"ttlS"}
 
@@ -94,6 +95,7 @@ class ToolSpec:
     display_name: str | None = None
     idempotent: bool = False
     cache_ttl_s: float | None = None
+    input_schema: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -615,6 +617,20 @@ def _validate_tripflow(root: Path, servers: dict[str, dict], errors: list[str], 
                 errors.append(f"{cache_where}.ttlS 必须在 (0, 604800] 内")
         if "extract" in spec and not isinstance(spec["extract"], str):
             errors.append(f"{where}.extract 必须是字符串")
+        input_schema = spec.get("inputSchema")
+        if input_schema is not None:
+            if not isinstance(input_schema, dict):
+                errors.append(f"{where}.inputSchema 必须是 JSON Schema 对象")
+            else:
+                if input_schema.get("type", "object") != "object":
+                    errors.append(f"{where}.inputSchema.type 必须是 object")
+                properties = input_schema.get("properties", {})
+                if not isinstance(properties, dict):
+                    errors.append(f"{where}.inputSchema.properties 必须是对象")
+                required = input_schema.get("required", [])
+                if (not isinstance(required, list)
+                        or not all(isinstance(item, str) for item in required)):
+                    errors.append(f"{where}.inputSchema.required 必须是字符串数组")
     return ext
 
 
@@ -656,7 +672,8 @@ def load_manifest(path: str | Path, *, builtin: bool = False) -> PluginManifest:
                             float(spec["cache"]["ttlS"])
                             if isinstance(spec.get("cache"), dict)
                             and "ttlS" in spec["cache"] else None
-                        ))
+                        ),
+                        input_schema=dict(spec.get("inputSchema") or {}))
         for tname, spec in (ext.get("tools") or {}).items()
     }
     return PluginManifest(

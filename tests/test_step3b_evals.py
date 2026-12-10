@@ -27,6 +27,10 @@ def test_step3b_eval_runs_offline_and_prints_gated_summary():
     assert result.returncode == 0, result.stdout + result.stderr
     assert "recorded LLM responses" in result.stdout
     assert "100.0% (15/15)" in result.stdout
+    assert "origin/destination state" in result.stdout
+    assert "15/15" in result.stdout
+    assert "ambiguity decisions" in result.stdout
+    assert "6/6" in result.stdout
     assert "confirmed fields overwritten" in result.stdout
     assert "plugin calls with memory content" in result.stdout
 

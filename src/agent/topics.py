@@ -17,7 +17,7 @@ from src.state.travel_state import FieldValue, TravelState
 logger = logging.getLogger("tripflow")
 
 _BACKGROUND: set[asyncio.Task] = set()
-_TRACKED = ("dest", "days", "budget_cny", "start_date", "members", "interests")
+_TRACKED = ("dest", "origin", "days", "budget_cny", "start_date", "members", "interests")
 
 
 class TopicBlock(BaseModel):

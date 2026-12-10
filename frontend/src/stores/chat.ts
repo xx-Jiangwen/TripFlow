@@ -25,13 +25,14 @@ function replacePending(feed: ChatItem[], kinds: ChatItem['kind'][]): ChatItem[]
 }
 
 export function beginUserTurn(state: ChatState, text: string, sessionId: string | null): ChatState {
+  const createdAt = new Date().toISOString()
   return {
     ...state,
     sessionId,
     busy: true,
     stopped: false,
     error: null,
-    feed: [...state.feed, { id: itemId('user'), kind: 'user', text }],
+    feed: [...state.feed, { id: itemId('user'), kind: 'user', text, createdAt }],
   }
 }
 
@@ -55,11 +56,31 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
       const delta = String(data.delta || '')
       if (!delta) break
       const feed = [...state.feed]
-      const last = feed[feed.length - 1]
-      if (last?.kind === 'assistant') {
-        feed[feed.length - 1] = { ...last, text: last.text + delta, agent: String(data.agent || last.agent || 'main') }
+      let assistantIndex = -1
+      for (let index = feed.length - 1; index >= 0; index -= 1) {
+        if (feed[index].kind === 'user') break
+        if (feed[index].kind === 'assistant') {
+          assistantIndex = index
+          break
+        }
+      }
+      if (assistantIndex >= 0) {
+        const assistant = feed[assistantIndex]
+        if (assistant.kind === 'assistant') {
+          feed[assistantIndex] = {
+            ...assistant,
+            text: assistant.text + delta,
+            agent: String(data.agent || assistant.agent || 'main'),
+          }
+        }
       } else {
-        feed.push({ id: itemId('assistant'), kind: 'assistant', text: delta, agent: String(data.agent || 'main') })
+        feed.push({
+          id: itemId('assistant'),
+          kind: 'assistant',
+          text: delta,
+          agent: String(data.agent || 'main'),
+          createdAt: new Date().toISOString(),
+        })
       }
       next = { ...next, feed }
       break
@@ -259,6 +280,7 @@ export function stopChat(state: ChatState): ChatState {
 export function hydrateConversation(detail: ConversationDetail): ChatState {
   const feed: ChatItem[] = []
   const stepIndexes = new Map<string, number>()
+  const assistantIndexes = new Map<string, number>()
   for (const message of detail.messages) {
     if (message.role === 'user') {
       feed.push({
@@ -266,6 +288,7 @@ export function hydrateConversation(detail: ConversationDetail): ChatState {
         kind: 'user',
         text: message.text,
         intent: message.intent || null,
+        createdAt: message.created_at || undefined,
       })
       if (message.intent?.switched && message.intent.topic_title) {
         feed.push({
@@ -275,7 +298,27 @@ export function hydrateConversation(detail: ConversationDetail): ChatState {
         })
       }
     } else if (message.role === 'assistant' && message.text.trim()) {
-      feed.push({ id: itemId('assistant'), kind: 'assistant', text: message.text })
+      const turnKey = message.turn_index != null
+        ? `turn-${message.turn_index}`
+        : `message-${message.id}`
+      const existing = assistantIndexes.get(turnKey)
+      if (existing !== undefined && feed[existing].kind === 'assistant') {
+        const current = feed[existing]
+        if (current.kind === 'assistant') {
+          feed[existing] = {
+            ...current,
+            text: `${current.text}\n\n${message.text}`,
+          }
+        }
+      } else {
+        assistantIndexes.set(turnKey, feed.length)
+        feed.push({
+          id: itemId('assistant'),
+          kind: 'assistant',
+          text: message.text,
+          createdAt: message.created_at || undefined,
+        })
+      }
     }
     for (const raw of message.tool_steps || []) {
       const step: ToolStep = {

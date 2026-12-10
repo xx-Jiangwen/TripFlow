@@ -85,6 +85,17 @@ class LLM:
     def __init__(self, config_path: str = "config/models.yaml", model_name: str | None = None):
         self.cfg = LLMConfig(config_path, model_name)
 
+    def _temperature_kwargs(self) -> dict[str, float]:
+        """Only send temperature when the provider/model supports it.
+
+        Kimi K3 rejects requests that explicitly set most temperature values.
+        An explicit ``null`` in models.yaml therefore means "omit the field",
+        not "send null" and not "silently restore the old default".
+        """
+        if self.cfg.temperature is None:
+            return {}
+        return {"temperature": float(self.cfg.temperature)}
+
     async def chat_messages(self, messages: list[dict], tools: list[dict] | None = None,
                             stream: bool = False, disable_thinking: bool = False,
                             on_delta: Callable[[str], Awaitable[None] | None] | None = None,
@@ -102,8 +113,8 @@ class LLM:
             raise ValueError(f"工具调用暂不支持 api_type: {self.cfg.api_type}")
         client = self._openai_client()
         kwargs = dict(model=self.cfg.model, messages=messages,
-                      max_tokens=self.cfg.max_tokens, temperature=self.cfg.temperature,
-                      stream=stream)
+                      max_tokens=self.cfg.max_tokens, stream=stream)
+        kwargs.update(self._temperature_kwargs())
         if tools:
             kwargs["tools"] = tools
         if disable_thinking:
@@ -198,26 +209,28 @@ class LLM:
             timeout=self.cfg.timeout,
             max_retries=self.cfg.max_retries,
         )
-        response = await client.messages.create(
+        kwargs = dict(
             model=self.cfg.model,
             system=system,
             messages=[{"role": "user", "content": user}],
             max_tokens=self.cfg.max_tokens,
-            temperature=self.cfg.temperature,
         )
+        kwargs.update(self._temperature_kwargs())
+        response = await client.messages.create(**kwargs)
         return response.content[0].text
 
     async def _call_openai(self, system: str, user: str) -> str:
         client = self._openai_client()
-        response = await client.chat.completions.create(
+        kwargs = dict(
             model=self.cfg.model,
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
             max_tokens=self.cfg.max_tokens,
-            temperature=self.cfg.temperature,
         )
+        kwargs.update(self._temperature_kwargs())
+        response = await client.chat.completions.create(**kwargs)
         return response.choices[0].message.content
 
     async def chat_with_tools(self, system: str, user: str, tools: list[dict] | None = None) -> LLMResponse:
@@ -235,8 +248,8 @@ class LLM:
                 {"role": "user", "content": user},
             ],
             max_tokens=self.cfg.max_tokens,
-            temperature=self.cfg.temperature,
         )
+        create_kwargs.update(self._temperature_kwargs())
         if tools:
             create_kwargs["tools"] = tools
         response = await client.chat.completions.create(**create_kwargs)
@@ -268,16 +281,17 @@ class LLM:
             raise ValueError(f"流式暂不支持 api_type: {self.cfg.api_type}")
 
         client = self._openai_client()
-        stream = await client.chat.completions.create(
+        kwargs = dict(
             model=self.cfg.model,
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
             max_tokens=self.cfg.max_tokens,
-            temperature=self.cfg.temperature,
             stream=True,
         )
+        kwargs.update(self._temperature_kwargs())
+        stream = await client.chat.completions.create(**kwargs)
         async for chunk in stream:
             delta = chunk.choices[0].delta.content if chunk.choices else None
             if delta:

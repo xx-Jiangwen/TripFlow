@@ -9,6 +9,10 @@ interface Hotel {
   rating?: number
   price_cny_per_night?: number
   link?: string
+  star?: number
+  image?: string
+  summary?: string
+  tags?: string[]
 }
 
 const props = defineProps<{ hotels: Hotel[]; lockedIndex?: number }>()
@@ -20,14 +24,24 @@ const rows = computed(() => (expanded.value ? props.hotels : props.hotels.slice(
 <template>
   <div>
     <article v-for="(hotel, index) in rows" :key="index" class="hotel-row">
-      <div>
+      <img v-if="safeHref(hotel.image)" :src="safeHref(hotel.image)!" alt="" class="thumb" />
+      <div class="hotel-copy">
         <strong>{{ hotel.name || '酒店' }}</strong>
-        <p><span v-if="hotel.area">{{ hotel.area }}</span><span v-if="hotel.rating != null">★ {{ hotel.rating }}</span></p>
+        <p>
+          <span v-if="hotel.star">{{ hotel.star }}星</span>
+          <span v-if="hotel.rating != null">评分 {{ hotel.rating }}</span>
+          <span v-if="hotel.area">{{ hotel.area }}</span>
+        </p>
+        <small v-if="hotel.summary">{{ hotel.summary }}</small>
+        <div v-if="hotel.tags?.length" class="tags">
+          <span v-for="tag in hotel.tags" :key="tag">{{ tag }}</span>
+        </div>
       </div>
       <div class="side">
         <strong v-if="hotel.price_cny_per_night != null" class="price">¥{{ hotel.price_cny_per_night }}<small>/晚</small></strong>
         <div class="actions">
           <a v-if="safeHref(hotel.link)" :href="safeHref(hotel.link)!" target="_blank" rel="noopener noreferrer">查看 <ExternalLink :size="12" /></a>
+          <span v-else class="no-link">暂无详情链接</span>
           <button type="button" :disabled="lockedIndex === index" @click="emit('lock', index)">
             {{ lockedIndex === index ? '已锁定' : '用这个' }}
           </button>
@@ -41,16 +55,26 @@ const rows = computed(() => (expanded.value ? props.hotels : props.hotels.slice(
 </template>
 
 <style scoped>
-.hotel-row { display: flex; justify-content: space-between; gap: 16px; padding: 11px 0; border-top: 1px solid var(--app-border-subtle); }
+.hotel-row { display: flex; justify-content: space-between; gap: 11px; padding: 11px 0; border-top: 1px solid var(--app-border-subtle); }
 .hotel-row:first-child { border-top: 0; }
 .hotel-row strong { font-weight: 600; }
-.hotel-row p { display: flex; gap: 8px; margin: 5px 0 0; color: var(--app-text-tertiary); font-size: 11px; }
+.hotel-copy { min-width: 0; flex: 1; }
+.hotel-row p { display: flex; gap: 7px; margin: 4px 0 0; flex-wrap: wrap; color: var(--app-text-tertiary); font-size: 10.5px; }
+.hotel-copy > small { display: block; margin-top: 4px; overflow: hidden; color: var(--app-text-tertiary); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.thumb { width: 58px; height: 46px; flex: none; border-radius: var(--app-radius-lg); object-fit: cover; background: var(--app-bg-hover); }
+.tags { display: flex; gap: 4px; margin-top: 5px; flex-wrap: wrap; }
+.tags span { padding: 1px 5px; border-radius: var(--app-radius-pill); background: var(--app-bg-hover); color: var(--app-text-secondary); font-size: 9px; }
 .side { display: flex; flex: none; flex-direction: column; align-items: flex-end; gap: 6px; }
 .price { font-size: 16px; }
 .price small { color: var(--app-text-tertiary); font-size: 10px; font-weight: 400; }
 .actions { display: flex; align-items: center; gap: 8px; }
 .actions a { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; text-decoration: none; }
+.actions .no-link { color: var(--app-text-tertiary); font-size: 9px; }
 .actions button { padding: 4px 9px; border: 1px solid var(--app-border); border-radius: var(--app-radius-lg); background: var(--app-bg-card); font-size: 11px; }
 .actions button:disabled { color: var(--app-brand-deep); border-color: var(--app-brand); }
 .expand { margin-top: 4px; padding: 5px 0; background: transparent; color: var(--app-link); font-size: 12px; }
+@media (max-width: 520px) {
+  .thumb { display: none; }
+  .tags span:nth-child(n+3) { display: none; }
+}
 </style>

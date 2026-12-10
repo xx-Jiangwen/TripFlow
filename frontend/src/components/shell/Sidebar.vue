@@ -6,14 +6,15 @@ import {
   Luggage,
   Moon,
   MoreHorizontal,
+  PanelLeftClose,
+  Plus,
   Pencil,
   Plug,
-  Plus,
   Search,
+  Share2,
   Sparkles,
   Sun,
   Trash2,
-  X,
 } from '@lucide/vue'
 import type { ConversationSummary } from '../../types/chat'
 
@@ -24,7 +25,6 @@ const props = defineProps<{
   theme: 'light' | 'dark'
   loading?: boolean
   query: string
-  mobileOpen?: boolean
 }>()
 const emit = defineEmits<{
   newTask: []
@@ -36,15 +36,17 @@ const emit = defineEmits<{
   more: []
   theme: []
   logout: []
+  share: []
+  toggle: []
   rename: [id: string, title: string]
   delete: [id: string]
-  close: []
 }>()
 
 const menuId = ref<string | null>(null)
 const userMenuOpen = ref(false)
 const renamingId = ref<string | null>(null)
 const renameValue = ref('')
+const searchInput = ref<HTMLInputElement | null>(null)
 
 function age(value: string): string {
   const delta = Math.max(0, Date.now() - new Date(value).getTime())
@@ -97,23 +99,37 @@ function logout() {
   userMenuOpen.value = false
   emit('logout')
 }
+
+function focusSearch() {
+  searchInput.value?.focus()
+}
 </script>
 
 <template>
-  <aside class="sidebar" :class="{ open: mobileOpen }" aria-label="工作区导航">
+  <aside class="sidebar" aria-label="工作区导航">
     <div class="sidebar-inner">
       <div class="titlebar">
         <div class="traffic" aria-hidden="true"><span /><span /><span /></div>
-        <button type="button" class="icon-button mobile-close" aria-label="关闭导航" @click="emit('close')">
-          <X :size="16" />
-        </button>
+        <div class="sidebar-actions" aria-label="快捷操作">
+          <button type="button" title="新建任务" aria-label="新建任务" @click="emit('newTask')">
+            <Plus :size="16" />
+          </button>
+          <button type="button" title="搜索对话" aria-label="搜索对话" @click="focusSearch">
+            <Search :size="15" />
+          </button>
+          <button type="button" title="复制会话标题" aria-label="分享" @click="emit('share')">
+            <Share2 :size="15" />
+          </button>
+          <button type="button" title="隐藏侧栏" aria-label="隐藏侧栏" @click="emit('toggle')">
+            <PanelLeftClose :size="15" />
+          </button>
+        </div>
       </div>
       <div class="brand">
         <div class="brand-name"><span class="brand-mark"><Sparkles :size="13" /></span><span>TripFlow</span><small>V1</small></div>
         <button type="button" class="discover" @click="emit('plugins')">发现应用</button>
       </div>
       <nav class="nav">
-        <button type="button" @click="emit('newTask')"><Plus :size="16" />新建任务</button>
         <button type="button" @click="emit('plugins')"><Plug :size="16" />插件</button>
         <button type="button" @click="emit('trips')"><Luggage :size="16" />我的行程</button>
         <button type="button" @click="emit('preferences')"><Heart :size="16" />我的偏好</button>
@@ -122,6 +138,7 @@ function logout() {
       <div class="conversation-search">
         <Search :size="13" />
         <input
+          ref="searchInput"
           :value="query"
           type="search"
           placeholder="搜索对话"
@@ -188,21 +205,23 @@ function logout() {
 </template>
 
 <style scoped>
-.sidebar { width: var(--app-sidebar-w); min-width: 0; height: 100%; overflow: hidden; border-right: 1px solid var(--app-border-subtle); background: var(--app-bg-sidebar); }
+.sidebar { width: 100%; min-width: 0; height: 100%; overflow: hidden; border-right: 1px solid var(--app-border-subtle); background: var(--app-bg-sidebar); }
 .sidebar-inner { display: flex; width: var(--app-sidebar-w); height: 100%; flex-direction: column; }
-.titlebar { display: flex; height: var(--app-titlebar-h); flex: none; align-items: center; justify-content: space-between; padding: 0 16px; }
+.titlebar { display: flex; height: var(--app-titlebar-h); flex: none; align-items: center; justify-content: space-between; padding: 0 12px 0 16px; }
 .traffic { display: flex; gap: 8px; }
 .traffic span { width: 12px; height: 12px; border-radius: 50%; }
 .traffic span:nth-child(1) { background: #ff5f57; }
 .traffic span:nth-child(2) { background: #febc2e; }
 .traffic span:nth-child(3) { background: #28c840; }
-.mobile-close { display: none; }
 .brand { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 16px 16px; }
 .brand-name { display: flex; min-width: 0; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; }
 .brand-name small { color: var(--app-text-tertiary); font-size: 9px; font-weight: 500; }
 .brand-mark { display: grid; width: 22px; height: 22px; place-items: center; border-radius: 7px; background: var(--app-bg-strong); color: var(--app-text-inverse); }
 .discover { height: 24px; padding: 0 8px; border: 1px solid var(--app-border); border-radius: var(--app-radius-pill); background: var(--app-bg-card); color: var(--app-text-secondary); font-size: 10px; }
 .discover:hover { background: var(--app-bg-hover); }
+.sidebar-actions { display: flex; align-items: center; gap: 1px; }
+.sidebar-actions button { display: grid; width: 25px; height: 25px; place-items: center; border-radius: var(--app-radius-md); background: transparent; color: var(--app-text-tertiary); }
+.sidebar-actions button:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
 .nav { display: grid; gap: 1px; padding: 0 10px; }
 .nav button { display: flex; height: 34px; align-items: center; gap: 8px; padding: 0 10px; border-radius: var(--app-radius-lg); background: transparent; color: var(--app-text-secondary); font-size: 13px; text-align: left; }
 .nav button:hover, .nav button:focus-visible { background: var(--app-bg-hover); color: var(--app-text-primary); }
@@ -236,9 +255,4 @@ function logout() {
 .user-copy strong { overflow: hidden; color: var(--app-text-secondary); font-size: 11px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .user-copy small { overflow: hidden; color: var(--app-text-tertiary); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .user-menu { right: 10px; bottom: 50px; top: auto; }
-@media (max-width: 860px) {
-  .sidebar { position: fixed; z-index: 100; inset: 0 auto 0 0; transform: translateX(-100%); transition: transform var(--app-dur-base) var(--app-ease-emphasized); box-shadow: var(--app-shadow-lg); }
-  .sidebar.open { transform: translateX(0); }
-  .mobile-close { display: grid; }
-}
 </style>

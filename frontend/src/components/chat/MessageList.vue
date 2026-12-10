@@ -7,17 +7,33 @@ import AssistantMessage from './AssistantMessage.vue'
 import ToolSteps from './ToolSteps.vue'
 import UserBubble from './UserBubble.vue'
 
-const props = defineProps<{ state: ChatState; locked: Record<string, number> }>()
+const props = defineProps<{
+  state: ChatState
+  locked: Record<string, number>
+  userEmail?: string
+}>()
 const emit = defineEmits<{
   needInput: [value: string]
   confirm: [approve: boolean]
   auth: [plugin: string]
   lock: [{ artifact_id: string; item_index: number }]
   map: [artifact: Artifact]
+  open: [artifact: Artifact]
   refresh: [artifact: Artifact]
   undo: [memoryId: string]
+  retry: [text: string]
 }>()
 const scroller = ref<HTMLElement | null>(null)
+const userInitial = computed(() => (props.userEmail?.trim()[0] || 'U').toUpperCase())
+const retryTextByAssistant = computed(() => {
+  const out = new Map<string, string>()
+  let latestUser = ''
+  for (const item of props.state.feed) {
+    if (item.kind === 'user') latestUser = item.text
+    else if (item.kind === 'assistant' && latestUser) out.set(item.id, latestUser)
+  }
+  return out
+})
 
 type DisplayItem =
   | { kind: 'item'; item: Exclude<ChatItem, { kind: 'tool' }> }
@@ -66,10 +82,22 @@ function showExpiry(item: ChatItem): boolean {
           :locked="locked"
           @lock="emit('lock', $event)"
           @map="emit('map', $event)"
+          @open="emit('open', $event)"
           @refresh="emit('refresh', $event)"
         />
-        <UserBubble v-else-if="display.item.kind === 'user'" :text="display.item.text" />
-        <AssistantMessage v-else-if="display.item.kind === 'assistant'" :text="display.item.text" />
+        <UserBubble
+          v-else-if="display.item.kind === 'user'"
+          :text="display.item.text"
+          :initial="userInitial"
+          :created-at="display.item.createdAt"
+        />
+        <AssistantMessage
+          v-else-if="display.item.kind === 'assistant'"
+          :text="display.item.text"
+          :created-at="display.item.createdAt"
+          :retry-text="retryTextByAssistant.get(display.item.id)"
+          @retry="emit('retry', $event)"
+        />
         <div v-else-if="display.item.kind === 'intent'" class="intent-line">{{ display.item.text }}</div>
         <ArtifactCard
           v-else-if="display.item.kind === 'artifact'"
@@ -78,6 +106,7 @@ function showExpiry(item: ChatItem): boolean {
           :locked-index="locked[display.item.artifact.id]"
           @lock="emit('lock', $event)"
           @map="emit('map', $event)"
+          @open="emit('open', $event)"
           @refresh="emit('refresh', $event)"
         />
         <div v-else-if="display.item.kind === 'notice'" class="notice-line" :class="display.item.tone">

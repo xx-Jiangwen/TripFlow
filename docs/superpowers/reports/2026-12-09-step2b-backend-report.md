@@ -168,3 +168,54 @@ The development `tripflow` database still has zero rows in `conversations`,
 - `done.reason=need_input` remains unchanged.
 - `artifact_get` is available to the model on main and sub-agent mounts; it adds
   no user-facing SSE event beyond the existing `tool_call`/`tool_result`.
+
+## Addendum: origin vs destination fix (2026-12-10)
+
+The real conversation 「我想去成都玩玩」 → 「我想玩5天吧，下周一出发从杭州出发…」
+exposed three coupled defects: bare city fallback treated 杭州 as a destination,
+Rule 4 did not distinguish origin from destination or implement the date
+condition, and the continue path could silently write such a city into `dest`.
+
+The resolver now parses route roles deterministically:
+
+- `从X`、`由X`、`X出发`, and the left side of `X飞Y` / `X到Y` / `X去Y` are origins.
+- Only cities following destination markers (`去`、`到`、`往`、`飞往`、`前往`,
+  `换成`, `改去`, `改成`, or `Y玩/旅行/游`) are destination candidates.
+- A bare city mention is usable for topic switching but does not trigger the
+  ambiguity rule and cannot rewrite existing `dest`.
+
+`TravelState.origin` is now a tracked `FieldValue`; stored JSON without it loads
+with an unset default. Origin is included in resolver/context state summaries,
+the transport delegate brief, `ParsedConstraint`, and the existing flight mock's
+`origin` argument path. No new plugin tool parameters were created.
+
+Rule 4 now requires a marked destination, a different already-set current
+destination, no pending-answer path, and overlapping/missing dates. A confident
+`continue` rewrite that retains the current destination wins. An unambiguous
+single-target explicit replacement updates the current topic directly; otherwise
+the existing `替换/另开` pause is used.
+
+Deterministic regression coverage is in
+`tests/test_step2b_origin_destination.py`. The exact follow-up preserves
+`dest=成都` and writes `origin=杭州`, `days=5`, the next Monday relative to the
+conversation date, and `budget_cny=5000`. The offline eval now has explicit
+state and ambiguity hard gates:
+
+- routing: 15/15
+- topic attribution: 100%
+- origin/destination state: 15/15
+- ambiguity decisions: 6/6
+- confirmed fields overwritten: 0
+
+Final verification on 2026-12-10:
+
+- backend: **773 passed, 3 skipped, 0 failed**
+- Step 3b offline evals: **all gates PASS**
+- frontend tests: **39 passed**
+- frontend production build: **PASS**
+
+Database isolation audit: the development database already contained the real
+reported conversation and earlier user-created trips before this verification.
+Their timestamps predate this worker run, so they were left untouched. The new
+regression tests and eval run added no development-database rows; database-backed
+tests remain on `tripflow_test`.

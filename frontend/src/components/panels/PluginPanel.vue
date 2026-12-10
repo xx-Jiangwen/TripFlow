@@ -40,16 +40,20 @@ interface Plugin {
 }
 
 const props = defineProps<{ open: boolean; focusPlugin?: string | null }>()
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: []; changed: [] }>()
 const loading = ref(false), error = ref(''), plugins = ref<Plugin[]>([])
 const expandedId = ref<string | null>(null), busyId = ref<string | null>(null)
 const credentials = reactive<Record<string, Record<string, string>>>({})
 const testResult = reactive<Record<string, string>>({})
 const editorOpen = ref(false), editingId = ref<string | null>(null)
 const deleteConfirmId = ref<string | null>(null)
+const tab = ref<'market' | 'mine'>('market')
 
-const customPlugins = computed(() => plugins.value.filter((plugin) => plugin.source === 'user'))
 const builtinPlugins = computed(() => plugins.value.filter((plugin) => plugin.source === 'builtin'))
+const minePlugins = computed(() => plugins.value.filter(
+  (plugin) => plugin.source === 'user' || plugin.enabled || plugin.connected,
+))
+const visiblePlugins = computed(() => tab.value === 'market' ? builtinPlugins.value : minePlugins.value)
 
 function isDemo(plugin: Plugin): boolean {
   return plugin.id === 'flight-hotel-mock'
@@ -61,7 +65,13 @@ async function load() {
   try {
     const data = await apiRequest<{ plugins: Plugin[] }>('/api/plugins')
     plugins.value = data.plugins
-    if (props.focusPlugin) expandedId.value = props.focusPlugin
+    if (props.focusPlugin) {
+      expandedId.value = props.focusPlugin
+      const focused = plugins.value.find((plugin) => plugin.id === props.focusPlugin)
+      tab.value = focused && (
+        focused.source === 'user' || focused.enabled || focused.connected
+      ) ? 'mine' : 'market'
+    }
   } catch (exc) {
     error.value = customPluginError(exc)
   } finally {
@@ -78,6 +88,7 @@ async function toggleEnabled(plugin: Plugin) {
       body: JSON.stringify({ enabled: !plugin.enabled }),
     })
     plugin.enabled = result.enabled
+    emit('changed')
   } catch (exc) {
     error.value = customPluginError(exc)
   } finally {
@@ -101,6 +112,7 @@ async function connect(plugin: Plugin) {
     })
     plugin.connected = true
     credentials[plugin.id] = {}
+    emit('changed')
     await test(plugin)
   } catch (exc) {
     error.value = customPluginError(exc)
@@ -115,6 +127,7 @@ async function disconnect(plugin: Plugin) {
     await apiRequest(`/api/plugins/${encodeURIComponent(plugin.id)}/auth`, { method: 'DELETE' })
     plugin.connected = false
     testResult[plugin.id] = ''
+    emit('changed')
   } catch (exc) {
     error.value = customPluginError(exc)
   } finally {
@@ -185,6 +198,7 @@ async function deletePlugin(plugin: Plugin) {
 
 async function editorChanged() {
   await load()
+  emit('changed')
 }
 
 watch(
@@ -192,6 +206,10 @@ watch(
   ([open, focus]) => {
     if (open) {
       expandedId.value = focus ? String(focus) : expandedId.value
+      if (focus) {
+        const focused = plugins.value.find((plugin) => plugin.id === focus)
+        tab.value = focused?.source === 'user' || focused?.enabled ? 'mine' : 'market'
+      }
       load()
     }
   },
@@ -205,7 +223,7 @@ watch(
         <div>
           <span class="eyebrow"><Plug :size="13" /> EXTENSIONS</span>
           <h2>插件</h2>
-          <p>连接数据来源，或管理当前账号可用的能力。</p>
+          <p>从公共市场连接能力，在“我的”中管理启用状态。</p>
         </div>
         <button type="button" class="icon-button" aria-label="关闭插件面板" @click="emit('close')"><X :size="16" /></button>
       </header>
@@ -213,8 +231,34 @@ watch(
       <div v-if="error" class="panel-error"><CircleAlert :size="14" />{{ error }}</div>
       <div v-if="loading" class="panel-loading"><RefreshCw :size="15" class="spin" />正在读取插件…</div>
 
+      <div class="plugin-tabs" role="tablist" aria-label="插件分类">
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="tab === 'market'"
+          :class="{ active: tab === 'market' }"
+          @click="tab = 'market'"
+        >
+          公共市场
+        </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="tab === 'mine'"
+          :class="{ active: tab === 'mine' }"
+          @click="tab = 'mine'"
+        >
+          我的
+        </button>
+      </div>
+
       <div class="plugin-list">
-        <article v-for="plugin in [...customPlugins, ...builtinPlugins]" :key="plugin.id" class="plugin-card">
+        <div v-if="!loading && !visiblePlugins.length" class="plugin-empty">
+          <Plug :size="18" />
+          <p>{{ tab === 'market' ? '公共市场暂时没有可用插件。' : '还没有启用或自建的插件。' }}</p>
+          <button v-if="tab === 'market'" type="button" @click="tab = 'mine'">去“我的”创建插件</button>
+        </div>
+        <article v-for="plugin in visiblePlugins" :key="plugin.id" class="plugin-card">
           <div class="plugin-summary">
             <div class="plugin-icon"><Plug :size="16" /></div>
             <div class="plugin-copy">
@@ -279,7 +323,7 @@ watch(
         </article>
       </div>
 
-      <button type="button" class="create-plugin" @click="openCreate">
+      <button v-if="tab === 'mine'" type="button" class="create-plugin" @click="openCreate">
         <Plus :size="15" />
         <span><strong>创建插件</strong><small>连接你自己的远程 MCP 服务</small></span>
       </button>
@@ -302,8 +346,14 @@ h2 { margin: 8px 0 4px; font-size: 18px; font-weight: 600; }
 header p { margin: 0; color: var(--app-text-tertiary); font-size: 11px; }
 .panel-error { display: flex; align-items: flex-start; gap: 6px; margin: 10px 14px 0; padding: 8px 10px; border-radius: var(--app-radius-lg); background: color-mix(in srgb, var(--app-error) 8%, var(--app-bg-card)); color: var(--app-error); font-size: 11px; }
 .panel-loading { display: flex; align-items: center; gap: 7px; padding: 24px; color: var(--app-text-tertiary); font-size: 11px; }
+.plugin-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; margin: 10px 14px 2px; padding: 3px; border-radius: var(--app-radius-lg); background: var(--app-bg-hover); }
+.plugin-tabs button { height: 29px; border-radius: var(--app-radius-md); background: transparent; color: var(--app-text-tertiary); font-size: 11px; }
+.plugin-tabs button.active { background: var(--app-bg-card); color: var(--app-text-primary); box-shadow: var(--app-shadow-sm); }
 .spin { animation: spin .9s linear infinite; }
 .plugin-list { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 10px 12px; }
+.plugin-empty { display: grid; place-items: center; gap: 7px; min-height: 180px; padding: 24px; color: var(--app-text-tertiary); text-align: center; }
+.plugin-empty p { margin: 0; font-size: 11px; }
+.plugin-empty button { padding: 5px 8px; background: transparent; color: var(--app-link); font-size: 10px; }
 .plugin-card { margin: 4px 0; border-radius: var(--app-radius-xl); transition: background var(--app-dur-fast) var(--app-ease); }
 .plugin-card:hover { background: var(--app-bg-hover); }
 .plugin-summary { display: flex; align-items: center; gap: 10px; padding: 10px 8px; }

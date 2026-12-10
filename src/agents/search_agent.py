@@ -36,7 +36,10 @@ SYSTEM_PROMPT = """你是旅行搜索比价助手。
 
 async def search_flights(mcp: MockMCPServer, parsed: ParsedConstraint) -> list[dict]:
     """查询到达日航班。独立函数以便并行分支单独调用。"""
-    return [f.model_dump() for f in mcp.search_flights("上海", parsed.dest, parsed.start_date)]
+    return [
+        f.model_dump()
+        for f in mcp.search_flights(parsed.origin or "上海", parsed.dest, parsed.start_date)
+    ]
 
 
 async def search_hotels(mcp: MockMCPServer, parsed: ParsedConstraint) -> list[dict]:

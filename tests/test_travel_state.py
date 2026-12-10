@@ -279,11 +279,27 @@ def test_to_parsed_never_emits_none_days():
 
 def test_state_round_trips_through_json():
     s = TravelState()
-    apply_updates(s, {"dest": "成都", "days": 4})
+    apply_updates(s, {"dest": "成都", "origin": "杭州", "days": 4})
     add_lock(s, "hotel", "某酒店")
     restored = TravelState.model_validate_json(s.model_dump_json())
     assert restored.dest.value == "成都"
+    assert restored.origin.value == "杭州"
     assert restored.locked_items[0].name == "某酒店"
+
+
+def test_legacy_state_without_origin_still_loads():
+    restored = TravelState.model_validate({
+        "dest": {"value": "成都", "status": "user_provided"},
+        "days": {"value": 4, "status": "user_provided"},
+    })
+    assert restored.dest.value == "成都"
+    assert not restored.origin.is_set()
+
+
+def test_to_parsed_preserves_origin_for_transport():
+    s = TravelState()
+    apply_updates(s, {"dest": "成都", "origin": "杭州", "days": 4})
+    assert s.to_parsed().origin == "杭州"
 
 
 def test_field_accessor_rejects_non_tracked():

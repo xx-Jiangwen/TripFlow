@@ -4,6 +4,7 @@ import { createApp } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import ArtifactCard from './cards/ArtifactCard.vue'
 import ToolNode from './chat/ToolNode.vue'
+import ArtifactPanel from './panels/ArtifactPanel.vue'
 import type { Artifact, ToolStep } from '../types/chat'
 
 const mounted: Array<ReturnType<typeof createApp>> = []
@@ -66,5 +67,18 @@ describe('cache and quota UI', () => {
     })
     expect(root.querySelector('.tool-node')?.classList.contains('quota')).toBe(true)
     expect(root.textContent).toContain('额度用完')
+  })
+
+  it('renders markdown artifacts in the right result panel', () => {
+    const artifact: Artifact = {
+      id: 'a-markdown',
+      renderer: 'markdown',
+      title: '插件技术文档',
+      data: { markdown: '# 文档标题\n\n右侧预览内容' },
+      provenance: { plugin: 'tianyi-travel', tool: 'check_flight' },
+    }
+    const root = mount(ArtifactPanel, { artifact })
+    expect(root.querySelector('h2')?.textContent).toBe('插件技术文档')
+    expect(root.querySelector('.artifact-panel-body')?.textContent).toContain('右侧预览内容')
   })
 })

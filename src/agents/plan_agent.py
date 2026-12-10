@@ -174,6 +174,7 @@ async def plan_agent(llm, parsed: ParsedConstraint, searches: dict,
     user_prompt = f"""
 用户需求：
 - 目的地：{parsed.dest}
+- 出发地：{parsed.origin or "未指定"}
 - 天数：{parsed.days}天
 - 预算：{parsed.budget_cny}元
 - 兴趣：{', '.join(parsed.interests)}

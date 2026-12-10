@@ -94,6 +94,25 @@ describe('stream state reducer', () => {
       ),
     ).toBe(true)
   })
+
+  it('keeps text before and after a tool call in one assistant message', () => {
+    let state = beginUserTurn(emptyChatState(), '查机票', null)
+    state = apply(state, 'text_delta', { agent: 'main', delta: '我正在查询。' })
+    state = apply(state, 'tool_call', {
+      call_id: 'f1', tool: 'check_flight', display_name: '查机票',
+    })
+    state = apply(state, 'artifact', {
+      id: 'a1', call_id: 'f1', renderer: 'markdown', title: '航班',
+      data: {}, provenance: { plugin: 'tianyi-travel' },
+    })
+    state = apply(state, 'text_delta', { agent: 'main', delta: '已经找到结果。' })
+
+    const assistants = state.feed.filter((item) => item.kind === 'assistant')
+    expect(assistants).toHaveLength(1)
+    expect(assistants[0]?.kind === 'assistant' && assistants[0].text).toBe(
+      '我正在查询。已经找到结果。',
+    )
+  })
 })
 
 describe('conversation hydration', () => {
@@ -125,5 +144,24 @@ describe('conversation hydration', () => {
     const tool = state.feed.find((item) => item.kind === 'tool' && item.step.artifact)
     expect(tool?.kind === 'tool' && tool.step.artifact?.data.pois).toHaveLength(1)
     expect(state.feed.some((item) => item.kind === 'need_input')).toBe(true)
+  })
+
+  it('merges multiple assistant rows from the same persisted turn', () => {
+    const state = hydrateConversation({
+      id: 'c1',
+      title: '航班',
+      messages: [
+        { id: 1, role: 'user', text: '查机票', turn_index: 1, seq: 0 },
+        { id: 2, role: 'assistant', text: '正在查询。', turn_index: 1, seq: 1 },
+        { id: 3, role: 'tool', text: '', turn_index: 1, seq: 2, tool_steps: [] },
+        { id: 4, role: 'assistant', text: '已经找到。', turn_index: 1, seq: 3 },
+      ],
+      topics: [],
+    })
+    const assistants = state.feed.filter((item) => item.kind === 'assistant')
+    expect(assistants).toHaveLength(1)
+    expect(assistants[0]?.kind === 'assistant' && assistants[0].text).toBe(
+      '正在查询。\n\n已经找到。',
+    )
   })
 })

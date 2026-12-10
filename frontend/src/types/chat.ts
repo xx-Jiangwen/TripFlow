@@ -54,8 +54,8 @@ export interface IntentTrace {
 }
 
 export type ChatItem =
-  | { id: string; kind: 'user'; text: string; intent?: IntentTrace | null }
-  | { id: string; kind: 'assistant'; text: string; agent?: string }
+  | { id: string; kind: 'user'; text: string; intent?: IntentTrace | null; createdAt?: string }
+  | { id: string; kind: 'assistant'; text: string; agent?: string; createdAt?: string }
   | { id: string; kind: 'intent'; text: string }
   | { id: string; kind: 'tool'; step: ToolStep }
   | { id: string; kind: 'artifact'; artifact: Artifact }
@@ -126,6 +126,7 @@ export interface ConversationDetail {
     intent?: IntentTrace | null
     turn_index?: number
     seq?: number
+    created_at?: string | null
   }>
   topics: ConversationTopic[]
   pending_need_input?: {

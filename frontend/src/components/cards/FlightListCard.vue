@@ -48,6 +48,7 @@ function duration(minutes?: number): string {
           <a v-if="safeHref(flight.link)" :href="safeHref(flight.link)!" target="_blank" rel="noopener noreferrer">
             查看来源 <ExternalLink :size="12" />
           </a>
+          <span v-else class="no-link">暂无详情链接</span>
           <button
             type="button"
             class="use-button"
@@ -85,6 +86,7 @@ function duration(minutes?: number): string {
 .flight-side { display: flex; min-width: 118px; flex-direction: column; align-items: flex-end; gap: 7px; }
 .price { font-size: 17px; font-weight: 600; }
 .actions a { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; text-decoration: none; }
+.actions .no-link { color: var(--app-text-tertiary); font-size: 10px; }
 .use-button {
   min-height: 28px;
   padding: 0 10px;

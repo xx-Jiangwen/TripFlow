@@ -16,6 +16,10 @@ TRAVEL_PLAN_TOOL = {
                     "type": "string",
                     "description": "目的地城市，如东京、大阪、京都、北海道、首尔、曼谷、新加坡、巴黎、纽约、伦敦",
                 },
+                "origin": {
+                    "type": "string",
+                    "description": "出发城市，例如“从杭州出发”中的杭州；不要把出发地写成 dest",
+                },
                 "days": {
                     "type": "integer",
                     "description": "旅行天数，1-30天",
@@ -48,6 +52,7 @@ SYSTEM_PROMPT = """你是旅行参数提取助手。工具 travel_plan 用于规
 
 从用户消息中提取参数，调用 travel_plan 工具。
 - 只提取用户消息中明确提到的信息，不要编造
+- 从X、由X、X出发表示 origin；去Y、到Y、飞往Y才表示 dest
 - 如果用户提供了已填参数的新值，以新值覆盖旧值
 - 注意对话历史中的上下文，判断用户是否在补充或修改参数"""
 
