@@ -130,6 +130,7 @@ function focusSearch() {
         <button type="button" class="discover" @click="emit('plugins')">发现应用</button>
       </div>
       <nav class="nav">
+        <button type="button" @click="emit('newTask')"><Plus :size="16" />新建任务</button>
         <button type="button" @click="emit('plugins')"><Plug :size="16" />插件</button>
         <button type="button" @click="emit('trips')"><Luggage :size="16" />我的行程</button>
         <button type="button" @click="emit('preferences')"><Heart :size="16" />我的偏好</button>
