@@ -16,13 +16,11 @@ const props = withDefaults(
     busy?: boolean
     plugins?: PluginChoice[]
     placeholder?: string
-    compact?: boolean
   }>(),
   {
     busy: false,
     plugins: () => [],
     placeholder: '想去哪里？告诉我日期、人数和偏好',
-    compact: false,
   },
 )
 const emit = defineEmits<{
@@ -81,7 +79,7 @@ defineExpose({ focus })
 </script>
 
 <template>
-  <div class="composer-shell" :class="{ compact }">
+  <div class="composer-shell">
     <div class="composer">
       <div class="composer-box">
         <div class="input-wrap">
@@ -140,6 +138,7 @@ defineExpose({ focus })
   border-radius: var(--app-radius-4xl);
   background: var(--app-bg-input-slot);
   box-shadow: var(--app-shadow-float);
+  container-type: inline-size;
 }
 .composer-box {
   position: relative;
@@ -186,9 +185,9 @@ textarea::placeholder { color: var(--app-text-tertiary); }
 .slash-menu button { display: flex; align-items: center; gap: 7px; padding: 7px; border-radius: var(--app-radius-lg); background: transparent; text-align: left; font-size: 12px; }
 .slash-menu button:hover { background: var(--app-bg-hover); }
 .slash-menu span { padding: 8px; color: var(--app-text-tertiary); font-size: 11px; }
-.composer-shell.compact .composer { width: min(var(--app-content-max), calc(100% - 32px)); }
-.composer-shell.compact .composer-box { min-height: 92px; padding-top: 14px; }
-.composer-shell.compact .hint { display: none; }
+@container (max-width: 420px) {
+  .hint { display: none; }
+}
 @media (max-width: 860px) {
   .composer { width: calc(100% - 32px); }
   .composer-box { min-height: 116px; }

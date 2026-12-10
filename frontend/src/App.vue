@@ -546,7 +546,7 @@ onUnmounted(() => {
             @stop="stopGenerating"
           />
         </div>
-        <div v-else-if="view === 'conversation'" class="main-content">
+        <div v-else-if="view === 'conversation'" class="main-content conversation-view">
           <div v-if="conversationLoading" class="conversation-loading">
             <span class="typing-dot" /><span class="typing-dot" /><span class="typing-dot" />
             <p>正在恢复对话…</p>
@@ -570,7 +570,6 @@ onUnmounted(() => {
             v-model="draft"
             :busy="chatState.busy"
             :plugins="plugins"
-            compact
             @send="sendMessage"
             @stop="stopGenerating"
           />
@@ -624,9 +623,10 @@ onUnmounted(() => {
 }
 .app.sidebar-collapsed { grid-template-columns: 0 minmax(0, 1fr); }
 .app.sidebar-collapsed :deep(.sidebar) { border-right-color: transparent; }
-.main { display: flex; min-width: 0; height: 100%; flex-direction: column; background: var(--app-bg-content); }
-.workspace { display: flex; min-width: 0; min-height: 0; flex: 1; }
-.main-content { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; }
+.main { display: flex; min-width: 0; height: 100%; min-height: 0; flex-direction: column; overflow: hidden; background: var(--app-bg-content); }
+.workspace { display: flex; width: 100%; height: 0; min-width: 0; min-height: 0; flex: 1 1 0; overflow: hidden; }
+.main-content { display: flex; width: 100%; height: 100%; min-width: 0; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; }
+.main-content.conversation-view { display: grid; height: 100%; grid-template-rows: minmax(0, 1fr) auto; }
 .page-shell { min-width: 0; min-height: 0; flex: 1; }
 .boot-screen { display: grid; height: 100%; place-items: center; align-content: center; gap: 12px; background: var(--app-bg-page); color: var(--app-text-tertiary); font-size: 11px; }
 .boot-mark { display: grid; width: 42px; height: 42px; place-items: center; border-radius: 13px; background: var(--app-bg-strong); color: var(--app-text-inverse); font-size: 18px; font-weight: 600; }
