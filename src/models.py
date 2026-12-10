@@ -56,6 +56,7 @@ class ParsedConstraint(BaseModel):
     """
 
     dest: str
+    origin: Optional[str] = None
     days: int
     budget_cny: Optional[int] = None
     start_date: Optional[str] = None

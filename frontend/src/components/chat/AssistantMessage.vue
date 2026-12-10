@@ -1,8 +1,22 @@
 <script setup lang="ts">
-import { Sparkles } from '@lucide/vue'
+import { ref } from 'vue'
+import { Check, Copy, RotateCcw, Sparkles } from '@lucide/vue'
 import MarkdownCard from '../cards/MarkdownCard.vue'
+import { formatMessageTime } from '../../utils/time'
 
-defineProps<{ text: string }>()
+const props = defineProps<{ text: string; createdAt?: string; retryText?: string }>()
+const emit = defineEmits<{ retry: [text: string] }>()
+const copied = ref(false)
+
+async function copy() {
+  try {
+    await navigator.clipboard.writeText(props.text)
+    copied.value = true
+    window.setTimeout(() => (copied.value = false), 1400)
+  } catch {
+    copied.value = false
+  }
+}
 </script>
 
 <template>
@@ -11,6 +25,23 @@ defineProps<{ text: string }>()
     <div class="assistant-body">
       <header><strong>TripFlow</strong><span>旅行助手</span></header>
       <MarkdownCard :markdown="text" />
+      <div class="assistant-meta">
+        <time v-if="createdAt">{{ formatMessageTime(createdAt) }}</time>
+        <button type="button" :aria-label="copied ? '已复制' : '复制回答'" @click="copy">
+          <Check v-if="copied" :size="12" />
+          <Copy v-else :size="12" />
+          <span>{{ copied ? '已复制' : '复制' }}</span>
+        </button>
+        <button
+          v-if="retryText"
+          type="button"
+          aria-label="重新生成回答"
+          @click="emit('retry', retryText)"
+        >
+          <RotateCcw :size="12" />
+          <span>重试</span>
+        </button>
+      </div>
     </div>
   </article>
 </template>
@@ -31,4 +62,7 @@ defineProps<{ text: string }>()
 .assistant-body header { display: flex; align-items: baseline; gap: 7px; margin-bottom: 7px; }
 .assistant-body header strong { font-size: 13px; font-weight: 600; }
 .assistant-body header span { color: var(--app-text-tertiary); font-size: 11px; }
+.assistant-meta { display: flex; align-items: center; gap: 8px; min-height: 22px; margin-top: 4px; color: var(--app-text-tertiary); font-size: 9px; }
+.assistant-meta button { display: inline-flex; align-items: center; gap: 3px; padding: 2px 3px; background: transparent; color: var(--app-text-tertiary); font-size: 9px; }
+.assistant-meta button:hover { color: var(--app-text-secondary); }
 </style>

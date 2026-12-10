@@ -117,7 +117,7 @@ def _summary_state(raw: Any) -> str:
         state = TravelState()
     lines = ["当前话题 TravelState（冲突时以状态为准）"]
     for name, label in (
-        ("dest", "目的地"), ("start_date", "出发日期"), ("days", "天数"),
+        ("dest", "目的地"), ("origin", "出发地"), ("start_date", "出发日期"), ("days", "天数"),
         ("members", "同行人"), ("budget_cny", "预算"), ("interests", "兴趣"),
     ):
         value = state.get(name)

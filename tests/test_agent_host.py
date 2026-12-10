@@ -366,9 +366,15 @@ async def test_builtin_registry_projects_plugins_on_their_agent_mounts():
     assert {t.name for t in registry.tools_for("transport")} >= {
         "flight_hotel_mock__search_flights", "flight_hotel_mock__search_hotels",
         "ctrip_wendao__search_info",
+        "tianyi_travel__check_flight", "tianyi_travel__check_train",
     }
     assert {t.name for t in registry.tools_for("research")} == {"poi_search__search_pois"}
-    assert {t.name for t in registry.tools_for("main")} == {"trip_workspace__save_itinerary"}
+    assert {t.name for t in registry.tools_for("main")} >= {
+        "trip_workspace__save_itinerary",
+        "tianyi_travel__check_flight",
+        "tianyi_travel__check_hotel",
+        "tianyi_travel__check_weather",
+    }
     schema = registry.entries["flight_hotel_mock__search_flights"].openai_schema()
     assert schema["function"]["parameters"]["required"] == ["dest"]
 
@@ -496,6 +502,41 @@ async def test_loop_max_steps_forces_final_answer_without_tools():
     events, _ = await _run(llm, FakeHost(), AgentConfig(max_steps=2))
     assert [c["tools"] is None for c in llm.calls] == [False, False, True]
     assert events[-1] == ("done", {"reason": "max_steps"})
+
+
+@pytest.mark.asyncio
+async def test_unavailable_target_is_not_exposed_as_a_delegate_or_artifact_tool():
+    class NoTransportHost(FakeHost):
+        def tools_for(self, mount):
+            return super().tools_for(mount) if mount == "main" else []
+
+    llm = ScriptedLLM(["当前没有已启用并连接的航班插件。"])
+    await _run(llm, NoTransportHost())
+    names = {tool["function"]["name"] for tool in llm.calls[0]["tools"]}
+
+    assert "delegate_transport" not in names
+    assert "delegate_research" not in names
+    assert "artifact_get" not in names
+    assert "delegate_trip_planner" in names
+
+
+@pytest.mark.asyncio
+async def test_missing_artifact_is_not_retried_after_first_not_found():
+    runner = AgentRunner(ScriptedLLM([]), FakeHost(), AgentConfig())
+    blocked = {}
+    first, _, _, _ = await runner._execute(
+        {"id": "a1", "name": "artifact_get", "arguments": '{"id":"missing"}'},
+        blocked, {}, {}, {},
+        context={"user_id": "u", "conversation_id": "c"},
+    )
+    second, _, _, _ = await runner._execute(
+        {"id": "a2", "name": "artifact_get", "arguments": '{"id":"another"}'},
+        blocked, {}, {}, {},
+        context={"user_id": "u", "conversation_id": "c"},
+    )
+
+    assert first.error_code == "not_found"
+    assert second.error_code == "not_retried"
 
 
 @pytest.mark.asyncio

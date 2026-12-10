@@ -7,6 +7,7 @@ const props = defineProps<{ steps: ToolStep[]; locked: Record<string, number> }>
 const emit = defineEmits<{
   lock: [{ artifact_id: string; item_index: number }]
   map: [artifact: Artifact]
+  open: [artifact: Artifact]
   refresh: [artifact: Artifact]
 }>()
 const childrenByParent = computed(() => {
@@ -33,6 +34,7 @@ const roots = computed(() => {
       :locked="locked"
       @lock="emit('lock', $event)"
       @map="emit('map', $event)"
+      @open="emit('open', $event)"
       @refresh="emit('refresh', $event)"
     />
   </div>

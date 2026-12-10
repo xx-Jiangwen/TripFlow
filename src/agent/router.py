@@ -39,7 +39,6 @@ from .actions import save_itinerary_artifact
 from .loop import AgentConfig, AgentRunner, build_system_prompt
 from .intent import TurnIntent
 from .resolver import ResolverConfig, TurnResolution, TurnResolver
-from .subagents import DELEGATE_SPECS
 from .store import MySQLConversationStore, SessionStoreUnavailable
 from .topics import schedule_topic_summary
 from .transcript import TurnRecorder, assemble_context, assemble_topic_context
@@ -569,9 +568,9 @@ async def agent_chat(
             )
             resolution.intent.trace["history_pre_retrieval"] = "error"
 
-    skills = runner.host.registry.skills_for(runner.mount) if hasattr(runner.host, "registry") else []
+    skills = await runner.skills_for(runner.mount, principal)
     delegated = []
-    for spec in DELEGATE_SPECS.values():
+    for spec in await runner.available_delegates(principal):
         desc = AgentConfig.load(spec.target).description or spec.description
         if hasattr(runner.host, "registry"):
             skill_descriptions = [skill_desc for _, skill_desc, _ in runner.host.registry.skills_for(spec.target)]

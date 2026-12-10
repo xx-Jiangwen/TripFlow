@@ -520,8 +520,29 @@ class PluginHost:
             return tools
         out = []
         for entry in tools:
-            if await self.auth_store.is_enabled(user_id, entry.plugin):
+            manifest = self.registry.manifests.get(entry.plugin)
+            if manifest is None or not await self.auth_store.is_enabled(user_id, entry.plugin):
+                continue
+            if entry not in out:
                 out.append(entry)
+        return out
+
+    async def skills_for_async(
+        self, mount: str, user_id: str | None = None,
+    ) -> list[tuple[str, str, str]]:
+        """Return prompt-visible skills for plugins usable by this user."""
+        out: list[tuple[str, str, str]] = []
+        for manifest in self.registry.manifests.values():
+            if mount not in manifest.mounts or manifest.name in self.registry.disabled:
+                continue
+            if self.auth_store is not None and user_id:
+                try:
+                    if not await self.auth_store.is_enabled(user_id, manifest.name):
+                        continue
+                except Exception:  # noqa: BLE001 - prompt must fail closed
+                    continue
+            out.extend((manifest.display_name, skill.description, skill.body)
+                       for skill in manifest.skills)
         return out
 
     def entry(self, name: str) -> ToolEntry | None:

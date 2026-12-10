@@ -12,6 +12,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   lock: [{ artifact_id: string; item_index: number }]
   map: [artifact: Artifact]
+  open: [artifact: Artifact]
   refresh: [artifact: Artifact]
 }>()
 const expanded = ref(false)
@@ -67,6 +68,7 @@ const statusLabel: Record<string, string> = {
         :locked="locked"
         @lock="emit('lock', $event)"
         @map="emit('map', $event)"
+        @open="emit('open', $event)"
         @refresh="emit('refresh', $event)"
       />
     </div>
@@ -76,6 +78,7 @@ const statusLabel: Record<string, string> = {
         :locked-index="locked[step.artifact.id]"
         @lock="emit('lock', $event)"
         @map="emit('map', $event)"
+        @open="emit('open', $event)"
         @refresh="emit('refresh', $event)"
       />
     </div>

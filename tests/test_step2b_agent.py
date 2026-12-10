@@ -129,7 +129,7 @@ async def test_multi_topic_ambiguity_pauses_and_choice_keeps_tokyo_state(api_poo
     messages = [
         "我想下周六去东京玩5天", "第一天浅草", "第二天上野", "第三天银座", "第四天台场",
         "日本签证要多久", "还需要什么材料", "回到东京那趟",
-        "换成杭州", "另开",
+        "也想顺便去杭州", "另开",
     ]
     responses = []
     try:

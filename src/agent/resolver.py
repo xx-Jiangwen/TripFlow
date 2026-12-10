@@ -24,6 +24,7 @@ logger = logging.getLogger("tripflow")
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 _ANAPHORA = re.compile(r"(那|这个|那个|第二个|也|呢|换|刚才|上面|它|其)")
 _CITIES = tuple(sorted(SUPPORTED_CITIES, key=len, reverse=True))
+_CITY_RE = "|".join(re.escape(city) for city in _CITIES)
 _CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
               "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 _WEEKDAYS = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
@@ -59,6 +60,19 @@ class TurnResolution:
             "topic_title": self.topic.get("title") if self.topic else None,
             "switched": self.switched,
         }
+
+
+@dataclass(frozen=True)
+class RouteParse:
+    origin: str | None
+    destinations: tuple[str, ...]
+    mentioned: tuple[str, ...]
+    destination_marker: str | None = None
+    explicit_replacement: bool = False
+
+    @property
+    def destination(self) -> str | None:
+        return self.destinations[-1] if self.destinations else None
 
 
 def _number(text: str) -> int | None:
@@ -155,22 +169,99 @@ def _people_value(text: str) -> list[str] | None:
     return ["成人"] * n if n <= 3 else ["成人", "儿童"] + ["成人"] * (n - 2)
 
 
+def parse_route(text: str) -> RouteParse:
+    """Separate departure cities from marked destinations.
+
+    A bare city is only a mention.  This is deliberate: 「从杭州出发」 and
+    「我在杭州」 must never become a destination change on a Chengdu trip.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return RouteParse(origin=None, destinations=(), mentioned=())
+
+    mentioned = sorted(
+        ((match.start(), match.group(0)) for match in re.finditer(_CITY_RE, raw)),
+        key=lambda item: item[0],
+    )
+    mentioned_cities = tuple(dict.fromkeys(city for _, city in mentioned))
+    origins: list[tuple[int, str]] = []
+    destinations: list[tuple[int, str, str]] = []
+
+    # X飞Y / X到Y / X去Y / 从X到Y.  The left city is an origin and the
+    # right city is a destination unless a later marker says otherwise.
+    for match in re.finditer(
+        rf"(?P<origin>{_CITY_RE})\s*(?P<verb>飞往|飞|到|去|前往)\s*(?P<dest>{_CITY_RE})",
+        raw,
+    ):
+        origins.append((match.start("origin"), match.group("origin")))
+        destinations.append((match.start("dest"), match.group("dest"), match.group("verb")))
+
+    for pattern in (
+        rf"从\s*(?P<city>{_CITY_RE})",
+        rf"(?P<city>{_CITY_RE})\s*(?:出发|走)",
+        rf"由\s*(?P<city>{_CITY_RE})",
+    ):
+        for match in re.finditer(pattern, raw):
+            origins.append((match.start("city"), match.group("city")))
+
+    destination_pattern = re.compile(
+        rf"(?P<marker>飞往|前往|换成|改去|改成|(?<!不)去|到|往|飞)\s*"
+        rf"(?P<city>{_CITY_RE})"
+    )
+    for match in destination_pattern.finditer(raw):
+        destinations.append((
+            match.start("city"), match.group("city"), match.group("marker"),
+        ))
+    for match in re.finditer(
+        rf"(?P<city>{_CITY_RE})\s*(?:玩玩?|旅行|游)", raw,
+    ):
+        destinations.append((match.start("city"), match.group("city"), "activity"))
+
+    origins_sorted = sorted(origins)
+    destinations_sorted = sorted(destinations)
+    origin = origins_sorted[-1][1] if origins_sorted else None
+    destination_cities = tuple(dict.fromkeys(city for _, city, _ in destinations_sorted))
+
+    # A city supported only by an origin marker is never a destination.
+    if origin and destination_cities == (origin,) and not any(
+        marker != "activity" for _, _, marker in destinations_sorted
+    ):
+        destination_cities = ()
+
+    destination_marker = destinations_sorted[-1][2] if destinations_sorted else None
+    explicit_replacement = bool(
+        re.search(r"换成|改去|改成", raw)
+        or re.search(rf"不去\s*(?:{_CITY_RE})\s*了", raw)
+    )
+    return RouteParse(
+        origin=origin,
+        destinations=destination_cities,
+        mentioned=mentioned_cities,
+        destination_marker=destination_marker,
+        explicit_replacement=explicit_replacement,
+    )
+
+
 def find_destination(text: str) -> str | None:
-    named = [city for city in _CITIES if city in text]
-    if not named:
-        return resolve_dest(text) if text else None
-    directional = [
-        city for city in named
-        if any(marker in text for marker in (f"去{city}", f"到{city}", f"往{city}", f"飞{city}"))
-    ]
-    return directional[-1] if directional else named[-1]
+    """Return a destination only when the text contains a destination marker."""
+    return parse_route(text).destination
+
+
+def find_mentioned_city(text: str) -> str | None:
+    """Return the last supported city, regardless of route role."""
+    route = parse_route(text)
+    if route.mentioned:
+        return route.mentioned[-1]
+    return resolve_dest(text) if text and text.strip() in SUPPORTED_CITIES else None
 
 
 def _heuristic_params(text: str, reference: date) -> dict[str, Any]:
     params: dict[str, Any] = {}
-    destination = find_destination(text)
-    if destination:
-        params["dest"] = destination
+    route = parse_route(text)
+    if route.destination:
+        params["dest"] = route.destination
+    if route.origin:
+        params["origin"] = route.origin
     parsed_date = parse_date_value(text, reference)
     if parsed_date:
         params["start_date"] = parsed_date.isoformat()
@@ -182,9 +273,15 @@ def _heuristic_params(text: str, reference: date) -> dict[str, Any]:
     people = _people_value(text)
     if people:
         params["members"] = people
-    budget = re.search(r"(?:预算|大概|约)\s*(\d{3,6})\s*(?:元|块)?", text)
+    budget = re.search(
+        r"(?:预算|大概|约)\s*(\d+(?:\.\d+)?)\s*(k|千|元|块)?",
+        text, flags=re.IGNORECASE,
+    )
     if budget:
-        params["budget_cny"] = int(budget.group(1))
+        value = float(budget.group(1))
+        if (budget.group(2) or "").lower() in ("k", "千"):
+            value *= 1000
+        params["budget_cny"] = int(value)
     return params
 
 
@@ -197,7 +294,7 @@ def _parse_slot(slot: str, text: str, reference: date) -> dict[str, Any]:
         parsed = _people_value(text)
         return {"members": parsed} if parsed else {}
     if slot in ("dest", "destination", "city", "目的地"):
-        parsed = find_destination(text)
+        parsed = find_destination(text) or find_mentioned_city(text)
         return {"dest": parsed} if parsed else {}
     if slot in ("days", "天数"):
         match = re.search(r"(\d+|[一二两三四五六七八九十]+)\s*(?:天|日游)", text)
@@ -209,32 +306,80 @@ def _parse_slot(slot: str, text: str, reference: date) -> dict[str, Any]:
 def _state_summary(topic: dict[str, Any] | None) -> str:
     if not topic:
         return "无当前话题状态"
-    raw = topic.get("travel_state")
-    try:
-        state = TravelState.model_validate(raw) if isinstance(raw, dict) else (
-            TravelState.model_validate_json(raw) if isinstance(raw, str) and raw else TravelState()
-        )
-    except ValueError:
-        state = TravelState()
+    state = _topic_state(topic)
     values = []
-    for name in ("dest", "start_date", "days", "members", "budget_cny", "interests"):
+    for name in (
+        "dest", "origin", "start_date", "days", "members", "budget_cny", "interests",
+    ):
         value = state.get(name)
         if value is not None:
             values.append(f"{name}={json.dumps(value, ensure_ascii=False)}")
     return "；".join(values) or "尚无已确认事实"
 
 
-def _topic_destination(topic: dict[str, Any] | None) -> str | None:
+def _topic_state(topic: dict[str, Any] | None) -> TravelState:
     if not topic:
-        return None
+        return TravelState()
     raw = topic.get("travel_state")
     try:
-        state = TravelState.model_validate(raw) if isinstance(raw, dict) else (
+        return TravelState.model_validate(raw) if isinstance(raw, dict) else (
             TravelState.model_validate_json(raw) if isinstance(raw, str) and raw else TravelState()
         )
     except ValueError:
-        return None
-    return state.get("dest")
+        return TravelState()
+
+
+def _topic_destination(topic: dict[str, Any] | None) -> str | None:
+    return _topic_state(topic).get("dest")
+
+
+def _topic_date_range(topic: dict[str, Any] | None) -> tuple[date | None, date | None]:
+    if not topic:
+        return None, None
+    state = _topic_state(topic)
+    raw_start = state.get("start_date") or topic.get("start_date")
+    try:
+        start = date.fromisoformat(str(raw_start)) if raw_start else None
+    except ValueError:
+        start = None
+    raw_end = topic.get("end_date")
+    try:
+        end = date.fromisoformat(str(raw_end)) if raw_end else None
+    except ValueError:
+        end = None
+    if start and end is None:
+        try:
+            end = start + timedelta(days=max(0, int(state.get("days", 1)) - 1))
+        except (TypeError, ValueError):
+            end = start
+    return start, end
+
+
+def _dates_overlap_or_missing(topic: dict[str, Any] | None,
+                              new_params: dict[str, Any]) -> bool:
+    current_start, current_end = _topic_date_range(topic)
+    if current_start is None:
+        return True
+    raw_new = new_params.get("start_date")
+    if not raw_new:
+        return True
+    try:
+        new_start = date.fromisoformat(str(raw_new))
+        new_end = new_start + timedelta(days=max(0, int(new_params.get("days", 1)) - 1))
+    except (TypeError, ValueError):
+        return True
+    current_end = current_end or current_start
+    return new_start <= current_end and new_end >= current_start
+
+
+def _model_keeps_current(intent: TurnIntent, current_destination: str | None,
+                         threshold: float) -> bool:
+    if intent.kind != "continue" or intent.confidence < threshold:
+        return False
+    if not current_destination or current_destination not in (intent.rewritten or ""):
+        return False
+    rewritten_destination = find_destination(intent.rewritten or "")
+    return rewritten_destination in (None, current_destination)
 
 
 def _topic_index(ctx: ResolverContext, message: str, limit: int) -> list[dict[str, Any]]:
@@ -343,30 +488,75 @@ class TurnResolver:
                     user_id, message, current, ctx, pending, history,
                 )
                 intent = model_intent
-                destination = find_destination(message)
+                route = parse_route(message)
+                destination = route.destination
                 current_destination = _topic_destination(current)
-                is_new_destination = bool(
-                    destination and current and destination != current_destination
-                    and (current.get("trip_id") or current_destination)
+                params = _heuristic_params(message, ctx.conversation_date)
+
+                # A departure city or bare location mention is not a route
+                # destination. Keep the model from splitting/renaming a topic
+                # merely because such a city appeared.
+                if current and route.mentioned and not route.destinations:
+                    intent.kind = "continue"
+                    intent.topic_id = current["topic_id"]
+                    intent.trace["destination_marker"] = None
+
+                explicit_replace = bool(
+                    current and current_destination and route.explicit_replacement
+                    and len(route.destinations) == 1
                 )
-                if is_new_destination:
-                    question = f"换成{destination}，还是另开一趟？"
-                    intent.kind = "new_topic"
-                    intent.topic_id = current["topic_id"] if current else None
-                    intent.ambiguity = Ambiguity(question=question, options=["替换", "另开"])
-                    await self.store.set_pending_need_input(user_id, conversation_id, {
-                        "topic_id": current["topic_id"] if current else None,
-                        "slot": "topic_mode",
-                        "question": question,
-                        "options": ["替换", "另开"],
-                        "new_destination": destination,
+                if explicit_replace:
+                    applied, rejected, _ = await self.store.apply_topic_state(
+                        user_id, conversation_id, current["topic_id"],
+                        params=params, turn_index=turn_index,
+                        source=f"resolver explicit replacement turn {turn_index}",
+                        explicit_fields={"dest"},
+                    )
+                    intent.kind = "continue"
+                    intent.topic_id = current["topic_id"]
+                    intent.slot_answers.update({
+                        key: params[key] for key in applied if key in params
                     })
+                    intent.trace["deterministic_replacement"] = destination
+                    intent.trace["state_rejected"] = rejected
                     topic = current
                 else:
-                    topic = await self._resolve_topic(
-                        user_id, conversation_id, turn_index, message, intent,
-                        current, ctx.topics, ctx.conversation_date,
+                    candidate_change = bool(
+                        destination and current_destination
+                        and destination != current_destination
                     )
+                    ask_ambiguity = bool(
+                        candidate_change
+                        and _dates_overlap_or_missing(current, params)
+                        and not _model_keeps_current(
+                            intent, current_destination,
+                            self.config.confidence_threshold,
+                        )
+                    )
+                    if ask_ambiguity:
+                        question = f"换成{destination}，还是另开一趟？"
+                        intent.kind = "new_topic"
+                        intent.topic_id = current["topic_id"] if current else None
+                        intent.ambiguity = Ambiguity(question=question, options=["替换", "另开"])
+                        await self.store.set_pending_need_input(user_id, conversation_id, {
+                            "topic_id": current["topic_id"] if current else None,
+                            "slot": "topic_mode",
+                            "question": question,
+                            "options": ["替换", "另开"],
+                            "new_destination": destination,
+                        })
+                        topic = current
+                    else:
+                        if candidate_change and not _dates_overlap_or_missing(current, params):
+                            # Non-overlapping dates make this a separate trip;
+                            # never write the new city into the current topic.
+                            intent.kind = "new_topic"
+                            intent.topic_id = None
+                            intent.trace["non_overlapping_new_trip"] = destination
+                        topic = await self._resolve_topic(
+                            user_id, conversation_id, turn_index, message, intent,
+                            current, ctx.topics, ctx.conversation_date,
+                        )
 
         if not pending_answer:
             rewrite, rejected = guard_rewrite(
@@ -503,11 +693,11 @@ class TurnResolver:
 
     @staticmethod
     def _match_switch(ctx: ResolverContext, message: str) -> dict[str, Any] | None:
-        destination = find_destination(message)
+        mentioned = find_mentioned_city(message)
         for topic in ctx.topics:
             title = str(topic.get("title") or "")
             topic_dest = _topic_destination(topic)
-            if (title and title in message) or (destination and destination == topic_dest):
+            if (title and title in message) or (mentioned and mentioned == topic_dest):
                 if ctx.current_topic and topic["topic_id"] == ctx.current_topic["topic_id"]:
                     return None
                 return topic
@@ -545,6 +735,8 @@ class TurnResolver:
                             history: list[dict[str, Any]]) -> TurnIntent:
         if self.llm is None:
             destination = find_destination(message)
+            if current is None and not destination:
+                destination = find_mentioned_city(message)
             if current is None:
                 kind = "chitchat" if not destination and "?" not in message and "？" not in message else "new_topic"
             else:
@@ -567,6 +759,8 @@ class TurnResolver:
             "kind(continue|switch_topic|new_topic|chitchat)、topic_id、rewritten、"
             "related([{topic_id,why}])、needs_history、confidence(0..1)。"
             "改写必须自洽，但不得引入原文、最近两轮、当前或相关话题状态中没有的城市、日期、数字。"
+            "从X、由X、X出发表示出发地；只有去/到/往/飞往/前往/换成/改去/改成等标记后的城市才是目的地。"
+            "不要把出发地当作新目的地，也不要在没有目的地标记时改写出一个新目的地。"
             "明确属于另一个已有话题时 kind=switch_topic；出现新旅程时 new_topic；闲聊 chitchat。"
         )
         payload = {
@@ -650,6 +844,16 @@ class TurnResolver:
                 )
         if intent.kind == "continue" and current is not None:
             params = _heuristic_params(message, reference)
+            current_destination = _topic_destination(current)
+            proposed_destination = params.get("dest")
+            if (
+                current_destination and proposed_destination
+                and proposed_destination != current_destination
+            ):
+                # Destination changes are allowed only via explicit replacement
+                # or the preceding ambiguity rule, never a silent heuristic write.
+                params.pop("dest", None)
+                intent.trace["destination_ignored"] = proposed_destination
             if params:
                 applied, rejected, _ = await self.store.apply_topic_state(
                     user_id, conversation_id, current["topic_id"],

@@ -806,6 +806,10 @@ async def param_extract_node(state: TripState) -> dict:
             # 就拿不到任何攻略，而检索"成功返回 0 条"在下游看起来是正常的空结果。
             # 判定与归一化用同一个函数，避免"闸门认得、检索找不到"的错位。
             dest=resolve_dest(result.params.get("dest")) or result.params.get("dest", ""),
+            origin=(
+                resolve_dest(result.params.get("origin"))
+                or result.params.get("origin")
+            ),
             # days/members/start_date 的归一化在 `ParsedConstraint` 自身
             # （field_validator），这里不再重复——两处实现会漂移。
             days=result.params.get("days", 1),

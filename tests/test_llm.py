@@ -1,5 +1,7 @@
 # tests/test_llm.py
 import os
+from types import SimpleNamespace
+
 import pytest
 from src.llm import LLMConfig, LLM
 
@@ -44,6 +46,15 @@ def test_llm_config_has_explicit_timeout():
     assert cfg.max_retries >= 0
 
 
+def test_kimi_models_omit_unsupported_temperature():
+    if not os.getenv("DASHSCOPE_API_KEY"):
+        pytest.skip("未配置 API Key，跳过配置加载测试")
+    for model_name in ("qwen", "qwen-fast"):
+        cfg = LLMConfig("config/models.yaml", model_name)
+        assert cfg.model == "kimi-k3.1-pro"
+        assert cfg.temperature is None
+
+
 def test_openai_client_carries_timeout():
     """client 真的带上了 timeout/retries。
 
@@ -56,6 +67,45 @@ def test_openai_client_carries_timeout():
     client = llm._openai_client()
     assert client.timeout == llm.cfg.timeout
     assert client.max_retries == llm.cfg.max_retries
+
+
+@pytest.mark.asyncio
+async def test_every_openai_call_path_omits_temperature_when_null():
+    """Kimi K3 compatibility must hold for every request path.
+
+    The original failure came from the main agent's streaming
+    ``chat_messages`` call. The resolver and legacy planner use other methods,
+    so checking only one call site would let the same HTTP 400 return later.
+    """
+    if not os.getenv("DASHSCOPE_API_KEY"):
+        pytest.skip("未配置 API Key，跳过")
+
+    llm = LLM("config/models.yaml")
+    calls = []
+
+    class _Completions:
+        async def create(self, **kwargs):
+            calls.append(kwargs)
+            if kwargs.get("stream"):
+                async def stream():
+                    yield SimpleNamespace(choices=[SimpleNamespace(
+                        delta=SimpleNamespace(content="ok", tool_calls=None),
+                    )])
+                return stream()
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+                content="ok", tool_calls=None,
+            ))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=_Completions()))
+    llm._openai_client = lambda: client
+
+    await llm.chat("system", "user")
+    await llm.chat_with_tools("system", "user")
+    await llm.chat_messages([{"role": "user", "content": "user"}])
+    assert "".join([part async for part in llm.chat_stream("system", "user")]) == "ok"
+
+    assert len(calls) == 4
+    assert all("temperature" not in call for call in calls)
 
 
 def test_transport_errors_cover_both_sdks():

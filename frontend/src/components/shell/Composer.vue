@@ -6,6 +6,8 @@ interface PluginChoice {
   id: string
   name: string
   enabled: boolean
+  connected?: boolean
+  requires_auth?: boolean
 }
 
 const props = withDefaults(
@@ -31,7 +33,9 @@ const emit = defineEmits<{
 
 const input = ref<HTMLTextAreaElement | null>(null)
 const slashOpen = ref(false)
-const enabledPlugins = computed(() => props.plugins.filter((plugin) => plugin.enabled))
+const enabledPlugins = computed(() => props.plugins.filter(
+  (plugin) => plugin.enabled && (!plugin.requires_auth || plugin.connected),
+))
 
 function resize() {
   const element = input.value
@@ -160,6 +164,11 @@ textarea {
   background: transparent;
   color: var(--app-text-primary);
   font: 14px/22px var(--app-font);
+}
+textarea:focus,
+textarea:focus-visible {
+  outline: 0;
+  box-shadow: none;
 }
 textarea::placeholder { color: var(--app-text-tertiary); }
 .composer-toolbar { display: flex; height: 32px; align-items: center; justify-content: space-between; gap: 8px; margin-top: 14px; }

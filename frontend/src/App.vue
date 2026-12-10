@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ApiError, apiFetch, apiRequest } from './api/client'
 import { parseSSEData, readSSE } from './api/sse'
 import MessageList from './components/chat/MessageList.vue'
+import ArtifactPanel from './components/panels/ArtifactPanel.vue'
 import MapPanel from './components/panels/MapPanel.vue'
 import PluginPanel from './components/panels/PluginPanel.vue'
 import PreferencesPanel from './components/panels/PreferencesPanel.vue'
@@ -31,7 +32,14 @@ import { artifactMapPoints } from './utils/map'
 
 type View = 'home' | 'conversation' | 'preferences' | 'trips'
 interface User { user_id: string; email: string }
-interface PluginChoice { id: string; name: string; enabled: boolean }
+interface PluginChoice {
+  id: string
+  name: string
+  enabled: boolean
+  connected: boolean
+  requires_auth: boolean
+  source: 'builtin' | 'user'
+}
 interface MemoryItem { id: string; updated_at?: string | null; status: string }
 
 const initialTheme = (): 'light' | 'dark' => {
@@ -69,13 +77,32 @@ const locked = ref<Record<string, number>>({})
 const plugins = ref<PluginChoice[]>([])
 const pluginOpen = ref(false), pluginFocus = ref<string | null>(null)
 const moreOpen = ref(false)
-const mobileOpen = ref(false), sidebarCollapsed = ref(false)
+const initialSidebarCollapsed = (): boolean => {
+  try {
+    const saved = localStorage.getItem('tripflow.sidebar-collapsed')
+    if (saved === '1') return true
+    if (saved === '0') return false
+  } catch {
+    // Fall through to the viewport default.
+  }
+  return window.innerWidth <= 860
+}
+const sidebarCollapsed = ref(initialSidebarCollapsed())
+const detailArtifact = ref<Artifact | null>(null)
 const mapArtifact = ref<Artifact | null>(null)
 const toast = ref('')
 const toastTone = ref<'neutral' | 'error'>('neutral')
 let controller: AbortController | null = null
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
+
+watch(sidebarCollapsed, (value) => {
+  try {
+    localStorage.setItem('tripflow.sidebar-collapsed', value ? '1' : '0')
+  } catch {
+    // The current session still keeps the chosen state.
+  }
+})
 
 const title = computed(() => {
   if (view.value === 'preferences') return '我的偏好'
@@ -85,6 +112,15 @@ const title = computed(() => {
 })
 const mapPoints = computed(() => (mapArtifact.value ? artifactMapPoints(mapArtifact.value) : []))
 const mapTitle = computed(() => mapArtifact.value?.title || '地图')
+
+function latestArtifact(state = chatState.value): Artifact | null {
+  for (let index = state.feed.length - 1; index >= 0; index -= 1) {
+    const item = state.feed[index]
+    if (item.kind === 'artifact') return item.artifact
+    if (item.kind === 'tool' && item.step.artifact) return item.step.artifact
+  }
+  return null
+}
 
 function showToast(message: string, tone: 'neutral' | 'error' = 'neutral') {
   toast.value = message
@@ -140,6 +176,7 @@ function handleAuthenticated(value: User) {
   currentId.value = null
   conversationTitle.value = '新建任务'
   chatState.value = emptyChatState()
+  detailArtifact.value = null
   Promise.all([loadConversations(), loadPlugins()])
 }
 
@@ -148,6 +185,7 @@ function handleUnauthorized() {
   authenticated.value = false
   user.value = null
   pluginOpen.value = false
+  detailArtifact.value = null
   mapArtifact.value = null
 }
 
@@ -163,6 +201,7 @@ async function logout() {
   draft.value = draft.value
   currentId.value = null
   chatState.value = emptyChatState()
+  detailArtifact.value = null
 }
 
 function newTask() {
@@ -173,8 +212,8 @@ function newTask() {
   conversationTitle.value = '新建任务'
   chatState.value = emptyChatState()
   locked.value = {}
+  detailArtifact.value = null
   mapArtifact.value = null
-  mobileOpen.value = false
 }
 
 async function openConversation(id: string) {
@@ -182,12 +221,13 @@ async function openConversation(id: string) {
   conversationLoading.value = true
   view.value = 'conversation'
   currentId.value = id
+  detailArtifact.value = null
   mapArtifact.value = null
-  mobileOpen.value = false
   try {
     const detail = await apiRequest<ConversationDetail>(`/api/agent/conversations/${encodeURIComponent(id)}`)
     conversationTitle.value = detail.topics?.[0]?.title || detail.title || '对话'
     chatState.value = hydrateConversation(detail)
+    detailArtifact.value = latestArtifact(chatState.value)
     draft.value = ''
   } catch (exc) {
     if (exc instanceof ApiError && exc.status === 404) {
@@ -239,15 +279,15 @@ function selectView(next: View) {
   controller?.abort()
   view.value = next
   mapArtifact.value = null
+  detailArtifact.value = null
   pluginOpen.value = false
   moreOpen.value = false
-  mobileOpen.value = false
 }
 
 function openPlugins(plugin?: string) {
   pluginFocus.value = plugin || null
   pluginOpen.value = true
-  mobileOpen.value = false
+  detailArtifact.value = null
   mapArtifact.value = null
 }
 
@@ -283,7 +323,10 @@ async function runStream(
     if (!response.body) throw new Error('服务没有返回对话内容')
     await readSSE(response.body, (message) => {
       const data = parseSSEData(message.data)
-      if (data !== null) chatState.value = reduceChatEvent(chatState.value, message.event, data)
+      if (data !== null) {
+        if (message.event === 'artifact') detailArtifact.value = data as unknown as Artifact
+        chatState.value = reduceChatEvent(chatState.value, message.event, data)
+      }
     })
     completed = true
     if (options.lock) locked.value = { ...locked.value, [options.lock.artifact_id]: options.lock.item_index }
@@ -362,6 +405,11 @@ async function refreshArtifact(_artifact: Artifact) {
   )
 }
 
+function openArtifact(artifact: Artifact) {
+  detailArtifact.value = artifact
+  mapArtifact.value = null
+}
+
 function stopGenerating() {
   controller?.abort()
   chatState.value = stopChat(chatState.value)
@@ -419,6 +467,12 @@ function toggleTheme() {
   theme.value = theme.value === 'light' ? 'dark' : 'light'
 }
 
+async function searchFromChrome() {
+  sidebarCollapsed.value = false
+  await nextTick()
+  document.querySelector<HTMLInputElement>('.conversation-search input')?.focus()
+}
+
 async function share() {
   try {
     await navigator.clipboard.writeText(conversationTitle.value)
@@ -426,12 +480,6 @@ async function share() {
   } catch {
     showToast('无法访问剪贴板', 'error')
   }
-}
-
-function focusSearch() {
-  if (sidebarCollapsed.value) sidebarCollapsed.value = false
-  if (window.innerWidth <= 860) mobileOpen.value = true
-  showToast('在左侧搜索框中输入关键词')
 }
 
 onMounted(() => {
@@ -460,7 +508,6 @@ onUnmounted(() => {
       :theme="theme"
       :loading="conversationsLoading"
       :query="searchQuery"
-      :mobile-open="mobileOpen"
       @new-task="newTask"
       @select="openConversation"
       @search="search"
@@ -470,19 +517,19 @@ onUnmounted(() => {
       @more="moreOpen = !moreOpen"
       @theme="toggleTheme"
       @logout="logout"
+      @share="share"
+      @toggle="sidebarCollapsed = !sidebarCollapsed"
       @rename="renameConversation"
       @delete="deleteConversation"
-      @close="mobileOpen = false"
     />
-    <button v-if="mobileOpen" type="button" class="scrim" aria-label="关闭导航" @click="mobileOpen = false" />
 
     <main class="main">
       <TopBar
         :title="title"
         :sidebar-collapsed="sidebarCollapsed"
         :map-open="Boolean(mapArtifact)"
-        @menu="mobileOpen = true"
-        @search="focusSearch"
+        @new-task="newTask"
+        @search="searchFromChrome"
         @share="share"
         @toggle-sidebar="sidebarCollapsed = !sidebarCollapsed"
         @toggle-map="mapArtifact = null"
@@ -508,13 +555,16 @@ onUnmounted(() => {
             v-else
             :state="chatState"
             :locked="locked"
+            :user-email="user?.email || ''"
             @need-input="answerNeedInput"
             @confirm="answerConfirm"
             @auth="openPlugins"
             @lock="lockArtifact"
             @map="mapArtifact = $event"
+            @open="openArtifact"
             @refresh="refreshArtifact"
             @undo="undoMemory"
+            @retry="sendMessage"
           />
           <Composer
             v-model="draft"
@@ -527,6 +577,15 @@ onUnmounted(() => {
         </div>
         <div v-else-if="view === 'preferences'" class="page-shell"><PreferencesPanel /></div>
         <div v-else class="page-shell"><TripsPanel /></div>
+        <ArtifactPanel
+          v-if="detailArtifact && !mapArtifact"
+          :artifact="detailArtifact"
+          :locked-index="locked[detailArtifact.id]"
+          @close="detailArtifact = null"
+          @lock="lockArtifact"
+          @map="mapArtifact = $event"
+          @refresh="refreshArtifact"
+        />
         <MapPanel
           v-if="mapArtifact"
           :points="mapPoints"
@@ -536,7 +595,12 @@ onUnmounted(() => {
       </div>
     </main>
 
-    <PluginPanel :open="pluginOpen" :focus-plugin="pluginFocus" @close="pluginOpen = false" />
+    <PluginPanel
+      :open="pluginOpen"
+      :focus-plugin="pluginFocus"
+      @close="pluginOpen = false"
+      @changed="loadPlugins"
+    />
     <PopMenu
       :open="moreOpen"
       :theme="theme"
@@ -564,7 +628,6 @@ onUnmounted(() => {
 .workspace { display: flex; min-width: 0; min-height: 0; flex: 1; }
 .main-content { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; }
 .page-shell { min-width: 0; min-height: 0; flex: 1; }
-.scrim { display: none; }
 .boot-screen { display: grid; height: 100%; place-items: center; align-content: center; gap: 12px; background: var(--app-bg-page); color: var(--app-text-tertiary); font-size: 11px; }
 .boot-mark { display: grid; width: 42px; height: 42px; place-items: center; border-radius: 13px; background: var(--app-bg-strong); color: var(--app-text-inverse); font-size: 18px; font-weight: 600; }
 .conversation-loading { display: flex; flex: 1; align-items: center; justify-content: center; gap: 4px; color: var(--app-text-tertiary); font-size: 11px; }
@@ -574,7 +637,6 @@ onUnmounted(() => {
 .typing-dot:nth-child(3) { animation-delay: .28s; }
 @keyframes bounce { 50% { opacity: .3; transform: translateY(-2px); } }
 @media (max-width: 860px) {
-  .app { display: block; }
-  .scrim { position: fixed; z-index: 90; inset: 0; display: block; background: rgba(0, 0, 0, .32); }
+  .app { --app-sidebar-w: 236px; }
 }
 </style>

@@ -133,6 +133,175 @@
           "expected_scope": "global"
         }
       ]
+    },
+    {
+      "id": "chengdu-origin-followup",
+      "initial_topics": [
+        {
+          "topic_id": "chengdu",
+          "title": "成都旅行",
+          "trip_id": "trip-chengdu",
+          "travel_state": {
+            "dest": {"value": "成都", "status": "user_confirmed", "source": "user", "updated_turn": 1}
+          }
+        }
+      ],
+      "current_topic": "chengdu",
+      "turns": [
+        {
+          "message": "我想玩5天吧，下周一出发从杭州出发，我想都尝试一下 预算5k",
+          "expected_topic": "成都旅行",
+          "expected_paused": false,
+          "resolver": {
+            "kind": "continue",
+            "topic_id": "chengdu",
+            "rewritten": "成都行程玩5天，下周一从杭州出发，预算5000元，都尝试一下",
+            "related": [],
+            "needs_history": false,
+            "confidence": 0.96
+          },
+          "expected_state": {
+            "dest": "成都",
+            "origin": "杭州",
+            "days": 5,
+            "start_date": "2026-12-14",
+            "budget_cny": 5000
+          }
+        }
+      ]
+    },
+    {
+      "id": "origin-destination-route",
+      "initial_topics": [],
+      "current_topic": null,
+      "turns": [
+        {
+          "message": "从杭州去成都",
+          "expected_topic": "成都旅行",
+          "expected_paused": false,
+          "resolver": {
+            "kind": "new_topic",
+            "topic_id": null,
+            "rewritten": "从杭州去成都",
+            "related": [],
+            "needs_history": false,
+            "confidence": 0.98
+          },
+          "expected_state": {
+            "origin": "杭州",
+            "dest": "成都"
+          }
+        }
+      ]
+    },
+    {
+      "id": "shanghai-to-tokyo-route",
+      "initial_topics": [],
+      "current_topic": null,
+      "turns": [
+        {
+          "message": "上海飞东京",
+          "expected_topic": "东京旅行",
+          "expected_paused": false,
+          "resolver": {
+            "kind": "new_topic",
+            "topic_id": null,
+            "rewritten": "上海飞东京",
+            "related": [],
+            "needs_history": false,
+            "confidence": 0.98
+          },
+          "expected_state": {
+            "origin": "上海",
+            "dest": "东京"
+          }
+        }
+      ]
+    },
+    {
+      "id": "mentioned-cities-are-not-destinations",
+      "initial_topics": [
+        {
+          "topic_id": "chengdu",
+          "title": "成都旅行",
+          "trip_id": "trip-chengdu",
+          "travel_state": {
+            "dest": {"value": "成都", "status": "user_confirmed", "source": "user", "updated_turn": 1},
+            "start_date": {"value": "2026-12-21", "status": "user_confirmed", "source": "user", "updated_turn": 1}
+          }
+        }
+      ],
+      "current_topic": "chengdu",
+      "turns": [
+        {
+          "message": "我在杭州",
+          "expected_topic": "成都旅行",
+          "expected_paused": false,
+          "resolver": {
+            "kind": "new_topic",
+            "topic_id": null,
+            "rewritten": "杭州",
+            "related": [],
+            "needs_history": false,
+            "confidence": 0.9
+          },
+          "expected_state": {
+            "dest": "成都",
+            "origin": null
+          }
+        },
+        {
+          "message": "杭州出发",
+          "expected_topic": "成都旅行",
+          "expected_paused": false,
+          "resolver": {
+            "kind": "new_topic",
+            "topic_id": null,
+            "rewritten": "从杭州出发",
+            "related": [],
+            "needs_history": false,
+            "confidence": 0.9
+          },
+          "expected_state": {
+            "dest": "成都",
+            "origin": "杭州"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ambiguous-extra-destination",
+      "initial_topics": [
+        {
+          "topic_id": "chengdu",
+          "title": "成都旅行",
+          "trip_id": "trip-chengdu",
+          "travel_state": {
+            "dest": {"value": "成都", "status": "user_confirmed", "source": "user", "updated_turn": 1},
+            "start_date": {"value": "2026-12-21", "status": "user_confirmed", "source": "user", "updated_turn": 1}
+          }
+        }
+      ],
+      "current_topic": "chengdu",
+      "turns": [
+        {
+          "message": "也想顺便去杭州",
+          "expected_topic": "成都旅行",
+          "expected_paused": true,
+          "resolver": {
+            "kind": "continue",
+            "topic_id": "chengdu",
+            "rewritten": "继续成都行程，也想顺便去杭州",
+            "related": [],
+            "needs_history": false,
+            "confidence": 0.95
+          },
+          "expected_state": {
+            "dest": "成都",
+            "origin": null
+          }
+        }
+      ]
     }
   ]
 }

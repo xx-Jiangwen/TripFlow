@@ -46,6 +46,10 @@ class Metrics:
     routes_correct: int = 0
     topic_turns_total: int = 0
     topic_turns_correct: int = 0
+    state_assertions_total: int = 0
+    state_assertions_correct: int = 0
+    ambiguity_assertions_total: int = 0
+    ambiguity_assertions_correct: int = 0
     confirmed_fields_overwritten: int = 0
     memory_checks_total: int = 0
     memory_scope_errors: int = 0
@@ -256,6 +260,7 @@ async def _intent_metrics(payload: dict[str, Any], metrics: Metrics) -> list[dic
         store = EvalResolverStore(script)
         confirmed = _confirmed_snapshot(store)
         for turn_index, turn in enumerate(script["turns"], start=1):
+            confirmed_before = _confirmed_snapshot(store)
             llm = RecordedResolverLLM(turn["resolver"])
             resolver = TurnResolver(
                 store, llm, ResolverConfig(confidence_threshold=0.5),
@@ -270,12 +275,29 @@ async def _intent_metrics(payload: dict[str, Any], metrics: Metrics) -> list[dic
             metrics.topic_turns_total += 1
             metrics.topic_turns_correct += int(topic_ok)
 
-            if turn.get("attempted_overwrite"):
-                snapshot = _confirmed_snapshot(store)
-                for key, original in confirmed.items():
-                    if key in snapshot and snapshot[key] != original:
-                        metrics.confirmed_fields_overwritten += 1
-                confirmed = {**confirmed, **snapshot}
+            confirmed_after = _confirmed_snapshot(store)
+            for key, original in confirmed_before.items():
+                if key in confirmed_after and confirmed_after[key] != original:
+                    metrics.confirmed_fields_overwritten += 1
+            confirmed = {**confirmed, **confirmed_after}
+
+            state_ok = True
+            if "expected_state" in turn and resolved.topic is not None:
+                state = TravelState.model_validate(
+                    resolved.topic.get("travel_state") or {}
+                )
+                for field, expected in turn["expected_state"].items():
+                    metrics.state_assertions_total += 1
+                    actual = state.get(field)
+                    field_ok = actual == expected
+                    state_ok = state_ok and field_ok
+                    metrics.state_assertions_correct += int(field_ok)
+
+            ambiguity_ok = True
+            if "expected_paused" in turn:
+                metrics.ambiguity_assertions_total += 1
+                ambiguity_ok = resolved.paused == bool(turn["expected_paused"])
+                metrics.ambiguity_assertions_correct += int(ambiguity_ok)
 
             if turn.get("memory_text"):
                 found = explicit_memories(turn["memory_text"])
@@ -291,6 +313,8 @@ async def _intent_metrics(payload: dict[str, Any], metrics: Metrics) -> list[dic
                 "expected_topic": turn["expected_topic"],
                 "actual_topic": title,
                 "topic_ok": topic_ok,
+                "state_ok": state_ok,
+                "ambiguity_ok": ambiguity_ok,
                 "confirmed_overwrites": metrics.confirmed_fields_overwritten,
             })
     return details
@@ -379,6 +403,12 @@ def _gates(metrics: Metrics) -> list[tuple[str, bool, str]]:
          f"{metrics.routes_correct}/{metrics.routes_total}"),
         ("topic attribution >= 90%", metrics.topic_attribution_accuracy >= 0.9,
          f"{metrics.topic_attribution_accuracy:.1%}"),
+        ("origin/destination state exact",
+         metrics.state_assertions_correct == metrics.state_assertions_total,
+         f"{metrics.state_assertions_correct}/{metrics.state_assertions_total}"),
+        ("ambiguity decisions exact",
+         metrics.ambiguity_assertions_correct == metrics.ambiguity_assertions_total,
+         f"{metrics.ambiguity_assertions_correct}/{metrics.ambiguity_assertions_total}"),
         ("confirmed fields overwritten = 0", metrics.confirmed_fields_overwritten == 0,
          str(metrics.confirmed_fields_overwritten)),
         ("memory scope errors = 0", metrics.memory_scope_errors == 0,
@@ -397,9 +427,13 @@ def print_summary(metrics: Metrics, details: dict[str, Any]) -> bool:
     rows = [
         ("routing accuracy", f"{metrics.routing_accuracy:.1%} ({metrics.routes_correct}/{metrics.routes_total})", gates[0][1]),
         ("topic attribution accuracy", f"{metrics.topic_attribution_accuracy:.1%}", gates[1][1]),
-        ("confirmed fields overwritten", str(metrics.confirmed_fields_overwritten), gates[2][1]),
-        ("memory scope error rate", f"{metrics.memory_scope_error_rate:.1%}", gates[3][1]),
-        ("plugin calls with memory content", str(metrics.plugin_memory_leaks), gates[4][1]),
+        ("origin/destination state", f"{metrics.state_assertions_correct}/{metrics.state_assertions_total}",
+         gates[2][1]),
+        ("ambiguity decisions", f"{metrics.ambiguity_assertions_correct}/{metrics.ambiguity_assertions_total}",
+         gates[3][1]),
+        ("confirmed fields overwritten", str(metrics.confirmed_fields_overwritten), gates[4][1]),
+        ("memory scope error rate", f"{metrics.memory_scope_error_rate:.1%}", gates[5][1]),
+        ("plugin calls with memory content", str(metrics.plugin_memory_leaks), gates[6][1]),
     ]
     for name, value, ok in rows:
         print(f"| {name:<37} | {value:<14} | {'PASS' if ok else 'FAIL':<6} |")

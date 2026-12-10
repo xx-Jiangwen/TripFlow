@@ -176,6 +176,19 @@ def _error_message(error: Any) -> str:
     return str(error)
 
 
+def _has_http_detail_url(value: Any, depth: int = 0) -> bool:
+    if depth > 12:
+        return False
+    if isinstance(value, dict):
+        detail = value.get("detailUrl")
+        if isinstance(detail, str) and detail.startswith(("http://", "https://")):
+            return True
+        return any(_has_http_detail_url(item, depth + 1) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_http_detail_url(item, depth + 1) for item in value)
+    return False
+
+
 def _structured(result: Any) -> Any:
     for attr in ("structured_content", "structuredContent"):
         value = getattr(result, attr, None)
@@ -314,7 +327,18 @@ def normalize(result: Any, *, plugin: str, tool: str, display_name: str, spec: T
         ui_summary = summary.split("\n", 1)[0][:200]
         artifact = Artifact(id=artifact_id, renderer=spec.renderer, title=title, data=data,
                             provenance=provenance)
-        content = (f"[OK] {summary}\n[artifact:{artifact_id} 已展示给用户；无需复述全文，"
+        link_notice = ""
+        if (
+            plugin == "tianyi-travel"
+            and tool in {"check_flight", "check_train", "check_hotel"}
+            and not _has_http_detail_url(data)
+        ):
+            link_notice = (
+                "[链接状态：本次结果未提供 http(s) detailUrl。"
+                "界面卡片展示航班/车次/酒店及价格，但没有详情或预订链接；"
+                "不要声称可以点击卡片查看详情或预订。] "
+            )
+        content = (f"[OK] {link_notice}{summary}\n[artifact:{artifact_id} 已展示给用户；无需复述全文，"
                    "不要改写其中的价格与链接]")
     if fallback:
         content = "【数据源不可用，以下为降级数据】" + content
