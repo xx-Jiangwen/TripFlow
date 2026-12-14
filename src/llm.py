@@ -8,7 +8,8 @@ import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel
 
-from src.agent.trace import get_current_trace
+from src.agent.trace import get_current_model_purpose, get_current_trace
+from src.agent.transcript import estimate_prompt_breakdown, estimate_prompt_tokens
 
 load_dotenv()
 
@@ -189,7 +190,9 @@ class LLM:
             status = "ERROR"
             raise
         finally:
-            self._record_llm(started, usage, status=status)
+            self._record_llm(
+                started, usage, status=status, messages=messages, tools=tools,
+            )
 
     def _openai_client(self):
         """构造 OpenAI 兼容 client。
@@ -280,7 +283,11 @@ class LLM:
             status = "ERROR"
             raise
         finally:
-            self._record_llm(started, usage, status=status)
+            self._record_llm(
+                started, usage, status=status,
+                messages=[{"role": "system", "content": system},
+                          {"role": "user", "content": user}],
+            )
 
     async def _call_openai(self, system: str, user: str,
                            disable_thinking: bool | None = None) -> str:
@@ -306,7 +313,11 @@ class LLM:
             status = "ERROR"
             raise
         finally:
-            self._record_llm(started, usage, status=status)
+            self._record_llm(
+                started, usage, status=status,
+                messages=[{"role": "system", "content": system},
+                          {"role": "user", "content": user}],
+            )
 
     async def chat_with_tools(self, system: str, user: str, tools: list[dict] | None = None,
                               disable_thinking: bool | None = None) -> LLMResponse:
@@ -356,7 +367,12 @@ class LLM:
             status = "ERROR"
             raise
         finally:
-            self._record_llm(started, usage, status=status)
+            self._record_llm(
+                started, usage, status=status,
+                messages=[{"role": "system", "content": system},
+                          {"role": "user", "content": user}],
+                tools=tools,
+            )
 
     async def chat_stream(self, system: str, user: str,
                           disable_thinking: bool | None = None) -> AsyncGenerator[str, None]:
@@ -400,7 +416,11 @@ class LLM:
             status = "ERROR"
             raise
         finally:
-            self._record_llm(started, usage, status=status)
+            self._record_llm(
+                started, usage, status=status,
+                messages=[{"role": "system", "content": system},
+                          {"role": "user", "content": user}],
+            )
 
     async def _openai_create(self, client: object, kwargs: dict, *, stream: bool):
         """Create an OpenAI request, retrying once only for usage-option rejection."""
@@ -432,14 +452,24 @@ class LLM:
 
     def _record_llm(
         self, started: float, usage: object | None, *, status: str = "OK",
+        messages: list[dict] | None = None,
+        tools: list[dict] | None = None,
     ) -> None:
         trace = get_current_trace()
         if trace is not None:
+            breakdown = (
+                estimate_prompt_breakdown(messages, tools)
+                if messages is not None else None
+            )
             trace.record_llm(
                 self.cfg.model,
                 max(0, int((time.perf_counter() - started) * 1000)),
                 usage,
                 status,
+                purpose=get_current_model_purpose(),
+                prompt_breakdown=breakdown,
+                estimated_tokens=estimate_prompt_tokens(messages, tools)
+                if messages is not None else None,
             )
 
     @staticmethod

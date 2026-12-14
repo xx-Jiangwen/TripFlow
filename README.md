@@ -80,6 +80,9 @@ cd frontend && npm test && npm run build       # 前端：45 个测试
 .venv/bin/python -m evals.run_evals            # 旧机酒比价链路基线
 ```
 
+真实 token 基准（会消耗模型额度，禁止放进 CI）：`.venv/bin/python scripts/bench_turns.py --base-url http://127.0.0.1:8010 --cleanup`
+离线提示词预算对照（不调用模型）：`.venv/bin/python scripts/prompt_budget_report.py`
+
 `run_step3b_evals` 的结果：路由 15/15、话题归属 100%、出发地与目的地 15/15、歧义处理 6/6、已确认字段被误改 0 次、记忆外泄到第三方插件 0 次。
 
 `run_evals_multiagent`：5/5。信息不足时规划器会带选项追问，不生成行程。

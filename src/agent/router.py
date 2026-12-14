@@ -42,7 +42,13 @@ from .intent import TurnIntent
 from .resolver import ResolverConfig, TurnResolution, TurnResolver
 from .store import MySQLConversationStore, SessionStoreUnavailable
 from .topics import schedule_topic_summary
-from .trace import TurnTrace, TurnTraceStore, aggregate_traces, use_trace
+from .trace import (
+    TurnTrace,
+    TurnTraceStore,
+    aggregate_traces,
+    use_model_purpose,
+    use_trace,
+)
 from .transcript import TurnRecorder, assemble_context, assemble_topic_context
 
 logger = logging.getLogger("tripflow")
@@ -542,7 +548,7 @@ async def agent_chat(
                 ),
                 history_index=getattr(runner, "history_searcher", None),
             )
-            with use_trace(trace):
+            with use_trace(trace), use_model_purpose("resolver"):
                 resolution = await resolver.resolve(
                     principal, turn.conversation_id,
                     message=message, turn_index=turn.turn_index,
@@ -687,16 +693,17 @@ async def agent_chat(
             budget_tokens=runner.config.context_budget_tokens,
         )
         if enriched_topic and assembly.evicted_current_rows:
-            schedule_topic_summary(
-                store,
-                getattr(runner, "resolver_llm", None),
-                user_id=principal,
-                conversation_id=cid,
-                topic=enriched_topic,
-                evicted_rows=assembly.evicted_current_rows,
-                travel_state=current.get("travel_state"),
-                char_cap=runner.config.topic_summary_char_cap,
-            )
+            with use_trace(trace), use_model_purpose("memory_topic"):
+                schedule_topic_summary(
+                    store,
+                    getattr(runner, "resolver_llm", None),
+                    user_id=principal,
+                    conversation_id=cid,
+                    topic=enriched_topic,
+                    evicted_rows=assembly.evicted_current_rows,
+                    travel_state=current.get("travel_state"),
+                    char_cap=runner.config.topic_summary_char_cap,
+                )
         messages = assembly.messages
     else:
         messages = assemble_context(
@@ -720,6 +727,9 @@ async def agent_chat(
         "intent": resolution.intent.model_dump(mode="json") if resolution else None,
         "rewritten": resolution.intent.rewritten if resolution else message,
         "refresh": req.refresh,
+        "history_message_count": (
+            assembly.history_message_count if assembly is not None else None
+        ),
     }
 
     async def stream():
@@ -817,13 +827,14 @@ async def agent_chat(
                     yield ev.sse(event, data)
                     if not extraction_scheduled and not explicit_memories:
                         extraction_scheduled = True
-                        schedule_memory_extraction(
-                            memory_store, getattr(runner, "memory_llm", None),
-                            user_id=principal, user_text=message,
-                            assistant_text=recorder.full_text,
-                            conversation_id=cid, turn_index=tix,
-                            trip_id=trip_id,
-                        )
+                        with use_model_purpose("memory_extract"):
+                            schedule_memory_extraction(
+                                memory_store, getattr(runner, "memory_llm", None),
+                                user_id=principal, user_text=message,
+                                assistant_text=recorder.full_text,
+                                conversation_id=cid, turn_index=tix,
+                                trip_id=trip_id,
+                            )
                     continue
                 yield ev.sse(event, data)
         except SessionStoreUnavailable as exc:

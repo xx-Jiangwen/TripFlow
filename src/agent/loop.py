@@ -24,6 +24,7 @@ import dataclasses
 import inspect
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -48,13 +49,20 @@ from .builtin_tools import (
     memory_propose,
 )
 from .subagents import DELEGATE_SPECS, DelegateSpec, SubAgentReport, parse_report
-from .trace import get_current_trace
-from .transcript import TurnRecorder
+from .trace import get_current_trace, use_model_purpose
+from .transcript import (
+    TurnRecorder,
+    estimate_prompt_breakdown,
+    estimate_prompt_tokens,
+    estimate_tokens,
+    message_tokens,
+)
 
 logger = logging.getLogger("tripflow")
 
 AGENTS_CONFIG = Path(__file__).resolve().parent.parent.parent / "config" / "agents.yaml"
 _SENTINEL = object()
+HISTORY_FLOOR_TOKENS = 1500
 
 BASE_PROMPT = """你是 TripFlow 旅行助手，通过对话帮助用户了解目的地、交通住宿与景点。
 今天是 {today}。
@@ -81,6 +89,8 @@ class AgentConfig:
     max_parallel_tool_calls: int = 4
     turn_deadline_s: float = 240.0
     context_budget_tokens: int = 6000
+    prompt_budget_tokens: int = 12000
+    max_tokens_per_turn: int = 40000
     resolver_confidence_threshold: float = 0.5
     resolver_timeout_s: float = 8.0
     resolver_model: str | None = None
@@ -96,6 +106,258 @@ class AgentConfig:
             data = {}
         fields = cls.__dataclass_fields__
         return cls(**{k: v for k, v in data.items() if k in fields})
+
+
+@dataclass
+class PromptFit:
+    messages: list[dict[str, Any]]
+    schemas: list[dict[str, Any]]
+    history_message_count: int
+    dropped_tools: list[str]
+
+
+def _schema_name(schema: dict[str, Any]) -> str:
+    function = schema.get("function") if isinstance(schema, dict) else None
+    return str((function or {}).get("name") or "")
+
+
+def _history_end(messages: list[dict[str, Any]], requested: int | None) -> int:
+    if requested is not None and 0 <= requested <= len(messages):
+        return requested
+    user_indexes = [
+        index for index, message in enumerate(messages)
+        if message.get("role") == "user"
+    ]
+    return user_indexes[-1] if user_indexes else len(messages)
+
+
+def _history_start(messages: list[dict[str, Any]], end: int) -> int:
+    index = 0
+    while index < end and messages[index].get("role") == "system":
+        index += 1
+    return index
+
+
+def _fit_history(
+    messages: list[dict[str, Any]],
+    end: int,
+    available: int,
+    context_cap: int,
+) -> list[dict[str, Any]]:
+    start = _history_start(messages, end)
+    if start >= end:
+        return messages
+    starts = [
+        index for index in range(start, end)
+        if messages[index].get("role") == "user"
+    ]
+    if not starts:
+        starts = [start]
+    ranges = [
+        (turn_start, starts[index + 1] if index + 1 < len(starts) else end)
+        for index, turn_start in enumerate(starts)
+    ]
+    limit = min(max(0, context_cap), available)
+    chosen: list[tuple[int, int]] = []
+    if limit < HISTORY_FLOOR_TOKENS:
+        chosen = [ranges[-1]]
+    else:
+        used = 0
+        for turn_start, turn_end in reversed(ranges):
+            cost = sum(message_tokens(item) for item in messages[turn_start:turn_end])
+            if used + cost > limit:
+                break
+            chosen.append((turn_start, turn_end))
+            used += cost
+        if not chosen:
+            chosen = [ranges[-1]]
+    chosen.sort()
+    selected_indexes = {
+        index for turn_start, turn_end in chosen
+        for index in range(turn_start, turn_end)
+    }
+    kept_history = [
+        messages[index] for index in range(start, end)
+        if index in selected_indexes
+    ]
+    return [*messages[:start], *kept_history, *messages[end:]]
+
+
+def _newest_history_turn_cost(messages: list[dict[str, Any]], end: int) -> int:
+    start = _history_start(messages, end)
+    if start >= end:
+        return 0
+    user_indexes = [
+        index for index in range(start, end)
+        if messages[index].get("role") == "user"
+    ]
+    turn_start = user_indexes[-1] if user_indexes else start
+    return sum(message_tokens(message) for message in messages[turn_start:end])
+
+
+def _remove_topic_section(
+    messages: list[dict[str, Any]], marker: str, *, related: bool = False,
+) -> bool:
+    for index, message in enumerate(messages):
+        if message.get("role") != "system":
+            continue
+        content = str(message.get("content") or "")
+        start = content.find(marker)
+        if start < 0:
+            continue
+        if related:
+            candidates = [
+                pos for pos in (
+                    content.find("相关话题完整块：", start + len(marker)),
+                    content.find("其他话题（仅索引）：", start + len(marker)),
+                ) if pos >= 0
+            ]
+            end = min(candidates) if candidates else len(content)
+        else:
+            end = len(content)
+        replacement = (content[:start] + content[end:]).rstrip()
+        messages[index] = {**message, "content": replacement}
+        return True
+    return False
+
+
+def _halve_memory(messages: list[dict[str, Any]]) -> bool:
+    for index, message in enumerate(messages):
+        if message.get("role") != "system":
+            continue
+        content = str(message.get("content") or "")
+        if not content.startswith("用户长期记忆"):
+            continue
+        original = estimate_tokens(content)
+        target = max(1, original // 2)
+        cut = len(content)
+        while cut > 0 and estimate_tokens(content[:cut]) > target:
+            cut -= max(1, len(content) // 20)
+        halved = content[:max(0, cut)].rstrip() + "\n（记忆上下文已压缩）"
+        messages[index] = {**message, "content": halved}
+        return True
+    return False
+
+
+def _optional_schema_names(
+    schemas: list[dict[str, Any]], tool_entries: list[Any],
+) -> list[str]:
+    entries = {
+        str(getattr(entry, "name", "")): entry
+        for entry in tool_entries
+        if getattr(entry, "name", None)
+    }
+    delegates = {spec.name for spec in DELEGATE_SPECS.values()}
+    optional: list[tuple[int, str]] = []
+    for position, schema in enumerate(schemas):
+        name = _schema_name(schema)
+        entry = entries.get(name)
+        if entry is None or name in delegates:
+            continue
+        spec = getattr(entry, "spec", None)
+        if spec is not None and bool(getattr(spec, "confirm", False)):
+            continue
+        idempotent = bool(spec is not None and getattr(spec, "idempotent", False))
+        optional.append((0 if idempotent else 1, name, position))
+    return [
+        name for _, name, _ in sorted(optional, key=lambda item: (item[0], item[2]))
+    ]
+
+
+def fit_prompt_to_budget(
+    messages: list[dict[str, Any]],
+    tool_entries: list[Any],
+    *,
+    prompt_budget_tokens: int,
+    context_budget_tokens: int,
+    history_message_count: int | None = None,
+) -> PromptFit:
+    """Fit fixed prompt parts and history into the whole-prompt budget."""
+    result = [dict(message) for message in messages]
+    schemas = [
+        entry.openai_schema() if hasattr(entry, "openai_schema") else entry
+        for entry in tool_entries
+    ]
+    end = _history_end(result, history_message_count)
+    dropped: list[str] = []
+    memory_halved = False
+
+    while True:
+        start = _history_start(result, end)
+        base = [*result[:start], *result[end:]]
+        fixed_tokens = estimate_prompt_tokens(base, schemas)
+        newest_turn = _newest_history_turn_cost(result, end)
+        required_history = max(HISTORY_FLOOR_TOKENS, newest_turn)
+        if prompt_budget_tokens - fixed_tokens >= required_history:
+            break
+        if _remove_topic_section(result, "其他话题（仅索引）："):
+            logger.debug("[agent] prompt budget evicted other-topic index")
+            end = min(end, len(result))
+            continue
+        if _remove_topic_section(result, "相关话题完整块：", related=True):
+            logger.debug("[agent] prompt budget evicted related topic block")
+            continue
+        if not memory_halved and _halve_memory(result):
+            memory_halved = True
+            logger.debug("[agent] prompt budget halved memory context")
+            continue
+        optional = _optional_schema_names(schemas, tool_entries)
+        if optional:
+            target = optional[0]
+            schemas = [schema for schema in schemas if _schema_name(schema) != target]
+            dropped.append(target)
+            logger.debug("[agent] prompt budget evicted optional tool %s", target)
+            continue
+        break
+
+    start = _history_start(result, end)
+    base = [*result[:start], *result[end:]]
+    available = prompt_budget_tokens - estimate_prompt_tokens(base, schemas)
+    result = _fit_history(
+        result, end, available, context_budget_tokens,
+    )
+    # Find the boundary after retained history by locating the current-round
+    # anchor. Dict copies are used above, so compare content/roles rather than
+    # object identity.
+    if end < len(messages):
+        anchor = messages[end]
+        new_end = next(
+            (index for index in range(len(result) - 1, -1, -1)
+             if result[index] == anchor),
+            len(result),
+        )
+    else:
+        new_end = len(result)
+    return PromptFit(result, schemas, new_end, dropped)
+
+
+_ARTIFACT_REF = re.compile(r"\[artifact:[^\]]+\]")
+
+
+def fold_oldest_tool_results(
+    messages: list[dict[str, Any]],
+    schemas: list[dict[str, Any]],
+    *,
+    prompt_budget_tokens: int,
+    current_start: int,
+) -> bool:
+    """Fold one old current-turn tool result while retaining artifact references."""
+    if estimate_prompt_tokens(messages, schemas) <= prompt_budget_tokens:
+        return False
+    for index in range(max(0, current_start), len(messages)):
+        message = messages[index]
+        if message.get("role") != "tool":
+            continue
+        content = str(message.get("content") or "")
+        refs = _ARTIFACT_REF.findall(content)
+        suffix = " " + " ".join(dict.fromkeys(refs)) if refs else ""
+        messages[index] = {
+            **message,
+            "content": f"[历史工具结果已折叠，保留引用{suffix}]",
+        }
+        logger.debug("[agent] prompt budget folded oldest tool result")
+        return True
+    return False
 
 
 @dataclass
@@ -203,6 +465,8 @@ class AgentRunner:
                 yield ev.TEXT_DELTA, {"agent": agent_name, "delta": text}
         out["text"] = text
         out["tool_calls"] = list(resp.tool_calls or []) if tools else []
+        out["prompt_estimate"] = estimate_prompt_tokens(messages, tools)
+        out["total_tokens"] = resp.total_tokens
 
     # -- tool execution -------------------------------------------------
 
@@ -319,18 +583,19 @@ class AgentRunner:
                             artifact_lister=self.artifact_lister,
                             call_state=self._call_state)
         emitted: list[tuple[str, dict[str, Any]]] = []
-        async for event, data in child.run(messages, recorder, context=context, agent_name=target,
-                                           parent_call_id=parent_call_id, emit_text=False,
-                                           emit_done=False):
-            data = dict(data)
-            if "call_id" in data:
-                nested_id = f"{parent_call_id}:{data['call_id']}"
-                if len(nested_id) > 128:
-                    nested_id = nested_id[:120] + uuid.uuid4().hex[:8]
-                data["call_id"] = nested_id
-            if event in (ev.TOOL_CALL, ev.TOOL_RESULT, ev.ARTIFACT):
-                data["parent_call_id"] = parent_call_id
-            emitted.append((event, data))
+        with use_model_purpose(f"subagent:{target}"):
+            async for event, data in child.run(messages, recorder, context=context, agent_name=target,
+                                               parent_call_id=parent_call_id, emit_text=False,
+                                               emit_done=False):
+                data = dict(data)
+                if "call_id" in data:
+                    nested_id = f"{parent_call_id}:{data['call_id']}"
+                    if len(nested_id) > 128:
+                        nested_id = nested_id[:120] + uuid.uuid4().hex[:8]
+                    data["call_id"] = nested_id
+                if event in (ev.TOOL_CALL, ev.TOOL_RESULT, ev.ARTIFACT):
+                    data["parent_call_id"] = parent_call_id
+                emitted.append((event, data))
         report = parse_report(recorder.full_text, artifacts=list(getattr(child, "_artifact_ids", [])))
         outcome = self._delegate_outcome(report)
         return outcome, emitted
@@ -386,16 +651,17 @@ class AgentRunner:
             except ValueError:
                 previous_itinerary = None
         travel_state = context.get("travel_state")
-        task = asyncio.create_task(orch.run(
-            request,
-            accumulated_params=constraints,
-            previous_itinerary=previous_itinerary,
-            user_id=context.get("user_id"),
-            session_id=context.get("conversation_id"),
-            request_id=rid,
-            travel_state=travel_state,
-            skip_transport=True,
-        ))
+        with use_model_purpose("planner"):
+            task = asyncio.create_task(orch.run(
+                request,
+                accumulated_params=constraints,
+                previous_itinerary=previous_itinerary,
+                user_id=context.get("user_id"),
+                session_id=context.get("conversation_id"),
+                request_id=rid,
+                travel_state=travel_state,
+                skip_transport=True,
+            ))
         last = None
         started = time.monotonic()
         try:
@@ -647,10 +913,22 @@ class AgentRunner:
             context.get("user_id"),
             include_artifact_get=self._has_artifact_context(messages, context),
         )
-        schemas = [
-            tool.openai_schema() if hasattr(tool, "openai_schema") else tool
-            for tool in tool_entries
-        ] or None
+        fit = fit_prompt_to_budget(
+            messages,
+            tool_entries,
+            prompt_budget_tokens=cfg.prompt_budget_tokens,
+            context_budget_tokens=cfg.context_budget_tokens,
+            history_message_count=context.get("history_message_count"),
+        )
+        messages = fit.messages
+        active_tool_entries = [
+            entry for entry in tool_entries
+            if _schema_name(
+                entry.openai_schema() if hasattr(entry, "openai_schema") else entry
+            ) not in fit.dropped_tools
+        ]
+        schemas = fit.schemas or None
+        current_message_start = fit.history_message_count
         blocked: dict[str, ToolOutcome] = {}
         blocked_plugins: dict[str, ToolOutcome] = {}
         plugin_locks: dict[str, asyncio.Lock] = {}
@@ -663,11 +941,52 @@ class AgentRunner:
         sem = asyncio.Semaphore(max(1, cfg.max_parallel_tool_calls))
         self._artifact_ids: list[str] = []
         immediate: tuple[str, dict[str, Any]] | None = None
+        local_token_estimate = 0
 
         try:
             step = 0
             while True:
-                final_forced = step >= cfg.max_steps
+                if step:
+                    while fold_oldest_tool_results(
+                        messages,
+                        schemas or [],
+                        prompt_budget_tokens=cfg.prompt_budget_tokens,
+                        current_start=current_message_start,
+                    ):
+                        pass
+                    if estimate_prompt_tokens(messages, schemas or []) > cfg.prompt_budget_tokens:
+                        refit = fit_prompt_to_budget(
+                            messages,
+                            active_tool_entries,
+                            prompt_budget_tokens=cfg.prompt_budget_tokens,
+                            context_budget_tokens=cfg.context_budget_tokens,
+                            history_message_count=current_message_start,
+                        )
+                        messages = refit.messages
+                        active_tool_entries = [
+                            entry for entry in active_tool_entries
+                            if _schema_name(
+                                entry.openai_schema()
+                                if hasattr(entry, "openai_schema") else entry
+                            ) not in refit.dropped_tools
+                        ]
+                        schemas = refit.schemas or None
+                        current_message_start = refit.history_message_count
+                token_forced = False
+                if cfg.max_tokens_per_turn > 0 and step:
+                    trace = get_current_trace()
+                    used = max(
+                        local_token_estimate,
+                        trace.tokens_used() if trace is not None else 0,
+                    )
+                    next_call = estimate_prompt_tokens(messages, schemas or [])
+                    if used > 0 and used + next_call > cfg.max_tokens_per_turn:
+                        token_forced = True
+                        logger.debug(
+                            "[agent] token budget reached: used=%s next=%s cap=%s",
+                            used, next_call, cfg.max_tokens_per_turn,
+                        )
+                final_forced = token_forced or step >= cfg.max_steps
                 out: dict[str, Any] = {}
                 async for item in self._llm_step(
                     messages, None if final_forced else schemas, deadline, out,
@@ -676,10 +995,19 @@ class AgentRunner:
                     yield item
                 step += 1
                 text, calls = out["text"], out["tool_calls"]
+                prompt_estimate = int(out.get("prompt_estimate") or 0)
+                provider_total = out.get("total_tokens")
+                local_token_estimate += (
+                    int(provider_total)
+                    if provider_total is not None
+                    else prompt_estimate + estimate_tokens(text)
+                )
                 reply_text += text
                 if not calls:
                     recorder.assistant(text)
-                    if final_forced:
+                    if token_forced:
+                        reason = "token_budget"
+                    elif final_forced:
                         reason = "max_steps"
                     break
 

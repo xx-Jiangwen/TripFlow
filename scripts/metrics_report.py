@@ -79,6 +79,25 @@ def format_report(summary: dict[str, Any], *, days: int, user: str | None) -> st
     else:
         lines.append("  n/a")
     lines.append("")
+    lines.append("Tokens by purpose:")
+    purposes = summary.get("tokens_by_purpose") or {}
+    if purposes:
+        for name, row in purposes.items():
+            lines.append(
+                f"  {name}: calls={row.get('calls', 0)}, "
+                f"tokens={_value(row.get('total_tokens'))}"
+            )
+    else:
+        lines.append("  n/a")
+    lines.append("")
+    lines.append("Prompt breakdown average per turn:")
+    breakdown = summary.get("prompt_breakdown_average") or {}
+    if breakdown:
+        for name, value in breakdown.items():
+            lines.append(f"  {name}: {_value(value)}")
+    else:
+        lines.append("  n/a")
+    lines.append("")
     lines.append("Tools by status:")
     statuses = summary.get("tool_by_status") or {}
     if statuses:

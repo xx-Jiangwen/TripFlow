@@ -266,7 +266,11 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
     case 'done': {
       const reason = String(data.reason || 'completed')
       let feed = state.feed
-      if (reason === 'max_steps' || reason === 'deadline') {
+      if (
+        reason === 'max_steps'
+        || reason === 'token_budget'
+        || reason === 'deadline'
+      ) {
         feed = [
           ...feed,
           {
@@ -275,6 +279,8 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
             text:
               reason === 'max_steps'
                 ? '本轮已达到步骤上限，结果可能不完整。'
+                : reason === 'token_budget'
+                  ? '本轮已达到 token 上限，结果可能不完整。'
                 : '本轮处理超过时间上限，已停止，结果可能不完整。',
             tone: 'neutral',
           },

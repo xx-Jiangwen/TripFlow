@@ -29,10 +29,17 @@ logger = logging.getLogger("tripflow")
 _current_trace: ContextVar["TurnTrace | None"] = ContextVar(
     "tripflow_current_turn_trace", default=None
 )
+_current_model_purpose: ContextVar[str] = ContextVar(
+    "tripflow_current_model_purpose", default="main"
+)
 
 
 def get_current_trace() -> "TurnTrace | None":
     return _current_trace.get()
+
+
+def get_current_model_purpose() -> str:
+    return _current_model_purpose.get()
 
 
 @contextmanager
@@ -42,6 +49,16 @@ def use_trace(trace: "TurnTrace") -> Iterator["TurnTrace"]:
         yield trace
     finally:
         _current_trace.reset(token)
+
+
+@contextmanager
+def use_model_purpose(purpose: str) -> Iterator[str]:
+    """Attribute model calls made in this context to one turn purpose."""
+    token = _current_model_purpose.set(purpose)
+    try:
+        yield purpose
+    finally:
+        _current_model_purpose.reset(token)
 
 
 @dataclass
@@ -64,6 +81,7 @@ class TurnTrace:
     _prompt_usage_calls: int = field(default=0, repr=False)
     _completion_usage_calls: int = field(default=0, repr=False)
     _total_usage_calls: int = field(default=0, repr=False)
+    _estimated_total_tokens: int = field(default=0, repr=False)
     _models: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
     _spans: list[dict[str, Any]] = field(default_factory=list, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -81,7 +99,7 @@ class TurnTrace:
     def set_outcome(self, outcome: str, error_code: str | None = None) -> None:
         allowed = {
             "completed", "need_input", "confirm", "max_steps",
-            "deadline", "error", "aborted",
+            "token_budget", "deadline", "error", "aborted",
         }
         if outcome not in allowed:
             raise ValueError(f"unsupported turn outcome: {outcome}")
@@ -95,6 +113,7 @@ class TurnTrace:
             "need_input": "need_input",
             "confirm": "confirm",
             "max_steps": "max_steps",
+            "token_budget": "token_budget",
             "deadline": "deadline",
         }
         self.set_outcome(mapping.get(reason, "error"))
@@ -102,9 +121,15 @@ class TurnTrace:
     def record_llm(
         self, model: str, duration_ms: int, usage: Any = None,
         status: str = "OK",
+        *,
+        purpose: str | None = None,
+        prompt_breakdown: dict[str, int] | None = None,
+        estimated_tokens: int | None = None,
     ) -> None:
         prompt, completion, total = _usage_values(usage)
+        cached = _cached_tokens(usage)
         model_name = _short_name(model, 255)
+        purpose_name = _short_name(purpose or get_current_model_purpose(), 32)
         with self._lock:
             self._llm_calls += 1
             self._prompt_tokens = _add_optional(self._prompt_tokens, prompt)
@@ -113,6 +138,9 @@ class TurnTrace:
             self._prompt_usage_calls += int(prompt is not None)
             self._completion_usage_calls += int(completion is not None)
             self._total_usage_calls += int(total is not None)
+            self._estimated_total_tokens += int(
+                total if total is not None else (estimated_tokens or 0)
+            )
             model_row = self._models.setdefault(
                 model_name, {"calls": 0, "total_tokens": None, "known_usage_calls": 0}
             )
@@ -120,13 +148,22 @@ class TurnTrace:
             if total is not None:
                 model_row["known_usage_calls"] += 1
                 model_row["total_tokens"] = int(model_row["total_tokens"] or 0) + int(total)
-            self._append_span({
+            span = {
                 "kind": "llm",
                 "name": model_name,
                 "status": _short_name(status, 32),
                 "duration_ms": max(0, int(duration_ms)),
                 "total_tokens": total,
-            })
+                "purpose": purpose_name,
+            }
+            if cached is not None:
+                span["cached_tokens"] = cached
+            if prompt_breakdown:
+                span["prompt_breakdown"] = {
+                    key: max(0, int(value))
+                    for key, value in prompt_breakdown.items()
+                }
+            self._append_span(span)
 
     def record_tool(
         self,
@@ -208,6 +245,11 @@ class TurnTrace:
                 "models": models,
                 "spans": list(self._spans),
             }
+
+    def tokens_used(self) -> int:
+        """Exact provider usage, with estimates substituted for unknown calls."""
+        with self._lock:
+            return self._estimated_total_tokens
 
     @property
     def outcome(self) -> str | None:
@@ -331,6 +373,10 @@ def aggregate_traces(rows: list[dict[str, Any]]) -> dict[str, Any]:
         span for row in rows for span in (row.get("spans") or [])
         if isinstance(span, dict) and span.get("kind") == "tool"
     ]
+    llm_spans = [
+        span for row in rows for span in (row.get("spans") or [])
+        if isinstance(span, dict) and span.get("kind") == "llm"
+    ]
     successful_tools = sum(1 for span in tool_spans if span.get("status") == "OK")
     failed_tools = sum(
         1 for span in tool_spans if span.get("status") in FAILURE_STATUSES
@@ -363,6 +409,46 @@ def aggregate_traces(rows: list[dict[str, Any]]) -> dict[str, Any]:
         if item["unknown_usage_calls"]:
             item["total_tokens"] = None
 
+    by_purpose: dict[str, dict[str, Any]] = {}
+    for span in llm_spans:
+        purpose = str(span.get("purpose") or "unknown")
+        item = by_purpose.setdefault(
+            purpose, {"calls": 0, "total_tokens": 0, "unknown_usage_calls": 0},
+        )
+        item["calls"] += 1
+        if span.get("total_tokens") is None:
+            item["unknown_usage_calls"] += 1
+        else:
+            item["total_tokens"] += int(span["total_tokens"])
+    for item in by_purpose.values():
+        if item["unknown_usage_calls"]:
+            item["total_tokens"] = None
+        item.pop("unknown_usage_calls", None)
+
+    breakdown_totals: list[dict[str, int]] = []
+    for row in rows:
+        turn_breakdown: dict[str, int] = {}
+        for span in (row.get("spans") or []):
+            if not isinstance(span, dict) or span.get("kind") != "llm":
+                continue
+            breakdown = span.get("prompt_breakdown")
+            if not isinstance(breakdown, dict):
+                continue
+            for key, value in breakdown.items():
+                turn_breakdown[key] = turn_breakdown.get(key, 0) + int(value)
+        if turn_breakdown:
+            breakdown_totals.append(turn_breakdown)
+    breakdown_keys = sorted({
+        key for breakdown in breakdown_totals for key in breakdown
+    })
+    breakdown_average = {
+        key: (
+            sum(item.get(key, 0) for item in breakdown_totals) / len(breakdown_totals)
+            if breakdown_totals else None
+        )
+        for key in breakdown_keys
+    }
+
     return {
         "turns": turns,
         "completion_rate": completed / turns if turns else None,
@@ -380,6 +466,8 @@ def aggregate_traces(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "tool_by_status": dict(sorted(by_tool_status.items())),
         "tool_samples": len(tool_spans),
         "by_model": by_model,
+        "tokens_by_purpose": dict(sorted(by_purpose.items())),
+        "prompt_breakdown_average": breakdown_average,
         "by_outcome": dict(sorted(by_outcome.items())),
         "percentile_method": "python_linear_interpolation",
     }
@@ -421,6 +509,19 @@ def _usage_values(usage: Any) -> tuple[int | None, int | None, int | None]:
     elif prompt is not None and completion is not None:
         total = prompt + completion
     return prompt, completion, total
+
+
+def _cached_tokens(usage: Any) -> int | None:
+    if usage is None:
+        return None
+    direct = _pick(usage, "cache_read_input_tokens", "cached_tokens")
+    if direct is not None:
+        return int(direct)
+    details = _pick(
+        usage, "prompt_tokens_details", "input_tokens_details", "cache_creation",
+    )
+    nested = _pick(details, "cached_tokens", "cache_read_input_tokens")
+    return int(nested) if nested is not None else None
 
 
 def _json_dump(value: Any) -> str:
