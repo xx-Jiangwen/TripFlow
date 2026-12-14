@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import date, time
+import json
+from datetime import date, time, timedelta
 from typing import Any
 
 from src.agent.store import MySQLConversationStore
@@ -50,13 +51,38 @@ async def save_itinerary_artifact(*, pool: Any, user_id: str, conversation_id: s
     title = str(args.get("title") or itinerary.get("title") or artifact.get("title") or "旅行计划").strip()[:160]
     if not title:
         title = "旅行计划"
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT t.destinations, t.start_date, t.end_date "
+                "FROM conversations c JOIN trips t ON t.trip_id=c.current_trip_id "
+                "WHERE c.id=%s AND c.user_id=%s",
+                (conversation_id, user_id),
+            )
+            source = await cur.fetchone()
+        await conn.commit()
+    raw_destinations = source.get("destinations") if source else None
+    if isinstance(raw_destinations, (str, bytes, bytearray)):
+        try:
+            raw_destinations = json.loads(raw_destinations)
+        except (TypeError, ValueError):
+            raw_destinations = []
+    destinations = [
+        str(value) for value in (raw_destinations or [])
+        if isinstance(value, str) and value.strip()
+    ]
     day_dates = [_date(day.get("date")) for day in days if isinstance(day, dict) and day.get("date")]
-    start = min(day_dates) if day_dates else None
-    end = max(day_dates) if day_dates else None
+    start = min(day_dates) if day_dates else _date(source.get("start_date") if source else None)
+    end = max(day_dates) if day_dates else _date(source.get("end_date") if source else None)
+    if end is None and start is not None:
+        end = start + timedelta(days=max(0, len(days) - 1))
     service = TripService(TripStore(pool))
     trip = await service.create_trip(
         user_id,
-        schemas.TripCreate(title=title, destinations=[], start_date=start, end_date=end),
+        schemas.TripCreate(
+            title=title, destinations=destinations,
+            start_date=start, end_date=end,
+        ),
     )
     for day_index, day in enumerate(days, start=1):
         if not isinstance(day, dict):

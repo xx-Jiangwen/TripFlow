@@ -216,8 +216,12 @@ async def _routing_metrics(payload: dict[str, Any], metrics: Metrics) -> list[di
             gate_detail = f"status={outcome.status.value}"
         elif case.get("gate") == "auth_required":
             outcome = await PluginHost(registry).call(
-                "ctrip_wendao__search_info",
-                {"query": "上海到东京航班"},
+                "tianyi_travel__check_flight",
+                {
+                    "ori_cityname": "上海",
+                    "des_cityname": "东京",
+                    "date": "2026-12-19",
+                },
                 mount="transport",
                 user_id="eval-user",
             )

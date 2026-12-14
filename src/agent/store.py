@@ -175,7 +175,8 @@ class MySQLConversationStore:
         """Load one owned conversation with messages, raw cards, and pauses."""
         async with self._tx() as cur:
             await cur.execute(
-                "SELECT id, title, created_at, updated_at, pending_need_input, pending_confirm "
+                "SELECT id, title, created_at, updated_at, pending_need_input, pending_confirm, "
+                "current_trip_id "
                 "FROM conversations WHERE id=%s AND user_id=%s",
                 (conversation_id, user_id),
             )
@@ -204,6 +205,15 @@ class MySQLConversationStore:
                 (conversation_id, user_id),
             )
             topics = list(await cur.fetchall())
+            travel_state = None
+            if conversation.get("current_trip_id"):
+                await cur.execute(
+                    "SELECT travel_state FROM trips "
+                    "WHERE trip_id=%s AND user_id=%s AND archived_at IS NULL",
+                    (conversation["current_trip_id"], user_id),
+                )
+                trip = await cur.fetchone()
+                travel_state = trip.get("travel_state") if trip else None
         for row in messages:
             row["tool_calls"] = _json_value(row.get("tool_calls"))
             row["intent"] = _json_value(row.get("intent"))
@@ -217,6 +227,18 @@ class MySQLConversationStore:
                 row["created_at"] = row["created_at"].isoformat()
         for key in ("pending_need_input", "pending_confirm"):
             conversation[key] = _json_value(conversation.get(key))
+        state = _json_value(travel_state) or {}
+        locks = [
+            {
+                "artifact_id": item["detail"]["artifact_id"],
+                "item_index": item["detail"]["item_index"],
+            }
+            for item in state.get("locked_items", [])
+            if isinstance(item, dict)
+            and isinstance(item.get("detail"), dict)
+            and item["detail"].get("artifact_id")
+            and isinstance(item["detail"].get("item_index"), int)
+        ]
         for row in topics:
             if getattr(row.get("created_at"), "isoformat", None):
                 row["created_at"] = row["created_at"].isoformat()
@@ -228,6 +250,7 @@ class MySQLConversationStore:
             "messages": messages,
             "artifacts": artifacts,
             "topics": topics,
+            "locks": locks,
         }
 
     async def rename_conversation(self, user_id: str, conversation_id: str, title: str) -> dict[str, Any]:

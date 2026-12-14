@@ -1,6 +1,9 @@
 export function formatMessageTime(value?: string): string {
   if (!value) return ''
-  const date = new Date(value)
+  const normalized = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(value)
+    ? `${value}Z`
+    : value
+  const date = new Date(normalized)
   if (!Number.isFinite(date.getTime())) return ''
   const now = new Date()
   const sameDay =

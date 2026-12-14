@@ -365,7 +365,6 @@ async def test_builtin_registry_projects_plugins_on_their_agent_mounts():
     assert registry.load_errors == {}
     assert {t.name for t in registry.tools_for("transport")} >= {
         "flight_hotel_mock__search_flights", "flight_hotel_mock__search_hotels",
-        "ctrip_wendao__search_info",
         "tianyi_travel__check_flight", "tianyi_travel__check_train",
     }
     assert {t.name for t in registry.tools_for("research")} == {"poi_search__search_pois"}
@@ -521,22 +520,47 @@ async def test_unavailable_target_is_not_exposed_as_a_delegate_or_artifact_tool(
 
 
 @pytest.mark.asyncio
-async def test_missing_artifact_is_not_retried_after_first_not_found():
-    runner = AgentRunner(ScriptedLLM([]), FakeHost(), AgentConfig())
+async def test_missing_artifact_exposes_valid_ids_and_allows_corrected_retry(caplog):
+    async def getter(_user_id, _conversation_id, artifact_id):
+        if artifact_id != "valid-card":
+            raise KeyError(artifact_id)
+        return {
+            "id": "valid-card", "renderer": "poi-list", "title": "有效卡片",
+            "data": {"pois": [{"name": "武侯祠"}]},
+        }
+
+    async def lister(_user_id, _conversation_id, *, limit):
+        assert limit == 20
+        return [{"id": "valid-card", "renderer": "poi-list", "title": "有效卡片"}]
+
+    runner = AgentRunner(
+        ScriptedLLM([]), FakeHost(), AgentConfig(),
+        artifact_getter=getter, artifact_lister=lister,
+    )
     blocked = {}
-    first, _, _, _ = await runner._execute(
-        {"id": "a1", "name": "artifact_get", "arguments": '{"id":"missing"}'},
+    with caplog.at_level("WARNING", logger="tripflow"):
+        first, _, _, _ = await runner._execute(
+            {"id": "a1", "name": "artifact_get", "arguments": '{"id":"bad-call-id"}'},
+            blocked, {}, {}, {},
+            context={"user_id": "u", "conversation_id": "c"},
+        )
+    second, _, _, _ = await runner._execute(
+        {"id": "a2", "name": "artifact_get", "arguments": '{"id":"valid-card"}'},
         blocked, {}, {}, {},
         context={"user_id": "u", "conversation_id": "c"},
     )
-    second, _, _, _ = await runner._execute(
-        {"id": "a2", "name": "artifact_get", "arguments": '{"id":"another"}'},
+    repeated, _, _, _ = await runner._execute(
+        {"id": "a3", "name": "artifact_get", "arguments": '{"id":"bad-call-id"}'},
         blocked, {}, {}, {},
         context={"user_id": "u", "conversation_id": "c"},
     )
 
     assert first.error_code == "not_found"
-    assert second.error_code == "not_retried"
+    assert "valid-card" in first.content and "系统提示" not in first.content
+    assert "artifact_get" not in first.content
+    assert second.status == ToolStatus.OK and "武侯祠" in second.content
+    assert repeated.error_code == "not_found"
+    assert any("not_found id=bad-call-id" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.asyncio

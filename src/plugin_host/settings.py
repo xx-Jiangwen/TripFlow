@@ -30,6 +30,18 @@ def _float_env(name: str, default: float) -> float:
     return max(0.1, value)
 
 
+def _plugin_names(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        items = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        items = value
+    else:
+        return ()
+    return tuple(dict.fromkeys(
+        str(item).strip() for item in items if str(item).strip()
+    ))
+
+
 @dataclass(frozen=True)
 class PluginSettings:
     custom_max_per_user: int = 10
@@ -40,6 +52,7 @@ class PluginSettings:
     max_redirects: int = 5
     cache_max_entries: int = 200
     quota_ttl_s: float = 1800.0
+    disabled_by_default: tuple[str, ...] = ()
 
 
 def plugin_settings() -> PluginSettings:
@@ -50,6 +63,10 @@ def plugin_settings() -> PluginSettings:
             data = loaded["plugins"]
     except (FileNotFoundError, OSError, yaml.YAMLError):
         data = {}
+    disabled_raw = os.getenv("TRIPFLOW_PLUGINS_DISABLED_BY_DEFAULT")
+    disabled_by_default = _plugin_names(
+        disabled_raw if disabled_raw is not None else data.get("disabled_by_default")
+    )
     return PluginSettings(
         custom_max_per_user=_int_env(
             "TRIPFLOW_CUSTOM_PLUGIN_MAX_PER_USER",
@@ -83,4 +100,5 @@ def plugin_settings() -> PluginSettings:
             "TRIPFLOW_PLUGIN_QUOTA_TTL_S",
             float(data.get("quota_ttl_s", 1800.0)),
         ),
+        disabled_by_default=disabled_by_default,
     )

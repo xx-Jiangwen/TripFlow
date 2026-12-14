@@ -227,6 +227,9 @@ async function openConversation(id: string) {
     const detail = await apiRequest<ConversationDetail>(`/api/agent/conversations/${encodeURIComponent(id)}`)
     conversationTitle.value = detail.topics?.[0]?.title || detail.title || '对话'
     chatState.value = hydrateConversation(detail)
+    locked.value = Object.fromEntries(
+      (detail.locks || []).map((lock) => [lock.artifact_id, lock.item_index]),
+    )
     detailArtifact.value = latestArtifact(chatState.value)
     draft.value = ''
   } catch (exc) {

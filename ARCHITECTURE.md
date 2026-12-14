@@ -425,6 +425,12 @@ TripState {
 - AgentRunner 对工具调用设步数、整轮截止时间、并发和 artifact 大小上限；
   第三方工具结果始终作为不可信 `tool` 消息进入下一轮。
 
+2026-12-14 起，每次进入 `/api/agent/chat` 的对话轮次还会在 MySQL
+`agent_turn_traces` 留下唯一的一条隐私受限观测行：记录请求类型、整轮与首文本
+延迟、结束原因、模型/token、工具成功率所需的 span、delegate 及子 Agent 工具，
+但不记录消息、prompt、工具参数、artifact 数据或凭据；聚合 API 和
+`scripts/metrics_report.py` 共用 Python 线性插值百分位计算。
+
 ---
 
 ## 7. 对话、记忆与插件存储层

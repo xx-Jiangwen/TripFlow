@@ -11,6 +11,7 @@ from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from .settings import plugin_settings
 from src.trips.errors import TripError
 
 logger = logging.getLogger("tripflow")
@@ -95,7 +96,7 @@ class AuthStore:
 
     async def is_enabled(self, user_id: str | None, plugin: str) -> bool:
         if not user_id or self.pool is None:
-            return True
+            return plugin not in plugin_settings().disabled_by_default
         async with self.pool.acquire() as conn:
             try:
                 async with conn.cursor() as cur:
@@ -108,7 +109,7 @@ class AuthStore:
             finally:
                 await conn.rollback()
         if not row:
-            return True
+            return plugin not in plugin_settings().disabled_by_default
         return bool(row["enabled"] if isinstance(row, dict) else row[0])
 
     async def set_enabled(self, user_id: str, plugin: str, enabled: bool) -> None:

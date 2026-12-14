@@ -7,7 +7,7 @@ main:
   disable_thinking: true    # thinking tokens starve the output budget on DashScope
   max_steps: 6              # LLM calls with tools per turn; then one forced final answer without tools
   max_parallel_tool_calls: 4
-  turn_deadline_s: 240
+  turn_deadline_s: 420
   context_budget_tokens: 6000
   resolver_confidence_threshold: 0.5
   resolver_timeout_s: 8
@@ -40,4 +40,5 @@ trip_planner:
   kind: graph
   description: 根据已确认的目的地、天数、偏好生成逐日行程；会自动检索、校验与修订
   max_steps: 1
-  turn_deadline_s: 240
+  disable_thinking: true
+  turn_deadline_s: 420

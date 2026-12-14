@@ -12,7 +12,12 @@ import pytest_asyncio
 from src.agent.builtin_tools import artifact_get
 from src.agent.intent import RelatedTopic, TurnIntent
 from src.agent.loop import AgentConfig, AgentRunner
-from src.agent.resolver import ResolverConfig, TurnResolver, guard_rewrite
+from src.agent.resolver import (
+    ResolverConfig,
+    TurnResolver,
+    guard_rewrite,
+    parse_date_value,
+)
 from src.agent.router import get_agent_runner
 from src.agent.store import MySQLConversationStore
 from src.agent.topics import (
@@ -125,7 +130,8 @@ async def test_multi_topic_ambiguity_pauses_and_choice_keeps_tokyo_state(api_poo
         )
 
     app.dependency_overrides[get_agent_runner] = runner
-    headers = {**HEADERS, "X-User-Id": "multi-topic"}
+    user = "multi-topic"
+    headers = {**HEADERS, "X-User-Id": user}
     messages = [
         "我想下周六去东京玩5天", "第一天浅草", "第二天上野", "第三天银座", "第四天台场",
         "日本签证要多久", "还需要什么材料", "回到东京那趟",
@@ -196,8 +202,11 @@ async def test_multi_topic_ambiguity_pauses_and_choice_keeps_tokyo_state(api_poo
         ) for row in trips
     }
     tokyo_state = by_trip[tokyo["trip_id"]]
+    context = await MySQLConversationStore(trip_pool).resolver_context(user, sid)
+    next_saturday = parse_date_value("下周六", context.conversation_date)
+    assert next_saturday is not None
     assert tokyo_state["dest"]["value"] == "东京"
-    assert tokyo_state["start_date"]["value"] == "2026-12-19"
+    assert tokyo_state["start_date"]["value"] == next_saturday.isoformat()
     assert by_trip[hangzhou["trip_id"]]["dest"]["value"] == "杭州"
 
     # Rule 4 never writes the new destination into the current trip.

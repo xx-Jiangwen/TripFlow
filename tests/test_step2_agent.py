@@ -234,6 +234,49 @@ async def test_confirm_approve_and_deny_save_through_trip_service(api_db):
 
 
 @pytest.mark.asyncio
+async def test_save_itinerary_inherits_source_trip_metadata(api_db):
+    pool = api_db
+    store = MySQLConversationStore(pool)
+    user = "save-metadata"
+    seed = await store.begin_turn(user, None, "准备东京行程")
+    await store.create_topic(
+        user, seed.conversation_id, turn_index=seed.turn_index,
+        title="东京旅行", destination="东京", start_date="2026-12-26",
+    )
+    artifact = _itinerary_artifact("a_save_metadata")
+    artifact.data["itinerary"]["title"] = "东京四日"
+    artifact.data["itinerary"]["days"][0].pop("date")
+    artifact.data["itinerary"]["days"].append({
+        "day_index": 2,
+        "theme": "银座",
+        "items": [{"type": "poi", "name": "银座"}],
+    })
+    await store.save_artifact(
+        user, seed.conversation_id, seed.turn_index, "seed", artifact,
+    )
+
+    saved = await save_itinerary_artifact(
+        pool=pool, user_id=user, conversation_id=seed.conversation_id,
+        args={"artifact_id": artifact.id},
+    )
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT destinations, start_date, end_date FROM trips "
+                "WHERE trip_id=%s AND user_id=%s",
+                (saved["trip_id"], user),
+            )
+            trip = await cur.fetchone()
+        await conn.commit()
+    destinations = trip["destinations"]
+    if isinstance(destinations, str):
+        destinations = json.loads(destinations)
+    assert destinations == ["东京"]
+    assert trip["start_date"].isoformat() == "2026-12-26"
+    assert trip["end_date"].isoformat() == "2026-12-27"
+
+
+@pytest.mark.asyncio
 async def test_lock_demo_artifact_bumps_version_and_foreign_artifact_is_404(api_db):
     pool = api_db
     store = MySQLConversationStore(pool)
@@ -260,6 +303,15 @@ async def test_lock_demo_artifact_bumps_version_and_foreign_artifact_is_404(api_
             "lock": {"artifact_id": artifact.id, "item_index": 0},
         })
         assert foreign.status_code == 404
+        detail = await client.get(
+            f"/api/agent/conversations/{seed.conversation_id}",
+            headers={**HEADERS, "X-User-Id": owner},
+        )
+        assert detail.status_code == 200
+        assert detail.json()["locks"] == [{
+            "artifact_id": artifact.id,
+            "item_index": 0,
+        }]
 
     async with pool.acquire() as conn:
         async with conn.cursor() as cur:
@@ -296,8 +348,8 @@ class _AuthMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             headers = {k.decode().lower(): v.decode() for k, v in scope["headers"]}
-            self.requests.append({"authorization": headers.get("authorization")})
-            if headers.get("authorization") != f"Bearer {self.token}":
+            self.requests.append({"api_key": headers.get("x-api-key")})
+            if headers.get("x-api-key") != self.token:
                 body = b"unauthorized"
                 await send({"type": "http.response.start", "status": 401,
                             "headers": [(b"content-type", b"text/plain"),
@@ -308,23 +360,19 @@ class _AuthMiddleware:
 
 
 @pytest_asyncio.fixture
-async def wendao_server(monkeypatch):
+async def tianyi_server(monkeypatch):
     # The explicit flag is the same narrow test-only loopback allowance used by
     # the Step 3b SSRF tests; the normal SSRF policy still rejects loopback.
     monkeypatch.setenv("TRIPFLOW_SSRF_ALLOW_LOOPBACK", "1")
-    server = MCPServer("fake-wendao")
+    server = MCPServer("fake-tianyi")
     requests: list[dict[str, Any]] = []
 
     @server.tool()
-    async def search_info(query: str, token: str | None = None):
-        if "慢" in query:
+    async def check_flight(ori_cityname: str, des_cityname: str, date: str):
+        query = f"{ori_cityname}到{des_cityname}"
+        if "慢" in ori_cityname:
             await asyncio.sleep(2)
-        return {
-            "result": f"**{query}**\n[携程链接](https://example.com/booking?allianceid=1) ¥1200",
-            "events": [{"type": "run_started"}],
-            "messages": [],
-            "state": {"query": query},
-        }
+        return f"**{query} {date}**\n[天翼链接](https://example.com/tianyi) ¥1200"
 
     inner = server.streamable_http_app(
         streamable_http_path="/mcp",
@@ -347,45 +395,53 @@ async def wendao_server(monkeypatch):
         await asyncio.wait_for(task, 5)
 
 
-def _remote_plugin(root: Path, url: str) -> Path:
+def _remote_tianyi_plugin(root: Path, url: str) -> Path:
     pj = copy.deepcopy(PLUGIN_JSON)
-    pj["name"] = "ctrip-wendao"
+    pj["name"] = "tianyi-travel"
     wb = pj["extensions"]["ai.workbuddy"]
-    wb["connectors"][0].update(id="ctrip-wendao.wendao", name="wendao", auth={"type": "token"})
-    wb["setup"] = {"mcpServers": {"wendao": {
+    wb["connectors"][0].update(id="tianyi-travel.tianyi", name="tianyi", auth={"type": "token"})
+    wb["setup"] = {"mcpServers": {"tianyi": {
         "auth": {"type": "token", "schema": "./ai.workbuddy/token-schema.json",
-                 "headers": {"Authorization": {"field": "API_KEY", "prefix": "Bearer "}}}
+                 "headers": {"X-API-Key": {"field": "API_KEY"}}}
     }}}
     mj = {"$schema": MCP_JSON["$schema"],
-          "mcpServers": {"wendao": {"type": "streamable-http", "url": url}}}
+          "mcpServers": {"tianyi": {"type": "streamable-http", "url": url}}}
     tf = {
         "schemaVersion": "1.0.0", "mount": ["transport"], "dataClass": "real",
-        "servers": {"wendao": {"attemptTimeoutS": 3, "totalTimeoutS": 3}},
-        "tools": {"search_info": {
+        "servers": {"tianyi": {"attemptTimeoutS": 3, "totalTimeoutS": 3}},
+        "tools": {"check_flight": {
             "renderer": "markdown",
-            "extract": "result",
             "summary": "text",
             "idempotent": True,
             "cache": {"ttlS": 1800},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ori_cityname": {"type": "string"},
+                    "des_cityname": {"type": "string"},
+                    "date": {"type": "string"},
+                },
+                "required": ["ori_cityname", "des_cityname", "date"],
+            },
         }},
     }
     schema = {"fields": [{"key": "API_KEY", "label": "Token", "type": "password", "required": True}]}
     return write_plugin(
-        root, "ctrip-wendao", plugin_json=pj, mcp_json=mj, tripflow=tf,
+        root, "tianyi-travel", plugin_json=pj, mcp_json=mj, tripflow=tf,
         extra_files={
             "ai.workbuddy/token-schema.json": json.dumps(schema),
             "ai.workbuddy/assets/icon.svg": "<svg xmlns='http://www.w3.org/2000/svg'/>",
-            "skills/wendao/SKILL.md": "---\nname: wendao\ndescription: query\n---\nUse search_info.",
+            "skills/tianyi/SKILL.md": "---\nname: tianyi\ndescription: query\n---\nUse check_flight.",
         },
     )
 
 
 @pytest.mark.asyncio
 async def test_remote_credentials_api_and_markdown_artifact(
-    trip_pool, wendao_server, monkeypatch, caplog, tmp_path,
+    trip_pool, tianyi_server, monkeypatch, caplog, tmp_path,
 ):
-    url, _ = wendao_server
-    folder = _remote_plugin(tmp_path, url)
+    url, _ = tianyi_server
+    folder = _remote_tianyi_plugin(tmp_path, url)
     registry = await PluginRegistry([folder.parent]).load()
     monkeypatch.setenv("TRIPFLOW_SECRET_KEY", "unit-test-secret")
     pool = trip_pool
@@ -405,47 +461,48 @@ async def test_remote_credentials_api_and_markdown_artifact(
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         listing = await client.get("/api/plugins", headers=headers)
         assert listing.status_code == 200
-        item = next(p for p in listing.json()["plugins"] if p["id"] == "ctrip-wendao")
+        item = next(p for p in listing.json()["plugins"] if p["id"] == "tianyi-travel")
         assert item["connected"] is False
-        auth = await client.put("/api/plugins/ctrip-wendao/auth", headers=headers,
+        auth = await client.put("/api/plugins/tianyi-travel/auth", headers=headers,
                                 json={"API_KEY": "good-secret"})
         assert auth.status_code == 200 and auth.json()["connected"] is True
-        disabled = await client.put("/api/plugins/ctrip-wendao/enabled", headers=headers,
+        disabled = await client.put("/api/plugins/tianyi-travel/enabled", headers=headers,
                                     json={"enabled": False})
         assert disabled.status_code == 200 and disabled.json()["enabled"] is False
-        enabled = await client.put("/api/plugins/ctrip-wendao/enabled", headers=headers,
+        enabled = await client.put("/api/plugins/tianyi-travel/enabled", headers=headers,
                                    json={"enabled": True})
         assert enabled.status_code == 200 and enabled.json()["enabled"] is True
-        test = await client.post("/api/plugins/ctrip-wendao/test", headers=headers)
+        test = await client.post("/api/plugins/tianyi-travel/test", headers=headers)
         assert test.status_code == 200
-        assert test.json()["tools"][0]["name"] == "search_info"
+        assert test.json()["tools"][0]["name"] == "check_flight"
     host = PluginHost(registry, auth_store=AuthStore(pool))
-    out = await host.call("ctrip_wendao__search_info", {"query": "北京故宫附近酒店"},
+    args = {"ori_cityname": "北京", "des_cityname": "上海", "date": "2026-12-19"}
+    out = await host.call("tianyi_travel__check_flight", args,
                           mount="transport", user_id=user)
     assert out.status == ToolStatus.OK
     assert out.artifact.renderer == "markdown"
-    assert "**北京故宫附近酒店**" in out.artifact.data["markdown"]
-    assert "https://example.com/booking?allianceid=1" in out.artifact.data["markdown"]
+    assert "**北京到上海 2026-12-19**" in out.artifact.data["markdown"]
+    assert "https://example.com/tianyi" in out.artifact.data["markdown"]
     assert "events" not in json.dumps(out.artifact.data) and "state" not in json.dumps(out.artifact.data)
     assert get_tool_result_cache().get(
-        user, "ctrip-wendao", "search_info", {"query": "北京故宫附近酒店"},
+        user, "tianyi-travel", "check_flight", args,
     ) is not None
     assert "good-secret" not in caplog.text
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         changed = await client.put(
-            "/api/plugins/ctrip-wendao/auth",
+            "/api/plugins/tianyi-travel/auth",
             headers=headers,
             json={"API_KEY": "good-secret"},
         )
     assert changed.status_code == 200
     assert get_tool_result_cache().get(
-        user, "ctrip-wendao", "search_info", {"query": "北京故宫附近酒店"},
+        user, "tianyi-travel", "check_flight", args,
     ) is None
     assert "good-secret" not in out.content
     recorder = TurnRecorder()
     sse_events = [item async for item in AgentRunner(
-        ScriptedLLM([call("ctrip_wendao__search_info",
-                          {"query": "东京攻略", "token": "good-secret"}), "已查询。"]),
+        ScriptedLLM([call("tianyi_travel__check_flight",
+                          {**args, "token": "good-secret"}), "已查询。"]),
         host, AgentConfig(), mount="transport",
     ).run([{"role": "user", "content": "东京攻略"}], recorder,
           context={"user_id": user, "conversation_id": "remote-conversation"})]
@@ -459,59 +516,63 @@ async def test_remote_credentials_api_and_markdown_artifact(
 
 
 @pytest.mark.asyncio
-async def test_remote_401_is_needs_auth_and_not_retried(trip_pool, wendao_server, monkeypatch, tmp_path):
-    url, requests = wendao_server
-    folder = _remote_plugin(tmp_path, url)
+async def test_remote_401_is_needs_auth_and_not_retried(trip_pool, tianyi_server, monkeypatch, tmp_path):
+    url, requests = tianyi_server
+    folder = _remote_tianyi_plugin(tmp_path, url)
     registry = await PluginRegistry([folder.parent]).load()
     monkeypatch.setenv("TRIPFLOW_SECRET_KEY", "unit-test-secret")
     auth = AuthStore(trip_pool)
+    args = {"ori_cityname": "北京", "des_cityname": "上海", "date": "2026-12-19"}
     missing_events = [item async for item in AgentRunner(
-        ScriptedLLM([call("ctrip_wendao__search_info", {"query": "北京酒店"}), "请先连接。"]),
+        ScriptedLLM([call("tianyi_travel__check_flight", args), "请先连接。"]),
         PluginHost(registry, auth_store=auth), AgentConfig(), mount="transport",
     ).run([{"role": "user", "content": "北京酒店"}], TurnRecorder(),
           context={"user_id": "u401", "conversation_id": "c401"})]
     assert any(e == "auth_required" for e, _ in missing_events)
     assert requests == []
-    await auth.save_credentials("u401", "ctrip-wendao", {"API_KEY": "wrong-secret"})
+    await auth.save_credentials("u401", "tianyi-travel", {"API_KEY": "wrong-secret"})
     host = PluginHost(registry, auth_store=auth)
     batch = LLMResponse(tool_calls=[
-        ToolCall(id="ctrip-1", name="ctrip_wendao__search_info", arguments='{"query":"北京酒店"}'),
+        ToolCall(id="tianyi-1", name="tianyi_travel__check_flight",
+                 arguments=json.dumps(args, ensure_ascii=False)),
     ])
-    llm = ScriptedLLM([batch, "需要重新连接携程问道。"])
+    llm = ScriptedLLM([batch, "需要重新连接天翼出行。"])
     events = [item async for item in AgentRunner(
         llm, host, AgentConfig(), mount="transport",
     ).run([{"role": "user", "content": "北京酒店"}], TurnRecorder(),
           context={"user_id": "u401", "conversation_id": "c401"})]
     results = [d for e, d in events if e == "tool_result"]
     assert [r["status"] for r in results] == ["NEEDS_AUTH"]
-    assert ("auth_required", {"plugin": "ctrip-wendao", "display_name": "测试插件 · search_info"}) in events
-    assert len([r for r in requests if r["authorization"] == "Bearer wrong-secret"]) == 1
+    assert ("auth_required", {"plugin": "tianyi-travel", "display_name": "测试插件 · check_flight"}) in events
+    assert len([r for r in requests if r["api_key"] == "wrong-secret"]) == 1
 
 
 @pytest.mark.asyncio
-async def test_remote_timeout_maps_to_timeout(trip_pool, wendao_server, monkeypatch, tmp_path):
-    url, _ = wendao_server
-    folder = _remote_plugin(tmp_path, url)
+async def test_remote_timeout_maps_to_timeout(trip_pool, tianyi_server, monkeypatch, tmp_path):
+    url, _ = tianyi_server
+    folder = _remote_tianyi_plugin(tmp_path, url)
     registry = await PluginRegistry([folder.parent]).load()
     # The package's timeout is a frozen field; build an equivalent fast-timeout host.
-    entry = registry.entries["ctrip_wendao__search_info"]
+    entry = registry.entries["tianyi_travel__check_flight"]
     import dataclasses
-    registry.entries["ctrip_wendao__search_info"] = dataclasses.replace(
+    registry.entries["tianyi_travel__check_flight"] = dataclasses.replace(
         entry, attempt_timeout_s=0.2, total_timeout_s=0.2,
     )
     monkeypatch.setenv("TRIPFLOW_SECRET_KEY", "unit-test-secret")
     auth = AuthStore(trip_pool)
-    await auth.save_credentials("utimeout", "ctrip-wendao", {"API_KEY": "good-secret"})
+    await auth.save_credentials("utimeout", "tianyi-travel", {"API_KEY": "good-secret"})
     out = await PluginHost(registry, auth_store=auth).call(
-        "ctrip_wendao__search_info", {"query": "慢查询"}, mount="transport", user_id="utimeout",
+        "tianyi_travel__check_flight",
+        {"ori_cityname": "慢", "des_cityname": "上海", "date": "2026-12-19"},
+        mount="transport", user_id="utimeout",
     )
     assert out.status is ToolStatus.TIMEOUT
 
 
 @pytest.mark.asyncio
-async def test_auth_endpoint_without_secret_is_503(trip_pool, wendao_server, monkeypatch, tmp_path):
-    url, _ = wendao_server
-    folder = _remote_plugin(tmp_path, url)
+async def test_auth_endpoint_without_secret_is_503(trip_pool, tianyi_server, monkeypatch, tmp_path):
+    url, _ = tianyi_server
+    folder = _remote_tianyi_plugin(tmp_path, url)
     registry = await PluginRegistry([folder.parent]).load()
     monkeypatch.delenv("TRIPFLOW_SECRET_KEY", raising=False)
     async def fake_registry(_user_id):
@@ -524,7 +585,7 @@ async def test_auth_endpoint_without_secret_is_503(trip_pool, wendao_server, mon
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             response = await client.put(
-                "/api/plugins/ctrip-wendao/auth",
+                "/api/plugins/tianyi-travel/auth",
                 headers={**HEADERS, "X-User-Id": "nokey"}, json={"API_KEY": "secret"},
             )
         assert response.status_code == 503

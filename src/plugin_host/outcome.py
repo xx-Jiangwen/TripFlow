@@ -280,7 +280,15 @@ def normalize(result: Any, *, plugin: str, tool: str, display_name: str, spec: T
         data = dict(structured)
     else:
         payload: Any = text
-        if spec.extract or spec.renderer != "markdown":
+        # Markdown stays byte-for-byte for real prose, but a provider that
+        # serializes structured JSON into the text channel must keep that
+        # structure for visual renderers (Tianyi returns nested trip/hotel
+        # objects this way).
+        if (
+            spec.extract
+            or spec.renderer != "markdown"
+            or text.lstrip().startswith("{")
+        ):
             try:
                 payload = json.loads(text) if text else {}
             except ValueError:

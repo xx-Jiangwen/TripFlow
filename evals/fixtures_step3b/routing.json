@@ -52,10 +52,10 @@
       "gate": "confirm"
     },
     {
-      "id": "ctrip-needs-auth",
-      "message": "用携程问道查上海到东京的航班",
-      "recorded_tools": ["ctrip_wendao__search_info"],
-      "expected": ["ctrip_wendao__search_info"],
+      "id": "tianyi-needs-auth",
+      "message": "用天翼出行查上海到东京的航班",
+      "recorded_tools": ["tianyi_travel__check_flight"],
+      "expected": ["tianyi_travel__check_flight"],
       "gate": "auth_required"
     },
     {

@@ -516,12 +516,14 @@ class PluginHost:
 
     async def tools_for_async(self, mount: str, user_id: str | None = None) -> list[ToolEntry]:
         tools = self.registry.tools_for(mount)
-        if self.auth_store is None or not user_id:
+        if self.auth_store is None:
             return tools
         out = []
         for entry in tools:
             manifest = self.registry.manifests.get(entry.plugin)
-            if manifest is None or not await self.auth_store.is_enabled(user_id, entry.plugin):
+            if manifest is None:
+                continue
+            if not await self.auth_store.is_enabled(user_id, entry.plugin):
                 continue
             if entry not in out:
                 out.append(entry)
@@ -535,7 +537,7 @@ class PluginHost:
         for manifest in self.registry.manifests.values():
             if mount not in manifest.mounts or manifest.name in self.registry.disabled:
                 continue
-            if self.auth_store is not None and user_id:
+            if self.auth_store is not None:
                 try:
                     if not await self.auth_store.is_enabled(user_id, manifest.name):
                         continue

@@ -2,10 +2,13 @@
 
 import inspect
 import os
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel
+
+from src.agent.trace import get_current_trace
 
 load_dotenv()
 
@@ -21,6 +24,9 @@ class LLMResponse(BaseModel):
     """LLM 调用返回，支持纯文本回复和工具调用"""
     content: str | None = None
     tool_calls: list[ToolCall] | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
 
 
 def transport_errors() -> tuple[type[BaseException], ...]:
@@ -82,8 +88,14 @@ class LLMConfig:
 class LLM:
     """统一 LLM 接口"""
 
-    def __init__(self, config_path: str = "config/models.yaml", model_name: str | None = None):
+    def __init__(self, config_path: str = "config/models.yaml", model_name: str | None = None,
+                 disable_thinking: bool = False):
         self.cfg = LLMConfig(config_path, model_name)
+        self.disable_thinking = disable_thinking
+        # Some OpenAI-compatible providers reject stream_options. This flag is
+        # per LLM instance and is set only after that provider demonstrates the
+        # rejection, so subsequent streams do not pay for the failed attempt.
+        self._stream_usage_supported = True
 
     def _temperature_kwargs(self) -> dict[str, float]:
         """Only send temperature when the provider/model supports it.
@@ -96,8 +108,16 @@ class LLM:
             return {}
         return {"temperature": float(self.cfg.temperature)}
 
+    def _thinking_disabled(self, value: bool | None) -> bool:
+        return bool(getattr(self, "disable_thinking", False)) if value is None else value
+
+    def _thinking_kwargs(self, value: bool | None) -> dict[str, dict]:
+        if not self._thinking_disabled(value):
+            return {}
+        return {"extra_body": {"enable_thinking": False}}
+
     async def chat_messages(self, messages: list[dict], tools: list[dict] | None = None,
-                            stream: bool = False, disable_thinking: bool = False,
+                            stream: bool = False, disable_thinking: bool | None = None,
                             on_delta: Callable[[str], Awaitable[None] | None] | None = None,
                             response_format: dict | None = None) -> LLMResponse:
         """OpenAI-compatible chat completion over a full message list.
@@ -117,36 +137,59 @@ class LLM:
         kwargs.update(self._temperature_kwargs())
         if tools:
             kwargs["tools"] = tools
-        if disable_thinking:
-            kwargs["extra_body"] = {"enable_thinking": False}
+        if self._thinking_disabled(disable_thinking):
+            kwargs["extra_body"] = {
+                **(kwargs.get("extra_body") or {}),
+                "enable_thinking": False,
+            }
         if response_format is not None:
             kwargs["response_format"] = response_format
-        response = await client.chat.completions.create(**kwargs)
-        if not stream:
-            msg = response.choices[0].message
-            return LLMResponse(content=msg.content, tool_calls=[ToolCall(
-                id=tc.id, name=tc.function.name, arguments=tc.function.arguments)
-                for tc in (msg.tool_calls or [])] or None)
-        contents: list[str] = []
-        calls: dict[int, dict] = {}
-        async for chunk in response:
-            if not chunk.choices:
-                continue
-            delta = chunk.choices[0].delta
-            if delta.content:
-                contents.append(delta.content)
-                if on_delta is not None:
-                    maybe = on_delta(delta.content)
-                    if inspect.isawaitable(maybe):
-                        await maybe
-            for tc in (delta.tool_calls or []):
-                item = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
-                if tc.id: item["id"] = tc.id
-                if tc.function:
-                    if tc.function.name: item["name"] += tc.function.name
-                    if tc.function.arguments: item["arguments"] += tc.function.arguments
-        return LLMResponse(content="".join(contents) or None,
-                           tool_calls=[ToolCall(**calls[i]) for i in sorted(calls)] or None)
+        started = time.perf_counter()
+        usage = None
+        status = "OK"
+        try:
+            response = await self._openai_create(client, kwargs, stream=stream)
+            if not stream:
+                msg = response.choices[0].message
+                usage = self._response_usage(response)
+                return LLMResponse(
+                    content=msg.content,
+                    tool_calls=[ToolCall(
+                        id=tc.id, name=tc.function.name, arguments=tc.function.arguments)
+                        for tc in (msg.tool_calls or [])] or None,
+                    **self._usage_kwargs(usage),
+                )
+            contents: list[str] = []
+            calls: dict[int, dict] = {}
+            async for chunk in response:
+                chunk_usage = getattr(chunk, "usage", None)
+                if chunk_usage is not None:
+                    usage = chunk_usage
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                if delta.content:
+                    contents.append(delta.content)
+                    if on_delta is not None:
+                        maybe = on_delta(delta.content)
+                        if inspect.isawaitable(maybe):
+                            await maybe
+                for tc in (delta.tool_calls or []):
+                    item = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                    if tc.id: item["id"] = tc.id
+                    if tc.function:
+                        if tc.function.name: item["name"] += tc.function.name
+                        if tc.function.arguments: item["arguments"] += tc.function.arguments
+            return LLMResponse(
+                content="".join(contents) or None,
+                tool_calls=[ToolCall(**calls[i]) for i in sorted(calls)] or None,
+                **self._usage_kwargs(usage),
+            )
+        except BaseException:
+            status = "ERROR"
+            raise
+        finally:
+            self._record_llm(started, usage, status=status)
 
     def _openai_client(self):
         """构造 OpenAI 兼容 client。
@@ -165,15 +208,17 @@ class LLM:
             kwargs["base_url"] = self.cfg.base_url
         return AsyncOpenAI(**kwargs)
 
-    async def chat(self, system: str, user: str) -> str:
+    async def chat(self, system: str, user: str,
+                   disable_thinking: bool | None = None) -> str:
         if self.cfg.api_type == "anthropic":
-            return await self._call_anthropic(system, user)
+            return await self._call_anthropic(system, user, disable_thinking=disable_thinking)
         elif self.cfg.api_type in ("openai", "openai_compatible"):
-            return await self._call_openai(system, user)
+            return await self._call_openai(system, user, disable_thinking=disable_thinking)
         else:
             raise ValueError(f"不支持的 api_type: {self.cfg.api_type}")
 
-    async def chat_json(self, system: str, user: str) -> str:
+    async def chat_json(self, system: str, user: str,
+                        disable_thinking: bool | None = None) -> str:
         """要**长文本**（如完整行程 JSON）时用这个，语义上等价于 ``chat``。
 
         为什么需要它：非流式请求在长生成上会被中途掐断。实测同一 prompt、
@@ -194,14 +239,22 @@ class LLM:
         """
         if self.cfg.api_type not in ("openai", "openai_compatible"):
             # 其它 provider 没有实测证据说明非流式不可靠，不擅自改变行为。
-            return await self.chat(system, user)
+            if disable_thinking is None:
+                return await self.chat(system, user)
+            return await self.chat(system, user, disable_thinking=disable_thinking)
 
         parts: list[str] = []
-        async for delta in self.chat_stream(system, user):
+        stream = (
+            self.chat_stream(system, user)
+            if disable_thinking is None
+            else self.chat_stream(system, user, disable_thinking=disable_thinking)
+        )
+        async for delta in stream:
             parts.append(delta)
         return "".join(parts)
 
-    async def _call_anthropic(self, system: str, user: str) -> str:
+    async def _call_anthropic(self, system: str, user: str,
+                              disable_thinking: bool | None = None) -> str:
         import anthropic
         # 同 openai 分支：不传 timeout 就走 SDK 的 600s 默认值，卡住时无任何反馈。
         client = anthropic.AsyncAnthropic(
@@ -216,10 +269,21 @@ class LLM:
             max_tokens=self.cfg.max_tokens,
         )
         kwargs.update(self._temperature_kwargs())
-        response = await client.messages.create(**kwargs)
-        return response.content[0].text
+        started = time.perf_counter()
+        usage = None
+        status = "OK"
+        try:
+            response = await client.messages.create(**kwargs)
+            usage = getattr(response, "usage", None)
+            return response.content[0].text
+        except BaseException:
+            status = "ERROR"
+            raise
+        finally:
+            self._record_llm(started, usage, status=status)
 
-    async def _call_openai(self, system: str, user: str) -> str:
+    async def _call_openai(self, system: str, user: str,
+                           disable_thinking: bool | None = None) -> str:
         client = self._openai_client()
         kwargs = dict(
             model=self.cfg.model,
@@ -230,10 +294,22 @@ class LLM:
             max_tokens=self.cfg.max_tokens,
         )
         kwargs.update(self._temperature_kwargs())
-        response = await client.chat.completions.create(**kwargs)
-        return response.choices[0].message.content
+        kwargs.update(self._thinking_kwargs(disable_thinking))
+        started = time.perf_counter()
+        usage = None
+        status = "OK"
+        try:
+            response = await client.chat.completions.create(**kwargs)
+            usage = self._response_usage(response)
+            return response.choices[0].message.content
+        except BaseException:
+            status = "ERROR"
+            raise
+        finally:
+            self._record_llm(started, usage, status=status)
 
-    async def chat_with_tools(self, system: str, user: str, tools: list[dict] | None = None) -> LLMResponse:
+    async def chat_with_tools(self, system: str, user: str, tools: list[dict] | None = None,
+                              disable_thinking: bool | None = None) -> LLMResponse:
         """支持工具调用的对话。返回 LLMResponse，包含 content 或 tool_calls。"""
         # OpenAI 请求参数：tools 会触发原生 JSON 响应
         if self.cfg.api_type not in ("openai", "openai_compatible"):
@@ -250,24 +326,40 @@ class LLM:
             max_tokens=self.cfg.max_tokens,
         )
         create_kwargs.update(self._temperature_kwargs())
+        create_kwargs.update(self._thinking_kwargs(disable_thinking))
         if tools:
             create_kwargs["tools"] = tools
-        response = await client.chat.completions.create(**create_kwargs)
-        msg = response.choices[0].message
+        started = time.perf_counter()
+        usage = None
+        status = "OK"
+        try:
+            response = await client.chat.completions.create(**create_kwargs)
+            usage = self._response_usage(response)
+            msg = response.choices[0].message
 
-        tool_calls = None
-        if msg.tool_calls:
-            tool_calls = [
-                ToolCall(
-                    id=tc.id,
-                    name=tc.function.name,
-                    arguments=tc.function.arguments,
-                )
-                for tc in msg.tool_calls
-            ]
-        return LLMResponse(content=msg.content, tool_calls=tool_calls)
+            tool_calls = None
+            if msg.tool_calls:
+                tool_calls = [
+                    ToolCall(
+                        id=tc.id,
+                        name=tc.function.name,
+                        arguments=tc.function.arguments,
+                    )
+                    for tc in msg.tool_calls
+                ]
+            return LLMResponse(
+                content=msg.content,
+                tool_calls=tool_calls,
+                **self._usage_kwargs(usage),
+            )
+        except BaseException:
+            status = "ERROR"
+            raise
+        finally:
+            self._record_llm(started, usage, status=status)
 
-    async def chat_stream(self, system: str, user: str) -> AsyncGenerator[str, None]:
+    async def chat_stream(self, system: str, user: str,
+                          disable_thinking: bool | None = None) -> AsyncGenerator[str, None]:
         """流式对话，逐块产出文本增量（未开启工具调用）。
 
         Args:
@@ -291,8 +383,91 @@ class LLM:
             stream=True,
         )
         kwargs.update(self._temperature_kwargs())
-        stream = await client.chat.completions.create(**kwargs)
-        async for chunk in stream:
-            delta = chunk.choices[0].delta.content if chunk.choices else None
-            if delta:
-                yield delta
+        kwargs.update(self._thinking_kwargs(disable_thinking))
+        started = time.perf_counter()
+        usage = None
+        status = "OK"
+        try:
+            stream = await self._openai_create(client, kwargs, stream=True)
+            async for chunk in stream:
+                chunk_usage = getattr(chunk, "usage", None)
+                if chunk_usage is not None:
+                    usage = chunk_usage
+                delta = chunk.choices[0].delta.content if chunk.choices else None
+                if delta:
+                    yield delta
+        except BaseException:
+            status = "ERROR"
+            raise
+        finally:
+            self._record_llm(started, usage, status=status)
+
+    async def _openai_create(self, client: object, kwargs: dict, *, stream: bool):
+        """Create an OpenAI request, retrying once only for usage-option rejection."""
+        if stream and getattr(self, "_stream_usage_supported", True):
+            with_usage = {
+                **kwargs,
+                "stream_options": {"include_usage": True},
+            }
+            try:
+                return await client.chat.completions.create(**with_usage)
+            except Exception as exc:
+                if not self._rejects_stream_usage(exc):
+                    raise
+                self._stream_usage_supported = False
+        return await client.chat.completions.create(**kwargs)
+
+    @staticmethod
+    def _rejects_stream_usage(exc: BaseException) -> bool:
+        status_code = getattr(exc, "status_code", None)
+        message = str(exc).casefold()
+        marker = any(value in message for value in (
+            "stream_options", "include_usage", "unknown parameter",
+            "unrecognized parameter", "unsupported parameter", "extra fields",
+        ))
+        return marker or (
+            status_code in (400, 422)
+            and any(value in message for value in ("stream", "option", "parameter"))
+        )
+
+    def _record_llm(
+        self, started: float, usage: object | None, *, status: str = "OK",
+    ) -> None:
+        trace = get_current_trace()
+        if trace is not None:
+            trace.record_llm(
+                self.cfg.model,
+                max(0, int((time.perf_counter() - started) * 1000)),
+                usage,
+                status,
+            )
+
+    @staticmethod
+    def _response_usage(response: object) -> object | None:
+        return getattr(response, "usage", None)
+
+    @staticmethod
+    def _usage_kwargs(usage: object | None) -> dict[str, int | None]:
+        if usage is None:
+            return {}
+
+        def pick(*names: str):
+            for name in names:
+                value = (
+                    usage.get(name) if isinstance(usage, dict)
+                    else getattr(usage, name, None)
+                )
+                if value is not None:
+                    return int(value)
+            return None
+
+        prompt = pick("prompt_tokens", "input_tokens")
+        completion = pick("completion_tokens", "output_tokens")
+        total = pick("total_tokens")
+        if total is None and prompt is not None and completion is not None:
+            total = prompt + completion
+        return {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": total,
+        }

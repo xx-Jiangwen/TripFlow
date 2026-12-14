@@ -116,13 +116,17 @@ class FrontendDemoLLM:
 
         last_role = messages[-1].get("role") if messages else None
         if "你是子 Agent" in system:
-            if "携程问道" in latest and _tool_named(tools, "ctrip_wendao__search_info"):
+            if "天翼出行" in latest and _tool_named(tools, "tianyi_travel__check_flight"):
                 if last_role == "tool":
                     return LLMResponse(content=json.dumps({
-                        "status": "ERROR", "summary": "携程问道需要先连接授权",
+                        "status": "ERROR", "summary": "天翼出行需要先连接授权",
                         "artifacts": [], "issues": ["needs_auth"],
                     }, ensure_ascii=False))
-                return _call("ctrip_wendao__search_info", {"query": latest})
+                return _call("tianyi_travel__check_flight", {
+                    "ori_cityname": "上海",
+                    "des_cityname": "东京",
+                    "date": "2026-12-19",
+                })
             if _tool_named(tools, "flight_hotel_mock__search_flights"):
                 if last_role == "tool":
                     return LLMResponse(content=json.dumps({
@@ -144,7 +148,7 @@ class FrontendDemoLLM:
                 await on_delta(text)
             return LLMResponse(content=text)
 
-        if "携程问道" in latest:
+        if "天翼出行" in latest:
             return _call("delegate_transport", {"task": latest, "context": {}})
         if "东京有什么航班" in latest:
             return _call("delegate_transport", {"task": latest, "context": {}})

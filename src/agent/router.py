@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from functools import partial
 from typing import Annotated, Any
 
@@ -41,6 +42,7 @@ from .intent import TurnIntent
 from .resolver import ResolverConfig, TurnResolution, TurnResolver
 from .store import MySQLConversationStore, SessionStoreUnavailable
 from .topics import schedule_topic_summary
+from .trace import TurnTrace, TurnTraceStore, aggregate_traces, use_trace
 from .transcript import TurnRecorder, assemble_context, assemble_topic_context
 
 logger = logging.getLogger("tripflow")
@@ -141,6 +143,39 @@ def get_history_searcher(request: Request) -> Any:
         searcher = ElasticSearchIndex()
         request.app.state.search_index = searcher
     return searcher
+
+
+def get_trace_store(request: Request) -> TurnTraceStore:
+    return TurnTraceStore(getattr(request.app.state, "trip_pool", None))
+
+
+async def _persist_turn_trace(trace: TurnTrace, store: TurnTraceStore) -> None:
+    try:
+        await store.save(trace.summarize())
+    except Exception as exc:  # noqa: BLE001 - observability must never fail chat
+        logger.warning("[agent] turn trace persist failed: %s", type(exc).__name__)
+
+
+def _detach_turn_trace(trace: TurnTrace, store: TurnTraceStore) -> None:
+    task = asyncio.create_task(_persist_turn_trace(trace, store))
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
+def _traced_stream(
+    source: Any, trace: TurnTrace,
+) -> Any:
+    """Activate the trace context for the lifetime of a streaming iterator."""
+    async def wrapped():
+        with use_trace(trace):
+            try:
+                async for item in source:
+                    yield item
+            finally:
+                aclose = getattr(source, "aclose", None)
+                if aclose is not None:
+                    await aclose()
+    return wrapped()
 
 
 def _parent_call_id(call_id: str | None) -> str | None:
@@ -287,7 +322,7 @@ def _conversation_payload(data: dict[str, Any]) -> dict[str, Any]:
     return {
         **{key: data.get(key) for key in (
             "id", "title", "created_at", "updated_at",
-            "pending_need_input", "pending_confirm",
+            "pending_need_input", "pending_confirm", "locks",
         )},
         "messages": messages,
         "topics": [
@@ -333,6 +368,7 @@ async def get_agent_runner(
         resolver_llm=resolver_llm,
         memory_llm=memory_llm,
         artifact_getter=store.get_artifact_for_conversation,
+        artifact_lister=store.artifact_cards,
         history_searcher=history_searcher,
         memory_service=memory_store,
     )
@@ -429,7 +465,16 @@ async def agent_chat(
     store: Annotated[MySQLConversationStore, Depends(get_conversation_store)],
     memory_store: Annotated[MemoryStore | _NoopMemoryStore, Depends(get_memory_store)],
     runner: Annotated[AgentRunner, Depends(get_agent_runner)],
+    trace_store: Annotated[TurnTraceStore, Depends(get_trace_store)],
 ):
+    request_kind = (
+        "lock" if req.lock is not None
+        else "confirm" if req.confirm is not None
+        else "refresh" if req.refresh
+        else "message"
+    )
+    trace = TurnTrace(principal, request_kind)
+
     def finish(user_id: str, conversation_id: str, turn_index: int, rows: list[dict[str, Any]],
                topic_id: str | None, trip_id: str | None):
         if isinstance(store, MySQLConversationStore):
@@ -448,19 +493,31 @@ async def agent_chat(
             f"锁定结果卡片 {req.lock.artifact_id} 的第 {req.lock.item_index + 1} 项",
         )
         cid, tix = turn.conversation_id, turn.turn_index
+        trace.bind_turn(cid, tix)
         current = await store.current_context(principal, cid)
 
         async def lock_stream():
+            trace_saved = False
             recorder = TurnRecorder()
             message = f"已锁定「{locked['name']}」，旅行状态版本更新为 {locked['state_version']}。"
             recorder.assistant(message)
-            yield ev.sse(ev.SESSION, {"session_id": cid})
-            yield ev.sse(ev.TEXT_DELTA, {"agent": "host", "delta": message})
-            yield ev.sse(ev.DONE, {"reason": "completed"})
-            await finish(principal, cid, tix, recorder.rows,
-                         current.get("current_topic_id"), current.get("current_trip_id"))
+            try:
+                yield ev.sse(ev.SESSION, {"session_id": cid})
+                trace.mark_first_token()
+                yield ev.sse(ev.TEXT_DELTA, {"agent": "host", "delta": message})
+                trace.set_outcome("completed")
+                await _persist_turn_trace(trace, trace_store)
+                trace_saved = True
+                yield ev.sse(ev.DONE, {"reason": "completed"})
+                await finish(principal, cid, tix, recorder.rows,
+                             current.get("current_topic_id"), current.get("current_trip_id"))
+            finally:
+                if not trace_saved:
+                    if trace.outcome is None:
+                        trace.set_outcome("aborted")
+                    _detach_turn_trace(trace, trace_store)
 
-        return StreamingResponse(lock_stream(), media_type="text/event-stream",
+        return StreamingResponse(_traced_stream(lock_stream(), trace), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     resume: tuple[str, dict[str, Any]] | None = None
@@ -485,11 +542,12 @@ async def agent_chat(
                 ),
                 history_index=getattr(runner, "history_searcher", None),
             )
-            resolution = await resolver.resolve(
-                principal, turn.conversation_id,
-                message=message, turn_index=turn.turn_index,
-                history=turn.history,
-            )
+            with use_trace(trace):
+                resolution = await resolver.resolve(
+                    principal, turn.conversation_id,
+                    message=message, turn_index=turn.turn_index,
+                    history=turn.history,
+                )
         else:
             # Lightweight test stores can still exercise the downstream loop.
             resolution = TurnResolution(
@@ -509,12 +567,14 @@ async def agent_chat(
         topic_id = resolution.topic.get("topic_id")
         trip_id = resolution.topic.get("trip_id")
     cid, tix = turn.conversation_id, turn.turn_index
+    trace.bind_turn(cid, tix)
 
     if resolution is not None and resolution.paused:
         intent = resolution.intent
         ambiguity = intent.ambiguity
 
         async def paused_stream():
+            trace_saved = False
             yield ev.sse(ev.SESSION, {"session_id": cid})
             yield ev.sse(ev.INTENT, resolution.event())
             yield ev.sse(ev.NEED_INPUT, {
@@ -524,11 +584,21 @@ async def agent_chat(
             })
             try:
                 await finish(principal, cid, tix, [], topic_id, trip_id)
+                trace.set_outcome("need_input")
+                await _persist_turn_trace(trace, trace_store)
+                trace_saved = True
                 yield ev.sse(ev.DONE, {"reason": "need_input"})
             except SessionStoreUnavailable as exc:
+                trace.set_outcome("error", exc.code)
+                await _persist_turn_trace(trace, trace_store)
+                trace_saved = True
                 yield ev.sse(ev.ERROR, {"code": exc.code, "message": exc.message})
+            finally:
+                if not trace_saved:
+                    trace.set_outcome("aborted")
+                    _detach_turn_trace(trace, trace_store)
 
-        return StreamingResponse(paused_stream(), media_type="text/event-stream",
+        return StreamingResponse(_traced_stream(paused_stream(), trace), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     explicit_memories: list[Any] = []
@@ -656,11 +726,17 @@ async def agent_chat(
         recorder = TurnRecorder()
         persisted = False
         extraction_scheduled = False
+        trace_saved = False
 
         async def persist() -> None:
             nonlocal persisted
             persisted = True
             await finish(principal, cid, tix, recorder.rows, topic_id, trip_id)
+
+        async def persist_trace() -> None:
+            nonlocal trace_saved
+            await _persist_turn_trace(trace, trace_store)
+            trace_saved = True
 
         yield ev.sse(ev.SESSION, {"session_id": cid})
         if resolution is not None:
@@ -668,9 +744,11 @@ async def agent_chat(
         try:
             if resume is not None:
                 _, pending = resume
+                confirm_started = time.monotonic()
                 if req.confirm.approve:
+                    confirmed_tool = tool_name(pending["plugin"], pending["tool"])
                     outcome = await runner.host.call(
-                        tool_name(pending["plugin"], pending["tool"]),
+                        confirmed_tool,
                         pending.get("args") or {},
                         mount="main",
                         user_id=principal,
@@ -678,7 +756,14 @@ async def agent_chat(
                         confirmed=True,
                     )
                 else:
+                    confirmed_tool = tool_name(pending["plugin"], pending["tool"])
                     outcome = failure(ToolStatus.DENIED, "用户取消了该写操作")
+                trace.record_tool(
+                    confirmed_tool,
+                    str(outcome.status),
+                    int((time.monotonic() - confirm_started) * 1000),
+                    "main",
+                )
                 for index in range(len(messages) - 1, -1, -1):
                     if messages[index].get("role") == "tool" and \
                             messages[index].get("tool_call_id") == req.confirm.call_id:
@@ -699,6 +784,8 @@ async def agent_chat(
                     "error_code": outcome.error_code,
                 })
             async for event, data in runner.run(messages, recorder, context=run_context):
+                if event == ev.TEXT_DELTA:
+                    trace.mark_first_token()
                 if event == ev.NEED_INPUT:
                     await store.set_pending_need_input(principal, cid, {
                         "topic_id": topic_id,
@@ -719,13 +806,16 @@ async def agent_chat(
                 elif event == ev.DONE:
                     ack_appended = _append_assistant_note(recorder, memory_ack)
                     if ack_appended:
+                        trace.mark_first_token()
                         yield ev.sse(
                             ev.TEXT_DELTA,
                             {"agent": "host", "delta": "\n\n" + memory_ack},
                         )
                     await persist()
+                    trace.set_outcome_from_reason(str(data.get("reason") or "completed"))
+                    await persist_trace()
                     yield ev.sse(event, data)
-                    if not extraction_scheduled:
+                    if not extraction_scheduled and not explicit_memories:
                         extraction_scheduled = True
                         schedule_memory_extraction(
                             memory_store, getattr(runner, "memory_llm", None),
@@ -737,6 +827,9 @@ async def agent_chat(
                     continue
                 yield ev.sse(event, data)
         except SessionStoreUnavailable as exc:
+            trace.set_outcome("error", exc.code)
+            if not trace_saved:
+                await persist_trace()
             yield ev.sse(ev.ERROR, {"code": exc.code, "message": exc.message})
         except Exception as exc:  # noqa: BLE001 - LLM / unexpected failure ends the turn visibly
             logger.warning("[agent] turn failed: %s", type(exc).__name__, exc_info=True)
@@ -745,8 +838,19 @@ async def agent_chat(
                     await persist()
                 except Exception:  # noqa: BLE001
                     logger.warning("[agent] partial turn not persisted")
+            # Do not persist an arbitrary exception ``code``: provider errors can
+            # carry upstream text. Unexpected turn failures are visibly emitted
+            # as ``llm_error`` regardless of their internal exception field.
+            trace.set_outcome("error", "llm_error")
+            if not trace_saved:
+                await persist_trace()
             yield ev.sse(ev.ERROR, _llm_error(exc))
         finally:
+            if not trace_saved:
+                if trace.outcome is None:
+                    trace.set_outcome("aborted")
+                _detach_turn_trace(trace, trace_store)
+                trace_saved = True
             if not persisted and recorder.rows:
                 # Client went away mid-turn: keep what was produced. Awaiting here
                 # would be cancelled by the server's cancel scope, so detach.
@@ -756,5 +860,16 @@ async def agent_chat(
                 _background.add(task)
                 task.add_done_callback(_background.discard)
 
-    return StreamingResponse(stream(), media_type="text/event-stream",
+    return StreamingResponse(_traced_stream(stream(), trace), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@router.get("/metrics", dependencies=[Depends(require_csrf)])
+async def agent_metrics(
+    principal: Annotated[str, Depends(get_principal)],
+    store: Annotated[TurnTraceStore, Depends(get_trace_store)],
+    days: int = Query(default=7, ge=1, le=365),
+):
+    """Return the caller's own turn aggregates for the trailing day window."""
+    rows = await store.rows(user_id=principal, days=days)
+    return {"days": days, **aggregate_traces(rows)}

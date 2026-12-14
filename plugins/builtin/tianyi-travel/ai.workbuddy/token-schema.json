@@ -1,0 +1,18 @@
+{
+  "title": "天翼出行",
+  "title_en": "Tianyi Travel",
+  "description": "填写 API Key 后即可查询。凭证只保存在当前账户中。",
+  "description_en": "Enter your API Key. It is stored only for this account.",
+  "docUrl": "https://skill.118114.cn/web/skills/#/tianyi-skill",
+  "docLabel": "如何获取 API Key",
+  "fields": [
+    {
+      "key": "API_KEY",
+      "label": "API Key",
+      "type": "password",
+      "required": true,
+      "placeholder": "在天翼出行 Skill 平台申请",
+      "description": "用于访问天翼出行 MCP。"
+    }
+  ]
+}

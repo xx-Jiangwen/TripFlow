@@ -4,13 +4,15 @@
 >
 > **依据**：`docs/roadmaps/TripFlow_Agentic_Travel_Planning_Roadmap.md` Agent 0-6 工作项。
 >
-> **最近更新**：2026-12-09（对话 + 插件化 Agent：TurnIntent、SubAgentReport、ToolOutcome、SSE）
+> **最近更新**：2026-12-14（增加逐轮可观测性契约与指标口径）
 >
 > **建立日期**：2026-11-03
 >
 > **数据来源**：`evals/results/baseline.json`（离线模式，可复现命令见文末）。
 
 本文描述的是**当前真实行为**，不是目标设计。目标设计见路线文档。
+
+> **2026-12-11 插件默认值**：默认真实机酒插件为天翼出行（`tianyi-travel`）；携程问道（`ctrip-wendao`）保留，但默认关闭，并按用户账户记录显式启用状态。
 
 ---
 
@@ -677,3 +679,55 @@ loop 还用每轮 plugin lock + blocked-plugin 表阻止同一轮第二次调用
 纯 Markdown 结果的 artifact 数据必须逐字符保留，包括 U+200B、U+180E、U+00AD
 和所有链接/价格。JSON 顶层 `error` 非空时映射 ERROR；认证字样映射 NEEDS_AUTH，
 错误消息中的已存凭据与 token 形态内容必须脱敏。EMPTY 只表示真正空结果。
+
+### 7.8 逐轮可观测性契约（2026-12-14）
+
+每个通过身份、CSRF 与请求体校验并进入 `POST /api/agent/chat` 生命周期的请求，
+在 `agent_turn_traces` 恰好写入一行。`message`、`confirm`、`lock`、`refresh` 分别
+记录为独立 `request_kind`；`refresh` 是带 `message` 且 `refresh=true` 的请求。
+正常主链、resolver 暂停链、锁链、错误链和客户端断开都走同一个汇总器。客户端
+断开时落库任务脱离被取消的流继续完成；trace 存储失败只记录异常类型并继续聊天，
+不影响 conversation、artifact 或 SSE 事件。
+
+行契约：
+
+| 字段 | 语义 |
+|---|---|
+| `user_id`, `conversation_id`, `turn_index` | 所有者与本轮定位；会话删除不级联，用户删除级联 |
+| `request_kind` | `message \| confirm \| lock \| refresh` |
+| `started_at`, `duration_ms` | 请求进入 chat 处理到 trace 汇总的墙钟区间 |
+| `first_token_ms` | 请求接受到首个 `text_delta` 即将发出的时间；没有文本时为 NULL |
+| `outcome` | `completed \| need_input \| confirm \| max_steps \| deadline \| error \| aborted` |
+| `llm_calls`, `tool_calls`, `tool_failures` | provider 调用数、工具 span 数、TIMEOUT+ERROR 数 |
+| `prompt_tokens`, `completion_tokens`, `total_tokens` | provider usage 汇总；完全没有 usage 时为 NULL，不写 0 冒充已知值 |
+| `models` | 模型名 → `{calls, total_tokens}`；该模型所有调用都已知时才给精确总额，否则 `total_tokens=NULL` |
+| `spans` | `{kind,name,status,duration_ms,total_tokens?}`，工具 span 另含 `agent`；最多 200 条、JSON 最多 64 KB |
+
+trace 永不保存消息、prompt、工具参数、artifact 正文、凭据或错误正文，只保存上表
+列出的名称、状态、时长与计数。delegate 自身计一个工具 span，子 Agent 的模型和
+工具调用通过 task 继承的 ContextVar 追加为嵌套 span。LLM 调用抛错时其 span
+状态为 `ERROR`。非 `TRIPFLOW_ENV=dev` 环境缺失用户时跳过 trace 并写 debug 日志；
+trace 写入不会创建用户。
+
+指标口径：
+
+- `turns`：窗口内 trace 行数。
+- `completion_rate`：`outcome=completed` 的行数 / `turns`；`need_input`、`confirm`
+  和 `error` 都不是完成。
+- `first_token_ms p50/p95`：只对 `first_token_ms` 非 NULL 的行计算，因此“首个响应”
+  严格指首个文本增量，不含 `session`、`intent`、工具卡片或加载事件。
+- `duration_ms p50/p95`：对全部 trace 行计算整轮墙钟。
+- `tokens_per_turn average/p95`：只对 `total_tokens` 非 NULL 的行计算；CLI/API
+  同时返回 `token_samples`，不能把 usage 未知的轮次当作 0 token。
+- `tool_success_rate`：所有工具 span 中 `status=OK` 的比例，包含 delegate 与嵌套
+  子 Agent 工具；`NEEDS_AUTH` 与 `DENIED` 等 gate 结果都算非成功；空样本返回 NULL，
+  同时返回 `tool_samples`。
+- `tool_failure_rate`：`TIMEOUT + ERROR` 工具 span / 全部工具 span。
+- `tool_by_status`：按 `OK | EMPTY | ERROR | TIMEOUT | SKIPPED | NEEDS_AUTH | DENIED`
+  统计工具 span 数。
+- 百分位由 Python 计算，方法为排序后的线性插值：`rank=(n-1)*p/100`。API 返回
+  `percentile_method=python_linear_interpolation`，CLI 使用同一聚合函数。
+
+读取入口是 `GET /api/agent/metrics?days=7`（登录 + CSRF，仅当前用户）和
+`scripts/metrics_report.py [--user USER] [--days N]`（省略用户时聚合所有用户）。
+`days` 允许 1–365；窗口按 UTC `started_at` 的滚动时长计算。

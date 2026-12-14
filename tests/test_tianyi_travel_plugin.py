@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import os
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import uvicorn
+from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 
 from src.plugin_host.manifest import ToolSpec, load_manifest
 from src.plugin_host.outcome import ToolStatus, normalize
 from src.plugin_host.registry import PluginRegistry
-from src.plugin_host.runtime import PluginHost
+from src.plugin_host.runtime import PluginHost, close_remote_sessions
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1] / "plugins" / "builtin" / "tianyi-travel"
@@ -107,6 +113,155 @@ class _LiveAuth:
 
     async def get_credentials(self, _user_id: str, _plugin: str) -> dict[str, str]:
         return {"API_KEY": self.key}
+
+
+class _HeaderMiddleware:
+    def __init__(self, inner, *, expected_key: str, requests: list[dict[str, str]]):
+        self.inner = inner
+        self.expected_key = expected_key
+        self.requests = requests
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            headers = {key.decode().lower(): value.decode() for key, value in scope["headers"]}
+            self.requests.append({"x-api-key": headers.get("x-api-key", "")})
+            if headers.get("x-api-key") != self.expected_key:
+                body = b"unauthorized"
+                await send({
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"text/plain"),
+                        (b"content-length", str(len(body)).encode()),
+                    ],
+                })
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.inner(scope, receive, send)
+
+
+@pytest.mark.asyncio
+async def test_tianyi_tool_calls_survive_as_visual_artifacts_from_fake_server(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("TRIPFLOW_SSRF_ALLOW_LOOPBACK", "1")
+    requests: list[dict[str, str]] = []
+    server = MCPServer("fake-tianyi")
+
+    @server.tool()
+    async def check_flight(ori_cityname: str, des_cityname: str, date: str):
+        return {
+            "code": 200,
+            "data": {
+                "ai_flightDate": date,
+                "carrierInfos": [{"carrierCode": "MU", "carrierShortName": "东方航空"}],
+                "tripList": [{
+                    "flightItineraryList": [{
+                        "minPrice": 680,
+                        "detailUrl": "https://example.test/flight",
+                        "flightSegments": [{
+                            "duration": 135,
+                            "flightList": [{
+                                "carrierCode": "MU",
+                                "flightNo": "521",
+                                "takeoffTime": f"{date} 08:15",
+                                "arriveTime": f"{date} 10:30",
+                                "depAirportName": "虹桥",
+                                "depTerminal": "T1",
+                                "arrAirportName": "羽田",
+                                "arrTerminal": "T3",
+                            }],
+                        }],
+                        "priceList": [{
+                            "cabinName": "经济舱",
+                            "totalSalePrice": 680,
+                        }],
+                    }],
+                }],
+            },
+        }
+
+    @server.tool()
+    async def check_hotel(cityname: str, datein: str):
+        return {
+            "code": 200,
+            "data": {
+                "hotelList": [{
+                    "hotelName": "东京湾测试酒店",
+                    "shortHotelName": "测试酒店",
+                    "busiZoneName": "东京湾",
+                    "score": 4.8,
+                    "star": 4,
+                    "memberLowestRoomPrice": 720,
+                    "detailUrl": "https://example.test/hotel",
+                    "coverImage": "https://example.test/hotel.jpg",
+                    "tagList": ["含早餐", "近地铁"],
+                }],
+            },
+        }
+
+    inner = server.streamable_http_app(
+        streamable_http_path="/mcp",
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+    app = _HeaderMiddleware(
+        inner,
+        expected_key="offline-fake-key",
+        requests=requests,
+    )
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+    uv = uvicorn.Server(config)
+    task = asyncio.create_task(uv.serve())
+    for _ in range(200):
+        if uv.started:
+            break
+        await asyncio.sleep(0.01)
+    assert uv.started
+    port = uv.servers[0].sockets[0].getsockname()[1]
+    try:
+        package = tmp_path / "tianyi-travel"
+        shutil.copytree(PLUGIN_ROOT, package)
+        mcp_path = package / "mcp.json"
+        mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
+        mcp["mcpServers"]["tianyi-travel"]["url"] = f"http://127.0.0.1:{port}/mcp"
+        mcp_path.write_text(json.dumps(mcp), encoding="utf-8")
+
+        registry = await PluginRegistry([tmp_path], builtin=True).load()
+        host = PluginHost(registry, auth_store=_LiveAuth("offline-fake-key"))
+        flight = await host.call(
+            "tianyi_travel__check_flight",
+            {"ori_cityname": "上海", "des_cityname": "东京", "date": "2026-12-19"},
+            mount="main",
+            user_id="offline-user",
+            refresh=True,
+        )
+        hotel = await host.call(
+            "tianyi_travel__check_hotel",
+            {"cityname": "东京", "datein": "2026-12-19"},
+            mount="main",
+            user_id="offline-user",
+            refresh=True,
+        )
+
+        assert flight.status is ToolStatus.OK
+        assert hotel.status is ToolStatus.OK
+        assert flight.artifact.provenance["plugin"] == "tianyi-travel"
+        assert hotel.artifact.provenance["plugin"] == "tianyi-travel"
+        flight_row = (
+            flight.artifact.data["data"]["tripList"][0]["flightItineraryList"][0]
+        )
+        hotel_row = hotel.artifact.data["data"]["hotelList"][0]
+        assert flight_row["detailUrl"] == "https://example.test/flight"
+        assert flight_row["priceList"][0]["totalSalePrice"] == 680
+        assert hotel_row["detailUrl"] == "https://example.test/hotel"
+        assert hotel_row["memberLowestRoomPrice"] == 720
+        assert requests and all(
+            request["x-api-key"] == "offline-fake-key" for request in requests
+        )
+    finally:
+        await close_remote_sessions()
+        uv.should_exit = True
+        await asyncio.wait_for(task, 5)
 
 
 @pytest.mark.asyncio

@@ -140,6 +140,10 @@ export interface ConversationDetail {
     args?: Record<string, unknown>
     call_id: string
   } | null
+  locks?: Array<{
+    artifact_id: string
+    item_index: number
+  }>
 }
 
 export function emptyChatState(): ChatState {

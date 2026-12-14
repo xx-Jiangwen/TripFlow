@@ -18,7 +18,7 @@ from src.agent.store import MySQLConversationStore
 from src.agent.transcript import TurnRecorder, assemble_topic_context
 from src.api import app
 from src.memory.rules import default_scope
-from src.memory.extraction import extract_after_reply
+from src.memory.extraction import extract_after_reply, wait_background_extractions
 from src.memory.search import (
     ElasticSearchIndex,
     OutboxWorker,
@@ -201,9 +201,10 @@ async def test_api_explicit_memory_is_active_injected_and_acknowledged(api_pool)
         "related": [], "needs_history": False, "confidence": 0.95,
     }, ensure_ascii=False)])
     main = ScriptedLLM(["好的，会避开你过敏的食物。"])
+    extractor = ScriptedLLM([])
     runner = AgentRunner(
         main, PluginHost(registry), AgentConfig(),
-        resolver_llm=resolver,
+        resolver_llm=resolver, memory_llm=extractor,
     )
     app.dependency_overrides[get_agent_runner] = lambda: runner
     async with httpx.AsyncClient(
@@ -223,6 +224,8 @@ async def test_api_explicit_memory_is_active_injected_and_acknowledged(api_pool)
     items = await MemoryStore(api_pool).list_items("api-memory", status="active")
     item = next(item for item in items if item.category == "diet")
     assert item.scope == "global" and item.source == "user_explicit"
+    await wait_background_extractions()
+    assert extractor.calls == []
 
 
 @pytest.mark.asyncio
@@ -455,7 +458,7 @@ async def test_needs_history_pre_retrieval_fills_context_layer(api_pool):
 
 
 @pytest.mark.asyncio
-async def test_privacy_filter_removes_memory_from_ctrip_arguments(trip_pool):
+async def test_privacy_filter_removes_memory_from_tianyi_arguments(trip_pool):
     memory = MemoryStore(trip_pool)
     await memory.apply_explicit("privacy-owner", "我不吃海鲜")
     registry = await PluginRegistry().load()
@@ -481,8 +484,12 @@ async def test_privacy_filter_removes_memory_from_ctrip_arguments(trip_pool):
         argument_filter=memory.redact_plugin_arguments,
     )
     await host.call(
-        "ctrip_wendao__search_info",
-        {"query": '{"restriction":"海鲜"} 帮我查机票'},
+        "tianyi_travel__check_flight",
+        {
+            "ori_cityname": '{"restriction":"海鲜"} 上海',
+            "des_cityname": "东京",
+            "date": "2026-12-19",
+        },
         mount="transport", user_id="privacy-owner",
     )
     serialized = json.dumps(outgoing, ensure_ascii=False)

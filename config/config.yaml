@@ -33,3 +33,5 @@ plugins:
   max_redirects: 5
   cache_max_entries: 200
   quota_ttl_s: 1800
+  disabled_by_default:
+    - ctrip-wendao

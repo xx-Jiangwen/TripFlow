@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from src.plugin_host.outcome import ToolOutcome, ToolStatus, failure
+
+logger = logging.getLogger("tripflow")
 
 ARTIFACT_GET_SCHEMA = {
     "type": "function",
@@ -75,13 +78,45 @@ def _summary(artifact: dict[str, Any]) -> str:
 
 async def artifact_get(artifact_id: str, *, user_id: str | None,
                        conversation_id: str | None, getter: Any,
-                       max_chars: int = 4000) -> ToolOutcome:
+                       max_chars: int = 4000,
+                       valid_ids_getter: Any = None) -> ToolOutcome:
+    async def available_ids() -> list[str]:
+        if valid_ids_getter is None or not user_id or not conversation_id:
+            return []
+        try:
+            cards = await valid_ids_getter(
+                user_id, conversation_id, limit=20,
+            )
+        except Exception:  # noqa: BLE001 - recovery hints must not mask not_found
+            return []
+        return [
+            str(card.get("id")) for card in (cards or [])
+            if isinstance(card, dict) and card.get("id")
+        ]
+
+    def miss(ids: list[str] | None = None) -> ToolOutcome:
+        ids = list(ids or [])
+        logger.warning(
+            "[agent] artifact_get not_found id=%s conversation_id=%s available=%s",
+            artifact_id, conversation_id, ",".join(ids),
+        )
+        return failure(
+            ToolStatus.ERROR,
+            f"结果卡片 {artifact_id} 不存在；当前会话没有其他可用的结果卡片。"
+            if not ids else
+            f"结果卡片 {artifact_id} 不存在。当前会话可用的结果卡片 id："
+            f"{'、'.join(ids)}。请改用其中一个 id。",
+            code="not_found",
+        )
+
     if not user_id or not conversation_id or getter is None:
-        return failure(ToolStatus.ERROR, "结果卡片不存在或无权访问", code="not_found")
+        return miss()
     try:
         artifact = await getter(user_id, conversation_id, artifact_id)
     except Exception:  # noqa: BLE001 - missing and foreign ids must be indistinguishable
-        return failure(ToolStatus.ERROR, "结果卡片不存在或无权访问", code="not_found")
+        return miss(await available_ids())
+    if not isinstance(artifact, dict):
+        return miss(await available_ids())
     excerpt = json.dumps(artifact.get("data") or {}, ensure_ascii=False)
     if len(excerpt) > max_chars:
         excerpt = excerpt[:max_chars] + "…（摘录已截断）"

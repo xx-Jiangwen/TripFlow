@@ -39,7 +39,7 @@ async def parse_node(state: TripState) -> dict:
     set_step_active(state.request_id, 0, f"正在解析: 「{state.raw_query}」")
     t0 = time.time()
     try:
-        llm = LLM()
+        llm = _llm_for(state)
         parsed = await parse_agent(llm, state.raw_query, context=state.context)
         thinking = f"目的地: {parsed.dest}, 天数: {parsed.days}天, 预算: {parsed.budget_cny}元"
         if parsed.interests:
@@ -85,6 +85,10 @@ def _semaphore() -> asyncio.Semaphore:
         _SEMAPHORES[loop] = (sem, MAX_PARALLEL_RETRIEVALS)
         return sem
     return cached[0]
+
+
+def _llm_for(state: TripState) -> LLM:
+    return LLM(disable_thinking=state.disable_thinking)
 
 
 @asynccontextmanager
@@ -321,7 +325,7 @@ async def plan_node(state: TripState) -> dict:
     set_step_active(state.request_id, 3, f"正在为 {state.parsed.dest} {state.parsed.days}天行程规划...")
     t0 = time.time()
     try:
-        llm = LLM()
+        llm = _llm_for(state)
         searches = state.searches or {}
         knowledge = state.knowledge or []
         itinerary = await plan_agent(
@@ -483,7 +487,7 @@ async def revise_node(state: TripState) -> dict:
         f"{', '.join(sorted(i.code for i in issues))}"
     )
 
-    llm = LLM()
+    llm = _llm_for(state)
     ts = state.travel_state
     try:
         revised = await plan_agent(
@@ -769,7 +773,7 @@ async def re_retrieve_node(state: TripState) -> dict:
 async def query_rewrite_node(state: TripState) -> dict:
     """Query 重写节点：合并历史为自包含 query"""
     logger.info(f"[{state.request_id}] 🔄 Query重写...")
-    llm = LLM()
+    llm = _llm_for(state)
     result = await query_rewrite(llm, state.raw_query, history=state.context)
     return {"rewritten_query": result.query}
 
@@ -777,7 +781,7 @@ async def query_rewrite_node(state: TripState) -> dict:
 async def intent_node(state: TripState) -> dict:
     """意图分类节点"""
     logger.info(f"[{state.request_id}] 🏷️ 意图分类...")
-    llm = LLM()
+    llm = _llm_for(state)
     result = await intent_agent(llm, state.rewritten_query)
     return {"intent_result": result}
 
@@ -788,7 +792,7 @@ async def param_extract_node(state: TripState) -> dict:
         return {"param_result": ParamResult(complete=False, reply="")}
 
     logger.info(f"[{state.request_id}] 📋 参数提取...")
-    llm = LLM()
+    llm = _llm_for(state)
     result = await param_extract(
         llm,
         state.rewritten_query,
@@ -1019,7 +1023,8 @@ async def travel_state_node(state: TripState) -> dict:
 class Orchestrator:
     """Multi-Agent 编排器"""
 
-    def __init__(self):
+    def __init__(self, disable_thinking: bool = False):
+        self.disable_thinking = disable_thinking
         self.graph = self._build_graph()
 
     def _build_graph(self) -> StateGraph:
@@ -1115,6 +1120,7 @@ class Orchestrator:
             user_id=user_id or "anonymous",
             session_id=session_id or "anonymous",
             skip_transport=skip_transport,
+            disable_thinking=self.disable_thinking,
             t_start=time.perf_counter(),
         )
         result = await self.graph.ainvoke(initial)

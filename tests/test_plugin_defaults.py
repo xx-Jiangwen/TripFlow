@@ -1,0 +1,131 @@
+"""The real travel plugin defaults and per-user overrides."""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from src.api import app
+from src.plugin_host import settings as plugin_settings_module
+from src.plugin_host.auth import AuthStore
+from src.plugin_host.registry import PluginRegistry
+from src.plugin_host.runtime import PluginHost
+from src.trips.router import get_principal
+
+HEADERS = {"X-Requested-With": "XMLHttpRequest"}
+
+
+def test_disabled_by_default_reads_yaml_and_environment(monkeypatch, tmp_path):
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "plugins:\n  disabled_by_default:\n    - from-config\n    - duplicate\n    - duplicate\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(plugin_settings_module, "CONFIG_PATH", config)
+    monkeypatch.delenv("TRIPFLOW_PLUGINS_DISABLED_BY_DEFAULT", raising=False)
+
+    assert plugin_settings_module.plugin_settings().disabled_by_default == (
+        "from-config",
+        "duplicate",
+    )
+
+    monkeypatch.setenv(
+        "TRIPFLOW_PLUGINS_DISABLED_BY_DEFAULT",
+        " env-one, env-two ,,env-one ",
+    )
+    assert plugin_settings_module.plugin_settings().disabled_by_default == (
+        "env-one",
+        "env-two",
+    )
+
+    monkeypatch.setenv("TRIPFLOW_PLUGINS_DISABLED_BY_DEFAULT", "")
+    assert plugin_settings_module.plugin_settings().disabled_by_default == ()
+
+
+@pytest.mark.asyncio
+async def test_disabled_defaults_unit_and_without_a_store():
+    settings = plugin_settings_module.plugin_settings()
+    assert "ctrip-wendao" in settings.disabled_by_default
+    assert await AuthStore(None).is_enabled(None, "tianyi-travel") is True
+    assert await AuthStore(None).is_enabled(None, "ctrip-wendao") is False
+
+
+@pytest.mark.asyncio
+async def test_fresh_user_switch_defaults_and_explicit_override(trip_pool, monkeypatch):
+    registry = await PluginRegistry().load()
+    auth = AuthStore(trip_pool)
+    host = PluginHost(registry, auth_store=auth)
+    user = "fresh-plugin-user"
+
+    async def fake_registry(_user_id):
+        return registry
+
+    import src.plugin_host.router as plugin_router
+
+    monkeypatch.setattr(plugin_router, "get_registry_for_user", fake_registry)
+    previous_pool = getattr(app.state, "trip_pool", None)
+    app.state.trip_pool = trip_pool
+    app.dependency_overrides[get_principal] = lambda: user
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            listing = await client.get("/api/plugins", headers=HEADERS)
+
+        assert listing.status_code == 200
+        by_id = {item["id"]: item for item in listing.json()["plugins"]}
+        assert by_id["tianyi-travel"]["enabled"] is True
+        assert by_id["ctrip-wendao"]["enabled"] is False
+
+        main_tools = {tool.name for tool in await host.tools_for_async("main", user)}
+        transport_tools = {
+            tool.name for tool in await host.tools_for_async("transport", user)
+        }
+        main_skills = {
+            name for name, _description, _body in await host.skills_for_async("main", user)
+        }
+        transport_skills = {
+            name
+            for name, _description, _body in await host.skills_for_async("transport", user)
+        }
+        assert "tianyi_travel__check_flight" in main_tools
+        assert "tianyi_travel__check_hotel" in main_tools
+        assert "tianyi_travel__check_flight" in transport_tools
+        assert "ctrip_wendao__search_info" not in transport_tools
+        assert "天翼出行" in main_skills and "天翼出行" in transport_skills
+        assert "携程问道" not in main_skills
+        assert "携程问道" not in transport_skills
+
+        await auth.set_enabled(user, "ctrip-wendao", True)
+        enabled_tools = {
+            tool.name for tool in await host.tools_for_async("transport", user)
+        }
+        enabled_skills = {
+            name
+            for name, _description, _body in await host.skills_for_async("transport", user)
+        }
+        assert "ctrip_wendao__search_info" in enabled_tools
+        assert "携程问道" in enabled_skills
+        assert (await host.call(
+            "ctrip_wendao__search_info",
+            {"query": "上海到东京航班"},
+            mount="transport",
+            user_id=user,
+        )).error_code == "needs_auth"
+
+        await auth.set_enabled(user, "tianyi-travel", False)
+        assert "tianyi_travel__check_flight" not in {
+            tool.name for tool in await host.tools_for_async("main", user)
+        }
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            after = await client.get("/api/plugins", headers=HEADERS)
+        after_by_id = {item["id"]: item for item in after.json()["plugins"]}
+        assert after_by_id["tianyi-travel"]["enabled"] is False
+        assert after_by_id["ctrip-wendao"]["enabled"] is True
+    finally:
+        app.dependency_overrides.clear()
+        app.state.trip_pool = previous_pool

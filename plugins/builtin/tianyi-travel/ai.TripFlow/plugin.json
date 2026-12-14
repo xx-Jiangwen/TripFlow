@@ -1,0 +1,369 @@
+{
+  "schemaVersion": "1.0.0",
+  "mount": [
+    "main",
+    "transport"
+  ],
+  "dataClass": "real",
+  "servers": {
+    "tianyi-travel": {
+      "attemptTimeoutS": 30,
+      "totalTimeoutS": 60,
+      "stateless": false
+    }
+  },
+  "tools": {
+    "check_flight": {
+      "renderer": "markdown",
+      "summary": "text",
+      "displayName": "天翼出行 · 查机票",
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ori_cityname": {
+            "type": "string",
+            "description": "出发城市，如“北京”"
+          },
+          "des_cityname": {
+            "type": "string",
+            "description": "到达城市，如“上海”"
+          },
+          "date": {
+            "type": "string",
+            "description": "出发日期 YYYY-MM-DD"
+          },
+          "orderField": {
+            "type": "string",
+            "description": "空=起飞时间；amount=价格"
+          },
+          "orderType": {
+            "type": "string",
+            "description": "空=升序；desc=降序"
+          },
+          "depTime": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "起飞时段，如 [\"06:00-12:00\"]"
+          },
+          "arrTime": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "到达时段，与 depTime 互斥"
+          },
+          "airline": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "航司简称，如 [\"国航\",\"东航\"]"
+          },
+          "depAirport": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "起飞机场简称"
+          },
+          "arrAirport": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "到达机场简称"
+          },
+          "price": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "价格区间，如 [\"300-600\"]"
+          },
+          "hasChild": {
+            "type": "boolean",
+            "description": "是否携带儿童，默认 true"
+          },
+          "hasInfant": {
+            "type": "boolean",
+            "description": "是否携带婴儿，默认 false"
+          },
+          "planeCode": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "飞机型号筛选"
+          },
+          "planeSize": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "飞机尺寸：大、中、小"
+          },
+          "page": {
+            "type": "string",
+            "description": "页码，默认 1"
+          },
+          "appKey": {
+            "type": "string",
+            "description": "default=118114出行；rest=疗休养"
+          }
+        },
+        "required": [
+          "ori_cityname",
+          "des_cityname",
+          "date"
+        ]
+      }
+    },
+    "check_train": {
+      "renderer": "markdown",
+      "summary": "text",
+      "displayName": "天翼出行 · 查火车票",
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ori_cityname": {
+            "type": "string",
+            "description": "出发城市或站名"
+          },
+          "des_cityname": {
+            "type": "string",
+            "description": "到达城市或站名"
+          },
+          "date": {
+            "type": "string",
+            "description": "出发日期 YYYY-MM-DD"
+          },
+          "orderField": {
+            "type": "string",
+            "description": "空=发车时间；amount=价格"
+          },
+          "orderType": {
+            "type": "string",
+            "description": "空=升序；desc=降序"
+          },
+          "available": {
+            "type": "boolean",
+            "description": "true=只看有票（默认）；false=含无票"
+          },
+          "depTime": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "发车时段"
+          },
+          "arrTime": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "到达时段，与 depTime 互斥"
+          },
+          "trainType": {
+            "type": "string",
+            "description": "如 G、G,D，默认全部"
+          },
+          "seatCode": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "座位代码，如 [\"M\"]"
+          },
+          "price": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "价格区间"
+          },
+          "page": {
+            "type": "string",
+            "description": "页码，默认 1"
+          }
+        },
+        "required": [
+          "ori_cityname",
+          "des_cityname",
+          "date"
+        ]
+      }
+    },
+    "check_hotel": {
+      "renderer": "markdown",
+      "summary": "text",
+      "displayName": "天翼出行 · 查酒店",
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cityname": {
+            "type": "string",
+            "description": "城市名，不含“市”"
+          },
+          "datein": {
+            "type": "string",
+            "description": "入住日期 YYYY-MM-DD"
+          },
+          "dateout": {
+            "type": "string",
+            "description": "离店日期，默认入住次日"
+          },
+          "star": {
+            "type": "string",
+            "description": "星级筛选：0、2、4、8，可相加"
+          },
+          "keyword": {
+            "type": "string",
+            "description": "区域或地标"
+          },
+          "pricein": {
+            "type": "string",
+            "description": "最低价，默认 200"
+          },
+          "priceout": {
+            "type": "string",
+            "description": "最高价，默认 1000"
+          },
+          "page": {
+            "type": "string",
+            "description": "页码，默认 1"
+          },
+          "cityId": {
+            "type": "string",
+            "description": "内部参数，模型无需填写"
+          },
+          "appKey": {
+            "type": "string",
+            "description": "default=118114出行；rest=疗休养"
+          }
+        },
+        "required": [
+          "cityname",
+          "datein"
+        ]
+      }
+    },
+    "check_flight_info": {
+      "renderer": "markdown",
+      "summary": "text",
+      "displayName": "天翼出行 · 航班动态",
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "flightNo": {
+            "type": "string",
+            "description": "航班号，如 CA1521"
+          },
+          "flightDate": {
+            "type": "string",
+            "description": "航班日期 YYYY-MM-DD"
+          },
+          "deptAirCode": {
+            "type": "string",
+            "description": "出发机场三字码，可选"
+          },
+          "destAirCode": {
+            "type": "string",
+            "description": "到达机场三字码，可选"
+          }
+        },
+        "required": [
+          "flightNo",
+          "flightDate"
+        ]
+      }
+    },
+    "check_online_reviews": {
+      "renderer": "markdown",
+      "summary": "text",
+      "displayName": "天翼出行 · 查评价",
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "酒店或景点完整名称"
+          },
+          "type": {
+            "type": "string",
+            "description": "hotel=酒店；scenic=景点"
+          }
+        },
+        "required": [
+          "query",
+          "type"
+        ]
+      }
+    },
+    "rag_retrieve": {
+      "renderer": "markdown",
+      "summary": "text",
+      "displayName": "天翼出行 · 政策知识库",
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "退改签、客服、产品政策等问题"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    },
+    "search_web": {
+      "renderer": "markdown",
+      "summary": "text",
+      "displayName": "天翼出行 · 联网搜索",
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "餐饮、美食、目的地资讯等搜索词"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    },
+    "check_weather": {
+      "renderer": "markdown",
+      "summary": "text",
+      "displayName": "天翼出行 · 查天气",
+      "idempotent": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "city": {
+            "type": "string",
+            "description": "城市或区名"
+          },
+          "date": {
+            "type": "string",
+            "description": "日期 YYYY-MM-DD"
+          }
+        },
+        "required": [
+          "city",
+          "date"
+        ]
+      }
+    }
+  }
+}

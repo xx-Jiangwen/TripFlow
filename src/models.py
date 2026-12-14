@@ -228,6 +228,9 @@ class TripState(BaseModel):
     # Set by the graph-planner adapter: legacy mock transport branches are
     # disabled, and transport can enter only as an explicit user lock.
     skip_transport: bool = False
+    # Planner-owned model calls can suppress reasoning tokens through the same
+    # provider option used by the main agent.
+    disable_thinking: bool = False
 
     def retrieval(self, name: str) -> TaskReport | None:
         """取指定检索任务的报告；同名多次执行时取最后一次。"""

@@ -1,0 +1,68 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "tianyi-travel",
+  "version": "1.0.0",
+  "description": "查询天翼出行（118114出行）机票、火车票、酒店、航班动态与天气。",
+  "author": {
+    "name": "Tianyi Travel"
+  },
+  "homepage": "https://skill.118114.cn/web/skills/#/tianyi-skill",
+  "keywords": [
+    "mcp",
+    "skills",
+    "travel",
+    "tianyi",
+    "118114"
+  ],
+  "extensions": {
+    "ai.workbuddy": {
+      "schemaVersion": "1.0.0",
+      "display": {
+        "displayName": {
+          "zh": "天翼出行",
+          "en": "Tianyi Travel"
+        },
+        "description": {
+          "zh": "查询机票、火车票、酒店、航班动态与天气。",
+          "en": "Search live flights, trains, hotels, flight status, and weather."
+        }
+      },
+      "connectors": [
+        {
+          "id": "tianyi-travel.tianyi-travel",
+          "name": "tianyi-travel",
+          "displayName": {
+            "zh": "天翼出行服务",
+            "en": "Tianyi Travel service"
+          },
+          "description": {
+            "zh": "118114 出行实时数据",
+            "en": "118114 live travel data"
+          },
+          "provider": "tianyi-118114",
+          "auth": {
+            "type": "token"
+          }
+        }
+      ],
+      "policy": {
+        "minWorkbuddyVersion": "4.23.0"
+      },
+      "setup": {
+        "mcpServers": {
+          "tianyi-travel": {
+            "auth": {
+              "type": "token",
+              "schema": "./ai.workbuddy/token-schema.json",
+              "headers": {
+                "X-API-Key": {
+                  "field": "API_KEY"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
