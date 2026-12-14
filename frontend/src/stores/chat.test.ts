@@ -113,6 +113,26 @@ describe('stream state reducer', () => {
       '我正在查询。已经找到结果。',
     )
   })
+
+  it('renders an artifact id at most once even when a duplicate event arrives', () => {
+    let state = beginUserTurn(emptyChatState(), '查航班', null)
+    state = apply(state, 'tool_call', {
+      call_id: 'f1', tool: 'flight', display_name: '查航班',
+    })
+    const artifact = {
+      id: 'same-card', call_id: 'f1', renderer: 'flight-list', title: '航班',
+      data: { flights: [] }, provenance: { plugin: 'demo' },
+    }
+    state = apply(state, 'artifact', artifact)
+    state = apply(state, 'tool_call', {
+      call_id: 'f2', tool: 'flight', display_name: '查航班',
+    })
+    state = apply(state, 'artifact', { ...artifact, call_id: 'f2' })
+    const cards = state.feed.filter((item) =>
+      item.kind === 'artifact' || (item.kind === 'tool' && item.step.artifact),
+    )
+    expect(cards).toHaveLength(1)
+  })
 })
 
 describe('conversation hydration', () => {
@@ -163,5 +183,30 @@ describe('conversation hydration', () => {
     expect(assistants[0]?.kind === 'assistant' && assistants[0].text).toBe(
       '正在查询。\n\n已经找到。',
     )
+  })
+
+  it('deduplicates repeated tool-step artifact ids during hydration', () => {
+    const artifact = {
+      id: 'same-card', renderer: 'flight-list', title: '航班',
+      data: { flights: [] }, provenance: { plugin: 'demo' },
+    }
+    const state = hydrateConversation({
+      id: 'c1',
+      title: '航班',
+      messages: [
+        { id: 1, role: 'user', text: '查航班', turn_index: 1, seq: 0 },
+        { id: 2, role: 'tool', text: '', turn_index: 1, seq: 1, tool_steps: [
+          { call_id: 'c1', tool: 'flight', status: 'OK', artifact },
+        ] },
+        { id: 3, role: 'tool', text: '', turn_index: 1, seq: 2, tool_steps: [
+          { call_id: 'c2', tool: 'flight', status: 'OK', artifact },
+        ] },
+      ],
+      topics: [],
+    })
+    const cards = state.feed.filter((item) =>
+      item.kind === 'artifact' || (item.kind === 'tool' && item.step.artifact),
+    )
+    expect(cards).toHaveLength(1)
   })
 })

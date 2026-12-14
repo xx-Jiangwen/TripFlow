@@ -139,3 +139,34 @@ async def test_unknown_route_does_not_leak_internals(client):
     text = str(body)
     for leak in ("SELECT", "Traceback", "aiomysql", "pymysql"):
         assert leak not in text, f"错误响应泄漏了内部细节: {body}"
+
+
+async def test_list_trips_exposes_origin(client):
+    from datetime import datetime
+
+    from src.api import app
+    from src.trips.router import get_service
+
+    class ListService:
+        async def list_trips(self, _user_id):
+            now = datetime(2026, 12, 14)
+            return [{
+                "trip_id": "draft-1", "user_id": "contract-test-user",
+                "title": "东京草稿", "destinations": ["东京"],
+                "start_date": None, "end_date": None, "notes": None,
+                "origin": "topic", "version": 1,
+                "created_at": now, "updated_at": now,
+            }]
+
+    previous = app.dependency_overrides.get(get_service)
+    app.dependency_overrides[get_service] = lambda: ListService()
+    try:
+        response = client.get(TRIPS)
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_service, None)
+        else:
+            app.dependency_overrides[get_service] = previous
+
+    assert response.status_code == 200, response.text
+    assert response.json()[0]["origin"] == "topic"

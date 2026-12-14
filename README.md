@@ -10,7 +10,7 @@
 |---|---|---|
 | 查机票、火车、酒店 | 天翼出行远程 MCP，在插件面板填 API Key 后可用 | 真实 |
 | 演示机酒 | 内置演示插件，卡片强制标注"演示数据" | 演示 |
-| 景点 | OSM Nominatim + Overpass；失败时降级并标注"降级数据" | 真实或降级 |
+| 景点 | OSM Nominatim + Overpass，多镜像容错；全部失败时降级并标注"降级数据" | 真实或降级 |
 | 攻略 | 规划器内部的本地攻略库 RAG | 真实 |
 | 行程规划 | LangGraph 编排：解析 → 检索 → 规划 → 校验 → 修订 | — |
 | 记忆 | 显式说出的偏好立即生效并可撤销；模型抽取的只进待确认列表；全局与行程两种作用域 | — |
@@ -72,8 +72,8 @@ cp .env.example .env        # 填 DASHSCOPE_API_KEY
 ## 测试与评测
 
 ```bash
-.venv/bin/python -m pytest tests -q            # 后端：805 通过，3 跳过
-cd frontend && npm test && npm run build       # 前端：41 个测试
+.venv/bin/python -m pytest tests -q            # 后端：812 通过，3 跳过
+cd frontend && npm test && npm run build       # 前端：45 个测试
 
 .venv/bin/python -m evals.run_step3b_evals     # 离线评测（录制的模型响应，不花钱）
 .venv/bin/python -m evals.run_evals_multiagent # 多 Agent 场景
@@ -82,7 +82,9 @@ cd frontend && npm test && npm run build       # 前端：41 个测试
 
 `run_step3b_evals` 的结果：路由 15/15、话题归属 100%、出发地与目的地 15/15、歧义处理 6/6、已确认字段被误改 0 次、记忆外泄到第三方插件 0 次。
 
-`run_evals_multiagent` 目前 3/5：两个"信息不足应追问"的场景仍返回空回复，是已知缺陷。`run_evals` 是旧链路的基线，2/4。
+`run_evals_multiagent`：5/5。信息不足时规划器会带选项追问，不生成行程。
+
+`run_evals` 是旧机酒比价链路的基线，2/4；它不在对话链路里，失败原因与当前产品无关。
 
 ## 实测（真实模型）
 
@@ -120,7 +122,6 @@ docs/superpowers/  设计稿、实施方案、报告与截图
 - 规划一轮行程约两分半（实测 148.6 秒，含先查景点）。
 - 景点依赖公共 OSM 服务，偶尔会降级；降级时卡片会标注。
 - 天翼出行只覆盖国内机票、火车和酒店，不含国际机酒。
-- 对话产生的草稿行程也会出现在「我的行程」里，尚未单独标记。
 
 ## 文档
 

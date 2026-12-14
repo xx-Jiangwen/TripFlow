@@ -40,6 +40,7 @@ async def test_create_and_get_trip(svc, user_id):  # noqa: F811
     assert created["destinations"] == ["成都", "重庆"], (
         f"目的地未去重/去空白: {created['destinations']}"
     )
+    assert created["origin"] == "saved"
     assert created["version"] == 1
 
     got = await svc.get_trip(created["trip_id"], user_id)

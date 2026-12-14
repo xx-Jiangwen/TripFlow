@@ -3,7 +3,7 @@
   "mount": ["research"],
   "dataClass": "real",
   "inProcess": { "poi": "./server/server.py:mcp" },
-  "servers": { "poi": { "timeoutS": 20 } },
+  "servers": { "poi": { "timeoutS": 30 } },
   "tools": {
     "search_pois": { "renderer": "poi-list", "summary": "count", "displayName": "景点搜索" }
   }

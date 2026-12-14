@@ -579,8 +579,8 @@ class MySQLConversationStore:
                 )
                 await cur.execute(
                     "INSERT INTO trips (trip_id, user_id, title, destinations, start_date, end_date, "
-                    "status, version, travel_state, state_version) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,'draft',1,%s,1)",
+                    "status, origin, version, travel_state, state_version) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,'draft','topic',1,%s,1)",
                     (trip_id, user_id, title[:160], _dumps([destination]), start_date,
                      None, _dumps(state.model_dump(mode="json"))),
                 )
@@ -655,8 +655,8 @@ class MySQLConversationStore:
                 trip_id = str(uuid.uuid4())
                 await cur.execute("INSERT IGNORE INTO users (user_id) VALUES (%s)", (user_id,))
                 await cur.execute(
-                    "INSERT INTO trips (trip_id, user_id, title, destinations, status, version, "
-                    "travel_state, state_version) VALUES (%s,%s,%s,%s,'draft',1,%s,0)",
+                    "INSERT INTO trips (trip_id, user_id, title, destinations, status, origin, version, "
+                    "travel_state, state_version) VALUES (%s,%s,%s,%s,'draft','topic',1,%s,0)",
                     (trip_id, user_id, str(topic.get("title") or "旅行计划")[:160],
                      _dumps([]), _dumps(None)),
                 )
@@ -865,8 +865,8 @@ class MySQLConversationStore:
                 trip_id = str(uuid.uuid4())
                 await cur.execute("INSERT IGNORE INTO users (user_id) VALUES (%s)", (user_id,))
                 await cur.execute(
-                    "INSERT INTO trips (trip_id, user_id, title, destinations, version, travel_state, state_version) "
-                    "VALUES (%s,%s,%s,%s,1,%s,0)",
+                    "INSERT INTO trips (trip_id, user_id, title, destinations, origin, version, travel_state, state_version) "
+                    "VALUES (%s,%s,%s,%s,'topic',1,%s,0)",
                     (trip_id, user_id, (artifact["title"] or "旅行计划")[:160], _dumps([]), _dumps(None)),
                 )
                 await cur.execute(

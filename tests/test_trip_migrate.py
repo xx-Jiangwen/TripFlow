@@ -107,6 +107,55 @@ class TestDiscoverMigrations:
         assert discover_migrations(tmp_path / "nope") == []
 
 
+@pytest.mark.asyncio
+async def test_010_backfills_conversation_and_topic_trips(trip_pool):
+    """The migration labels every pre-existing chat reference as a draft."""
+    migration = Path(__file__).resolve().parent.parent / "scripts" / "migrations" / "010_trip_origin.sql"
+    statements = split_statements(migration.read_text(encoding="utf-8"))
+    assert statements[0].startswith("ALTER TABLE trips")
+    backfill = statements[1]
+
+    async with trip_pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("INSERT INTO users (user_id) VALUES ('origin-user')")
+            for conversation_id in ("c-conv", "c-topic", "c-message"):
+                await cur.execute(
+                    "INSERT INTO conversations (id, user_id) VALUES (%s, 'origin-user')",
+                    (conversation_id,),
+                )
+            for trip_id in ("t-conv", "t-topic", "t-message", "t-saved"):
+                await cur.execute(
+                    "INSERT INTO trips "
+                    "(trip_id, user_id, title, destinations, status, origin) "
+                    "VALUES (%s, 'origin-user', %s, '[]', 'draft', 'saved')",
+                    (trip_id, trip_id),
+                )
+            await cur.execute(
+                "UPDATE conversations SET current_trip_id='t-conv' WHERE id='c-conv'"
+            )
+            await cur.execute(
+                "INSERT INTO conversation_topics "
+                "(topic_id, conversation_id, user_id, title, trip_id, status) "
+                "VALUES ('topic-1', 'c-topic', 'origin-user', '东京', 't-topic', 'active')"
+            )
+            await cur.execute(
+                "INSERT INTO conversation_messages "
+                "(conversation_id, user_id, role, content, turn_index, seq, trip_id) "
+                "VALUES ('c-message', 'origin-user', 'user', '东京', 1, 0, 't-message')"
+            )
+            await cur.execute(backfill)
+            await cur.execute("SELECT trip_id, origin FROM trips ORDER BY trip_id")
+            origins = {row["trip_id"]: row["origin"] for row in await cur.fetchall()}
+        await conn.commit()
+
+    assert origins == {
+        "t-conv": "topic",
+        "t-message": "topic",
+        "t-saved": "saved",
+        "t-topic": "topic",
+    }
+
+
 def test_index_bounds_stay_below_the_shift():
     """序号上界 + 重排平移量必须仍在列类型范围内。
 

@@ -208,8 +208,8 @@ class TripStore:
     async def create_trip(self, *, trip_id: str, user_id: str, data: dict) -> dict:
         await self._execute(
             "INSERT INTO trips (trip_id, user_id, title, destinations, "
-            "start_date, end_date, notes, version) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s,1)",
+            "start_date, end_date, notes, origin, version) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,'saved',1)",
             (
                 trip_id, user_id, data["title"],
                 json.dumps(data.get("destinations") or [], ensure_ascii=False),

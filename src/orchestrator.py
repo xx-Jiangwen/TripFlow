@@ -678,18 +678,48 @@ async def ask_node(state: TripState) -> dict:
             if f not in fields:
                 fields.append(f)
 
+    # Parameter extraction can stop before planning starts. In that case there
+    # is no ValidationReport yet, so derive the same answerable question from
+    # the extracted params and the supported-city list.
+    params = state.param_result.params if state.param_result else {}
+    if report is None:
+        dest = params.get("dest")
+        if not is_supported_dest(str(dest)) and "dest" not in fields:
+            fields.insert(0, "dest")
+        try:
+            has_days = int(params.get("days")) > 0
+        except (TypeError, ValueError):
+            has_days = False
+        if not has_days and "days" not in fields:
+            fields.insert(1 if "dest" in fields else 0, "days")
+
+    options: list[str] = []
     if fields:
         labels = "、".join(_FIELD_LABELS.get(f, f) for f in fields)
         reply = f"这个行程还差一点信息才能定下来：请告诉我{labels}。"
+        if "dest" in fields:
+            preferred = ("东京", "大阪", "京都", "北海道", "首尔", "曼谷")
+            options = [city for city in preferred if city in SUPPORTED_CITIES]
+            if options:
+                reply += f"可选目的地包括：{'、'.join(options)} 等。"
+        if "days" in fields and "dest" in fields:
+            reply = (
+                f"请告诉我想去哪个城市、计划玩几天？"
+                f"可选目的地包括：{'、'.join(options)} 等。"
+                if options else "请告诉我想去哪个城市、计划玩几天？"
+            )
     else:
         reply = "这个行程还有关键信息没确定，能否补充一下具体要求？"
 
     logger.info(f"[{state.request_id}] ❓ 向用户追问: {reply}")
+    primary_field = next((f for f in ("dest", "days") if f in fields), fields[0] if fields else None)
     return {
         # 复用 param_result 的追问通道：api/chat 已经会把它当作
         # "需要用户补充信息"返回，前端无需新增分支。
-        "param_result": ParamResult(complete=False, reply=reply),
-        "errors": [f"需用户补充: {reply}"],
+        "param_result": ParamResult(
+            params=params, complete=False, reply=reply,
+            options=options, field=primary_field,
+        ),
         "recovery_action": "ask",
     }
 
@@ -1057,7 +1087,7 @@ class Orchestrator:
             {
                 "chitchat": "__end__",
                 "cancel": "__end__",     # 取消：不继续规划
-                "incomplete": "parse",   # 参数不完整时降级到传统解析
+                "incomplete": "ask",     # 缺目的地/天数时直接向用户澄清
                 # proceed 指向 fan-out 锚点：解析成功与降级解析两条路径
                 # 共用同一套并行检索，不重复实现。
                 "proceed": "retrieve",

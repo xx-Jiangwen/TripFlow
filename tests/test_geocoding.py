@@ -3,6 +3,7 @@ import httpx
 import pytest
 from src.providers.geocoding import (
     FALLBACK_BBOX,
+    GEOCODING_ENDPOINTS,
     bbox_from_name,
 )
 
@@ -49,3 +50,23 @@ async def test_bbox_unknown_city_returns_none():
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         bbox = await bbox_from_name("亚特兰蒂斯", client)
     assert bbox is None
+
+
+@pytest.mark.asyncio
+async def test_bbox_retries_primary_then_fails_over_to_photon():
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(f"{request.url.scheme}://{request.url.host}{request.url.path}")
+        if request.url.host == "nominatim.openstreetmap.org":
+            return httpx.Response(502)
+        return httpx.Response(200, json={"features": [{
+            "properties": {"extent": [135.2, 35.9, 135.9, 34.9]},
+        }]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        bbox = await bbox_from_name("大阪", client)
+
+    assert bbox == (34.9, 35.9, 135.2, 135.9)
+    assert requests == [GEOCODING_ENDPOINTS[0][1], GEOCODING_ENDPOINTS[0][1],
+                        GEOCODING_ENDPOINTS[1][1]]

@@ -65,7 +65,7 @@ class RunResult:
     dest: str | None = None            # 场景声明的目的地（真值，不是系统的判断）
     dest_parsed: str | None = None     # 最后一轮**系统实际解析出**的目的地
     days_requested: int | None = None
-    days_actual: int | None = None
+    days_actual: int = 0
     budget_cny: int | None = None
     total_cost: float | None = None
     cost_ratio: float | None = None  # total_cost / budget
@@ -476,13 +476,27 @@ async def run_scenario(scenario: Scenario, rag_store=None) -> RunResult:
 
     result.revision_rounds = state.revision_round
     # 口径一：流水线内部校验结果（系统用自己识别的锁定项）
+    # A successful clarification intentionally has no itinerary. Treat that
+    # as a valid terminal state instead of asking the itinerary validator to
+    # diagnose the absence it was asked to produce.
+    param_result = state.param_result
+    clarification = bool(
+        it is None
+        and param_result is not None
+        and not param_result.complete
+        and (param_result.reply or "").strip()
+    )
     report = state.validation
     if report is None:
         # 兜底重算也必须带上同一份证据，否则这一路径会放过伪造来源，
         # 与流水线真实行为不符（流水线的 validate_node 是带 retrieval 的）。
-        report = validate_itinerary(it, expected_days=scenario.days,
-                                    budget_cny=scenario.budget_cny,
-                                    retrieval=reps)
+        if clarification:
+            from src.validation.issues import ValidationReport
+            report = ValidationReport(checked=["clarification"])
+        else:
+            report = validate_itinerary(it, expected_days=scenario.days,
+                                        budget_cny=scenario.budget_cny,
+                                        retrieval=reps)
     result.validation_passed = report.passed
     result.validation_issue_codes = report.by_code()
 
@@ -494,13 +508,17 @@ async def run_scenario(scenario: Scenario, rag_store=None) -> RunResult:
     # 漏传 ``retrieval``，来源核验在真值口径下被静默跳过，于是"有没有编造
     # 来源"成了两个口径之间的差异来源——报告会把它误报成"疑似锁定项识别
     # 不全"。证据是客观的，不该因为换个口径就换一套检查项。
-    truth = validate_itinerary(
-        it,
-        expected_days=scenario.days,
-        budget_cny=scenario.budget_cny,
-        locks=scenario.locks,
-        retrieval=reps,
-    )
+    if clarification:
+        from src.validation.issues import ValidationReport
+        truth = ValidationReport(checked=["clarification"])
+    else:
+        truth = validate_itinerary(
+            it,
+            expected_days=scenario.days,
+            budget_cny=scenario.budget_cny,
+            locks=scenario.locks,
+            retrieval=reps,
+        )
     result.scenario_validation_passed = truth.passed
     result.scenario_issue_codes = truth.by_code()
     report = truth  # 场景断言与 ok 判定以真值为准

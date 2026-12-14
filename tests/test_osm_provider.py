@@ -4,6 +4,8 @@ import urllib.parse
 import httpx
 import pytest
 from src.models import AttractionResult
+from src.providers.attractions import MockAttractionsProvider
+from src.providers.geocoding import OVERPASS_URLS
 from src.providers.osm_provider import OsmOverpassProvider
 from src.providers.tag_mapping import map_interests_to_tags
 
@@ -25,7 +27,7 @@ def _overpass_handler(bbox: tuple) -> httpx.Response:
 async def test_osm_provider_maps_elements():
     def handler(request: httpx.Request) -> httpx.Response:
         # bbox_from_name 先发 Nominatim GET（无 body），断言只应作用于 Overpass POST
-        if request.url.host != "nominatim.openstreetmap.org":
+        if request.method == "POST":
             # form-encoded 的 body，解码后应包含默认 tag 查询条件
             query = urllib.parse.unquote(request.content.decode())
             assert '"tourism"~"attraction"' in query  # 默认 tag 进查询
@@ -119,6 +121,58 @@ async def test_osm_provider_missing_tags_element_skipped():
         provider = OsmOverpassProvider(http_client=client)
         results = await provider.search_attractions("东京")
     assert results == []
+
+
+@pytest.mark.asyncio
+async def test_osm_provider_retries_transient_status_then_fails_over_and_caches():
+    posts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "nominatim.openstreetmap.org":
+            return httpx.Response(200, json=[{
+                "boundingbox": ["35.61", "35.73", "139.68", "139.82"],
+            }])
+        posts.append(str(request.url))
+        if request.url.host == "overpass-api.de":
+            return httpx.Response(502)
+        return _overpass_handler((35.61, 35.73, 139.68, 139.82))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        first = await OsmOverpassProvider(http_client=client).search_attractions("东京")
+        second = await OsmOverpassProvider(http_client=client).search_attractions("东京")
+
+    assert [result.name for result in first] == [result.name for result in second]
+    assert posts == [OVERPASS_URLS[0], OVERPASS_URLS[0], OVERPASS_URLS[1]]
+
+
+@pytest.mark.asyncio
+async def test_osm_provider_healthy_empty_is_cached_without_fallback():
+    class TrackingFallback(MockAttractionsProvider):
+        used = False
+
+        async def search_attractions(self, city, interests=None):
+            self.used = True
+            return await super().search_attractions(city, interests)
+
+    posts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal posts
+        if request.url.host == "nominatim.openstreetmap.org":
+            return httpx.Response(200, json=[{
+                "boundingbox": ["35.61", "35.73", "139.68", "139.82"],
+            }])
+        posts += 1
+        return httpx.Response(200, json={"elements": []})
+
+    fallback = TrackingFallback()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OsmOverpassProvider(http_client=client, fallback=fallback)
+        assert await provider.search_attractions("东京") == []
+        assert await provider.search_attractions("东京") == []
+
+    assert posts == 1
+    assert fallback.used is False
 
 
 def test_build_query_shop_wildcard_emits_key_presence():

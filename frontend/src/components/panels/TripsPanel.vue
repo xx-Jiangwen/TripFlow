@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { ArrowLeft, CalendarDays, Luggage, MapPin } from '@lucide/vue'
 import { apiRequest } from '../../api/client'
+import { groupTrips, type TripOrigin } from '../../utils/trips'
 
 interface Trip {
   trip_id: string
@@ -10,6 +11,7 @@ interface Trip {
   start_date?: string | null
   end_date?: string | null
   notes?: string | null
+  origin: TripOrigin
   version: number
   created_at: string
   updated_at: string
@@ -45,6 +47,8 @@ interface TripDetail extends Trip {
 const trips = ref<Trip[]>([])
 const selected = ref<TripDetail | null>(null)
 const loading = ref(true), error = ref('')
+const savedOnly = ref(false)
+const groupedTrips = computed(() => groupTrips(trips.value, savedOnly.value))
 const itemsByDay = computed(() => {
   const map = new Map<string, Item[]>()
   for (const item of selected.value?.items || []) map.set(item.day_id, [...(map.get(item.day_id) || []), item])
@@ -85,7 +89,14 @@ onMounted(loadTrips)
 <template>
   <section class="trips-page">
     <header v-if="!selected" class="page-header">
-      <div><span>SAVED JOURNEYS</span><h2>我的行程</h2><p>通过对话确认保存的行程会出现在这里，当前页面只读。</p></div>
+      <div><span>MY JOURNEYS</span><h2>我的行程</h2><p>已保存行程与对话草稿分开展示，当前页面只读。</p></div>
+      <button
+        type="button"
+        class="filter-button"
+        :class="{ active: savedOnly }"
+        :aria-pressed="savedOnly"
+        @click="savedOnly = !savedOnly"
+      >{{ savedOnly ? '显示全部' : '只看已保存' }}</button>
     </header>
     <header v-else class="page-header detail-header">
       <button type="button" class="back-button" @click="selected = null"><ArrowLeft :size="15" />全部行程</button>
@@ -94,15 +105,37 @@ onMounted(loadTrips)
     <div v-if="error" class="page-error">{{ error }}</div>
     <div v-if="loading" class="empty-state">正在读取行程…</div>
 
-    <div v-else-if="!selected && !trips.length" class="empty-state">
+    <div v-else-if="!selected && !groupedTrips.saved.length && !groupedTrips.drafts.length" class="empty-state">
       <div><Luggage :size="24" /><p>还没有保存的行程。在对话中确认保存后，这里会显示只读行程。</p></div>
     </div>
-    <div v-else-if="!selected" class="trip-grid">
-      <button v-for="trip in trips" :key="trip.trip_id" type="button" class="trip-card" @click="openTrip(trip)">
-        <span class="trip-icon"><Luggage :size="16" /></span>
-        <span class="trip-copy"><strong>{{ trip.title }}</strong><small>{{ trip.destinations.join(' · ') || '未设目的地' }}</small><em><CalendarDays :size="12" />{{ dateRange(trip) }}</em></span>
-        <span class="version">v{{ trip.version }}</span>
-      </button>
+    <div v-else-if="!selected" class="trip-sections">
+      <section v-if="groupedTrips.saved.length" class="trip-section">
+        <header class="section-heading"><h3>已保存</h3><span>{{ groupedTrips.saved.length }}</span></header>
+        <div class="trip-grid">
+          <button v-for="trip in groupedTrips.saved" :key="trip.trip_id" type="button" class="trip-card" @click="openTrip(trip)">
+            <span class="trip-icon"><Luggage :size="16" /></span>
+            <span class="trip-copy"><strong>{{ trip.title }}</strong><small>{{ trip.destinations.join(' · ') || '未设目的地' }}</small><em><CalendarDays :size="12" />{{ dateRange(trip) }}</em></span>
+            <span class="version">v{{ trip.version }}</span>
+          </button>
+        </div>
+      </section>
+      <section v-if="groupedTrips.drafts.length" class="trip-section draft-section">
+        <header class="section-heading">
+          <h3>草稿 <span class="draft-badge">草稿 · 来自对话，尚未保存</span></h3>
+          <span>{{ groupedTrips.drafts.length }}</span>
+        </header>
+        <p>这些行程只存在于对话中，确认保存前仍标记为草稿。</p>
+        <div class="trip-grid">
+          <button v-for="trip in groupedTrips.drafts" :key="trip.trip_id" type="button" class="trip-card draft-card" @click="openTrip(trip)">
+            <span class="trip-icon"><Luggage :size="16" /></span>
+            <span class="trip-copy"><strong>{{ trip.title }}</strong><small>{{ trip.destinations.join(' · ') || '未设目的地' }}</small><em><CalendarDays :size="12" />{{ dateRange(trip) }}</em></span>
+            <span class="version">v{{ trip.version }}</span>
+          </button>
+        </div>
+      </section>
+      <div v-if="savedOnly && !groupedTrips.saved.length" class="empty-state filtered-empty">
+        <div><Luggage :size="24" /><p>还没有已保存的行程。</p></div>
+      </div>
     </div>
 
     <div v-else class="trip-days">
@@ -128,13 +161,23 @@ onMounted(loadTrips)
 .page-header span { color: var(--app-brand-deep); font-size: 9px; font-weight: 600; letter-spacing: .13em; }
 h2 { margin: 7px 0 5px; font-size: 22px; font-weight: 500; }
 .page-header p { margin: 0; color: var(--app-text-tertiary); font-size: 11px; }
+.filter-button { flex: none; padding: 7px 11px; border: 1px solid var(--app-border); border-radius: var(--app-radius-lg); background: var(--app-bg-card); color: var(--app-text-secondary); font-size: 11px; }
+.filter-button:hover, .filter-button.active { border-color: var(--app-brand-deep); color: var(--app-brand-deep); }
 .detail-header { display: grid; grid-template-columns: 110px 1fr; gap: 16px; }
 .back-button { display: inline-flex; height: 30px; align-items: center; gap: 5px; justify-self: start; padding: 0 7px; border-radius: var(--app-radius-lg); background: transparent; color: var(--app-text-secondary); font-size: 11px; }
 .back-button:hover { background: var(--app-bg-hover); }
 .page-error { margin-bottom: 14px; padding: 9px 11px; border-radius: var(--app-radius-lg); background: color-mix(in srgb, var(--app-error) 8%, var(--app-bg-card)); color: var(--app-error); font-size: 11px; }
+.trip-sections { display: grid; gap: 24px; }
+.trip-section { display: grid; gap: 10px; }
+.section-heading { display: flex; align-items: center; justify-content: space-between; }
+.section-heading h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; font-weight: 600; }
+.section-heading > span { color: var(--app-text-tertiary); font-size: 10px; }
+.draft-section > p { margin: -3px 0 2px; color: var(--app-text-tertiary); font-size: 10px; }
+.draft-badge { padding: 3px 7px; border: 1px solid color-mix(in srgb, var(--app-brand-deep) 25%, var(--app-border)); border-radius: 999px; background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 9px; font-weight: 500; }
 .trip-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .trip-card { display: flex; min-height: 108px; align-items: flex-start; gap: 11px; padding: 13px; border: 1px solid var(--app-border); border-radius: var(--app-radius-xl); background: var(--app-bg-card); text-align: left; }
 .trip-card:hover { border-color: var(--app-border-solid); background: var(--app-bg-hover); }
+.draft-card { border-style: dashed; }
 .trip-icon { display: grid; width: 30px; height: 30px; flex: none; place-items: center; border-radius: var(--app-radius-lg); background: var(--app-brand-soft); color: var(--app-brand-deep); }
 .trip-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 4px; }
 .trip-copy strong { overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
@@ -153,9 +196,11 @@ li div { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 2px;
 li strong { font-size: 12px; font-weight: 500; }
 li small { color: var(--app-text-tertiary); font-size: 10px; }
 .no-items { margin: 12px 0 0; color: var(--app-text-tertiary); font-size: 11px; }
+.filtered-empty { margin-top: 4px; }
 @media (max-width: 680px) {
   .trips-page { padding: 24px 16px; }
   .trip-grid { grid-template-columns: 1fr; }
   .detail-header { grid-template-columns: 1fr; }
+  .page-header:not(.detail-header) { gap: 12px; }
 }
 </style>

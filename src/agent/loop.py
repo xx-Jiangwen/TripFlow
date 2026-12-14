@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import inspect
 import json
 import logging
@@ -97,6 +98,25 @@ class AgentConfig:
         return cls(**{k: v for k, v in data.items() if k in fields})
 
 
+@dataclass
+class _TurnCallState:
+    """Turn-scoped single-flight state shared by the main and child runners."""
+
+    idempotent: dict[tuple[str, str, str], ToolOutcome] = dataclasses.field(default_factory=dict)
+    locks: dict[tuple[str, str, str], asyncio.Lock] = dataclasses.field(default_factory=dict)
+
+
+def _already_shown(outcome: ToolOutcome) -> ToolOutcome:
+    """Reuse an idempotent result while suppressing its duplicate card."""
+    reused = copy.deepcopy(outcome)
+    reused.content = (
+        f"{outcome.content}\n"
+        "[本轮相同参数的只读结果卡片已经展示；直接复用该结果，不要重复创建卡片]"
+    )
+    reused.extra["artifact_already_emitted"] = True
+    return reused
+
+
 def build_system_prompt(skills: list[tuple[str, str, str]],
                         delegated: list[tuple[str, str]] | None = None) -> str:
     prompt = BASE_PROMPT.format(today=date.today().isoformat())
@@ -129,7 +149,8 @@ class AgentRunner:
                  artifact_lister: Any = None,
                  history_searcher: Any = None,
                  memory_service: Any = None,
-                 memory_llm: Any = None):
+                 memory_llm: Any = None,
+                 call_state: _TurnCallState | None = None):
         self.llm = llm
         self.host = host
         self.config = config or AgentConfig()
@@ -143,6 +164,7 @@ class AgentRunner:
         self.history_searcher = history_searcher
         self.memory_service = memory_service
         self.memory_llm = memory_llm
+        self._call_state = call_state or _TurnCallState()
 
     # -- one LLM step, streaming text deltas out as events -----------------
 
@@ -294,7 +316,8 @@ class AgentRunner:
         child = AgentRunner(self._delegate_llm(target), self.host, cfg, mount=target,
                             orchestrator_factory=self.orchestrator_factory,
                             artifact_getter=self.artifact_getter,
-                            artifact_lister=self.artifact_lister)
+                            artifact_lister=self.artifact_lister,
+                            call_state=self._call_state)
         emitted: list[tuple[str, dict[str, Any]]] = []
         async for event, data in child.run(messages, recorder, context=context, agent_name=target,
                                            parent_call_id=parent_call_id, emit_text=False,
@@ -417,8 +440,11 @@ class AgentRunner:
                 summary=getattr(param, "reply", "") or "还需要补充行程信息",
                 need_input={
                     "question": getattr(param, "reply", "") or "还需要补充行程信息",
-                    "options": [],
-                    "field": missing[0] if missing else None,
+                    "options": list(getattr(param, "options", None) or []),
+                    "field": (
+                        getattr(param, "field", None)
+                        or (missing[0] if missing else None)
+                    ),
                 },
             )
             out = self._delegate_outcome(report)
@@ -562,23 +588,40 @@ class AgentRunner:
             ):
                 extra_context["refresh"] = bool(context.get("refresh"))
             plugin_name = entry.plugin if entry is not None else call["name"]
-            if hasattr(self.host, "quota_store"):
-                plugin_lock = plugin_locks.setdefault(plugin_name, asyncio.Lock())
-                async with plugin_lock:
-                    if plugin_name in blocked_plugins:
-                        previous = copy.deepcopy(blocked_plugins[plugin_name])
-                        previous.duration_ms = 0
-                        previous.extra["quota_short_circuit"] = True
-                        return previous, args, False, []
-                    outcome = await self.host.call(
-                        call["name"], args, mount=self.mount, artifact_id=new_artifact_id(),
-                        **extra_context,
-                    )
-            else:
-                outcome = await self.host.call(
+            idempotent_key = (plugin_name, call["name"], key[1])
+            idempotent = bool(
+                entry is not None
+                and getattr(getattr(entry, "spec", None), "idempotent", False)
+            )
+
+            async def invoke() -> ToolOutcome:
+                if hasattr(self.host, "quota_store"):
+                    plugin_lock = plugin_locks.setdefault(plugin_name, asyncio.Lock())
+                    async with plugin_lock:
+                        if plugin_name in blocked_plugins:
+                            previous = copy.deepcopy(blocked_plugins[plugin_name])
+                            previous.duration_ms = 0
+                            previous.extra["quota_short_circuit"] = True
+                            return previous
+                        return await self.host.call(
+                            call["name"], args, mount=self.mount, artifact_id=new_artifact_id(),
+                            **extra_context,
+                        )
+                return await self.host.call(
                     call["name"], args, mount=self.mount, artifact_id=new_artifact_id(),
                     **extra_context,
                 )
+
+            if idempotent:
+                call_lock = self._call_state.locks.setdefault(idempotent_key, asyncio.Lock())
+                async with call_lock:
+                    cached = self._call_state.idempotent.get(idempotent_key)
+                    if cached is not None:
+                        return _already_shown(cached), args, True, []
+                    outcome = await invoke()
+                    self._call_state.idempotent[idempotent_key] = copy.deepcopy(outcome)
+            else:
+                outcome = await invoke()
         except Exception as exc:  # noqa: BLE001 - a host bug must not kill the turn
             logger.exception("[agent] host.call crashed for %s", call["name"])
             outcome = failure(ToolStatus.ERROR, f"工具执行异常（{type(exc).__name__}）", code="host_error")

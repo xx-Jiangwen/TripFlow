@@ -140,6 +140,7 @@ class TripOut(BaseModel):
     start_date: date | None
     end_date: date | None
     notes: str | None
+    origin: Literal["topic", "saved"]
     version: int
     created_at: datetime
     updated_at: datetime

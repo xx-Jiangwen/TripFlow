@@ -24,6 +24,33 @@ function replacePending(feed: ChatItem[], kinds: ChatItem['kind'][]): ChatItem[]
   return feed.filter((item) => !kinds.includes(item.kind))
 }
 
+function dedupeArtifactCards(feed: ChatItem[]): ChatItem[] {
+  const rendered = new Set<string>()
+  const out: ChatItem[] = []
+  for (const item of feed) {
+    if (item.kind === 'artifact') {
+      const id = item.artifact.id
+      if (id && rendered.has(id)) continue
+      if (id) rendered.add(id)
+      out.push(item)
+      continue
+    }
+    if (item.kind === 'tool' && item.step.artifact?.id) {
+      const id = item.step.artifact.id
+      if (rendered.has(id)) {
+        const { artifact: _duplicate, ...step } = item.step
+        out.push({ ...item, step })
+      } else {
+        rendered.add(id)
+        out.push(item)
+      }
+      continue
+    }
+    out.push(item)
+  }
+  return out
+}
+
 export function beginUserTurn(state: ChatState, text: string, sessionId: string | null): ChatState {
   const createdAt = new Date().toISOString()
   return {
@@ -169,6 +196,18 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
     case 'artifact': {
       const artifact = data as unknown as Artifact
       const callId = String(data.call_id || '')
+      const duplicate = state.feed.some((item) =>
+        item.kind === 'artifact'
+          ? item.artifact.id === artifact.id
+          : item.kind === 'tool' && item.step.artifact?.id === artifact.id,
+      )
+      if (duplicate) {
+        next = {
+          ...next,
+          feed: dedupeArtifactCards(state.feed),
+        }
+        break
+      }
       const existingIndex = state.feed.findIndex(
         (item) => item.kind === 'tool' && item.step.callId === callId,
       )
@@ -182,6 +221,7 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
         }
       }
       append({ id: itemId('artifact'), kind: 'artifact', artifact })
+      next = { ...next, feed: dedupeArtifactCards(next.feed) }
       break
     }
     case 'need_input':
@@ -380,5 +420,5 @@ export function hydrateConversation(detail: ConversationDetail): ChatState {
       callId: detail.pending_confirm.call_id,
     })
   }
-  return { ...emptyChatState(), sessionId: detail.id, feed }
+  return { ...emptyChatState(), sessionId: detail.id, feed: dedupeArtifactCards(feed) }
 }

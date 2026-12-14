@@ -129,37 +129,16 @@ async def test_partial_input_returns_no_itinerary():
 
 
 @pytest.mark.asyncio
-async def test_known_gap_clarification_never_reaches_the_user():
-    """**已知差距（M1 目标）**：澄清内容被写进日志，没走到用户手里。
-
-    用户说"我想去日本玩"。系统识别为 travel、参数提取判定不完整（缺
-    dest/days）、降级到旧解析器、旧解析器按白名单拒绝"日本"——然后
-    **把澄清需求写进 errors 日志，编排层的 reply 留空**。
-
-    注意分辨两个层次（写错会把缺陷定性错）：
-    - 编排层（本测试观测的层）``user_reply`` 为空；
-    - API 层（``api.py:90``）有兜底套话「还需要一些信息，请继续~」，
-      所以真实用户看到的是**一句无信息量的套话**，而不是空白。
-
-    无论哪层，用户都拿不到"缺的是城市"这个信息。
-
-    本测试固化缺陷的**精确形状**，而不是"它会失败"：
-    - ``param_complete is False``：系统自知信息不足；
-    - ``user_reply`` 为空：有用的追问没有出现在面向用户的字段里；
-    - 澄清文本确实存在，只是出现在 ``errors`` 中。
-
-    M1 落地后，本测试应改为断言 ``user_reply`` 非空且含城市熟悉度选项。
-    """
+async def test_partial_input_reaches_the_user_with_city_options():
+    """Missing destination/days becomes one readable, answerable clarification."""
     sc = load_scenario(SCENARIO_DIR_MULTIAGENT / "japan-first-visit-unplanned.yaml")
     r = await run_scenario(sc)
 
     assert r.param_complete is False, "系统应判定信息不足"
-    assert r.failed_asking is True, "应标记为'该问却没问'"
-    assert r.user_reply.strip() == "", "已知差距：编排层未给出面向用户的追问"
-    # 澄清内容并非不存在，而是被放错了地方——这正是它难以被察觉的原因
-    assert any("请确认目的地" in e for e in r.errors), (
-        "澄清文本应在 errors 中（这才是缺陷的形状：内容有、通道错）"
-    )
+    assert r.failed_asking is False, "追问必须进入用户可见的 param_result.reply"
+    assert "城市" in r.user_reply and "几天" in r.user_reply
+    assert "东京" in r.user_reply and "大阪" in r.user_reply
+    assert r.days_actual == 0
 
 
 @pytest.mark.asyncio
@@ -201,17 +180,12 @@ async def test_negative_and_positive_itinerary_expectations_are_opposite():
 
 @pytest.mark.asyncio
 async def test_multiagent_scenario_fails_only_on_declared_gap():
-    """场景失败必须来自**已声明**的差距，不能是崩溃或意外问题。
-
-    区分"实现进度不够"与"系统坏了"：前者是有序的差距清单，后者需要
-    立刻处理。这条挡住把崩溃伪装成已知差距。
-    """
+    """The former clarification gap is now a passing scenario."""
     sc = load_scenario(SCENARIO_DIR_MULTIAGENT / "japan-first-visit-unplanned.yaml")
     r = await run_scenario(sc)
     assert r.error is None, f"场景不应崩溃: {r.error}"
     assert r.llm_calls >= 1, "至少应有一次模型调用（意图识别）"
-    # 唯一被允许的失败原因：该追问却没问
-    assert any("应向用户追问" in e for e in r.errors), r.errors
+    assert r.ok, r.errors
 
 
 # --- 五个场景的机制与已知差距 ---
@@ -366,18 +340,14 @@ async def test_unbooked_flight_hotel_must_not_be_fabricated():
 
 
 @pytest.mark.asyncio
-async def test_returning_explorer_gap_is_the_missing_familiarity_field():
-    """**已声明的基线差距**：系统问不出"熟悉度"。
-
-    回访场景的核心是 ``destination_familiarity``（路线 §5.1 要求，§10 列为
-    P0），该字段当前不存在，``ask_node`` 的 ``_FIELD_LABELS`` 只有四个字段。
-    因此断言"不得产出行程且应追问"——正确行为，而非当前行为。
-    """
+async def test_returning_explorer_gets_the_same_param_clarification():
+    """A returning-explorer request still needs a concrete city and day count."""
     sc = load_scenario(SCENARIO_DIR_MULTIAGENT / "japan-returning-explorer.yaml")
     r = await run_scenario(sc)
     assert r.error is None, r.error
     assert r.days_actual == 0, "城市未定不得硬凑行程"
-    assert r.failed_asking is True, "已知差距：应追问熟悉度却给了空回复"
+    assert r.failed_asking is False
+    assert "城市" in r.user_reply and "几天" in r.user_reply
 
 
 def test_new_scenarios_do_not_declare_stage_expectations():

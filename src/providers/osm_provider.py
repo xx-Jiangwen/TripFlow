@@ -1,9 +1,12 @@
 """OSM/Overpass 真实景点数据源。"""
 
+import time
+import weakref
+
 import httpx
 from src.models import AttractionResult
 from src.providers.attractions import AttractionsProvider, MockAttractionsProvider
-from src.providers.geocoding import OVERPASS_URL, USER_AGENT, bbox_from_name
+from src.providers.geocoding import OVERPASS_URLS, USER_AGENT, bbox_from_name
 from src.providers.tag_mapping import (
     CATEGORY_DURATION,
     DEFAULT_DURATION,
@@ -13,7 +16,21 @@ from src.providers.tag_mapping import (
 )
 
 MAX_RESULTS = 20
-OVERPASS_TIMEOUT = 10.0
+OVERPASS_TIMEOUT = 4.0
+LOOKUP_CACHE_TTL_S = 3600.0
+
+# The POI MCP server creates a provider per tool call but reuses one process-wide
+# AsyncClient. Weak client keys keep the hour-long cache effective in production
+# while isolating independent clients (including test transports).
+_LOOKUP_CACHE: weakref.WeakKeyDictionary[
+    httpx.AsyncClient,
+    dict[tuple[str, tuple[str, ...]], tuple[float, list[AttractionResult]]],
+] = weakref.WeakKeyDictionary()
+
+
+def reset_lookup_cache() -> None:
+    """Clear the in-process POI cache (used by tests and provider reloads)."""
+    _LOOKUP_CACHE.clear()
 
 
 class OsmOverpassProvider:
@@ -94,25 +111,64 @@ class OsmOverpassProvider:
     ) -> list[AttractionResult]:
         tags = map_interests_to_tags(interests)
         try:
+            interest_key = tuple(sorted({str(interest) for interest in (interests or [])}))
+            lookup_key = (city, interest_key)
+            client_cache = _LOOKUP_CACHE.setdefault(self._client, {})
+            cached = client_cache.get(lookup_key)
+            if cached is not None and cached[0] > time.monotonic():
+                return [item.model_copy(deep=True) for item in cached[1]]
+
             bbox = await bbox_from_name(city, self._client)
             if bbox is None:
                 return await self._fallback.search_attractions(city, interests)
-            elements = await self._client.post(
-                OVERPASS_URL,
-                data={"data": self._build_query(tags, bbox)},
-                headers={"User-Agent": USER_AGENT},
-            )
-            elements.raise_for_status()
-            raw = elements.json().get("elements", [])
+
+            raw = await self._fetch_elements(tags, bbox)
+            if raw is None:
+                return await self._fallback.search_attractions(city, interests)
             # 映射阶段也在降级边界内：任何解析/映射异常 → fallback（spec：解析失败即降级）
             results = []
             for el in raw:
                 mapped = self._map_element(el)
                 if mapped is not None:
                     results.append(mapped)
+            client_cache[lookup_key] = (
+                time.monotonic() + LOOKUP_CACHE_TTL_S,
+                [item.model_copy(deep=True) for item in results],
+            )
             return results
         except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError):
             return await self._fallback.search_attractions(city, interests)
+
+    async def _fetch_elements(
+        self, tags: list[str], bbox: tuple[float, float, float, float]
+    ) -> list[dict] | None:
+        """Try each mirror, retrying one 429/5xx response per mirror."""
+        query = self._build_query(tags, bbox)
+        for url in OVERPASS_URLS:
+            for attempt in range(2):
+                try:
+                    response = await self._client.post(
+                        url,
+                        data={"data": query},
+                        headers={"User-Agent": USER_AGENT},
+                        timeout=OVERPASS_TIMEOUT,
+                    )
+                    if (
+                        response.status_code == 429
+                        or 500 <= response.status_code < 600
+                    ) and attempt == 0:
+                        continue
+                    response.raise_for_status()
+                    payload = response.json()
+                    if not isinstance(payload, dict):
+                        raise TypeError("Overpass response is not an object")
+                    elements = payload.get("elements", [])
+                    if not isinstance(elements, list):
+                        raise TypeError("Overpass elements is not a list")
+                    return elements
+                except (httpx.HTTPError, ValueError, TypeError):
+                    break
+        return None
 
 
 _default_provider: OsmOverpassProvider | None = None

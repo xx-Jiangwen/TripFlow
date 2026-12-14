@@ -42,6 +42,11 @@ class ParamResult(BaseModel):
     complete: bool = False
     reply: str = ""
     extract_error: Optional[str] = None
+    # The host turns ``complete=False`` into the existing NEED_INPUT card.
+    # These fields carry the answerable choices without introducing a second
+    # clarification channel.
+    options: list[str] = []
+    field: Optional[str] = None
 
 
 class ParsedConstraint(BaseModel):

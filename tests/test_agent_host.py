@@ -17,7 +17,7 @@ from src.agent.transcript import (TurnRecorder, assemble_context, estimate_token
                                   rows_to_messages)
 from src.llm import LLMResponse, ToolCall
 from src.plugin_host.manifest import ManifestError, load_manifest, tool_name
-from src.plugin_host.outcome import ToolOutcome, ToolStatus, failure
+from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus, failure
 from src.plugin_host.registry import BUILTIN_ROOT, PluginRegistry
 from src.plugin_host.runtime import PluginHost
 from tests.agent_fakes import MCP_JSON, PLUGIN_JSON, ScriptedLLM, call, write_plugin
@@ -592,6 +592,72 @@ async def test_empty_result_with_same_args_is_not_retried():
                        call("p__t0", {"a": 2}, "c3"), "没有结果"])
     await _run(llm, host)
     assert host.calls == [("p__t0", {"a": 1}), ("p__t0", {"a": 2})]
+
+
+@pytest.mark.asyncio
+async def test_idempotent_card_is_shared_by_main_and_subagent_and_emitted_once(tmp_path):
+    tf = _fake_tf(mount=["main", "research"])
+    tf["tools"]["flights"]["idempotent"] = True
+    host = await _host(tmp_path, shared=tf)
+    calls: list[tuple[str, dict]] = []
+    original_call = host.call
+
+    async def counted(name, args, **kwargs):
+        calls.append((name, copy.deepcopy(args)))
+        return await original_call(name, args, **kwargs)
+
+    host.call = counted
+    args = {"dest": "东京"}
+    report = json.dumps({
+        "status": "OK",
+        "summary": "航班结果已复用一个卡片",
+        "artifacts": [],
+    })
+    main_llm = ScriptedLLM([
+        call("shared__flights", args, "main-card"),
+        call("delegate_research", {"task": "再查同一批航班", "context": {}}, "delegate-card"),
+        "已汇总结果。",
+    ])
+    child_llm = ScriptedLLM([
+        call("shared__flights", args, "child-card"),
+        report,
+    ])
+    runner = AgentRunner(
+        main_llm, host, AgentConfig(),
+        subagent_llms={"research": child_llm},
+    )
+    rec = TurnRecorder()
+    events = [
+        event async for event in runner.run(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "查航班"}],
+            rec,
+        )
+    ]
+
+    assert len(calls) == 1, "identical idempotent calls must share one plugin execution"
+    artifacts = [data for event, data in events if event == ev.ARTIFACT]
+    assert len(artifacts) == 1, f"one card expected, got {len(artifacts)}"
+    child_tool_reply = child_llm.calls[1]["messages"][-1]["content"]
+    assert "卡片已经展示" in child_tool_reply
+
+
+@pytest.mark.asyncio
+async def test_non_idempotent_repeated_tool_keeps_existing_card_behavior():
+    artifact = Artifact(
+        id="a-first", renderer="markdown", title="结果", data={"markdown": "x"},
+        provenance={"plugin": "p", "tool": "t0", "demo": False, "fallback": False},
+    )
+    host = FakeHost({"p__t0": ToolOutcome(
+        ToolStatus.OK, "[OK] 已展示", artifact=artifact, extra={"summary": "结果"},
+    )})
+    llm = ScriptedLLM([
+        call("p__t0", {"a": 1}, "c1"),
+        call("p__t0", {"a": 1}, "c2"),
+        "完成",
+    ])
+    events, _ = await _run(llm, host)
+    assert host.calls == [("p__t0", {"a": 1}), ("p__t0", {"a": 1})]
+    assert len([1 for event, _ in events if event == ev.ARTIFACT]) == 2
 
 
 @pytest.mark.asyncio
