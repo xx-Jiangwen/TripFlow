@@ -17,6 +17,7 @@ import pytest_asyncio
 
 from src.agent.intent import Ambiguity, TurnIntent
 from src.agent.loop import AgentConfig, AgentRunner
+from src.agent.provenance import constraints_fingerprint
 from src.agent.resolver import TurnResolution
 from src.agent.router import get_agent_runner, get_trace_store
 from src.agent.store import MySQLConversationStore
@@ -432,7 +433,7 @@ async def test_confirm_request_has_its_own_trace_and_tool_span(api_db):
     seed = await store.begin_turn(user, None, "准备确认")
     await store.set_pending_confirm(user, seed.conversation_id, {
         "call_id": "confirm-request-1", "plugin": "demo", "tool": "write", "args": {},
-    })
+    }, turn_index=seed.turn_index)
     runner = AgentRunner(ScriptedLLM([]), PluginHost(await PluginRegistry().load()))
 
     async def completed(messages, recorder, **_kwargs):
@@ -495,7 +496,11 @@ async def test_lock_stream_writes_one_trace(api_db):
     artifact = Artifact(
         id="trace-lock-artifact", renderer="flight-list", title="航班",
         data={"flights": [{"airline": "测试航空", "depart": "09:00", "arrive": "12:00"}]},
-        provenance={"plugin": "mock", "tool": "search_flights", "demo": True},
+        provenance={
+            "plugin": "mock", "tool": "search_flights", "demo": True,
+            "trip_id": None, "state_version": 0,
+            "constraints": constraints_fingerprint("flight-list", None),
+        },
     )
     await store.save_artifact(user, seed.conversation_id, seed.turn_index, "f", artifact)
     app.dependency_overrides[get_agent_runner] = lambda: AgentRunner(ScriptedLLM([]), None)

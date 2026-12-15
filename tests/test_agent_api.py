@@ -789,7 +789,7 @@ async def _seed_sidebar_conversation(pool) -> tuple[str, str]:
     )
     await store.set_pending_need_input(owner, turn.conversation_id, {
         "slot": "start_date", "question": "什么时候出发？", "options": [],
-    })
+    }, turn_index=turn.turn_index)
     return turn.conversation_id, owner
 
 

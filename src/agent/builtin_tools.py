@@ -125,6 +125,8 @@ async def artifact_get(artifact_id: str, *, user_id: str | None,
         f"artifact_id={artifact.get('id')} renderer={artifact.get('renderer')}\n"
         f"数据摘录（上限 {max_chars} 字符）：{excerpt}"
     )
+    if artifact.get("stale"):
+        content = f"警告：该结果卡片基于旧需求，已失效，请重新查询。\n{content}"
     return ToolOutcome(
         status=ToolStatus.OK,
         content=content,

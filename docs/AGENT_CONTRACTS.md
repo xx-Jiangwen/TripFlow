@@ -596,10 +596,35 @@ ToolOutcome {
 | `need_input` | `{question, options[], field?}` |
 | `confirm_required` | `{call_id, plugin, tool, args, description}` |
 | `auth_required` | `{plugin, display_name}` |
-| `done` | `{reason: completed\|need_input\|confirm\|max_steps\|deadline}` |
+| `done` | `{reason: completed\|need_input\|confirm\|max_steps\|deadline\|interrupted\|stopped}` |
 | `error` | `{code, message}` |
 
-### 7.5 用户插件的后端契约
+### 7.5 单活轮次、取消、围栏与结果来源
+
+- 每个会话在服务进程内最多有一个活动轮次。普通 `POST /api/agent/chat`
+  在同一会话已有活动轮次时返回 `409 turn_in_progress`，不会先建立 SSE。
+- 请求体可带 `interrupt: true`，但必须同时带 `message`。服务会以
+  `superseded` 取消旧轮次并短暂等待关闭；旧流以
+  `done {reason: "interrupted"}` 结束，新轮次随后启动。
+- `POST /api/agent/chat/cancel` 接收 `{session_id}`，需要登录和 CSRF，且会话
+  必须属于调用者。它不等待关闭，返回
+  `{cancelled: bool, turn_index: int|null}`；活动轮次以
+  `done {reason: "stopped"}` 结束。
+- SSE 生产者由独立任务拥有；客户端断开只会取消该任务，不会取消整轮的服务端
+  所有权。断开、取消和完成都会先尝试持久化本轮已有消息，再释放注册项。
+- `conversations.fence_turn` 记录最新允许写入的轮次。轮次级写入在同一事务中
+  先对会话行执行 `FOR SHARE`，`fence_turn` 不匹配即抛 `turn_fenced`。因此被取消
+  轮次的迟到 artifact、pending、topic/state 写入无法落到下一轮；`finish_turn`
+  仍可保存该轮自己的消息行。
+- artifact `provenance` 新增
+  `{trip_id, state_version, constraints}`。`constraints` 是 renderer 所依赖
+  TravelState 字段**值**的短哈希，FieldValue 的 status/source/turn 元数据不参与；
+  POI 结果同时依赖 `dest` 与 `interests`。卡片只在 `trip_id` 相同且
+  `constraints` 仍匹配当前状态时可作为 `previous_itinerary` 或锁定项；否则列表
+  标 `stale`，上下文标“（旧需求下的结果）”，`artifact_get` 加旧需求警告，
+  锁定返回 409。缺少 `constraints` 的旧卡片返回“缺少需求标记”，不冒充旧需求。
+
+### 7.6 用户插件的后端契约
 
 - 输入表单：名称、中英展示名/简介、远程 MCP URL、认证方式（无 / 请求头 token）、
   头名、可选前缀、token 字段名、技能 description/instructions、挂载 Agent。
@@ -619,7 +644,7 @@ ToolOutcome {
 .venv/bin/python -m evals.run_step3b_evals --self-test-broken  # 预期 exit 1
 ```
 
-### 7.6 远端 MCP 超时、重试与错误映射
+### 7.7 远端 MCP 超时、重试与错误映射
 
 `ai.TripFlow/plugin.json` 的 server 字段：
 
@@ -653,7 +678,7 @@ HTTP 401/403、JSON-RPC `error`、`isError` 或首个有数据响应立即结束
 非 stateless 服务继续使用 SDK initialize+call；只有 idempotent 工具在
 `attemptTimeoutS` 超时后重试，最多 3 次，受 `totalTimeoutS` 限制。
 
-### 7.7 结果缓存与额度保护
+### 7.8 结果缓存与额度保护
 
 工具可声明 `cache: {"ttlS": 1800}`，但仅 idempotent 工具有效，默认关闭。缓存为
 进程内 200 条总上限的 LRU，key 为：
@@ -681,7 +706,7 @@ loop 还用每轮 plugin lock + blocked-plugin 表阻止同一轮第二次调用
 和所有链接/价格。JSON 顶层 `error` 非空时映射 ERROR；认证字样映射 NEEDS_AUTH，
 错误消息中的已存凭据与 token 形态内容必须脱敏。EMPTY 只表示真正空结果。
 
-### 7.8 逐轮可观测性契约（2026-12-14）
+### 7.9 逐轮可观测性契约（2026-12-14）
 
 每个通过身份、CSRF 与请求体校验并进入 `POST /api/agent/chat` 生命周期的请求，
 在 `agent_turn_traces` 恰好写入一行。`message`、`confirm`、`lock`、`refresh` 分别

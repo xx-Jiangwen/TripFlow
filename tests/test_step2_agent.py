@@ -19,6 +19,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from src.agent.actions import save_itinerary_artifact
 from src.agent.loop import AgentConfig, AgentRunner
+from src.agent.provenance import constraints_fingerprint
 from src.agent.router import get_agent_runner
 from src.agent.store import MySQLConversationStore
 from src.agent.transcript import TurnRecorder
@@ -290,7 +291,12 @@ async def test_lock_demo_artifact_bumps_version_and_foreign_artifact_is_404(api_
     artifact = Artifact(
         id="a_flight_lock", renderer="flight-list", title="【演示数据】航班",
         data={"flights": [{"airline": "春秋航空", "depart": "06:30", "arrive": "11:00", "price_cny": 1200}]},
-        provenance={"plugin": "flight-hotel-mock", "tool": "search_flights", "demo": True, "fallback": False},
+        provenance={
+            "plugin": "flight-hotel-mock", "tool": "search_flights",
+            "demo": True, "fallback": False, "trip_id": None,
+            "state_version": 0,
+            "constraints": constraints_fingerprint("flight-list", None),
+        },
     )
     await store.save_artifact(owner, seed.conversation_id, seed.turn_index, "f", artifact)
     other = await store.begin_turn(outsider, None, "其他会话")

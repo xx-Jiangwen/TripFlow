@@ -266,7 +266,7 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
     case 'done': {
       const reason = String(data.reason || 'completed')
       let feed = state.feed
-      if (reason === 'max_steps' || reason === 'deadline') {
+      if (reason === 'max_steps' || reason === 'deadline' || reason === 'interrupted' || reason === 'stopped') {
         feed = [
           ...feed,
           {
@@ -275,7 +275,11 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
             text:
               reason === 'max_steps'
                 ? '本轮已达到步骤上限，结果可能不完整。'
-                : '本轮处理超过时间上限，已停止，结果可能不完整。',
+                : reason === 'deadline'
+                  ? '本轮处理超过时间上限，已停止，结果可能不完整。'
+                  : reason === 'interrupted'
+                    ? '已按新需求重开'
+                    : '已停止',
             tone: 'neutral',
           },
         ]
@@ -283,6 +287,18 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
       next = { ...next, busy: false, feed }
       break
     }
+    case 'interrupted':
+      next = {
+        ...state,
+        busy: false,
+        feed: [...state.feed, {
+          id: itemId('interrupted'),
+          kind: 'notice',
+          text: '已按新需求重开',
+          tone: 'neutral',
+        }],
+      }
+      break
     case 'error': {
       const code = String(data.code || '')
       const message =

@@ -77,13 +77,16 @@ async def test_pending_date_short_answer_is_rule_only_and_template_rewritten(tri
     await store.set_pending_need_input(user, first.conversation_id, {
         "topic_id": topic["topic_id"], "slot": "start_date",
         "question": "多久去", "options": [],
-    })
+    }, turn_index=first.turn_index)
     second = await store.begin_turn(user, first.conversation_id, "12.21号")
     model = ScriptedLLM([])
-    resolved = await TurnResolver(store, model).resolve(
-        user, first.conversation_id,
-        message="12.21号", turn_index=second.turn_index, history=second.history,
-    )
+    from src.agent.store import turn_index_context
+
+    with turn_index_context(second.turn_index):
+        resolved = await TurnResolver(store, model).resolve(
+            user, first.conversation_id,
+            message="12.21号", turn_index=second.turn_index, history=second.history,
+        )
 
     assert model.calls == []
     assert resolved.intent.kind == "answer_pending"
@@ -378,10 +381,12 @@ async def test_topic_blocks_merge_ranges_strip_state_and_refuse_stale_write(trip
     assert await store.save_topic_block(
         user, turn.conversation_id, created["topic_id"],
         result.block.model_dump(mode="json"), expected_version=0,
+        turn_index=turn.turn_index,
     )
     assert not await store.save_topic_block(
         user, turn.conversation_id, created["topic_id"],
         result.block.model_dump(mode="json"), expected_version=0,
+        turn_index=turn.turn_index,
     )
 
 
@@ -404,17 +409,49 @@ async def test_topic_summary_failure_degrades_to_index_and_does_not_throw(trip_p
         user, turn.conversation_id, turn_index=turn.turn_index,
         title="东京旅行", destination="东京",
     )
-    schedule_topic_summary(
-        store, ScriptedLLM([RuntimeError("summary down")]),
-        user_id=user, conversation_id=turn.conversation_id,
-        topic=created,
-        evicted_rows=[_row(1, 0, "user", "东京第一天探店。")],
-        travel_state={"dest": {"value": "东京", "status": "user_provided"}},
-    )
+    from src.agent.store import turn_index_context
+
+    with turn_index_context(turn.turn_index):
+        schedule_topic_summary(
+            store, ScriptedLLM([RuntimeError("summary down")]),
+            user_id=user, conversation_id=turn.conversation_id,
+            topic=created,
+            evicted_rows=[_row(1, 0, "user", "东京第一天探店。")],
+            travel_state={"dest": {"value": "东京", "status": "user_provided"}},
+        )
     await wait_background_summaries()
     context = await store.resolver_context(user, turn.conversation_id)
     block = next(topic for topic in context.topics if topic["topic_id"] == created["topic_id"])["block"]
     assert block["degraded_index"] == ["第 1 轮：东京第一天探店。"]
+
+
+@pytest.mark.asyncio
+async def test_fenced_background_summary_is_logged_instead_of_escaping(caplog):
+    from src.agent.store import TurnFenced
+
+    class FencedStore:
+        async def save_topic_block(self, *_args, **_kwargs):
+            raise TurnFenced("new turn began")
+
+        async def save_topic_index(self, *_args, **_kwargs):
+            raise TurnFenced("new turn began")
+
+    task = schedule_topic_summary(
+        FencedStore(),
+        ScriptedLLM([json.dumps({
+            "decisions": ["保留东京"],
+            "rejected": [],
+            "open_questions": [],
+        }, ensure_ascii=False)]),
+        user_id="fenced-summary",
+        conversation_id="conversation",
+        topic={"topic_id": "topic", "title": "东京", "trip_id": None},
+        evicted_rows=[_row(1, 0, "user", "东京第一天")],
+        travel_state=None,
+    )
+    assert task is not None
+    await task
+    assert "fenced summary write refused" in caplog.text
 
 
 @pytest.mark.asyncio

@@ -72,6 +72,18 @@ describe('stream state reducer', () => {
     expect(state.feed.some((item) => item.kind === 'notice' && item.text.includes('步骤上限'))).toBe(true)
   })
 
+  it('labels an interruption as a restart under the new request', () => {
+    let state = beginUserTurn(emptyChatState(), '先看成都', 'c1')
+    state = apply(state, 'done', { reason: 'interrupted' })
+    expect(state.busy).toBe(false)
+    expect(state.feed.some(
+      (item) => item.kind === 'notice' && item.text === '已按新需求重开',
+    )).toBe(true)
+    expect(state.feed.some(
+      (item) => item.kind === 'notice' && item.text === '已停止',
+    )).toBe(false)
+  })
+
   it('maps quota errors to a calm notice and preserves the error code', () => {
     let state = beginUserTurn(emptyChatState(), '查航班', null)
     state = apply(state, 'tool_call', {

@@ -432,6 +432,7 @@ class AgentRunner:
         snapshot = get_progress(rid)
         if snapshot is not None and snapshot != last:
             emitted.append((ev.PROGRESS, {"call_id": parent_call_id, "steps": snapshot}))
+        cleanup_progress(rid)
         param = getattr(result, "param_result", None)
         if param is not None and getattr(param, "complete", True) is False:
             missing = [m.field for m in getattr(getattr(result, "travel_state", None), "missing", []) if m.blocking]

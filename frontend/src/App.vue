@@ -22,6 +22,15 @@ import {
   stopChat,
 } from './stores/chat'
 import {
+  addToQueue,
+  conflictRetryDelay,
+  editQueueItem,
+  putFirst,
+  removeFromQueue,
+  takeFirst,
+  type QueuedMessage,
+} from './stores/queue'
+import {
   emptyChatState,
   type Artifact,
   type ChatItem,
@@ -31,6 +40,7 @@ import {
 import { artifactMapPoints } from './utils/map'
 
 type View = 'home' | 'conversation' | 'preferences' | 'trips'
+type RunResult = 'done' | 'error' | 'stopped' | 'interrupted' | 'conflict'
 interface User { user_id: string; email: string }
 interface PluginChoice {
   id: string
@@ -72,6 +82,7 @@ const conversations = ref<ConversationSummary[]>([])
 const conversationsLoading = ref(false)
 const searchQuery = ref('')
 const draft = ref('')
+const queuedMessages = ref<QueuedMessage[]>([])
 const chatState = ref(emptyChatState())
 const locked = ref<Record<string, number>>({})
 const plugins = ref<PluginChoice[]>([])
@@ -93,6 +104,11 @@ const mapArtifact = ref<Artifact | null>(null)
 const toast = ref('')
 const toastTone = ref<'neutral' | 'error'>('neutral')
 let controller: AbortController | null = null
+let activeRun: Promise<RunResult> | null = null
+let abortReason: 'stop' | 'interrupt' | null = null
+let interruptRestart = false
+let queuePaused = false
+let drainingQueue = false
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -176,6 +192,8 @@ function handleAuthenticated(value: User) {
   currentId.value = null
   conversationTitle.value = '新建任务'
   chatState.value = emptyChatState()
+  queuedMessages.value = []
+  queuePaused = false
   detailArtifact.value = null
   Promise.all([loadConversations(), loadPlugins()])
 }
@@ -201,6 +219,8 @@ async function logout() {
   draft.value = draft.value
   currentId.value = null
   chatState.value = emptyChatState()
+  queuedMessages.value = []
+  queuePaused = false
   detailArtifact.value = null
 }
 
@@ -211,6 +231,10 @@ function newTask() {
   currentId.value = null
   conversationTitle.value = '新建任务'
   chatState.value = emptyChatState()
+  queuedMessages.value = []
+  queuePaused = false
+  abortReason = null
+  interruptRestart = false
   locked.value = {}
   detailArtifact.value = null
   mapArtifact.value = null
@@ -218,6 +242,10 @@ function newTask() {
 
 async function openConversation(id: string) {
   controller?.abort()
+  queuedMessages.value = []
+  queuePaused = false
+  abortReason = null
+  interruptRestart = false
   conversationLoading.value = true
   view.value = 'conversation'
   currentId.value = id
@@ -297,12 +325,13 @@ function openPlugins(plugin?: string) {
 async function runStream(
   action: Record<string, unknown>,
   options: { localUser?: string; lock?: { artifact_id: string; item_index: number } } = {},
-): Promise<boolean> {
-  if (controller) return false
+): Promise<RunResult> {
+  const previousState = chatState.value
   if (options.localUser) {
     chatState.value = beginUserTurn(chatState.value, options.localUser, currentId.value)
   }
-  controller = new AbortController()
+  const turnController = new AbortController()
+  controller = turnController
   let completed = false
   try {
     const body: Record<string, unknown> = { ...action }
@@ -312,31 +341,44 @@ async function runStream(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal: controller.signal,
+      signal: turnController.signal,
     })
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}))
       const error = new ApiError(response.status, payload)
+      if (error.code === 'turn_in_progress') {
+        chatState.value = previousState
+        return 'conflict'
+      }
       chatState.value = reduceChatEvent(chatState.value, 'error', {
         code: error.code,
         message: error.message,
       })
-      return false
+      return 'error'
     }
     if (!response.body) throw new Error('服务没有返回对话内容')
+    let doneReason = ''
     await readSSE(response.body, (message) => {
       const data = parseSSEData(message.data)
       if (data !== null) {
+        if (message.event === 'done') doneReason = String((data as Record<string, unknown>).reason || 'completed')
         if (message.event === 'artifact') detailArtifact.value = data as unknown as Artifact
         chatState.value = reduceChatEvent(chatState.value, message.event, data)
       }
     })
     completed = true
     if (options.lock) locked.value = { ...locked.value, [options.lock.artifact_id]: options.lock.item_index }
-    return true
+    if (doneReason === 'stopped') return 'stopped'
+    if (doneReason === 'interrupted') return 'interrupted'
+    return 'done'
   } catch (exc) {
     if (exc instanceof DOMException && exc.name === 'AbortError') {
+      if (abortReason === 'interrupt') {
+        chatState.value = reduceChatEvent(chatState.value, 'interrupted', {})
+        return 'interrupted'
+      }
       chatState.value = stopChat(chatState.value)
+      return 'stopped'
     } else {
       const message = exc instanceof Error ? exc.message : '请求失败'
       chatState.value = reduceChatEvent(chatState.value, 'error', {
@@ -344,9 +386,9 @@ async function runStream(
         message,
       })
     }
-    return false
+    return 'error'
   } finally {
-    controller = null
+    if (controller === turnController) controller = null
     if (chatState.value.sessionId) {
       currentId.value = chatState.value.sessionId
       if (conversationTitle.value === '新建任务') {
@@ -360,12 +402,67 @@ async function runStream(
   }
 }
 
+function executeTurn(
+  action: Record<string, unknown>,
+  options: { localUser?: string; lock?: { artifact_id: string; item_index: number } } = {},
+): Promise<RunResult> {
+  const run = runStream(action, options)
+  activeRun = run
+  void run.finally(() => {
+    if (activeRun === run) activeRun = null
+  })
+  return run
+}
+
+async function drainQueue() {
+  if (drainingQueue || queuePaused || chatState.value.busy || !queuedMessages.value.length) return
+  drainingQueue = true
+  try {
+    while (!queuePaused && !chatState.value.busy) {
+      const taken = takeFirst(queuedMessages.value)
+      if (!taken.item) break
+      queuedMessages.value = taken.queue
+      const result = await executeTurn(
+        { message: taken.item.text },
+        { localUser: taken.item.text },
+      )
+      if (result === 'done') continue
+      if (result === 'conflict' && taken.item.attempts < 3) {
+        const delay = conflictRetryDelay(taken.item.attempts)
+        queuedMessages.value = putFirst(
+          queuedMessages.value,
+          { ...taken.item, attempts: taken.item.attempts + 1 },
+        )
+        await new Promise((resolve) => setTimeout(resolve, delay))
+        continue
+      }
+      queuePaused = true
+      break
+    }
+  } finally {
+    drainingQueue = false
+  }
+}
+
+async function settleRun(result: RunResult) {
+  if (result === 'interrupted' && interruptRestart) return
+  if (result === 'done') await drainQueue()
+  else if (result === 'error' || result === 'stopped' || result === 'interrupted') {
+    queuePaused = true
+  }
+}
+
 async function sendMessage(text: string) {
   const value = text.trim()
-  if (!value || chatState.value.busy) return
+  if (!value) return
   draft.value = ''
+  if (chatState.value.busy) {
+    queuedMessages.value = addToQueue(queuedMessages.value, value)
+    return
+  }
+  queuePaused = false
   if (view.value !== 'conversation') view.value = 'conversation'
-  await runStream({ message: value }, { localUser: value })
+  await settleRun(await executeTurn({ message: value }, { localUser: value }))
 }
 
 async function answerNeedInput(value: string) {
@@ -375,7 +472,7 @@ async function answerNeedInput(value: string) {
     ...chatState.value,
     feed: chatState.value.feed.filter((item) => item.kind !== 'need_input'),
   }
-  await runStream({ message: text }, { localUser: text })
+  await settleRun(await executeTurn({ message: text }, { localUser: text }))
 }
 
 async function answerConfirm(approve: boolean) {
@@ -385,15 +482,15 @@ async function answerConfirm(approve: boolean) {
     ...chatState.value,
     feed: chatState.value.feed.filter((item) => item.kind !== 'confirm'),
   }
-  await runStream(
+  await settleRun(await executeTurn(
     { confirm: { call_id: pending.callId, approve } },
     { localUser: approve ? '确认执行' : '取消执行' },
-  )
+  ))
 }
 
 async function lockArtifact(value: { artifact_id: string; item_index: number }) {
   if (!currentId.value || chatState.value.busy) return
-  await runStream({ lock: value }, { lock: value })
+  await settleRun(await executeTurn({ lock: value }, { lock: value }))
 }
 
 async function refreshArtifact(_artifact: Artifact) {
@@ -402,10 +499,10 @@ async function refreshArtifact(_artifact: Artifact) {
     .reverse()
     .find((item) => item.kind === 'user')
   if (!previous || previous.kind !== 'user') return
-  await runStream(
+  await settleRun(await executeTurn(
     { message: previous.text, refresh: true },
     { localUser: previous.text },
-  )
+  ))
 }
 
 function openArtifact(artifact: Artifact) {
@@ -413,9 +510,52 @@ function openArtifact(artifact: Artifact) {
   mapArtifact.value = null
 }
 
-function stopGenerating() {
-  controller?.abort()
-  chatState.value = stopChat(chatState.value)
+async function stopGenerating() {
+  if (!chatState.value.busy) return
+  queuePaused = true
+  abortReason = 'stop'
+  try {
+    if (currentId.value) {
+      await apiRequest('/api/agent/chat/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: currentId.value }),
+      })
+    }
+  } catch {
+    // The abort still releases the local stream if the cancel call races a done.
+  } finally {
+    controller?.abort()
+  }
+  if (activeRun) await activeRun
+  abortReason = null
+}
+
+async function sendQueuedNow(item: QueuedMessage) {
+  queuedMessages.value = removeFromQueue(queuedMessages.value, item.id)
+  queuePaused = false
+  interruptRestart = true
+  abortReason = 'interrupt'
+  if (controller) {
+    controller.abort()
+    if (activeRun) await activeRun
+  }
+  abortReason = null
+  if (view.value !== 'conversation') view.value = 'conversation'
+  const result = await executeTurn(
+    { message: item.text, interrupt: true },
+    { localUser: item.text },
+  )
+  interruptRestart = false
+  await settleRun(result)
+}
+
+function editQueuedMessage(value: { id: string; text: string }) {
+  queuedMessages.value = editQueueItem(queuedMessages.value, value.id, value.text)
+}
+
+function removeQueuedMessage(id: string) {
+  queuedMessages.value = removeFromQueue(queuedMessages.value, id)
 }
 
 async function refreshSidebarAndRemembered() {
@@ -545,8 +685,12 @@ onUnmounted(() => {
             v-model="draft"
             :busy="chatState.busy"
             :plugins="plugins"
+            :queued="queuedMessages"
             @send="sendMessage"
             @stop="stopGenerating"
+            @queue-edit="editQueuedMessage"
+            @queue-delete="removeQueuedMessage"
+            @queue-send-now="sendQueuedNow"
           />
         </div>
         <div v-else-if="view === 'conversation'" class="main-content conversation-view">
@@ -573,8 +717,12 @@ onUnmounted(() => {
             v-model="draft"
             :busy="chatState.busy"
             :plugins="plugins"
+            :queued="queuedMessages"
             @send="sendMessage"
             @stop="stopGenerating"
+            @queue-edit="editQueuedMessage"
+            @queue-delete="removeQueuedMessage"
+            @queue-send-now="sendQueuedNow"
           />
         </div>
         <div v-else-if="view === 'preferences'" class="page-shell"><PreferencesPanel /></div>
