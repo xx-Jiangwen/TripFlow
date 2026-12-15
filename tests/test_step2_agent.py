@@ -120,7 +120,11 @@ async def test_subagent_tool_menu_never_contains_delegate_tools():
     )
     _ = [item async for item in runner.run([{"role": "user", "content": "东京景点"}], TurnRecorder())]
     tool_names = {tool["function"]["name"] for tool in child.calls[0]["tools"]}
-    assert tool_names == {"poi_search__search_pois", "artifact_get"}
+    assert tool_names == {
+        "poi_search__search_pois",
+        "guide_search__search_guides",
+        "artifact_get",
+    }
     assert not any(name.startswith("delegate_") for name in tool_names)
 
 

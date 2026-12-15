@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import time
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -16,6 +17,7 @@ from src.chat_session import get_or_create_session
 from src.progress import get_progress, cleanup_progress, init_progress
 from src.models import IntentType
 from src.llm import LLM
+from src.knowledge.paths import xhs_available, xhs_dir
 
 logger = logging.getLogger("tripflow")
 from src.trips.router import get_principal
@@ -37,6 +39,13 @@ async def _lifespan(app: FastAPI):
     两个启动函数在下方定义，这里按名引用——它们在**调用时**解析，
     所以定义顺序无关。
     """
+    if not xhs_available() and os.getenv("TRIPFLOW_ALLOW_MISSING_XHS") != "1":
+        path = xhs_dir()
+        raise RuntimeError(
+            f"XHS 采集快照缺失: {path}。请把 TRIPFLOW_XHS_DIR 指向包含 posts.csv "
+            "的快照目录；若明确接受无攻略数据启动，请设置 "
+            "TRIPFLOW_ALLOW_MISSING_XHS=1。"
+        )
     await _startup_trip_workspace()
     await _startup_search()
     try:

@@ -30,12 +30,17 @@ FIXTURES = Path(__file__).parent / "fixtures" / "plugins"
 
 
 def test_builtin_packages_validate_cleanly():
-    expected = {"flight-hotel-mock": "transport", "poi-search": "research",
-                "trip-workspace": "main", "ctrip-wendao": "transport"}
-    for name, mount in expected.items():
+    expected = {
+        "flight-hotel-mock": ("transport",),
+        "poi-search": ("research",),
+        "guide-search": ("main", "research"),
+        "trip-workspace": ("main",),
+        "ctrip-wendao": ("transport",),
+    }
+    for name, mounts in expected.items():
         m = load_manifest(BUILTIN_ROOT / name, builtin=True)
         assert not [w for w in m.warnings if "icon" not in w], m.warnings
-        assert m.mounts == (mount,)
+        assert m.mounts == mounts
         assert m.skills and m.skills[0].description
     assert load_manifest(BUILTIN_ROOT / "flight-hotel-mock", builtin=True).demo is True
     assert load_manifest(BUILTIN_ROOT / "poi-search", builtin=True).demo is False
@@ -367,7 +372,10 @@ async def test_builtin_registry_projects_plugins_on_their_agent_mounts():
         "flight_hotel_mock__search_flights", "flight_hotel_mock__search_hotels",
         "tianyi_travel__check_flight", "tianyi_travel__check_train",
     }
-    assert {t.name for t in registry.tools_for("research")} == {"poi_search__search_pois"}
+    assert {t.name for t in registry.tools_for("research")} == {
+        "poi_search__search_pois",
+        "guide_search__search_guides",
+    }
     assert {t.name for t in registry.tools_for("main")} >= {
         "trip_workspace__save_itinerary",
         "tianyi_travel__check_flight",

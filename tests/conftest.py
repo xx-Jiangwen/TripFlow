@@ -22,6 +22,10 @@ import os
 import re
 from urllib.parse import urlparse
 
+# The gitignored 488 MB snapshot is optional in worktrees. Tests that require
+# it skip explicitly; startup is strict outside this test environment.
+os.environ["TRIPFLOW_ALLOW_MISSING_XHS"] = "1"
+
 import pytest
 import pytest_asyncio
 

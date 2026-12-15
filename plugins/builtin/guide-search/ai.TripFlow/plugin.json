@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "1.0.0",
+  "mount": ["main", "research"],
+  "dataClass": "real",
+  "inProcess": { "guides": "./server/server.py:mcp" },
+  "servers": { "guides": { "timeoutS": 15 } },
+  "tools": {
+    "search_guides": {
+      "renderer": "markdown",
+      "summary": "text",
+      "displayName": "攻略搜索"
+    }
+  }
+}

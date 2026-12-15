@@ -16,10 +16,12 @@
 import os
 import chromadb
 from pathlib import Path
+from src.knowledge.paths import xhs_dir as configured_xhs_dir
 from src.models import KnowledgeChunk
 
 # 无城市归属的 chunk 会被排除在按城市检索之外；此处保留常量便于排查。
 _UNKNOWN_CITY = ""
+_DEFAULT_XHS_DIR = object()
 
 
 def _city_from_guide_name(filename: str) -> str:
@@ -53,12 +55,16 @@ class RAGStore:
         self,
         guide_dir: str = "data/guides",
         top_k: int = 5,
-        xhs_dir: str | None = "data/xhs_travel_dataset",
+        xhs_dir: str | Path | None | object = _DEFAULT_XHS_DIR,
     ):
         self.guide_dir = Path(guide_dir)
         self.top_k = top_k
         # None 表示不接入采集数据（测试可关掉，避免依赖大目录）
-        self.xhs_dir = Path(xhs_dir) if xhs_dir else None
+        self.xhs_dir = (
+            configured_xhs_dir()
+            if xhs_dir is _DEFAULT_XHS_DIR
+            else Path(xhs_dir) if xhs_dir else None
+        )
         # 使用 Chroma 内存模式（无需服务器）
         self.client = chromadb.Client()
         self.collection = self.client.get_or_create_collection(

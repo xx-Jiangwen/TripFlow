@@ -120,6 +120,7 @@ memory → query_rewrite → intent → param_extract → travel_state
 | `search_attractions` | `agents/search_agent.py` | provider, `parsed` | `list[dict]` | 同上 |
 | `rag`（分支） | `agents/rag_agent.py`：`retrieve_guides` | `RAGStore`, `parsed`, `limit=5` | `list[KnowledgeChunk]` | 异常 → 写 `errors`，继续。**同步实现经 `asyncio.to_thread` 执行**。检索**按城市硬过滤**（Agent 3）：无该城市数据时返回空，不用其他城市结果填充 |
 | `knowledge`（解析层） | `knowledge/xhs_parser.py`：`load_xhs_docs` | `data/xhs_travel_dataset/posts.csv` | `list[KnowledgeDoc]` | 纯函数、只读快照。缺必要字段的行跳过；快照缺失 → `FileNotFoundError`（不静默返回空）。ID 为 `xhs:{城市}:{note_id}` |
+| `knowledge`（攻略检索） | `knowledge/search.py`：`search_guides` | `city`, `topic`, `top_k`, `dataset_dir` | `GuideSearchResult`（命中、摘要、卡片行） | 城市经 `resolve_dest` 归一化并硬过滤可用笔记；主题按标题 > 标签 > 正文加权排序；快照缺失 → `FileNotFoundError` |
 | `search_agent`（兼容入口） | `agents/search_agent.py` | `llm`, mcp, `parsed`, provider | `{flights,hotels,attractions}` | 串行调用上面三个函数。编排层已不再使用，保留给测试与外部调用方 |
 | `rag_agent`（兼容入口） | `agents/rag_agent.py` | `llm`, `RAGStore`, `parsed` | `list[KnowledgeChunk]`（≤5） | 等价于 `retrieve_guides(limit=5)` |
 | `aggregate_node` | `orchestrator.py` | `retrieval_reports`, 各分支产物 | `searches`, `knowledge` | **只聚合不判断**；无报告时返回 `{}` |
@@ -157,7 +158,7 @@ memory → query_rewrite → intent → param_extract → travel_state
 
 **`src/destinations.py` 是"目的地是否有资料支撑"的唯一判定**，`route_by_intent`、`plan_node`、`parse_agent`、`param_extract_node` 共用。放在独立模块是因为编排层与 `parse_agent` 都要用它，而 `orchestrator` 已 import `parse_agent`——反向 import 会成环。
 
-- **从数据推导，不手抄**：城市集合来自 `data/xhs_travel_dataset/cities.json`（`city`/`short`）+ `data/guides/*攻略.md`，当前 **34 个城市**。手抄的名单会与数据漂移且无人察觉——**那正是原缺陷的成因**。
+- **从数据推导，不手抄**：城市集合来自小红书快照的 `cities.json`（`city`/`short`）+ `data/guides/*攻略.md`，当前 **34 个城市**。`destinations.py` 现在通过 `knowledge/paths.py` 读取配置的 `knowledge.xhs_dir`（可由 `TRIPFLOW_XHS_DIR` 覆盖），相对路径始终以仓库根目录解析。手抄的名单会与数据漂移且无人察觉——**那正是原缺陷的成因**。
 - **匹配规则**：剥掉行政区后缀、再剥掉一层省名前缀，然后要求结果**恰好等于**一个受支持城市名。**不做包含匹配**。
 - **为什么必须由代码判定**：原实现把白名单只写在 `parse_agent` 的 SYSTEM_PROMPT 里（代码里 `ParsedConstraint(**data)` 直接返回，无任何校验），而 `param_extract` 那条路**连提示词都没有白名单**。**提示词只是建议，模型可以不遵守**：实测 `param_extract("火星玩3天")` 5 次里 1 次放行 `dest='火星'`，planner 随即编出《火星三日地表探索概念行程》（`llm:推理` 来源能通过核验、状态还是 `partial`）。
 - **闸门位置**：路由层（本轮决策）+ `plan_node`（真正会编内容的地方）+ `parse_agent`（模型层）。只放路由层不够——state 可能来自历史或测试。
