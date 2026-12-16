@@ -113,6 +113,7 @@ class _TurnCallState:
     idempotent: dict[tuple[str, str, str], ToolOutcome] = dataclasses.field(default_factory=dict)
     locks: dict[tuple[str, str, str], asyncio.Lock] = dataclasses.field(default_factory=dict)
     guide_empty: bool = False
+    artifacts: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
 
 
 def _already_shown(outcome: ToolOutcome) -> ToolOutcome:
@@ -287,6 +288,23 @@ class AgentRunner:
         if isinstance(value, list):
             return [AgentRunner._redacted(v) for v in value]
         return value
+
+    def _remember_artifact(self, artifact: Any) -> None:
+        if artifact is None:
+            return
+        if hasattr(artifact, "to_event"):
+            event = copy.deepcopy(artifact.to_event())
+        elif isinstance(artifact, dict):
+            event = {
+                key: copy.deepcopy(artifact[key])
+                for key in ("id", "renderer", "title", "data", "provenance")
+                if key in artifact
+            }
+        else:
+            return
+        artifact_id = event.get("id")
+        if artifact_id:
+            self._call_state.artifacts[str(artifact_id)] = event
 
     def _delegate_llm(self, target: str) -> Any:
         if target in self.subagent_llms:
@@ -510,13 +528,47 @@ class AgentRunner:
             cache_key = ("artifact_get", _canonical(args))
             if cache_key in empty_cache:
                 return empty_cache[cache_key], args, False, []
+
+            async def in_turn_first(user_id: str, conversation_id: str, requested_id: str):
+                hit = self._call_state.artifacts.get(requested_id)
+                if hit is not None:
+                    return {**copy.deepcopy(hit), "stale": False}
+                if self.artifact_getter is None:
+                    return None
+                return await self.artifact_getter(user_id, conversation_id, requested_id)
+
+            async def available_with_in_turn(
+                user_id: str, conversation_id: str, *, limit: int = 20,
+            ) -> list[dict[str, Any]]:
+                cards = [
+                    {"id": artifact_id, "stale": False}
+                    for artifact_id in self._call_state.artifacts
+                ]
+                if self.artifact_lister is not None:
+                    try:
+                        stored = await self.artifact_lister(
+                            user_id, conversation_id, limit=limit,
+                        )
+                    except Exception:  # noqa: BLE001 - recovery hints must not mask a miss
+                        stored = []
+                    seen = {card["id"] for card in cards}
+                    for card in stored or []:
+                        if (
+                            isinstance(card, dict)
+                            and card.get("id")
+                            and card.get("id") not in seen
+                        ):
+                            cards.append(card)
+                            seen.add(card.get("id"))
+                return cards[:limit]
+
             outcome = await artifact_get(
                 artifact_id,
                 user_id=context.get("user_id"),
                 conversation_id=context.get("conversation_id"),
-                getter=self.artifact_getter,
+                getter=in_turn_first,
                 max_chars=self.config.artifact_get_max_chars,
-                valid_ids_getter=self.artifact_lister,
+                valid_ids_getter=available_with_in_turn,
             )
             if outcome.error_code == "not_found":
                 # Cache only the bad id. A corrected id must remain callable so
@@ -669,6 +721,7 @@ class AgentRunner:
         context = context or {}
         if self.mount == "main" and agent_name == "main":
             self._call_state.guide_empty = False
+            self._call_state.artifacts.clear()
         deadline = time.monotonic() + cfg.turn_deadline_s
         tool_entries = await self._tools_for(
             self.mount,
@@ -692,6 +745,7 @@ class AgentRunner:
         self._artifact_ids: list[str] = []
         immediate: tuple[str, dict[str, Any]] | None = None
         guide_empty_answer = False
+        stop_after_batch = False
 
         async def run_tool_calls(
             calls: list[Any],
@@ -700,7 +754,7 @@ class AgentRunner:
             model_note: str | None = None,
         ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
             """Normalize, execute, record, and stream one batch of tool calls."""
-            nonlocal immediate, reason, guide_empty_answer
+            nonlocal immediate, reason, guide_empty_answer, stop_after_batch
             normalized: list[dict[str, str]] = []
             signatures: set[tuple[str, str]] = set()
             for raw in calls:
@@ -789,8 +843,11 @@ class AgentRunner:
             for future in asyncio.as_completed([run_one(c) for c in normalized]):
                 c, outcome, args, _, nested = await future
                 results[c["id"]] = (outcome, args, nested)
+                if outcome.artifact is not None:
+                    self._remember_artifact(outcome.artifact)
                 for nested_event, nested_data in nested:
                     if nested_event == ev.ARTIFACT:
+                        self._remember_artifact(nested_data)
                         artifact_id = nested_data.get("id")
                         if artifact_id and artifact_id not in self._artifact_ids:
                             self._artifact_ids.append(artifact_id)
@@ -833,6 +890,10 @@ class AgentRunner:
                 if (
                     outcome.status in (ToolStatus.TIMEOUT, ToolStatus.ERROR)
                     and outcome.error_code != "bad_arguments"
+                    and not (
+                        c["name"] == "artifact_get"
+                        and outcome.error_code == "not_found"
+                    )
                 ):
                     failures.append((
                         self._display(c["name"]), outcome.status, outcome.error_code,
@@ -876,17 +937,24 @@ class AgentRunner:
                     )
                     reason = "confirm"
                     break
-            if (
-                self.mount == "main"
-                and agent_name == "main"
-                and self._call_state.guide_empty
-            ):
-                recorder.assistant("暂无相关数据")
-                immediate = (
-                    ev.TEXT_DELTA,
-                    {"agent": "main", "delta": "暂无相关数据"},
-                )
-                reason = "completed"
+            if self._call_state.guide_empty:
+                if self.mount == "main" and agent_name == "main":
+                    recorder.assistant("暂无相关数据")
+                    immediate = (
+                        ev.TEXT_DELTA,
+                        {"agent": "main", "delta": "暂无相关数据"},
+                    )
+                    reason = "completed"
+                else:
+                    self._artifact_ids.clear()
+                    recorder.assistant(json.dumps({
+                        "status": "PARTIAL",
+                        "summary": "攻略搜索没有结果",
+                        "artifacts": [],
+                        "issues": [],
+                    }, ensure_ascii=False))
+                    reason = "completed"
+                stop_after_batch = True
                 guide_empty_answer = True
 
         try:
@@ -922,7 +990,7 @@ class AgentRunner:
                     model_note=_GUIDE_PREFETCH_NOTE,
                 ):
                     yield item
-            while immediate is None:
+            while immediate is None and not stop_after_batch:
                 if time.monotonic() >= deadline:
                     raise asyncio.TimeoutError
                 final_forced = step >= cfg.max_steps
@@ -942,7 +1010,7 @@ class AgentRunner:
                     break
                 async for item in run_tool_calls(calls, assistant_text=text):
                     yield item
-                if immediate is not None:
+                if immediate is not None or stop_after_batch:
                     break
                 if time.monotonic() >= deadline:
                     raise asyncio.TimeoutError

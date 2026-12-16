@@ -19,6 +19,7 @@ from tests.agent_fakes import ScriptedLLM, call
 
 TOOL = "guide_search__search_guides"
 OTHER_TOOL = "utility__lookup"
+POI_TOOL = "poi_search__search_pois"
 requires_snapshot = pytest.mark.skipif(
     not xhs_available(),
     reason="XHS snapshot unavailable (set TRIPFLOW_XHS_DIR)",
@@ -69,6 +70,8 @@ class _GuideHost:
         if name == OTHER_TOOL:
             if self.other_status is ToolStatus.EMPTY:
                 return failure(ToolStatus.EMPTY, "其他工具没有结果", code="no_results")
+            if self.other_status is ToolStatus.ERROR:
+                return failure(ToolStatus.ERROR, "其他工具来源失败", code="upstream_error")
             return ToolOutcome(
                 ToolStatus.OK,
                 "其他工具结果",
@@ -92,6 +95,39 @@ class _GuideHost:
             ),
             duration_ms=1,
             extra={"summary": "找到成都攻略"},
+        )
+
+
+class _ArtifactHost:
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+        self.entry_obj = SimpleNamespace(
+            name=POI_TOOL,
+            plugin="poi-search",
+            display_name="景点搜索",
+            spec=SimpleNamespace(idempotent=False),
+        )
+
+    async def tools_for_async(self, mount, user_id=None):
+        return [self.entry_obj] if mount in ("main", "research") else []
+
+    def entry(self, name):
+        return self.entry_obj if name == POI_TOOL else None
+
+    async def call(self, name, args, **kwargs):
+        self.calls.append((name, args))
+        return ToolOutcome(
+            ToolStatus.OK,
+            "[OK] 找到武侯祠 [artifact:poi-card]",
+            artifact=Artifact(
+                id="poi-card",
+                renderer="poi-list",
+                title="成都景点",
+                data={"pois": [{"name": "武侯祠", "lat": 30.646, "lng": 104.047}]},
+                provenance={"plugin": "poi-search", "tool": "search_pois", "demo": False},
+            ),
+            duration_ms=1,
+            extra={"summary": "找到武侯祠"},
         )
 
 
@@ -343,25 +379,59 @@ async def test_other_tool_in_same_batch_finishes_before_guide_empty_answer():
 
 
 @pytest.mark.asyncio
-async def test_subagent_refuses_different_guide_arguments_after_empty():
-    host = _GuideHost(extra_tool=True, status=ToolStatus.EMPTY)
+async def test_subagent_guide_empty_returns_short_report_without_further_llm():
+    host = _GuideHost(status=ToolStatus.EMPTY)
+    child = ScriptedLLM([
+        call(TOOL, {"city": "大阪"}, "guide-empty-child"),
+        "子模型不应被调用",
+    ])
+    runner = AgentRunner(
+        child,
+        host,
+        AgentConfig(max_steps=2),
+        mount="research",
+    )
+    recorder = TurnRecorder()
+    messages = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "大阪有什么景点"},
+    ]
+    events = [
+        item async for item in runner.run(
+            messages,
+            recorder,
+            context={"user_text": "大阪有什么景点"},
+            agent_name="research",
+            emit_done=False,
+        )
+    ]
+
+    assert len(child.calls) == 1
+    assert host.calls == [(TOOL, {"city": "大阪"})]
+    assert json.loads(recorder.full_text) == {
+        "status": "PARTIAL",
+        "summary": "攻略搜索没有结果",
+        "artifacts": [],
+        "issues": [],
+    }
+    assert not any(name == ev.TEXT_DELTA for name, _ in events)
+    assert events[-1][0] == ev.TOOL_RESULT
+    tool_message = messages[-1]
+    assert tool_message["role"] == "tool"
+    assert "该城市暂无笔记" in tool_message["content"]
+    assert "更换主题或其他参数也不会有结果" in tool_message["content"]
+
+
+@pytest.mark.asyncio
+async def test_parent_ends_with_no_data_after_subagent_guide_empty():
+    host = _GuideHost(status=ToolStatus.EMPTY)
     parent = ScriptedLLM([
-        call("delegate_research", {"task": "大阪介绍", "context": {}}, "delegate-guide"),
+        call("delegate_research", {"task": "大阪景点", "context": {}}, "delegate-empty"),
         "主模型不应被调用",
     ])
     child = ScriptedLLM([
-        call(TOOL, {"city": "大阪", "topic": "美食"}, "guide-first"),
-        LLMResponse(tool_calls=[
-            ToolCall(
-                id="guide-again",
-                name=TOOL,
-                arguments='{"city":"大阪","topic":"景点","top_k":8}',
-            ),
-            ToolCall(id="other-tool", name=OTHER_TOOL, arguments="{}"),
-        ]),
-        json.dumps({
-            "status": "OK", "summary": "已查询其他工具", "artifacts": [], "issues": [],
-        }, ensure_ascii=False),
+        call(TOOL, {"city": "大阪", "topic": "景点"}, "child-guide-empty"),
+        "子模型不应被调用",
     ])
     runner = AgentRunner(
         parent,
@@ -379,30 +449,17 @@ async def test_subagent_refuses_different_guide_arguments_after_empty():
     ]
 
     assert len(parent.calls) == 1
-    assert len(child.calls) == 3
-    assert host.calls == [
-        (TOOL, {"city": "大阪", "topic": "美食"}),
-        (OTHER_TOOL, {}),
-    ]
-    refused = next(
+    assert len(child.calls) == 1
+    assert host.calls == [(TOOL, {"city": "大阪", "topic": "景点"})]
+    delegate_result = next(
         data for name, data in events
-        if name == ev.TOOL_RESULT and data.get("call_id") == "delegate-guide:guide-again"
+        if name == ev.TOOL_RESULT and data.get("call_id") == "delegate-empty"
     )
-    assert refused["status"] == str(ToolStatus.EMPTY)
-    assert refused["error_code"] == "not_retried"
-    assert refused["summary"] == "本轮攻略搜索已确认没有结果，不要再试"
-    other = next(
-        data for name, data in events
-        if name == ev.TOOL_RESULT and data.get("call_id") == "delegate-guide:other-tool"
-    )
-    assert other["status"] == str(ToolStatus.OK)
-    child_messages = child.calls[1]["messages"]
-    first_empty = next(
-        message for message in reversed(child_messages)
-        if message["role"] == "tool" and message["tool_call_id"] == "guide-first"
-    )
-    assert "该城市暂无笔记" in first_empty["content"]
-    assert "更换主题或其他参数也不会有结果" in first_empty["content"]
+    assert delegate_result["status"] == str(ToolStatus.OK)
+    assert delegate_result["summary"] == "攻略搜索没有结果"
+    assert [
+        data for name, data in events if name == ev.TEXT_DELTA
+    ] == [{"agent": "main", "delta": "暂无相关数据"}]
     assert events[-1] == (ev.DONE, {"reason": "completed"})
 
 
@@ -457,3 +514,157 @@ async def test_repeated_model_guide_call_reuses_prefetch_without_second_card():
     assert len([name for name, _ in events if name == ev.ARTIFACT]) == 1
     assert len([name for name, _ in events if name == ev.TOOL_CALL]) == 2
     assert events[-1] == (ev.DONE, {"reason": "completed"})
+
+
+@pytest.mark.asyncio
+async def test_artifact_get_reads_subagent_card_from_same_turn():
+    host = _ArtifactHost()
+    parent = ScriptedLLM([
+        call(
+            "delegate_research",
+            {"task": "找成都景点", "context": {}},
+            "delegate-artifact-card",
+        ),
+        LLMResponse(tool_calls=[
+            ToolCall(
+                id="get-card-valid",
+                name="artifact_get",
+                arguments='{"id":"poi-card"}',
+            ),
+            ToolCall(
+                id="get-card-missing",
+                name="artifact_get",
+                arguments='{"id":"missing-card"}',
+            ),
+        ]),
+        "已读取同一轮的卡片。",
+    ])
+    child = ScriptedLLM([
+        call(POI_TOOL, {"city": "成都"}, "child-poi"),
+        json.dumps({
+            "status": "OK",
+            "summary": "找到武侯祠",
+            "artifacts": ["poi-card"],
+            "issues": [],
+        }, ensure_ascii=False),
+    ])
+    runner = AgentRunner(
+        parent,
+        host,
+        AgentConfig(max_steps=4),
+        subagent_llms={"research": child},
+    )
+    recorder = TurnRecorder()
+    events = [
+        item async for item in runner.run(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "成都景点"}],
+            recorder,
+            context={
+                "user_id": "artifact-user",
+                "conversation_id": "artifact-conversation",
+                "artifact_context": "artifact_id=seed-card",
+                "user_text": "成都景点",
+            },
+        )
+    ]
+
+    assert len(parent.calls) == 3
+    assert len(child.calls) == 2
+    assert host.calls == [(POI_TOOL, {"city": "成都"})]
+    final_messages = parent.calls[2]["messages"]
+    tool_messages = {
+        message["tool_call_id"]: message["content"]
+        for message in final_messages
+        if message["role"] == "tool"
+    }
+    assert "武侯祠" in tool_messages["get-card-valid"]
+    assert "poi-card" in tool_messages["get-card-valid"]
+    assert "旧需求" not in tool_messages["get-card-valid"]
+    assert "poi-card" in tool_messages["get-card-missing"]
+    text = "".join(
+        data["delta"] for name, data in events if name == ev.TEXT_DELTA
+    )
+    assert "系统提示" not in text
+    assert "调用失败" not in text
+    assert events[-1] == (ev.DONE, {"reason": "completed"})
+
+
+@pytest.mark.asyncio
+async def test_subagent_artifact_get_not_found_adds_no_failure_notice():
+    host = _ArtifactHost()
+    parent = ScriptedLLM([
+        call(
+            "delegate_research",
+            {"task": "读取缺失卡片", "context": {}},
+            "delegate-artifact-miss",
+        ),
+        "最终回答。",
+    ])
+    child = ScriptedLLM([
+        call("artifact_get", {"id": "missing-card"}, "child-artifact-miss"),
+        json.dumps({
+            "status": "OK",
+            "summary": "没有找到该卡片",
+            "artifacts": [],
+            "issues": [],
+        }, ensure_ascii=False),
+    ])
+    runner = AgentRunner(
+        parent,
+        host,
+        AgentConfig(max_steps=3),
+        subagent_llms={"research": child},
+    )
+    recorder = TurnRecorder()
+    events = [
+        item async for item in runner.run(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "读取结果"}],
+            recorder,
+            context={
+                "user_id": "artifact-user",
+                "conversation_id": "artifact-conversation",
+                "artifact_context": "artifact_id=seed-card",
+                "user_text": "读取结果",
+            },
+        )
+    ]
+
+    assert len(child.calls) == 2
+    assert host.calls == []
+    text = "".join(
+        data["delta"] for name, data in events if name == ev.TEXT_DELTA
+    )
+    assert "系统提示" not in text
+    assert "调用失败" not in text
+    assert "最终回答。" in text
+    delegate_result = next(
+        data for name, data in events
+        if name == ev.TOOL_RESULT and data.get("call_id") == "delegate-artifact-miss"
+    )
+    assert delegate_result["summary"] == "没有找到该卡片"
+    assert events[-1] == (ev.DONE, {"reason": "completed"})
+
+
+@pytest.mark.asyncio
+async def test_other_tool_error_still_adds_failure_notice():
+    host = _GuideHost(extra_tool=True, other_status=ToolStatus.ERROR)
+    llm = ScriptedLLM([
+        call(OTHER_TOOL, {"query": "x"}, "other-error"),
+        "换个方式回答。",
+    ])
+    runner = AgentRunner(llm, host, AgentConfig(max_steps=2))
+    recorder = TurnRecorder()
+    events = [
+        item async for item in runner.run(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "查普通数据"}],
+            recorder,
+            context={"user_text": "查普通数据"},
+        )
+    ]
+
+    text = "".join(
+        data["delta"] for name, data in events if name == ev.TEXT_DELTA
+    )
+    assert "系统提示" in text
+    assert "其他工具调用失败" in text
+    assert host.calls == [(OTHER_TOOL, {"query": "x"})]
