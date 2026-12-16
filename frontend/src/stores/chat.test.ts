@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { beginUserTurn, hydrateConversation, reduceChatEvent, stopChat } from './chat'
+import {
+  beginUserTurn,
+  hydrateConversation,
+  reduceChatEvent,
+  removeMemoryCard,
+  stopChat,
+} from './chat'
 import { emptyChatState, type ChatState } from '../types/chat'
 
 function apply(state: ChatState, event: string, data: unknown): ChatState {
@@ -96,6 +102,36 @@ describe('stream state reducer', () => {
           item.text === '携程问道今日额度已用完，请明天再试。',
       ),
     ).toBe(true)
+  })
+
+  it('renders one undo card per applied memory id and removes only the undone one', () => {
+    let state = beginUserTurn(emptyChatState(), '我不吃海鲜，这次不想太累', null)
+    state = apply(state, 'memory_applied', [
+      { id: 'm-1', category: 'diet', value: { restriction: '海鲜' }, text: '不吃海鲜' },
+      { id: 'm-2', category: 'pace', value: { preference: '慢' }, text: '慢' },
+      { id: 'm-3', category: 'home', value: { description: '上海' }, text: '上海' },
+    ])
+    const cards = state.feed.filter((item) => item.kind === 'undo')
+    expect(cards).toHaveLength(3)
+    expect(cards.map((item) => item.kind === 'undo' && item.text)).toEqual([
+      '已记住：不吃海鲜',
+      '已记住：慢',
+      '已记住：上海',
+    ])
+    expect(
+      cards.map((item) => item.kind === 'undo' && item.memoryId),
+    ).toEqual(['m-1', 'm-2', 'm-3'])
+
+    // Replaying the same event does not duplicate cards.
+    state = apply(state, 'memory_applied', [
+      { id: 'm-2', category: 'pace', value: { preference: '慢' }, text: '慢' },
+    ])
+    expect(state.feed.filter((item) => item.kind === 'undo')).toHaveLength(3)
+
+    state = removeMemoryCard(state, 'm-2')
+    const remaining = state.feed.filter((item) => item.kind === 'undo')
+    expect(remaining).toHaveLength(2)
+    expect(remaining.map((item) => item.kind === 'undo' && item.memoryId)).toEqual(['m-1', 'm-3'])
   })
 
   it('keeps text before and after a tool call in one assistant message', () => {

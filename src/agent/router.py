@@ -31,7 +31,11 @@ from src.plugin_host.runtime import PluginHost
 from src.memory.extraction import schedule_memory_extraction
 from src.memory.rules import human_value
 from src.memory.search import ElasticSearchIndex
-from src.memory.store import MemoryStore
+from src.memory.store import (
+    ExplicitWriteOutcome,
+    MemoryChoiceResult,
+    MemoryStore,
+)
 from src.trips.errors import TripError
 from src.trips.router import get_principal
 
@@ -63,6 +67,17 @@ class _NoopMemoryStore:
 
     async def apply_explicit(self, *_args: Any, **_kwargs: Any) -> list[Any]:
         return []
+
+    async def apply_explicit_detailed(self, *_args: Any,
+                                      **_kwargs: Any) -> ExplicitWriteOutcome:
+        return ExplicitWriteOutcome()
+
+    async def resolve_memory_choice(self, *_args: Any,
+                                    **_kwargs: Any) -> MemoryChoiceResult:
+        return MemoryChoiceResult(answered=False)
+
+    async def find_similar(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
 
     async def active_for_context(self, *_args: Any, **_kwargs: Any) -> list[Any]:
         return []
@@ -140,7 +155,17 @@ def get_memory_store(request: Request) -> MemoryStore | _NoopMemoryStore:
     pool = getattr(request.app.state, "trip_pool", None)
     if pool is None:
         return _NoopMemoryStore()
-    return MemoryStore(pool)
+    searcher = getattr(request.app.state, "search_index", None)
+    if searcher is None:
+        try:
+            searcher = get_history_searcher(request)
+        except Exception:  # noqa: BLE001 - memory still works without vectors
+            searcher = None
+    return MemoryStore(
+        pool,
+        search=searcher,
+        embedding_provider=getattr(searcher, "embedding_provider", None),
+    )
 
 
 def get_history_searcher(request: Request) -> Any:
@@ -542,6 +567,74 @@ async def agent_chat(
     else:
         message = req.message.strip()
         turn = await store.begin_turn(principal, req.session_id, message)
+        memory_pending = None
+        if hasattr(store, "take_pending_memory_question"):
+            try:
+                memory_pending = await store.take_pending_memory_question(
+                    principal, turn.conversation_id,
+                )
+            except Exception as exc:  # noqa: BLE001 - never block the turn
+                logger.warning(
+                    "[memory] pending question load failed: %s", type(exc).__name__,
+                )
+                memory_pending = None
+        if memory_pending is not None:
+            choice = await memory_store.resolve_memory_choice(
+                principal, memory_pending, message,
+            )
+            if choice.answered:
+                cid, tix = turn.conversation_id, turn.turn_index
+                trace.bind_turn(cid, tix)
+                trace.record_memory(
+                    "question", f"answer_{choice.choice}", "OK",
+                )
+                current = await store.current_context(principal, cid)
+                answer_topic_id = current.get("current_topic_id")
+                answer_trip_id = current.get("current_trip_id")
+                confirmation = choice.confirmation
+
+                async def memory_answer_stream():
+                    trace_saved = False
+                    recorder = TurnRecorder()
+                    recorder.assistant(confirmation)
+                    try:
+                        yield ev.sse(ev.SESSION, {"session_id": cid})
+                        trace.mark_first_token()
+                        yield ev.sse(
+                            ev.TEXT_DELTA,
+                            {"agent": "host", "delta": confirmation},
+                        )
+                        trace.set_outcome("completed")
+                        await _persist_turn_trace(trace, trace_store)
+                        trace_saved = True
+                        yield ev.sse(ev.DONE, {"reason": "completed"})
+                        await finish(
+                            principal, cid, tix, recorder.rows,
+                            answer_topic_id, answer_trip_id,
+                        )
+                    except SessionStoreUnavailable as exc:
+                        trace.set_outcome("error", exc.code)
+                        await _persist_turn_trace(trace, trace_store)
+                        trace_saved = True
+                        yield ev.sse(
+                            ev.ERROR, {"code": exc.code, "message": exc.message},
+                        )
+                    finally:
+                        if not trace_saved:
+                            if trace.outcome is None:
+                                trace.set_outcome("aborted")
+                            _detach_turn_trace(trace, trace_store)
+
+                return StreamingResponse(
+                    _traced_stream(memory_answer_stream(), trace),
+                    media_type="text/event-stream",
+                    headers={
+                        "Cache-Control": "no-cache",
+                        "X-Accel-Buffering": "no",
+                    },
+                )
+            # Not an answer: ask once, keep both, and continue this turn.
+            trace.record_memory("question", "closed_unanswered", "SKIPPED")
         if hasattr(store, "resolver_context"):
             resolver = TurnResolver(
                 store,
@@ -579,7 +672,38 @@ async def agent_chat(
     cid, tix = turn.conversation_id, turn.turn_index
     trace.bind_turn(cid, tix)
 
-    if resolution is not None and resolution.paused:
+    memory_outcome = ExplicitWriteOutcome()
+    resolver_paused = bool(resolution is not None and resolution.paused)
+    if resolver_paused:
+        # The paused stream only shows the resolver question.  Do not write
+        # explicit memories silently on a turn whose reply never runs.
+        trace.record_memory("explicit", "skipped_resolver_paused", "SKIPPED")
+    elif resume is None:
+        try:
+            memory_outcome = await memory_store.apply_explicit_detailed(
+                principal, message,
+                conversation_id=cid, turn_index=tix, trip_id=trip_id,
+                allow_questions=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - memory failures never block the turn
+            logger.warning("[memory] explicit write failed: %s", type(exc).__name__)
+    for note in memory_outcome.trace:
+        trace.record_memory(
+            str(note.get("relation") or ""),
+            str(note.get("action") or ""),
+            str(note.get("status") or "OK"),
+        )
+    memory_question = None
+    if memory_outcome.questions:
+        memory_question = memory_outcome.questions[0]
+        for _extra in memory_outcome.questions[1:]:
+            trace.record_memory(
+                _extra.kind, "skipped_multiple_questions", "SKIPPED",
+            )
+    explicit_memories: list[Any] = list(memory_outcome.applied)
+    memory_ack = _memory_ack(explicit_memories)
+
+    if resolver_paused:
         intent = resolution.intent
         ambiguity = intent.ambiguity
 
@@ -611,16 +735,6 @@ async def agent_chat(
         return StreamingResponse(_traced_stream(paused_stream(), trace), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
-    explicit_memories: list[Any] = []
-    if resume is None:
-        try:
-            explicit_memories = await memory_store.apply_explicit(
-                principal, message,
-                conversation_id=cid, turn_index=tix, trip_id=trip_id,
-            )
-        except Exception as exc:  # noqa: BLE001 - memory failures never block the turn
-            logger.warning("[memory] explicit write failed: %s", type(exc).__name__)
-    memory_ack = _memory_ack(explicit_memories)
     try:
         active_memories = await memory_store.active_for_context(
             principal, trip_id=trip_id,
@@ -825,6 +939,68 @@ async def agent_chat(
                             ev.TEXT_DELTA,
                             {"agent": "host", "delta": "\n\n" + memory_ack},
                         )
+                    if explicit_memories:
+                        yield ev.sse(ev.MEMORY_APPLIED, [
+                            {
+                                "id": item.id,
+                                "category": item.category,
+                                "value": item.value,
+                                "text": human_value(item.category, item.value),
+                            }
+                            for item in explicit_memories
+                        ])
+                    if memory_question is not None:
+                        pending_busy = False
+                        getter = getattr(store, "get_pending_need_input", None)
+                        setter = getattr(store, "set_pending_memory_question", None)
+                        if callable(getter):
+                            try:
+                                pending_busy = (
+                                    await getter(principal, cid)
+                                ) is not None
+                            except Exception:  # noqa: BLE001
+                                pending_busy = False
+                        if pending_busy or not callable(setter):
+                            trace.record_memory(
+                                memory_question.kind,
+                                "skipped_resolver_pending"
+                                if pending_busy else "skipped_unavailable",
+                                "SKIPPED",
+                            )
+                        else:
+                            stored = False
+                            try:
+                                question_category = next(
+                                    (
+                                        item.category for item in explicit_memories
+                                        if item.id == memory_question.new_id
+                                    ),
+                                    "",
+                                )
+                                stored = bool(await setter(
+                                    principal, cid,
+                                    memory_question.pending_payload(
+                                        conversation_id=cid, turn_index=tix,
+                                        category=question_category,
+                                    ),
+                                ))
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning(
+                                    "[memory] pending question store failed: %s",
+                                    type(exc).__name__,
+                                )
+                            if stored:
+                                yield ev.sse(
+                                    ev.NEED_INPUT, memory_question.event_payload(),
+                                )
+                                trace.record_memory(
+                                    memory_question.kind, "asked", "OK",
+                                )
+                            else:
+                                trace.record_memory(
+                                    memory_question.kind,
+                                    "skipped_resolver_pending", "SKIPPED",
+                                )
                     await persist()
                     trace.set_outcome_from_reason(str(data.get("reason") or "completed"))
                     await persist_trace()

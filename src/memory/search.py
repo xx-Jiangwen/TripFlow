@@ -18,6 +18,7 @@ from src.memory.embedding import (
     embed_with_trace,
     embedding_config,
 )
+from src.memory.rules import embedding_text
 
 logger = logging.getLogger("tripflow")
 
@@ -231,13 +232,15 @@ def document_for(aggregate: str, row: dict[str, Any]) -> dict[str, Any]:
             "updated_at": row.get("updated_at"),
         }
     if aggregate == "memory_items":
+        value = _json(row.get("value"))
         return {
             "user_id": row["user_id"],
             "memory_id": row["id"],
             "scope": row["scope"],
             "trip_id": row.get("trip_id"),
             "category": row["category"],
-            "content": f"{row['category']} {json.dumps(_json(row.get('value')), ensure_ascii=False)}",
+            # Canonical phrase (2A.2): 饮食 不吃 海鲜, 节奏 慢, 同行 老人...
+            "content": embedding_text(row["category"], value),
             "status": row["status"],
             "source": row["source"],
             "updated_at": row.get("updated_at"),
@@ -591,6 +594,69 @@ class ElasticSearchIndex:
             return self._memory_ids(response)
         except Exception as exc:  # noqa: BLE001
             raise SearchUnavailable("memory index unavailable") from exc
+
+    async def find_similar_memory(
+        self,
+        user_id: str,
+        text: str,
+        *,
+        category: str,
+        scope: str,
+        trip_id: str | None,
+        k: int = 3,
+    ) -> list[tuple[str, float]] | None:
+        """Active memories of one category/scope nearest to a canonical phrase.
+
+        Returns ``None`` when vectors are unavailable.  Elasticsearch cosine
+        kNN exposes ``_score = (1 + cosine) / 2``; convert back so thresholds
+        are expressed in cosine similarity, matching the offline eval.
+        """
+        if self.embedding_provider is None or int(k) <= 0:
+            return None
+        try:
+            await self.ensure_indices()
+        except Exception as exc:  # noqa: BLE001
+            raise SearchUnavailable("memory index unavailable") from exc
+        vector = await self._embed_memory_query(text)
+        if vector is None:
+            return None
+        filters: list[dict[str, Any]] = [
+            {"term": {"user_id": user_id}},
+            {"term": {"status": "active"}},
+            {"term": {"category": category}},
+            {"term": {"scope": scope}},
+        ]
+        if scope == "trip":
+            filters.append({"term": {"trip_id": trip_id}})
+        index = self.names["memory_items"]
+        try:
+            response = await self.es.search(
+                index=index,
+                knn={
+                    "field": "embedding",
+                    "query_vector": vector,
+                    "k": int(k),
+                    "num_candidates": max(int(k) * 10, 50),
+                    "filter": {"bool": {"filter": filters}},
+                },
+                _source=["memory_id"],
+                size=int(k),
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise SearchUnavailable("memory index unavailable") from exc
+        results: list[tuple[str, float]] = []
+        for hit in ((response or {}).get("hits") or {}).get("hits") or []:
+            memory_id = str((hit.get("_source") or {}).get("memory_id") or "")
+            if not memory_id:
+                continue
+            raw_score = hit.get("_score")
+            if raw_score is None:
+                similarity = 0.0
+            else:
+                similarity = max(-1.0, min(1.0, 2.0 * float(raw_score) - 1.0))
+            results.append((memory_id, similarity))
+        results.sort(key=lambda item: -item[1])
+        return results[:int(k)]
 
     async def close(self) -> None:
         if self.client is not None and hasattr(self.client, "close"):

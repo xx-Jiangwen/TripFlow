@@ -377,6 +377,71 @@ class MySQLConversationStore:
                                      pending: dict[str, Any]) -> None:
         await self._set_pending(user_id, conversation_id, "pending_need_input", pending)
 
+    async def set_pending_memory_question(self, user_id: str, conversation_id: str,
+                                          pending: dict[str, Any]) -> bool:
+        """Store a memory question only when no resolver question occupies the slot."""
+        async with self._tx() as cur:
+            await cur.execute(
+                "SELECT pending_need_input FROM conversations "
+                "WHERE id=%s AND user_id=%s FOR UPDATE",
+                (conversation_id, user_id),
+            )
+            row = await cur.fetchone()
+            if not row:
+                raise ConversationNotFound("会话不存在")
+            existing = row.get("pending_need_input")
+            if isinstance(existing, (str, bytes, bytearray)):
+                try:
+                    existing = json.loads(existing)
+                except (TypeError, ValueError):
+                    existing = None
+            if isinstance(existing, dict) and existing:
+                return False
+            payload = dict(pending)
+            payload["kind"] = "memory"
+            await cur.execute(
+                "UPDATE conversations SET pending_need_input=%s "
+                "WHERE id=%s AND user_id=%s",
+                (_dumps(payload), conversation_id, user_id),
+            )
+            if cur.rowcount != 1:
+                raise ConversationNotFound("会话不存在")
+        return True
+
+    async def get_pending_memory_question(self, user_id: str,
+                                          conversation_id: str) -> dict[str, Any] | None:
+        pending = await self.get_pending_need_input(user_id, conversation_id)
+        if isinstance(pending, dict) and pending.get("kind") == "memory":
+            return pending
+        return None
+
+    async def take_pending_memory_question(self, user_id: str,
+                                           conversation_id: str) -> dict[str, Any] | None:
+        """Consume a memory question: it is asked once and closes on next message."""
+        async with self._tx() as cur:
+            await cur.execute(
+                "SELECT pending_need_input FROM conversations "
+                "WHERE id=%s AND user_id=%s FOR UPDATE",
+                (conversation_id, user_id),
+            )
+            row = await cur.fetchone()
+            if not row:
+                raise ConversationNotFound("会话不存在")
+            pending = row.get("pending_need_input")
+            if isinstance(pending, (str, bytes, bytearray)):
+                try:
+                    pending = json.loads(pending)
+                except (TypeError, ValueError):
+                    pending = None
+            if not (isinstance(pending, dict) and pending.get("kind") == "memory"):
+                return None
+            await cur.execute(
+                "UPDATE conversations SET pending_need_input=NULL "
+                "WHERE id=%s AND user_id=%s",
+                (conversation_id, user_id),
+            )
+        return pending
+
     async def get_pending_need_input(self, user_id: str, conversation_id: str) -> dict[str, Any] | None:
         async with self._tx() as cur:
             await cur.execute(
@@ -408,6 +473,25 @@ class MySQLConversationStore:
         if column not in ("pending_confirm", "pending_need_input"):
             raise ValueError(column)
         async with self._tx() as cur:
+            if column == "pending_need_input":
+                await cur.execute(
+                    "SELECT pending_need_input FROM conversations "
+                    "WHERE id=%s AND user_id=%s FOR UPDATE",
+                    (conversation_id, user_id),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    raise ConversationNotFound("会话不存在")
+                existing = row.get("pending_need_input")
+                if isinstance(existing, (str, bytes, bytearray)):
+                    try:
+                        existing = json.loads(existing)
+                    except (TypeError, ValueError):
+                        existing = None
+                if isinstance(existing, dict) and existing.get("kind") == "memory":
+                    # A memory question and a resolver question never clobber
+                    # each other; callers check the slot before asking.
+                    return
             await cur.execute(
                 f"UPDATE conversations SET {column}=%s WHERE id=%s AND user_id=%s",
                 (_dumps(pending), conversation_id, user_id),

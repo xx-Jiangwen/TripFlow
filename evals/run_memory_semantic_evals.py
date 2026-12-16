@@ -1,9 +1,11 @@
 #!/usr/bin/env python
-"""Offline/live evaluation for Stage 1 memory semantic matching.
+"""Offline/live evaluation for memory semantic matching (Stages 1 and 2A).
 
 Default mode reads ``vectors.json`` and makes no network calls. Use
 ``--live`` to compute vectors through the configured provider and
 ``--record`` to write them to ``vectors.json`` (``--record`` implies live).
+Use ``--canonical`` to evaluate the canonical phrases the code embeds and
+``vectors_canonical.json`` (the 2A thresholds come from this run).
 """
 
 from __future__ import annotations
@@ -23,18 +25,28 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.memory.embedding import EmbeddingUnavailable, get_embedding_provider  # noqa: E402
+from src.memory.rules import (  # noqa: E402
+    MULTI_VALUED_CATEGORIES,
+    canonical_key,
+    canonical_phrase,
+    explicit_memories,
+    polarity,
+)
 
 FIXTURE_DIR = ROOT / "evals" / "fixtures_memory_semantic"
 DEFAULT_PAIRS = FIXTURE_DIR / "pairs.json"
 DEFAULT_RETRIEVAL = FIXTURE_DIR / "retrieval.json"
 DEFAULT_VECTORS = FIXTURE_DIR / "vectors.json"
+DEFAULT_CANONICAL_VECTORS = FIXTURE_DIR / "vectors_canonical.json"
 
-LABELS = ("same", "related", "contradiction", "unrelated")
+LABELS = ("same", "compatible", "conflict", "unrelated")
 MAX_REAL_REQUESTS = 40
+MAX_STAGE2_REQUESTS = 10
 RRF_K = 60
 
 NEAR_GRID = (0.40, 0.405, 0.41, 0.42, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75)
 SAME_GRID = (0.65, 0.70, 0.75, 0.78, 0.80, 0.82, 0.83, 0.84, 0.85, 0.88, 0.90, 0.92)
+ROW6_GRID = tuple(round(0.50 + index * 0.01, 2) for index in range(50))
 
 
 class EvalDataError(RuntimeError):
@@ -104,18 +116,74 @@ def unique_texts(
     return texts
 
 
+def _fallback_canonical(text: str) -> str:
+    """Small offline fallback for fixture sentences the 2A rules do not catch."""
+    import re
+
+    match = re.match(r"^我是(.+?)人$", text)
+    if match:
+        return f"常住地 {match.group(1)}"
+    match = re.match(r"^我对(.+?)(?:很)?感兴趣$", text)
+    if match:
+        return f"兴趣 喜欢 {match.group(1)}"
+    match = re.match(r"^我(?:很|最)?喜欢吃(.+)$", text)
+    if match:
+        return f"饮食 吃 {match.group(1)}"
+    return text
+
+
+def canonicalize_text(text: str) -> str:
+    """Canonical embedding phrase for a fixture sentence, or the sentence."""
+    memories = explicit_memories(text)
+    if memories:
+        phrase = canonical_phrase(memories[0].category, memories[0].value)
+        if phrase:
+            return phrase
+    return _fallback_canonical(text)
+
+
+def canonical_fixtures(
+    pairs: list[dict[str, Any]],
+    retrieval: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    mapped_pairs = [
+        {
+            **pair,
+            "text_a": canonicalize_text(pair["text_a"]),
+            "text_b": canonicalize_text(pair["text_b"]),
+            "sentence_a": pair["text_a"],
+            "sentence_b": pair["text_b"],
+        }
+        for pair in pairs
+    ]
+    mapped_retrieval = [
+        {
+            **case,
+            "relevant": canonicalize_text(case["relevant"]),
+            "distractors": [
+                canonicalize_text(text) for text in case["distractors"]
+            ],
+        }
+        for case in retrieval
+    ]
+    return mapped_pairs, mapped_retrieval
+
+
 async def compute_vectors(
     provider: Any,
     texts: list[str],
+    *,
+    max_requests: int = MAX_REAL_REQUESTS,
+    limit_label: str = "Stage 1",
 ) -> tuple[dict[str, list[float]], int]:
     batch_size = int(getattr(provider, "max_batch_size", 10))
     if batch_size < 1:
         raise EvalDataError("provider batch size must be positive")
     requests = math.ceil(len(texts) / batch_size)
-    if requests > MAX_REAL_REQUESTS:
+    if requests > max_requests:
         raise EvalDataError(
             f"evaluation needs {requests} embedding requests, exceeding "
-            f"the Stage 1 limit of {MAX_REAL_REQUESTS}",
+            f"the {limit_label} limit of {max_requests}",
         )
     try:
         vectors = await provider.embed(texts)
@@ -192,14 +260,14 @@ def evaluate_grid(
             if near > same:
                 continue
             merge_same = rate(score_map["same"], lambda score: score >= same)
-            merge_contradiction = rate(
-                score_map["contradiction"], lambda score: score >= same,
+            merge_conflict = rate(
+                score_map["conflict"], lambda score: score >= same,
             )
-            ask_related = rate(
-                score_map["related"], lambda score: near <= score < same,
+            ask_compatible = rate(
+                score_map["compatible"], lambda score: near <= score < same,
             )
-            ask_contradiction = rate(
-                score_map["contradiction"], lambda score: near <= score < same,
+            ask_conflict = rate(
+                score_map["conflict"], lambda score: near <= score < same,
             )
             false_ask_unrelated = rate(
                 score_map["unrelated"], lambda score: near <= score < same,
@@ -208,12 +276,12 @@ def evaluate_grid(
                 "near": near,
                 "same": same,
                 "merge_same": merge_same,
-                "merge_contradiction": merge_contradiction,
-                "ask_related": ask_related,
-                "ask_contradiction": ask_contradiction,
+                "merge_conflict": merge_conflict,
+                "ask_compatible": ask_compatible,
+                "ask_conflict": ask_conflict,
                 "false_ask_unrelated": false_ask_unrelated,
                 "valid": (
-                    merge_contradiction == 0.0
+                    merge_conflict == 0.0
                     and false_ask_unrelated <= 0.10
                 ),
             })
@@ -231,13 +299,80 @@ def recommend_thresholds(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
         valid,
         key=lambda row: (
             row["merge_same"],
-            row["ask_related"],
-            row["ask_contradiction"],
+            row["ask_compatible"],
+            row["ask_conflict"],
             -row["false_ask_unrelated"],
             -row["same"],
             -row["near"],
         ),
     )
+
+
+def row6_population_scores(
+    pairs: list[dict[str, Any]],
+    vectors: dict[str, list[float]],
+) -> dict[str, list[float]]:
+    """Scores for the row-6 population: multi-valued, same polarity, different key."""
+    scores: dict[str, list[float]] = {
+        "same": [], "compatible": [], "conflict": [],
+    }
+    for pair in pairs:
+        sentence_a = str(pair.get("sentence_a", pair["text_a"]))
+        sentence_b = str(pair.get("sentence_b", pair["text_b"]))
+        found_a = explicit_memories(sentence_a)
+        found_b = explicit_memories(sentence_b)
+        if not found_a or not found_b:
+            continue
+        item_a, item_b = found_a[0], found_b[0]
+        if item_a.category != item_b.category:
+            continue
+        if item_a.category not in MULTI_VALUED_CATEGORIES:
+            continue
+        key_a = canonical_key(item_a.category, item_a.value)
+        key_b = canonical_key(item_b.category, item_b.value)
+        if not key_a or not key_b or key_a == key_b:
+            continue
+        if polarity(item_a.category, item_a.value) != polarity(
+            item_b.category, item_b.value,
+        ):
+            continue
+        similarity = cosine(vectors[pair["text_a"]], vectors[pair["text_b"]])
+        scores.setdefault(str(pair["label"]), []).append(similarity)
+    return scores
+
+
+def evaluate_row6_grid(
+    score_map: dict[str, list[float]],
+    grid: tuple[float, ...] = ROW6_GRID,
+) -> list[dict[str, Any]]:
+    """Grid over thresholds 0.01 apart: row 6 asks when similarity >= threshold."""
+    rows: list[dict[str, Any]] = []
+    for threshold in grid:
+        ask_same = rate(
+            score_map.get("same", []), lambda score: score >= threshold,
+        )
+        ask_compatible = rate(
+            score_map.get("compatible", []), lambda score: score >= threshold,
+        )
+        ask_conflict = rate(
+            score_map.get("conflict", []), lambda score: score >= threshold,
+        )
+        rows.append({
+            "same": round(float(threshold), 2),
+            "ask_same": ask_same,
+            "ask_compatible": ask_compatible,
+            "ask_conflict": ask_conflict,
+            "valid": ask_compatible == 0.0,
+        })
+    return rows
+
+
+def recommend_row6_threshold(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Maximise asks on same with zero compatible asks; ties highest threshold."""
+    valid = [row for row in rows if row["valid"]]
+    if not valid:
+        return None
+    return max(valid, key=lambda row: (row["ask_same"], row["same"]))
 
 
 def _tokens(text: str) -> list[str]:
@@ -339,9 +474,14 @@ def render_report(
     *,
     model: str,
     dimensions: int,
+    canonical: bool = False,
+    row6_scores: dict[str, list[float]] | None = None,
+    row6_rows: list[dict[str, Any]] | None = None,
+    row6_recommendation: dict[str, Any] | None = None,
 ) -> str:
     lines = [
-        f"Memory semantic eval - model={model} dimensions={dimensions}",
+        f"Memory semantic eval - model={model} dimensions={dimensions} "
+        f"text={'canonical' if canonical else 'sentence'}",
         "",
         "Cosine distribution by label:",
         f"  {'label':<15} {'n':>3} {'min':>8} {'median':>8} {'max':>8}",
@@ -353,31 +493,31 @@ def render_report(
             f"{min(values):>8.4f} {statistics.median(values):>8.4f} {max(values):>8.4f}"
         )
     same_median = statistics.median(score_map["same"])
-    contradiction_median = statistics.median(score_map["contradiction"])
+    conflict_median = statistics.median(score_map["conflict"])
     lines.extend([
         "",
         "Negation warning: embeddings are weak at negation. "
-        f"contradiction median={contradiction_median:.4f}, "
+        f"conflict median={conflict_median:.4f}, "
         f"same median={same_median:.4f}. "
         "Stage 2 must apply polarity rules and must never merge on similarity alone.",
         "",
         "Threshold grid (merge: score >= same; ask: near <= score < same):",
-        "  near  same  merge_same  merge_contra  ask_related  ask_contra  false_ask_unrel  valid",
+        "  near  same  merge_same  merge_conflict  ask_compatible  ask_conflict  false_ask_unrel  valid",
     ])
     for row in rows:
         lines.append(
             f"  {row['near']:>4.2f}  {row['same']:>4.2f}  "
             f"{_percent(row['merge_same'])}      "
-            f"{_percent(row['merge_contradiction'])}   "
-            f"{_percent(row['ask_related'])}     "
-            f"{_percent(row['ask_contradiction'])}    "
-            f"{_percent(row['false_ask_unrelated'])}      "
+            f"{_percent(row['merge_conflict'])}         "
+            f"{_percent(row['ask_compatible'])}          "
+            f"{_percent(row['ask_conflict'])}      "
+            f"{_percent(row['false_ask_unrelated'])}        "
             f"{str(row['valid']).lower()}"
         )
     if recommendation is None:
         lines.extend([
             "",
-            "No threshold pair satisfies zero contradiction merges and "
+            "No threshold pair satisfies zero conflict merges and "
             "unrelated false-ask <= 10%.",
         ])
     else:
@@ -386,11 +526,40 @@ def render_report(
             "Recommended thresholds: "
             f"near={recommendation['near']:.2f}, same={recommendation['same']:.2f}",
             f"  merge_same={recommendation['merge_same']:.1%}, "
-            f"merge_contradiction={recommendation['merge_contradiction']:.1%}, "
-            f"ask_related={recommendation['ask_related']:.1%}, "
-            f"ask_contradiction={recommendation['ask_contradiction']:.1%}, "
+            f"merge_conflict={recommendation['merge_conflict']:.1%}, "
+            f"ask_compatible={recommendation['ask_compatible']:.1%}, "
+            f"ask_conflict={recommendation['ask_conflict']:.1%}, "
             f"false_ask_unrelated={recommendation['false_ask_unrelated']:.1%}",
         ])
+    if row6_rows is not None and row6_scores is not None:
+        lines.extend([
+            "",
+            "Row-6 population (multi-valued, same polarity, different canonical key):",
+            f"  n same={len(row6_scores.get('same', []))} "
+            f"compatible={len(row6_scores.get('compatible', []))} "
+            f"conflict={len(row6_scores.get('conflict', []))}",
+            "",
+            "Row-6 threshold grid (ask: score >= same; step 0.01):",
+            "  same  ask_same  ask_compatible  ask_conflict  valid",
+        ])
+        for row in row6_rows:
+            lines.append(
+                f"  {row['same']:>4.2f}  "
+                f"{_percent(row['ask_same'])}      "
+                f"{_percent(row['ask_compatible'])}         "
+                f"{_percent(row['ask_conflict'])}      "
+                f"{str(row['valid']).lower()}"
+            )
+        if row6_recommendation is None:
+            lines.append("No row-6 threshold achieves zero compatible asks.")
+        else:
+            lines.extend([
+                "",
+                f"Recommended row-6 threshold: same={row6_recommendation['same']:.2f}",
+                f"  ask_same={row6_recommendation['ask_same']:.1%}, "
+                f"ask_compatible={row6_recommendation['ask_compatible']:.1%}, "
+                f"ask_conflict={row6_recommendation['ask_conflict']:.1%}",
+            ])
     bm25_hits = sum(
         1 for row in retrieval_rows
         if row["bm25_rank"] is not None and row["bm25_rank"] <= 3
@@ -420,10 +589,13 @@ async def run(
     pairs_path: Path,
     retrieval_path: Path,
     vectors_path: Path,
+    canonical: bool = False,
 ) -> int:
     try:
         pairs = load_pairs(pairs_path)
         retrieval_cases = load_retrieval(retrieval_path)
+        if canonical:
+            pairs, retrieval_cases = canonical_fixtures(pairs, retrieval_cases)
         texts = unique_texts(pairs, retrieval_cases)
         if live or record:
             provider = get_embedding_provider()
@@ -434,7 +606,11 @@ async def run(
                     file=sys.stderr,
                 )
                 return 2
-            vector_map, requests = await compute_vectors(provider, texts)
+            vector_map, requests = await compute_vectors(
+                provider, texts,
+                max_requests=MAX_STAGE2_REQUESTS if canonical else MAX_REAL_REQUESTS,
+                limit_label="Stage 2A" if canonical else "Stage 1",
+            )
             print(
                 f"Live embedding: model={provider.model} dimensions={provider.dimensions} "
                 f"texts={len(texts)} requests={requests}",
@@ -457,6 +633,11 @@ async def run(
         score_map = distributions(pairs, vector_map)
         rows = evaluate_grid(score_map)
         recommendation = recommend_thresholds(rows)
+        row6_scores = row6_rows = row6_recommendation = None
+        if canonical:
+            row6_scores = row6_population_scores(pairs, vector_map)
+            row6_rows = evaluate_row6_grid(row6_scores)
+            row6_recommendation = recommend_row6_threshold(row6_rows)
         retrieval_rows = evaluate_retrieval(retrieval_cases, vector_map)
     except EvalDataError as exc:
         print(f"[error] {exc}", file=sys.stderr)
@@ -469,6 +650,10 @@ async def run(
             retrieval_rows,
             model=model,
             dimensions=dimensions,
+            canonical=canonical,
+            row6_scores=row6_scores,
+            row6_rows=row6_rows,
+            row6_recommendation=row6_recommendation,
         )
     )
     return 0 if recommendation is not None else 1
@@ -482,6 +667,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Compute live vectors and write vectors.json",
     )
+    parser.add_argument(
+        "--canonical",
+        action="store_true",
+        help="Evaluate canonical phrases and use vectors_canonical.json",
+    )
     parser.add_argument("--pairs", type=Path, default=DEFAULT_PAIRS)
     parser.add_argument("--retrieval", type=Path, default=DEFAULT_RETRIEVAL)
     parser.add_argument("--vectors", type=Path, default=DEFAULT_VECTORS)
@@ -490,12 +680,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    vectors_path = args.vectors
+    if args.canonical and vectors_path == DEFAULT_VECTORS:
+        vectors_path = DEFAULT_CANONICAL_VECTORS
     return asyncio.run(run(
         live=args.live,
         record=args.record,
         pairs_path=args.pairs,
         retrieval_path=args.retrieval,
-        vectors_path=args.vectors,
+        vectors_path=vectors_path,
+        canonical=args.canonical,
     ))
 
 

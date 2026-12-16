@@ -199,6 +199,21 @@ class TurnTrace:
                 "duration_ms": max(0, int(duration_ms)),
             })
 
+    def record_memory(
+        self,
+        relation: str,
+        action: str,
+        status: str = "OK",
+    ) -> None:
+        """Record a host-owned memory decision without any user text."""
+        with self._lock:
+            self._append_span({
+                "kind": "memory",
+                "relation": _short_name(relation, 32),
+                "action": _short_name(action, 48),
+                "status": _short_name(status, 32),
+            })
+
     def _append_span(self, span: dict[str, Any]) -> None:
         """Append while enforcing both the entry cap and the JSON byte cap."""
         if len(self._spans) >= MAX_SPANS:

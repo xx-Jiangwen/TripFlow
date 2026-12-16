@@ -306,6 +306,14 @@ plan → validate ─┬─ passed ───────────────
 `/api/agent/chat` 的长期记忆注入混为一谈。当前新链路会在稳定前缀注入 active
 `memory_items`，并禁止第三方插件参数携带这些值。
 
+长期记忆写入契约（Stage 2A）：
+
+- 只有 `explicit_memories()` 规则能从用户原话写出 `active`；模型 `memory_propose` 只能写 `proposed`。
+- 写入按 `canonical_key(category, value)` 比较；旧整句行尽量从原值推导 key，推导不出视为 unknown，按不同值处理，不静默合并。
+- 决策表：规范值相同 → `same`（追加证据）；同一规范值极性相反且无纠错提示 → `conflict`；明确纠错且找到相反极性目标 → 仅归档目标后新建；单值类别不同值 → `conflict`；多值类别同极性、不同值且相似度 ≥ `memory.semantic.same` → 问「同一个意思吗？」；其余 → `compatible` 新建。新条目总在提问前创建。
+- 记忆问题复用 `pending_need_input`（`kind: "memory"`），不暂停本轮，且不与 Turn Resolver 问题互相覆盖。回答由宿主处理、无模型调用；「改成新的」归档旧条目，「同一个意思」归档新条目并把新原话追加到旧条目证据（最多 5 条），其余保留两条。
+- 记忆召回/写入的向量文本来自规范短语 `canonical_phrase(category, value)`（如 `饮食 不吃 海鲜`、`节奏 慢`）；向量不可用时退回确定性规则。
+
 ### 4.1 Phase 1 新增字段（已接入）
 
 | 字段 | 类型 | 说明 |
@@ -593,6 +601,7 @@ ToolOutcome {
 | `artifact` | `{id, renderer, title, data, provenance}` |
 | `progress` | `{call_id, steps}` |
 | `need_input` | `{question, options[], field?}` |
+| `memory_applied` | `[{id, category, value, text}]` — 本轮生效（新建或追加证据）的记忆，`text` 为 `human_value(category, value)`（如「不吃海鲜」）；只要应用了记忆就发送，不依赖已记住提示是否追加；前端每条渲染一张撤销卡片，显示「已记住：`text`」；回答记忆问题的宿主轮次不产生新卡片 |
 | `confirm_required` | `{call_id, plugin, tool, args, description}` |
 | `auth_required` | `{plugin, display_name}` |
 | `done` | `{reason: completed\|need_input\|confirm\|max_steps\|deadline}` |

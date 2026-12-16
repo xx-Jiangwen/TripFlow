@@ -24,6 +24,9 @@ memory:
     timeout_s: 5
     base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
     api_key_env: DASHSCOPE_API_KEY
+  semantic:
+    near: 0.40
+    same: 0.86
   dialogue_ttl_sec: 1800
   dialogue_turns: 5
   temp_cache_ttl_sec: 300

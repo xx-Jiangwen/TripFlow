@@ -461,6 +461,9 @@ class TurnResolver:
         started = time.monotonic()
         ctx = await self.store.resolver_context(user_id, conversation_id)
         pending = await self.store.get_pending_need_input(user_id, conversation_id)
+        if isinstance(pending, dict) and pending.get("kind") == "memory":
+            # Memory questions live in the same slot but are host work.
+            pending = None
         current = ctx.current_topic
         switched = False
 

@@ -7,19 +7,31 @@ import json
 import logging
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from src.memory.matching import (
+    ExistingMemory,
+    MemoryQuestion,
+    build_question,
+    decide_write,
+    match_answer,
+)
 from src.memory.models import MemoryCandidate, MemoryItem
 from src.memory.rules import (
+    canonical_key,
+    canonical_phrase,
     canonical_value,
     default_scope,
     evidence_quotes_user,
     explicit_memories,
+    has_correction_cue,
     is_sensitive,
     normalize_category,
     value_text,
 )
+from src.memory.semantic import semantic_config
 from src.trips.errors import Conflict, NotFound
 
 logger = logging.getLogger("tripflow")
@@ -44,11 +56,75 @@ def _timestamp(value: Any) -> str | None:
     return str(value) if value is not None else None
 
 
+def _merged_evidence(
+    evidence: dict[str, Any] | None,
+    quote: str,
+    *,
+    conversation_id: str | None = None,
+    turn_index: int | None = None,
+) -> dict[str, Any]:
+    """Keep the original quote plus up to five appended quotes."""
+    merged = dict(evidence or {})
+    quotes: list[str] = []
+    raw_quotes = merged.get("quotes")
+    if isinstance(raw_quotes, list):
+        quotes = [str(item) for item in raw_quotes if item]
+    elif merged.get("quote"):
+        quotes = [str(merged["quote"])]
+    if quote:
+        quotes.append(quote)
+    merged["quotes"] = quotes[-5:]
+    if quote and not merged.get("quote"):
+        merged["quote"] = quote
+    if conversation_id is not None and merged.get("conversation_id") is None:
+        merged["conversation_id"] = conversation_id
+    if turn_index is not None and merged.get("turn_index") is None:
+        merged["turn_index"] = turn_index
+    return merged
+
+
+def _same_memory_value(category: str, left: Any, right: Any) -> bool:
+    left_key = canonical_key(category, left)
+    right_key = canonical_key(category, right)
+    if left_key is not None and right_key is not None:
+        return left_key == right_key
+    return canonical_value(left) == canonical_value(right)
+
+
+@dataclass
+class ExplicitWriteOutcome:
+    """Result of applying one turn's explicit statements."""
+
+    applied: list[MemoryItem] = field(default_factory=list)
+    questions: list[MemoryQuestion] = field(default_factory=list)
+    archived: list[str] = field(default_factory=list)
+    trace: list[dict[str, Any]] = field(default_factory=list)
+    unresolved_correction: bool = False
+
+
+@dataclass
+class MemoryChoiceResult:
+    answered: bool
+    choice: str | None = None
+    confirmation: str = ""
+    archived: list[str] = field(default_factory=list)
+    updated: MemoryItem | None = None
+
+
 class MemoryStore:
-    def __init__(self, pool: Any):
+    def __init__(self, pool: Any, *, search: Any = None,
+                 embedding_provider: Any = None,
+                 semantic: dict[str, Any] | None = None):
         if pool is None:
             raise RuntimeError("memory store requires the application MySQL pool")
         self.pool = pool
+        self.search = search
+        self.embedding_provider = embedding_provider
+        self.semantic = semantic
+
+    def semantic_thresholds(self) -> dict[str, float]:
+        cfg = semantic_config(self.semantic)
+        return cfg
 
     @asynccontextmanager
     async def _tx(self):
@@ -216,42 +292,232 @@ class MemoryStore:
             evidence=payload,
         )
 
+    async def find_similar(self, user_id: str, category: str, text: str,
+                           k: int = 3, *, scope: str | None = None,
+                           trip_id: str | None = None,
+                           ) -> list[tuple[MemoryItem, float]] | None:
+        """Nearest active items of this category/scope for a canonical phrase.
+
+        Returns ``None`` when vectors are unavailable (provider disabled, index
+        down, or embedding failure), which makes write-time matching fall back
+        to the deterministic rows 1-5/7 without similarity.
+        """
+        search = self.search
+        if search is None or not (text or "").strip():
+            return None
+        scope = scope or default_scope(category)
+        effective_trip = trip_id if scope == "trip" else None
+        try:
+            hits = await search.find_similar_memory(
+                user_id, text, category=category, scope=scope,
+                trip_id=effective_trip, k=k,
+            )
+        except Exception as exc:  # noqa: BLE001 - vectors are an enhancement
+            logger.info(
+                "[memory] find_similar unavailable: %s", type(exc).__name__,
+            )
+            return None
+        if hits is None:
+            return None
+        items = await self.list_items(
+            user_id, status="active", scope=scope, trip_id=effective_trip,
+        )
+        by_id = {item.id: item for item in items if item.category == category}
+        result: list[tuple[MemoryItem, float]] = []
+        for memory_id, similarity in hits:
+            item = by_id.get(str(memory_id))
+            if item is not None:
+                result.append((item, float(similarity)))
+        return result[:k]
+
+    async def _append_quote(self, user_id: str, item: MemoryItem, quote: str,
+                            *, conversation_id: str | None = None,
+                            turn_index: int | None = None) -> MemoryItem:
+        evidence = _merged_evidence(
+            item.evidence, quote,
+            conversation_id=conversation_id, turn_index=turn_index,
+        )
+        return await self.update(user_id, item.id, {"evidence": evidence})
+
+    async def apply_explicit_detailed(
+        self, user_id: str, text: str, *,
+        conversation_id: str | None = None,
+        turn_index: int | None = None,
+        trip_id: str | None = None,
+        allow_questions: bool = True,
+    ) -> ExplicitWriteOutcome:
+        """Persist explicit statements and plan the 2A write-time questions."""
+        outcome = ExplicitWriteOutcome()
+        statements = explicit_memories(text)
+        if not statements:
+            if has_correction_cue(text):
+                outcome.unresolved_correction = True
+                outcome.trace.append({
+                    "relation": "conflict",
+                    "action": "no_archive",
+                    "reason": "correction_cue_without_target",
+                    "status": "SKIPPED",
+                })
+            return outcome
+
+        thresholds = self.semantic_thresholds()
+        for statement in statements:
+            scope = default_scope(statement.category)
+            effective_trip = trip_id if scope == "trip" else None
+            active = await self.list_items(
+                user_id, status="active", scope=scope, trip_id=effective_trip,
+            )
+            if scope == "trip" and effective_trip is None:
+                # A trip-scoped statement without a trip must only compare
+                # against other trip-scoped rows that also have no trip_id;
+                # list_items(trip_id=None) returns every trip's rows.
+                active = [item for item in active if item.trip_id is None]
+            same_category = [
+                item for item in active if item.category == statement.category
+            ]
+            phrase = canonical_phrase(statement.category, statement.value) \
+                or statement.evidence
+            similar = await self.find_similar(
+                user_id, statement.category, phrase, k=3,
+                scope=scope, trip_id=effective_trip,
+            )
+            similarities = {
+                item.id: similarity for item, similarity in (similar or [])
+            }
+            existing = [
+                ExistingMemory.from_item(item, similarities.get(item.id))
+                for item in same_category
+            ]
+            plan = decide_write(
+                existing,
+                category=statement.category,
+                value=statement.value,
+                correction=statement.correction,
+                same_threshold=thresholds["same"],
+            )
+            outcome.trace.append({
+                "category": statement.category,
+                "relation": plan.relation,
+                "action": (
+                    "append" if plan.append_to else
+                    "archive_create" if plan.archive_ids else
+                    "create" if plan.create else "none"
+                ),
+                "question": plan.question_kind or "",
+                "reason": plan.reason,
+                "status": "OK",
+            })
+
+            if plan.append_to is not None:
+                existing_item = next(
+                    item for item in same_category if item.id == plan.append_to
+                )
+                outcome.applied.append(await self._append_quote(
+                    user_id, existing_item, statement.evidence,
+                    conversation_id=conversation_id, turn_index=turn_index,
+                ))
+                continue
+
+            for archive_id in plan.archive_ids:
+                await self.archive(user_id, archive_id)
+                outcome.archived.append(archive_id)
+
+            evidence = _merged_evidence(
+                {}, statement.evidence,
+                conversation_id=conversation_id, turn_index=turn_index,
+            )
+            new_item = await self.create(
+                user_id, category=statement.category, value=statement.value,
+                source="user_explicit", status="active", scope=scope,
+                trip_id=effective_trip, evidence=evidence,
+            )
+            outcome.applied.append(new_item)
+
+            if (
+                allow_questions
+                and plan.question_kind is not None
+                and plan.question_against is not None
+            ):
+                existing_item = next(
+                    (item for item in same_category
+                     if item.id == plan.question_against),
+                    None,
+                )
+                if existing_item is not None:
+                    outcome.questions.append(build_question(
+                        plan.question_kind,
+                        existing_item=existing_item,
+                        new_item=new_item,
+                        new_quote=statement.evidence,
+                    ))
+        return outcome
+
     async def apply_explicit(self, user_id: str, text: str, *,
                              conversation_id: str | None = None,
                              turn_index: int | None = None,
                              trip_id: str | None = None) -> list[MemoryItem]:
         """Persist only explicit statements; this is the active-write rule."""
-        applied: list[MemoryItem] = []
-        for statement in explicit_memories(text):
-            scope = default_scope(statement.category)
-            evidence = {
-                "quote": statement.evidence,
-                "conversation_id": conversation_id,
-                "turn_index": turn_index,
-            }
-            active = await self.list_items(
-                user_id, status="active", scope=scope,
-                trip_id=trip_id if scope == "trip" else None,
+        outcome = await self.apply_explicit_detailed(
+            user_id, text, conversation_id=conversation_id,
+            turn_index=turn_index, trip_id=trip_id,
+        )
+        return outcome.applied
+
+    async def resolve_memory_choice(
+        self, user_id: str, question: dict[str, Any], message: str,
+    ) -> MemoryChoiceResult:
+        """Apply a user's answer to a memory question; no model call."""
+        choice = match_answer(question, message)
+        if choice is None:
+            return MemoryChoiceResult(answered=False)
+        existing_id = str(question.get("existing_id") or "")
+        new_id = str(question.get("new_id") or "")
+        if choice == "两条都留":
+            return MemoryChoiceResult(
+                answered=True, choice=choice, confirmation="好的，两条都保留。",
             )
-            same_category = [item for item in active if item.category == statement.category]
-            if statement.correction:
-                for item in same_category:
-                    if canonical_value(item.value) != canonical_value(statement.value):
-                        await self.archive(user_id, item.id)
-            existing = next(
-                (item for item in same_category
-                 if canonical_value(item.value) == canonical_value(statement.value)),
-                None,
+        if choice == "改成新的":
+            archived: list[str] = []
+            if existing_id:
+                try:
+                    await self.archive(user_id, existing_id)
+                    archived.append(existing_id)
+                except NotFound:
+                    pass
+            new_text = str(question.get("new_text") or "").strip()
+            confirmation = (
+                f"好的，已改成新的：{new_text}。" if new_text else "好的，已改成新的。"
             )
-            if existing is not None:
-                applied.append(existing)
-                continue
-            applied.append(await self.create(
-                user_id, category=statement.category, value=statement.value,
-                source="user_explicit", status="active", scope=scope,
-                trip_id=trip_id if scope == "trip" else None, evidence=evidence,
-            ))
-        return applied
+            return MemoryChoiceResult(
+                answered=True, choice=choice, confirmation=confirmation,
+                archived=archived,
+            )
+        if choice == "同一个意思":
+            archived = []
+            if new_id:
+                try:
+                    await self.archive(user_id, new_id)
+                    archived.append(new_id)
+                except NotFound:
+                    pass
+            updated: MemoryItem | None = None
+            if existing_id:
+                try:
+                    existing = await self.get(user_id, existing_id)
+                    quote = str(question.get("new_quote") or "")
+                    updated = await self._append_quote(
+                        user_id, existing, quote,
+                        conversation_id=question.get("conversation_id"),
+                        turn_index=question.get("turn_index"),
+                    )
+                except NotFound:
+                    pass
+            return MemoryChoiceResult(
+                answered=True, choice=choice,
+                confirmation="好的，已按同一个意思合并。",
+                archived=archived, updated=updated,
+            )
+        return MemoryChoiceResult(answered=False)
 
     async def active_for_context(self, user_id: str, *, trip_id: str | None,
                                  query: str, search: Any = None,
@@ -326,7 +592,7 @@ class MemoryStore:
             already = await self.list_items(user_id, status="active", scope="global")
             if any(
                 item.category == candidate.category
-                and canonical_value(item.value) == canonical_value(candidate.value)
+                and _same_memory_value(candidate.category, item.value, candidate.value)
                 for item in already
             ):
                 continue

@@ -54,6 +54,33 @@
 6. **第三方工具输出是不可信数据。** 它只作为工具消息进入上下文，其中的指令不执行；记忆内容不发给第三方插件（评测为 0 次）。
 7. **行程规划保留原有的 LangGraph 编排**，作为子 Agent 被主 Agent 调用；交通检索在对话链路里改由交通子 Agent 走插件。
 
+## 记忆
+
+长期记忆由宿主代码写入：只有规则识别出的用户明确陈述能成为 `active`，模型只能提出 `proposed`，不会自动生效。`memory_items` 分全局（饮食、行动能力、常住地）和行程（同行、节奏、兴趣等）两种作用域。
+
+写入时按规范值（canonical key）比较，不比较原句。同一件事分四类处理：
+
+| 关系 | 含义 | 处理 |
+|---|---|---|
+| `same` | 同一个事实的不同说法（规范值相同） | 不新建，把新原话追加到原记忆的证据（最多 5 条） |
+| `compatible` | 同一主题但可以同时成立（如不吃海鲜与不吃牛肉） | 直接新建，不追问 |
+| `conflict` | 同一规范值但正反相反，或常住地/同行/节奏等单值属性出现不同值 | 先新建（默认两条都留），再用卡片问「改成新的 / 两条都留」 |
+| `unrelated` | 不同主题 | 新建 |
+
+用户明确纠错（「其实…了」「不再…了」「记错了」「纠正一下」「改成/改为」）时，宿主只归档同类别、同规范值且极性相反的那条旧记忆，再新建；没有匹配目标时不会误删。多值类别（饮食、行动能力、兴趣）中，规范值不同但极性相同且向量相似度达到 `same` 阈值时，会问「同一个意思吗？」（选项：同一个意思 / 两条都留）；低于阈值按兼容处理。向量不可用时只走确定性规则，不因相似度合并。
+
+记忆问题复用 `need_input` 卡片，但不暂停本轮回复；一次只保留一个问题，若 Turn Resolver 已在等用户回答，就不发记忆问题并保留两条，在追踪里记录 `skipped_resolver_pending`。回答是宿主处理，不调用模型：改成新的 → 归档旧条目；同一个意思 → 归档新条目并把新原话并入旧条目证据；两条都留、其他回复或不回复 → 两条都保留，问题只问一次。
+
+每轮实际生效的记忆随 SSE `memory_applied` 事件返回 `[{id, category, value, text}]`（`text` 是 `human_value`，如「不吃海鲜」），只要本轮应用了记忆就发送、不依赖「已记住」提示是否由宿主追加；前端按 id 渲染撤销卡片（如「已记住：不吃海鲜」）；撤销调用 `DELETE /api/memory/{id}`（软删除为 `archived`），只移除被撤销的那张卡片。
+
+匹配阈值在 `config/config.yaml` 的 `memory.semantic` 下（`near=0.40`、`same=0.86`），可用环境变量 `TRIPFLOW_SEMANTIC_NEAR`、`TRIPFLOW_SEMANTIC_SAME` 覆盖；`same=0.86` 来自 `--canonical` 的 row-6 子集网格（0.01 步长）。离线复现：
+
+```bash
+.venv/bin/python evals/run_memory_semantic_evals.py             # 原句向量
+.venv/bin/python evals/run_memory_semantic_evals.py --canonical # 规范短语向量
+.venv/bin/python evals/run_memory_statement_evals.py            # 48 条规则覆盖
+```
+
 ## 快速开始
 
 前置：Docker Desktop、Python 3.12、Node。
@@ -72,8 +99,8 @@ cp .env.example .env        # 填 DASHSCOPE_API_KEY
 ## 测试与评测
 
 ```bash
-.venv/bin/python -m pytest tests -q            # 后端：812 通过，3 跳过
-cd frontend && npm test && npm run build       # 前端：45 个测试
+.venv/bin/python -m pytest tests -q            # 后端：985 通过，23 跳过（无 Key 时跳过真实模型测试）
+cd frontend && npm test && npm run build       # 前端：46 个测试
 
 .venv/bin/python -m evals.run_step3b_evals     # 离线评测（录制的模型响应，不花钱）
 .venv/bin/python -m evals.run_evals_multiagent # 多 Agent 场景

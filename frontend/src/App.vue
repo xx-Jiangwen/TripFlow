@@ -19,12 +19,12 @@ import {
   beginUserTurn,
   hydrateConversation,
   reduceChatEvent,
+  removeMemoryCard,
   stopChat,
 } from './stores/chat'
 import {
   emptyChatState,
   type Artifact,
-  type ChatItem,
   type ConversationDetail,
   type ConversationSummary,
 } from './types/chat'
@@ -40,7 +40,6 @@ interface PluginChoice {
   requires_auth: boolean
   source: 'builtin' | 'user'
 }
-interface MemoryItem { id: string; updated_at?: string | null; status: string }
 
 const initialTheme = (): 'light' | 'dark' => {
   try {
@@ -424,36 +423,12 @@ async function refreshSidebarAndRemembered() {
     const current = conversations.value.find((conversation) => conversation.id === currentId.value)
     if (current) conversationTitle.value = current.title
   }
-  const remembered = [...chatState.value.feed]
-    .reverse()
-    .find((item) => item.kind === 'assistant' && item.text.includes('已记住'))
-  if (!remembered) return
-  try {
-    const data = await apiRequest<{ items: MemoryItem[] }>('/api/memory')
-    const item = data.items
-      .filter((row) => row.status === 'active')
-      .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')))[0]
-    if (item && !chatState.value.feed.some((entry) => entry.kind === 'undo' && entry.memoryId === item.id)) {
-      const entry: ChatItem = {
-        id: `undo-${item.id}-${Date.now()}`,
-        kind: 'undo',
-        memoryId: item.id,
-        text: '已记住这条偏好',
-      }
-      chatState.value = { ...chatState.value, feed: [...chatState.value.feed, entry] }
-    }
-  } catch {
-    // The acknowledgement remains usable even if the undo lookup is offline.
-  }
 }
 
 async function undoMemory(memoryId: string) {
   try {
     await apiRequest(`/api/memory/${encodeURIComponent(memoryId)}`, { method: 'DELETE' })
-    chatState.value = {
-      ...chatState.value,
-      feed: chatState.value.feed.filter((item) => !(item.kind === 'undo' && item.memoryId === memoryId)),
-    }
+    chatState.value = removeMemoryCard(chatState.value, memoryId)
     chatState.value = {
       ...chatState.value,
       feed: [

@@ -1,0 +1,582 @@
+[
+  {
+    "id": "a01",
+    "group": "rule",
+    "text": "我对虾过敏",
+    "expected": {
+      "category": "diet",
+      "value": "虾",
+      "polarity": "negative"
+    }
+  },
+  {
+    "id": "a02",
+    "group": "rule",
+    "text": "我吃花生会过敏",
+    "expected": {
+      "category": "diet",
+      "value": "花生",
+      "polarity": "negative"
+    }
+  },
+  {
+    "id": "a03",
+    "group": "rule",
+    "text": "我的家在上海",
+    "expected": {
+      "category": "home",
+      "value": "上海",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "a04",
+    "group": "rule",
+    "text": "我更喜欢山水风景",
+    "expected": {
+      "category": "interest",
+      "value": "山水风景",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "a05",
+    "group": "rule",
+    "text": "我不喜欢早起",
+    "expected": {
+      "category": "interest",
+      "value": "早起",
+      "polarity": "negative"
+    }
+  },
+  {
+    "id": "a06",
+    "group": "rule",
+    "text": "我讨厌人多的地方",
+    "expected": {
+      "category": "interest",
+      "value": "人多的地方",
+      "polarity": "negative"
+    }
+  },
+  {
+    "id": "a07",
+    "group": "rule",
+    "text": "我腿脚不太好",
+    "expected": {
+      "category": "mobility",
+      "value": "腿脚不好",
+      "polarity": "negative"
+    }
+  },
+  {
+    "id": "a08",
+    "group": "rule",
+    "text": "腿脚不便",
+    "expected": {
+      "category": "mobility",
+      "value": "腿脚不好",
+      "polarity": "negative"
+    }
+  },
+  {
+    "id": "a09",
+    "group": "rule",
+    "text": "我不是不吃辣",
+    "expected": null
+  },
+  {
+    "id": "a10",
+    "group": "rule",
+    "text": "我并非不能吃牛肉",
+    "expected": null
+  },
+  {
+    "id": "a11",
+    "group": "rule",
+    "text": "我朋友不吃辣",
+    "expected": null
+  },
+  {
+    "id": "a12",
+    "group": "rule",
+    "text": "我爸妈不能吃辣",
+    "expected": null
+  },
+  {
+    "id": "a13",
+    "group": "rule",
+    "text": "我老公不吃海鲜",
+    "expected": null
+  },
+  {
+    "id": "a14",
+    "group": "rule",
+    "text": "我喜欢慢节奏旅行",
+    "expected": {
+      "category": "pace",
+      "value": "慢",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "a15",
+    "group": "rule",
+    "text": "我能吃牛肉",
+    "expected": {
+      "category": "diet",
+      "value": "牛肉",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "a16",
+    "group": "rule",
+    "text": "我住在杭州",
+    "expected": {
+      "category": "home",
+      "value": "杭州",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "b01",
+    "group": "paraphrase",
+    "text": "海鲜我一概不碰",
+    "expected": {
+      "category": "diet",
+      "value": "海鲜",
+      "polarity": "negative"
+    }
+  },
+  {
+    "id": "b02",
+    "group": "paraphrase",
+    "text": "带壳的水产我都不能吃",
+    "expected": {
+      "category": "diet",
+      "value": "带壳水产",
+      "polarity": "negative"
+    }
+  },
+  {
+    "id": "b03",
+    "group": "paraphrase",
+    "text": "牛肉我可以吃",
+    "expected": {
+      "category": "diet",
+      "value": "牛肉",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "b04",
+    "group": "paraphrase",
+    "text": "花生会导致我过敏",
+    "expected": {
+      "category": "diet",
+      "value": "花生",
+      "polarity": "negative"
+    }
+  },
+  {
+    "id": "b05",
+    "group": "paraphrase",
+    "text": "我籍贯成都",
+    "expected": {
+      "category": "home",
+      "value": "成都",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "b06",
+    "group": "paraphrase",
+    "text": "我老家在西安",
+    "expected": {
+      "category": "home",
+      "value": "西安",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "b07",
+    "group": "paraphrase",
+    "text": "我目前定居杭州",
+    "expected": {
+      "category": "home",
+      "value": "杭州",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "b08",
+    "group": "paraphrase",
+    "text": "古迹和博物馆最吸引我",
+    "expected": {
+      "category": "interest",
+      "value": "古迹和博物馆",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "b09",
+    "group": "paraphrase",
+    "text": "我对逛街毫无兴趣",
+    "expected": {
+      "category": "interest",
+      "value": "逛街",
+      "polarity": "negative"
+    }
+  },
+  {
+    "id": "b10",
+    "group": "paraphrase",
+    "text": "摄影是我最大的爱好",
+    "expected": {
+      "category": "interest",
+      "value": "摄影",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "b11",
+    "group": "paraphrase",
+    "text": "我特别反感人挤人的地方",
+    "expected": {
+      "category": "interest",
+      "value": "人挤人的地方",
+      "polarity": "negative"
+    }
+  },
+  {
+    "id": "b12",
+    "group": "paraphrase",
+    "text": "用轮椅代步",
+    "expected": {
+      "category": "mobility",
+      "value": "轮椅",
+      "polarity": "negative"
+    }
+  },
+  {
+    "id": "b13",
+    "group": "paraphrase",
+    "text": "上下楼梯对我来说很吃力",
+    "expected": {
+      "category": "mobility",
+      "value": "爬楼梯",
+      "polarity": "negative"
+    }
+  },
+  {
+    "id": "b14",
+    "group": "paraphrase",
+    "text": "走一小段路我就喘",
+    "expected": {
+      "category": "mobility",
+      "value": "走太久",
+      "polarity": "negative"
+    }
+  },
+  {
+    "id": "b15",
+    "group": "paraphrase",
+    "text": "行程别排太满",
+    "expected": {
+      "category": "pace",
+      "value": "慢",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "b16",
+    "group": "paraphrase",
+    "text": "我倾向于悠闲一点的节奏",
+    "expected": {
+      "category": "pace",
+      "value": "慢",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "b17",
+    "group": "paraphrase",
+    "text": "我习惯紧凑的行程",
+    "expected": {
+      "category": "pace",
+      "value": "快",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "b18",
+    "group": "paraphrase",
+    "text": "这次要和爸妈同行",
+    "expected": {
+      "category": "companion",
+      "value": "老人",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "b19",
+    "group": "paraphrase",
+    "text": "这趟旅程有小孩随行",
+    "expected": {
+      "category": "companion",
+      "value": "孩子",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "b20",
+    "group": "paraphrase",
+    "text": "这趟打算独自出行",
+    "expected": {
+      "category": "companion",
+      "value": "独自",
+      "polarity": "positive"
+    }
+  },
+  {
+    "id": "c01",
+    "group": "non_personal",
+    "text": "今天天气怎么样",
+    "expected": null
+  },
+  {
+    "id": "c02",
+    "group": "non_personal",
+    "text": "帮我查一下明天去上海的航班",
+    "expected": null
+  },
+  {
+    "id": "c03",
+    "group": "non_personal",
+    "text": "东京有哪些值得去的景点",
+    "expected": null
+  },
+  {
+    "id": "c04",
+    "group": "non_personal",
+    "text": "这家酒店多少钱",
+    "expected": null
+  },
+  {
+    "id": "c05",
+    "group": "non_personal",
+    "text": "推荐几家好吃的餐厅",
+    "expected": null
+  },
+  {
+    "id": "c06",
+    "group": "non_personal",
+    "text": "行程安排得怎么样了",
+    "expected": null
+  },
+  {
+    "id": "c07",
+    "group": "non_personal",
+    "text": "我朋友推荐了这家店",
+    "expected": null
+  },
+  {
+    "id": "c08",
+    "group": "non_personal",
+    "text": "我老公觉得这样安排很好",
+    "expected": null
+  },
+  {
+    "id": "c09",
+    "group": "non_personal",
+    "text": "我爸妈下周来北京",
+    "expected": null
+  },
+  {
+    "id": "c10",
+    "group": "non_personal",
+    "text": "我同事说这家酒店不错",
+    "expected": null
+  },
+  {
+    "id": "c11",
+    "group": "non_personal",
+    "text": "这个博物馆开放到几点",
+    "expected": null
+  },
+  {
+    "id": "c12",
+    "group": "non_personal",
+    "text": "帮我预订一间双人房",
+    "expected": null
+  },
+  {
+    "id": "d01",
+    "group": "d",
+    "text": "我提重物没问题",
+    "expected": null
+  },
+  {
+    "id": "d02",
+    "group": "d",
+    "text": "我爬楼梯没问题",
+    "expected": null
+  },
+  {
+    "id": "d03",
+    "group": "d",
+    "text": "我站太久没问题",
+    "expected": null
+  },
+  {
+    "id": "d04",
+    "group": "d",
+    "text": "我走太久没问题",
+    "expected": null
+  },
+  {
+    "id": "d05",
+    "group": "d",
+    "text": "我和朋友聊天",
+    "expected": null
+  },
+  {
+    "id": "d06",
+    "group": "d",
+    "text": "我和家人商量一下",
+    "expected": null
+  },
+  {
+    "id": "d07",
+    "group": "d",
+    "text": "我跟朋友吃饭",
+    "expected": null
+  },
+  {
+    "id": "d08",
+    "group": "d",
+    "text": "我对海鲜不过敏",
+    "expected": null
+  },
+  {
+    "id": "d09",
+    "group": "d",
+    "text": "我对花生不过敏",
+    "expected": null
+  },
+  {
+    "id": "d10",
+    "group": "d",
+    "text": "我喜欢这个安排",
+    "expected": null
+  },
+  {
+    "id": "d11",
+    "group": "d",
+    "text": "我喜欢这家酒店",
+    "expected": null
+  },
+  {
+    "id": "d12",
+    "group": "d",
+    "text": "我喜欢这样的行程",
+    "expected": null
+  },
+  {
+    "id": "d13",
+    "group": "d",
+    "text": "我室友不想太累",
+    "expected": null
+  },
+  {
+    "id": "d14",
+    "group": "d",
+    "text": "这个团不想太累",
+    "expected": null
+  },
+  {
+    "id": "d15",
+    "group": "d",
+    "text": "我不能提重物",
+    "expected": {"category": "mobility", "value": "提重物", "polarity": "negative"}
+  },
+  {
+    "id": "d16",
+    "group": "d",
+    "text": "我走不了很长的路",
+    "expected": {"category": "mobility", "value": "走太久", "polarity": "negative"}
+  },
+  {
+    "id": "d17",
+    "group": "d",
+    "text": "我走路比较慢",
+    "expected": {"category": "mobility", "value": "走路比较慢", "polarity": "negative"}
+  },
+  {
+    "id": "d18",
+    "group": "d",
+    "text": "我行动不便",
+    "expected": {"category": "mobility", "value": "行动不便", "polarity": "negative"}
+  },
+  {
+    "id": "d19",
+    "group": "d",
+    "text": "我腿脚不太好",
+    "expected": {"category": "mobility", "value": "腿脚不好", "polarity": "negative"}
+  },
+  {
+    "id": "d20",
+    "group": "d",
+    "text": "我需要使用轮椅",
+    "expected": {"category": "mobility", "value": "轮椅", "polarity": "negative"}
+  },
+  {
+    "id": "d21",
+    "group": "d",
+    "text": "我和朋友一起去成都",
+    "expected": {"category": "companion", "value": "朋友", "polarity": "positive"}
+  },
+  {
+    "id": "d22",
+    "group": "d",
+    "text": "我吃素",
+    "expected": {"category": "diet", "value": "素食", "polarity": "negative"}
+  },
+  {
+    "id": "d23",
+    "group": "d",
+    "text": "我坚持吃素",
+    "expected": {"category": "diet", "value": "素食", "polarity": "negative"}
+  },
+  {
+    "id": "d24",
+    "group": "d",
+    "text": "我吃斋",
+    "expected": {"category": "diet", "value": "素食", "polarity": "negative"}
+  },
+  {
+    "id": "d25",
+    "group": "d",
+    "text": "我喜欢博物馆",
+    "expected": {"category": "interest", "value": "博物馆", "polarity": "positive"}
+  },
+  {
+    "id": "d26",
+    "group": "d",
+    "text": "我不想太累",
+    "expected": {"category": "pace", "value": "慢", "polarity": "positive"}
+  },
+  {
+    "id": "d27",
+    "group": "d",
+    "text": "这次别太赶",
+    "expected": {"category": "pace", "value": "慢", "polarity": "positive"}
+  },
+  {
+    "id": "d28",
+    "group": "d",
+    "text": "行程轻松一点",
+    "expected": {"category": "pace", "value": "慢", "polarity": "positive"}
+  }
+]

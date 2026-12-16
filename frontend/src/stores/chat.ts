@@ -239,6 +239,28 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
         ],
       }
       break
+    case 'memory_applied': {
+      const entries = Array.isArray(payload) ? payload : []
+      const feed = [...state.feed]
+      for (const entry of entries) {
+        if (!entry || typeof entry !== 'object') continue
+        const memoryId = String((entry as Record<string, unknown>).id || '')
+        if (!memoryId) continue
+        if (feed.some((item) => item.kind === 'undo' && item.memoryId === memoryId)) continue
+        const rawText = (entry as Record<string, unknown>).text
+        const text = typeof rawText === 'string' && rawText.trim()
+          ? `已记住：${rawText.trim()}`
+          : '已记住这条偏好'
+        feed.push({
+          id: itemId('undo'),
+          kind: 'undo',
+          memoryId,
+          text,
+        })
+      }
+      next = { ...next, feed }
+      break
+    }
     case 'confirm_required':
       next = {
         ...next,
@@ -320,6 +342,15 @@ export function stopChat(state: ChatState): ChatState {
     feed: hasStopped
       ? state.feed
       : [...state.feed, { id: itemId('stopped'), kind: 'notice', text: '已停止', tone: 'neutral' }],
+  }
+}
+
+export function removeMemoryCard(state: ChatState, memoryId: string): ChatState {
+  return {
+    ...state,
+    feed: state.feed.filter(
+      (item) => !(item.kind === 'undo' && item.memoryId === memoryId),
+    ),
   }
 }
 
