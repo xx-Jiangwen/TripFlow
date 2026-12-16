@@ -465,15 +465,29 @@ def test_statement_eval_fixture_counts_report_and_wrong_hit_exit(capsys, tmp_pat
 def test_semantic_thresholds_come_from_config_and_env(monkeypatch, tmp_path):
     monkeypatch.delenv("TRIPFLOW_SEMANTIC_NEAR", raising=False)
     monkeypatch.delenv("TRIPFLOW_SEMANTIC_SAME", raising=False)
-    cfg = semantic_config({"memory": {"semantic": {"near": 0.4, "same": 0.9}}})
-    assert cfg == {"near": 0.4, "same": 0.9}
+    monkeypatch.delenv("TRIPFLOW_SEMANTIC_LLM_PARSE", raising=False)
+    monkeypatch.delenv("TRIPFLOW_SEMANTIC_LLM_RELATION", raising=False)
+    cfg = semantic_config({"memory": {"semantic": {
+        "near": 0.4, "same": 0.9, "llm_parse": False, "llm_relation": False,
+    }}})
+    assert cfg == {
+        "near": 0.4, "same": 0.9, "llm_parse": False, "llm_relation": False,
+    }
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_NEAR", "0.55")
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_SAME", "0.91")
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_PARSE", "true")
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_RELATION", "1")
     overridden = semantic_config({"memory": {"semantic": {"near": 0.4, "same": 0.9}}})
-    assert overridden == {"near": 0.55, "same": 0.91}
+    assert overridden == {
+        "near": 0.55, "same": 0.91,
+        "llm_parse": True, "llm_relation": True,
+    }
     monkeypatch.delenv("TRIPFLOW_SEMANTIC_NEAR")
     monkeypatch.delenv("TRIPFLOW_SEMANTIC_SAME")
-    assert semantic_config() == {"near": 0.40, "same": 0.86}
+    monkeypatch.delenv("TRIPFLOW_SEMANTIC_LLM_PARSE")
+    monkeypatch.delenv("TRIPFLOW_SEMANTIC_LLM_RELATION")
+    assert semantic_config()["near"] == 0.40
+    assert semantic_config()["same"] == 0.86
 
 
 # ---------------------------------------------------------------------------
@@ -903,8 +917,10 @@ async def test_ask_conflict_question_does_not_pause_and_replace_answer_uses_no_m
 
 @pytest.mark.asyncio
 async def test_ask_same_question_merge_archives_new_and_appends_quote_without_model(
-    api_pool,
+    api_pool, monkeypatch,
 ):
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_PARSE", "false")
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_RELATION", "false")
     base = MemoryStore(api_pool)
     old = (await base.apply_explicit("ask-merge-owner", "我喜欢参观博物馆"))[0]
     fake = FakeSimilaritySearch({"interest": [(old.id, 0.95)]})

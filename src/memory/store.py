@@ -14,12 +14,14 @@ from typing import Any
 from src.memory.matching import (
     ExistingMemory,
     MemoryQuestion,
+    WritePlan,
     build_question,
     decide_write,
     match_answer,
 )
 from src.memory.models import MemoryCandidate, MemoryItem
 from src.memory.rules import (
+    MULTI_VALUED_CATEGORIES,
     canonical_key,
     canonical_phrase,
     canonical_value,
@@ -27,11 +29,14 @@ from src.memory.rules import (
     evidence_quotes_user,
     explicit_memories,
     has_correction_cue,
+    human_value,
     is_sensitive,
     normalize_category,
+    polarity as value_polarity,
     value_text,
 )
 from src.memory.semantic import semantic_config
+from src.memory.semantic_llm import classify_relations_with_llm
 from src.trips.errors import Conflict, NotFound
 
 logger = logging.getLogger("tripflow")
@@ -345,10 +350,32 @@ class MemoryStore:
         turn_index: int | None = None,
         trip_id: str | None = None,
         allow_questions: bool = True,
+        parsed_statements: list[Any] | None = None,
+        llm: Any = None,
+        semantic: dict[str, Any] | None = None,
     ) -> ExplicitWriteOutcome:
-        """Persist explicit statements and plan the 2A write-time questions."""
+        """Persist explicit statements and plan write-time questions (2A/2B)."""
         outcome = ExplicitWriteOutcome()
-        statements = explicit_memories(text)
+        statements = list(explicit_memories(text))
+        if parsed_statements:
+            seen = {
+                (
+                    item.category,
+                    canonical_key(item.category, item.value)
+                    or canonical_value(item.value),
+                )
+                for item in statements
+            }
+            for item in parsed_statements:
+                marker = (
+                    item.category,
+                    canonical_key(item.category, item.value)
+                    or canonical_value(item.value),
+                )
+                if marker in seen:
+                    continue
+                seen.add(marker)
+                statements.append(item)
         if not statements:
             if has_correction_cue(text):
                 outcome.unresolved_correction = True
@@ -360,7 +387,9 @@ class MemoryStore:
                 })
             return outcome
 
-        thresholds = self.semantic_thresholds()
+        thresholds = semantic_config(
+            self.semantic if semantic is None else semantic,
+        )
         for statement in statements:
             scope = default_scope(statement.category)
             effective_trip = trip_id if scope == "trip" else None
@@ -395,6 +424,97 @@ class MemoryStore:
                 correction=statement.correction,
                 same_threshold=thresholds["same"],
             )
+            classifier = "rules"
+            new_key = canonical_key(statement.category, statement.value)
+            band_candidates = [
+                item for item in existing
+                if item.similarity is not None
+                and item.similarity >= float(thresholds["near"])
+                and item.key != new_key
+            ]
+            if (
+                bool(thresholds.get("llm_relation"))
+                and llm is not None
+                and statement.category in MULTI_VALUED_CATEGORIES
+                and not statement.correction
+                and plan.relation in {"same?", "compatible"}
+                and band_candidates
+            ):
+                ranked = sorted(
+                    band_candidates,
+                    key=lambda item: (
+                        item.similarity if item.similarity is not None else -1.0,
+                        item.updated_at or "",
+                    ),
+                    reverse=True,
+                )[:3]
+                new_payload = {
+                    "category": statement.category,
+                    "value": human_value(statement.category, statement.value),
+                    "canonical": canonical_phrase(
+                        statement.category, statement.value,
+                    ) or "",
+                    "polarity": value_polarity(
+                        statement.category, statement.value,
+                    ),
+                    "quote": statement.evidence,
+                }
+                existing_payload = [
+                    {
+                        "id": item.id,
+                        "category": item.category,
+                        "value": human_value(item.category, item.value),
+                        "canonical": canonical_phrase(
+                            item.category, item.value,
+                        ) or "",
+                        "polarity": item.polarity,
+                        "quote": item.quote,
+                    }
+                    for item in ranked
+                ]
+                relation_map = await classify_relations_with_llm(
+                    llm, new_payload, existing_payload,
+                )
+                classifier = "llm_relation"
+                if relation_map is None:
+                    plan = WritePlan(
+                        "compatible",
+                        create=True,
+                        reason="row7_llm_relation_fallback",
+                    )
+                else:
+                    chosen = next(
+                        (
+                            (item, relation_map.get(item.id))
+                            for item in ranked
+                            if relation_map.get(item.id) in {"same", "conflict"}
+                        ),
+                        None,
+                    )
+                    if chosen is None:
+                        plan = WritePlan(
+                            "compatible",
+                            create=True,
+                            reason="row7_llm_relation_compatible",
+                        )
+                    else:
+                        chosen_item, relation = chosen
+                        if relation == "same":
+                            plan = WritePlan(
+                                "same?",
+                                create=True,
+                                question_kind="same",
+                                question_against=chosen_item.id,
+                                reason="row6_llm_relation_same",
+                            )
+                        else:
+                            plan = WritePlan(
+                                "conflict",
+                                create=True,
+                                question_kind="conflict",
+                                question_against=chosen_item.id,
+                                reason="row6_llm_relation_conflict",
+                            )
             outcome.trace.append({
                 "category": statement.category,
                 "relation": plan.relation,
@@ -405,6 +525,7 @@ class MemoryStore:
                 ),
                 "question": plan.question_kind or "",
                 "reason": plan.reason,
+                "classifier": classifier,
                 "status": "OK",
             })
 
@@ -455,11 +576,16 @@ class MemoryStore:
     async def apply_explicit(self, user_id: str, text: str, *,
                              conversation_id: str | None = None,
                              turn_index: int | None = None,
-                             trip_id: str | None = None) -> list[MemoryItem]:
+                             trip_id: str | None = None,
+                             parsed_statements: list[Any] | None = None,
+                             llm: Any = None,
+                             semantic: dict[str, Any] | None = None,
+                             ) -> list[MemoryItem]:
         """Persist only explicit statements; this is the active-write rule."""
         outcome = await self.apply_explicit_detailed(
             user_id, text, conversation_id=conversation_id,
             turn_index=turn_index, trip_id=trip_id,
+            parsed_statements=parsed_statements, llm=llm, semantic=semantic,
         )
         return outcome.applied
 

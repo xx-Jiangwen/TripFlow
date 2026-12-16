@@ -1,0 +1,846 @@
+{
+  "kind": "parse",
+  "model": "deepseek-v4.1-flash-1214",
+  "prompt_version": 1,
+  "results": {
+    "a01": {
+      "raw": {
+        "memories": [
+          {
+            "category": "diet",
+            "value": "虾",
+            "polarity": "negative",
+            "evidence": "我对虾过敏"
+          }
+        ]
+      },
+      "error": null
+    },
+    "a02": {
+      "raw": {
+        "memories": [
+          {
+            "category": "diet",
+            "value": "花生",
+            "polarity": "negative",
+            "evidence": "我吃花生会过敏"
+          }
+        ]
+      },
+      "error": null
+    },
+    "a03": {
+      "raw": {
+        "memories": [
+          {
+            "category": "home",
+            "value": "上海",
+            "polarity": "positive",
+            "evidence": "我的家在上海"
+          }
+        ]
+      },
+      "error": null
+    },
+    "a04": {
+      "raw": {
+        "memories": [
+          {
+            "category": "interest",
+            "value": "山水风景",
+            "polarity": "positive",
+            "evidence": "我更喜欢山水风景"
+          }
+        ]
+      },
+      "error": null
+    },
+    "a05": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "a06": {
+      "raw": {
+        "memories": [
+          {
+            "category": "interest",
+            "value": "人多的地方",
+            "polarity": "negative",
+            "evidence": "我讨厌人多的地方"
+          }
+        ]
+      },
+      "error": null
+    },
+    "a07": {
+      "raw": {
+        "memories": [
+          {
+            "category": "mobility",
+            "value": "腿脚不好",
+            "polarity": "negative",
+            "evidence": "我腿脚不太好"
+          }
+        ]
+      },
+      "error": null
+    },
+    "a08": {
+      "raw": {
+        "memories": [
+          {
+            "category": "mobility",
+            "value": "行动不便",
+            "polarity": "negative",
+            "evidence": "腿脚不便"
+          }
+        ]
+      },
+      "error": null
+    },
+    "a09": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "a10": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "a11": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "a12": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "a13": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "a14": {
+      "raw": {
+        "memories": [
+          {
+            "category": "pace",
+            "value": "慢",
+            "polarity": "positive",
+            "evidence": "我喜欢慢节奏旅行"
+          }
+        ]
+      },
+      "error": null
+    },
+    "a15": {
+      "raw": {
+        "memories": [
+          {
+            "category": "diet",
+            "value": "牛肉",
+            "polarity": "positive",
+            "evidence": "我能吃牛肉"
+          }
+        ]
+      },
+      "error": null
+    },
+    "a16": {
+      "raw": {
+        "memories": [
+          {
+            "category": "home",
+            "value": "杭州",
+            "polarity": "positive",
+            "evidence": "我住在杭州"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b01": {
+      "raw": {
+        "memories": [
+          {
+            "category": "diet",
+            "value": "海鲜",
+            "polarity": "negative",
+            "evidence": "海鲜我一概不碰"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b02": {
+      "raw": {
+        "memories": [
+          {
+            "category": "diet",
+            "value": "带壳水产",
+            "polarity": "negative",
+            "evidence": "带壳的水产我都不能吃"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b03": {
+      "raw": {
+        "memories": [
+          {
+            "category": "diet",
+            "value": "牛肉",
+            "polarity": "positive",
+            "evidence": "牛肉我可以吃"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b04": {
+      "raw": {
+        "memories": [
+          {
+            "category": "diet",
+            "value": "花生",
+            "polarity": "negative",
+            "evidence": "花生会导致我过敏"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b05": {
+      "raw": {
+        "memories": [
+          {
+            "category": "home",
+            "value": "成都",
+            "polarity": "positive",
+            "evidence": "我籍贯成都"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b06": {
+      "raw": {
+        "memories": [
+          {
+            "category": "home",
+            "value": "西安",
+            "polarity": "positive",
+            "evidence": "我老家在西安"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b07": {
+      "raw": {
+        "memories": [
+          {
+            "category": "home",
+            "value": "杭州",
+            "polarity": "positive",
+            "evidence": "我目前定居杭州"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b08": {
+      "raw": {
+        "memories": [
+          {
+            "category": "interest",
+            "value": "古迹和博物馆",
+            "polarity": "positive",
+            "evidence": "古迹和博物馆最吸引我"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b09": {
+      "raw": {
+        "memories": [
+          {
+            "category": "interest",
+            "value": "逛街",
+            "polarity": "negative",
+            "evidence": "我对逛街毫无兴趣"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b10": {
+      "raw": {
+        "memories": [
+          {
+            "category": "interest",
+            "value": "摄影",
+            "polarity": "positive",
+            "evidence": "摄影是我最大的爱好"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b11": {
+      "raw": {
+        "memories": [
+          {
+            "category": "interest",
+            "value": "人多的地方",
+            "polarity": "negative",
+            "evidence": "我特别反感人挤人的地方"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b12": {
+      "raw": {
+        "memories": [
+          {
+            "category": "mobility",
+            "value": "轮椅",
+            "polarity": "negative",
+            "evidence": "用轮椅代步"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b13": {
+      "raw": {
+        "memories": [
+          {
+            "category": "mobility",
+            "value": "爬楼梯",
+            "polarity": "negative",
+            "evidence": "上下楼梯对我来说很吃力"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b14": {
+      "raw": {
+        "memories": [
+          {
+            "category": "mobility",
+            "value": "走太久",
+            "polarity": "negative",
+            "evidence": "走一小段路我就喘"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b15": {
+      "raw": {
+        "memories": [
+          {
+            "category": "pace",
+            "value": "慢",
+            "polarity": "positive",
+            "evidence": "行程别排太满"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b16": {
+      "raw": {
+        "memories": [
+          {
+            "category": "pace",
+            "value": "慢",
+            "polarity": "positive",
+            "evidence": "我倾向于悠闲一点的节奏"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b17": {
+      "raw": {
+        "memories": [
+          {
+            "category": "pace",
+            "value": "快",
+            "polarity": "positive",
+            "evidence": "我习惯紧凑的行程"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b18": {
+      "raw": {
+        "memories": [
+          {
+            "category": "companion",
+            "value": "老人",
+            "polarity": "positive",
+            "evidence": "这次要和爸妈同行"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b19": {
+      "raw": {
+        "memories": [
+          {
+            "category": "companion",
+            "value": "孩子",
+            "polarity": "positive",
+            "evidence": "这趟旅程有小孩随行"
+          }
+        ]
+      },
+      "error": null
+    },
+    "b20": {
+      "raw": {
+        "memories": [
+          {
+            "category": "companion",
+            "value": "独自",
+            "polarity": "positive",
+            "evidence": "这趟打算独自出行"
+          }
+        ]
+      },
+      "error": null
+    },
+    "c01": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "c02": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "c03": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "c04": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "c05": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "c06": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "c07": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "c08": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "c09": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "c10": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "c11": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "c12": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "d01": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "d02": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "d03": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "d04": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "d05": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "d06": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "d07": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "d08": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "d09": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "d10": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "d11": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "d12": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "d13": {
+      "raw": {
+        "memories": [
+          null
+        ]
+      },
+      "error": null
+    },
+    "d14": {
+      "raw": {
+        "memories": [
+          {
+            "category": "pace",
+            "value": "慢",
+            "polarity": "positive",
+            "evidence": "这个团不想太累"
+          }
+        ]
+      },
+      "error": null
+    },
+    "d15": {
+      "raw": {
+        "memories": [
+          {
+            "category": "mobility",
+            "value": "提重物",
+            "polarity": "negative",
+            "evidence": "我不能提重物"
+          }
+        ]
+      },
+      "error": null
+    },
+    "d16": {
+      "raw": {
+        "memories": [
+          {
+            "category": "mobility",
+            "value": "走太久",
+            "polarity": "negative",
+            "evidence": "我走不了很长的路"
+          }
+        ]
+      },
+      "error": null
+    },
+    "d17": {
+      "raw": {
+        "memories": [
+          {
+            "category": "mobility",
+            "value": "走太久",
+            "polarity": "negative",
+            "evidence": "我走路比较慢"
+          }
+        ]
+      },
+      "error": null
+    },
+    "d18": {
+      "raw": {
+        "memories": [
+          {
+            "category": "mobility",
+            "value": "行动不便",
+            "polarity": "negative",
+            "evidence": "我行动不便"
+          }
+        ]
+      },
+      "error": null
+    },
+    "d19": {
+      "raw": {
+        "memories": [
+          {
+            "category": "mobility",
+            "value": "腿脚不好",
+            "polarity": "negative",
+            "evidence": "我腿脚不太好"
+          }
+        ]
+      },
+      "error": null
+    },
+    "d20": {
+      "raw": {
+        "memories": [
+          {
+            "category": "mobility",
+            "value": "轮椅",
+            "polarity": "negative",
+            "evidence": "我需要使用轮椅"
+          }
+        ]
+      },
+      "error": null
+    },
+    "d21": {
+      "raw": {
+        "memories": [
+          {
+            "category": "companion",
+            "value": "朋友",
+            "polarity": "positive",
+            "evidence": "我和朋友一起去成都"
+          },
+          {
+            "category": "home",
+            "value": "成都",
+            "polarity": "positive",
+            "evidence": "一起去成都"
+          }
+        ]
+      },
+      "error": null
+    },
+    "d22": {
+      "raw": {
+        "memories": [
+          {
+            "category": "diet",
+            "value": "素食",
+            "polarity": "negative",
+            "evidence": "我吃素"
+          }
+        ]
+      },
+      "error": null
+    },
+    "d23": {
+      "raw": {
+        "memories": [
+          {
+            "category": "diet",
+            "value": "吃素",
+            "polarity": "negative",
+            "evidence": "我坚持吃素"
+          }
+        ]
+      },
+      "error": null
+    },
+    "d24": {
+      "raw": {
+        "memories": [
+          {
+            "category": "diet",
+            "value": "吃素",
+            "polarity": "negative",
+            "evidence": "我吃斋"
+          }
+        ]
+      },
+      "error": null
+    },
+    "d25": {
+      "raw": {
+        "memories": [
+          {
+            "category": "interest",
+            "value": "博物馆",
+            "polarity": "positive",
+            "evidence": "我喜欢博物馆"
+          }
+        ]
+      },
+      "error": null
+    },
+    "d26": {
+      "raw": {
+        "memories": [
+          {
+            "category": "pace",
+            "value": "慢",
+            "polarity": "positive",
+            "evidence": "我不想太累"
+          }
+        ]
+      },
+      "error": null
+    },
+    "d27": {
+      "raw": {
+        "memories": [
+          {
+            "category": "pace",
+            "value": "慢",
+            "polarity": "positive",
+            "evidence": "这次别太赶"
+          }
+        ]
+      },
+      "error": null
+    },
+    "d28": {
+      "raw": {
+        "memories": [
+          {
+            "category": "pace",
+            "value": "慢",
+            "polarity": "positive",
+            "evidence": "行程轻松一点"
+          }
+        ]
+      },
+      "error": null
+    }
+  }
+}

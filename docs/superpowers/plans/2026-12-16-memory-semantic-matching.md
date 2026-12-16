@@ -207,7 +207,7 @@ Rules:
 
 #### 2B.1 LLM parse fallback
 
-- **Trigger**: a deterministic pre-filter (first-person or trip subject plus a personal-fact cue) fires and the rules produced nothing for that clause. The pre-filter may be loose; a miss only means "not remembered".
+- **Trigger**: a deterministic pre-filter (first-person or trip subject plus a personal-fact cue) fires and the rules produced nothing for that clause. The pre-filter may be loose; a miss only means "not remembered". It must pass all 20 rule-miss statements `b01`–`b20`; report its pass rate on the `c` and `d` rows.
 - **Call**: the existing LLM client, JSON only, temperature 0, a `purpose` for token attribution. It runs concurrently with the Turn Resolver so it does not add first-token latency.
 - **Output** per clause: `{category, value, polarity, evidence}` or `null`.
 - **Host validation**, all required, otherwise the result is dropped (the existing background extraction may still propose it):
@@ -227,8 +227,8 @@ Rules:
 #### 2B.3 Evals and gates
 
 - **Relation**: run the classifier over the 36 on-topic pairs of the relabelled fixture (offline from recorded outputs by default; `--live` records to `evals/fixtures_memory_semantic/llm_relations.json`). Report overall accuracy on the 36, per-class accuracy, the confusion matrix, the number of `conflict` → `compatible` errors, and the same numbers for the 18 multi-valued pairs where the classifier is actually used. **Gate**: overall ≥ 85% and `conflict` → `compatible` ≤ 1. Pass → `llm_relation` defaults to true; fail → false, and the band keeps asking in the high-similarity range.
-- **Parse**: run the parser over the 20 rule-miss statements and the 12 non-personal sentences. Report exact-match accuracy (category, value, polarity) on the 20 and the false-positive count on the 12. **Gate**: ≥ 90% and ≤ 1 false positive. Pass → `llm_parse` defaults to true; fail → false.
-- **Disagreement report**: for all 48 statements print rule result, model result and expected, with a verdict for each disagreement. A disagreement is either a rule gap (fix the rule, add a test) or a model error (keep the rule). Remaining disagreements are listed in the report.
+- **Parse**: run the parser over the 20 rule-miss statements and the 12 non-personal sentences. Report exact-match accuracy (category, value, polarity) on the 20 and the false-positive count on the 12. Also run the 28 adversarial `d` rows and report their false-positive count. **Gate**: ≥ 90% on the 20, ≤ 1 false positive on the 12, and ≤ 2 on the `d` rows. Pass → `llm_parse` defaults to true; fail → false.
+- **Disagreement report**: for all 76 statements print rule result, model result and expected, with a verdict for each disagreement. A disagreement is either a rule gap (fix the rule, add a test) or a model error (keep the rule). Remaining disagreements are listed in the report.
 - **Latency**: on a test backend on another port, measure first-token time for a turn that triggers the parse fallback, flag on and off, 3 runs each.
 
 #### 2B.4 Tests, trace, docs
@@ -239,8 +239,8 @@ Rules:
 
 ## Constraints (Stage 2)
 
-- **Model calls.** 2A: no chat model calls; at most 10 real embedding requests (canonical phrases for 48 pairs and the retrieval fixture). 2B: at most 100 chat model calls in total (relation 36, parse 48). No Tianyi or Ctrip calls.
-- **Quota.** If the chat model quota is exhausted (403 / 429), switch `config/models.yaml` to the model `deepseek-v4.1-flash-1214`. The user authorised this for Stage 2 only. Change only the model id and report the exact diff. `config/models.yaml` carries the user's uncommitted changes: do not revert or reformat anything else in it.
+- **Model calls.** 2A: no chat model calls; at most 10 real embedding requests (canonical phrases for 48 pairs and the retrieval fixture). 2B: at most 120 chat model calls in total (relation 36, parse 76). No Tianyi or Ctrip calls.
+- **Quota.** The chat model `kimi-k3.1-pro` returned `403 Free quota exhausted` on 2026-12-16 (one-call probe), so 2B starts by switching `config/models.yaml` to the model `deepseek-v4.1-flash-1214`; the user authorised this switch. Change only the model id, keep `temperature: null` unless the provider rejects it, and report the exact diff. Probe the new model with one tiny call before any eval; if the probe fails, stop and report without running the evals and without trying other models. `config/models.yaml` carries the user's uncommitted changes: do not revert or reformat anything else in it.
 - Do not stop or restart the shared Elasticsearch on 9200, the backend on 8000 or the frontend on 5173. To exercise a running backend, start one on another port with the test configuration.
 - Never read, print or modify `.env`; the key is used only in-process through `python-dotenv`. Never put key material in code, logs or the report.
 - Tests use the test database and the test index prefix only.

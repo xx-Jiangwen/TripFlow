@@ -29,8 +29,10 @@ from src.plugin_host.outcome import Artifact, ToolStatus, failure
 from src.plugin_host.manifest import tool_name
 from src.plugin_host.runtime import PluginHost
 from src.memory.extraction import schedule_memory_extraction
-from src.memory.rules import human_value
+from src.memory.rules import human_value, parse_trigger_clauses
 from src.memory.search import ElasticSearchIndex
+from src.memory.semantic import semantic_config
+from src.memory.semantic_llm import parse_memories_with_llm
 from src.memory.store import (
     ExplicitWriteOutcome,
     MemoryChoiceResult,
@@ -557,6 +559,7 @@ async def agent_chat(
 
     resume: tuple[str, dict[str, Any]] | None = None
     resolution: TurnResolution | None = None
+    parsed_statements: list[Any] = []
     if req.confirm is not None:
         cid, pending = await store.take_pending_confirm(
             principal, req.confirm.call_id, req.session_id,
@@ -635,33 +638,75 @@ async def agent_chat(
                 )
             # Not an answer: ask once, keep both, and continue this turn.
             trace.record_memory("question", "closed_unanswered", "SKIPPED")
-        if hasattr(store, "resolver_context"):
-            resolver = TurnResolver(
-                store,
-                getattr(runner, "resolver_llm", None),
-                ResolverConfig(
-                    confidence_threshold=runner.config.resolver_confidence_threshold,
-                    timeout_s=runner.config.resolver_timeout_s,
-                ),
-                history_index=getattr(runner, "history_searcher", None),
-            )
-            with use_trace(trace), use_model_purpose("resolver"):
-                resolution = await resolver.resolve(
-                    principal, turn.conversation_id,
-                    message=message, turn_index=turn.turn_index,
-                    history=turn.history,
+        parse_task: asyncio.Task | None = None
+        try:
+            semantic_cfg = semantic_config(getattr(memory_store, "semantic", None))
+            parse_llm = getattr(runner, "memory_llm", None)
+            if semantic_cfg.get("llm_parse") and parse_llm is not None:
+                parse_clauses = parse_trigger_clauses(message)
+                if parse_clauses:
+                    async def _parse_fallback() -> list[Any]:
+                        with use_trace(trace):
+                            return await parse_memories_with_llm(
+                                parse_llm, message, clauses=parse_clauses,
+                            )
+
+                    parse_task = asyncio.create_task(_parse_fallback())
+        except Exception as exc:  # noqa: BLE001 - parse fallback never blocks a turn
+            logger.warning("[memory] parse task setup failed: %s", type(exc).__name__)
+        resolver_error: BaseException | None = None
+        try:
+            if hasattr(store, "resolver_context"):
+                resolver = TurnResolver(
+                    store,
+                    getattr(runner, "resolver_llm", None),
+                    ResolverConfig(
+                        confidence_threshold=runner.config.resolver_confidence_threshold,
+                        timeout_s=runner.config.resolver_timeout_s,
+                    ),
+                    history_index=getattr(runner, "history_searcher", None),
                 )
-        else:
-            # Lightweight test stores can still exercise the downstream loop.
-            resolution = TurnResolution(
-                intent=TurnIntent(
-                    kind="continue", rewritten=message,
-                    source="fallback", confidence=0.0,
-                    trace={"model_used": False},
-                ),
-                topic=None,
-                topics=[],
-            )
+                with use_trace(trace), use_model_purpose("resolver"):
+                    resolution = await resolver.resolve(
+                        principal, turn.conversation_id,
+                        message=message, turn_index=turn.turn_index,
+                        history=turn.history,
+                    )
+            else:
+                # Lightweight test stores can still exercise the downstream loop.
+                resolution = TurnResolution(
+                    intent=TurnIntent(
+                        kind="continue", rewritten=message,
+                        source="fallback", confidence=0.0,
+                        trace={"model_used": False},
+                    ),
+                    topic=None,
+                    topics=[],
+                )
+        except BaseException as exc:
+            resolver_error = exc
+            raise
+        finally:
+            if resolver_error is not None and parse_task is not None:
+                if not parse_task.done():
+                    parse_task.cancel()
+                await asyncio.gather(parse_task, return_exceptions=True)
+        if (
+            parse_task is not None
+            and resolution is not None
+            and resolution.paused
+        ):
+            # The paused stream never writes memories, so do not leave a parse
+            # call running (or start one) for a turn that only asks a question.
+            if not parse_task.done():
+                parse_task.cancel()
+            await asyncio.gather(parse_task, return_exceptions=True)
+        elif parse_task is not None:
+            try:
+                parsed_statements = await parse_task
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[memory] parse fallback failed: %s", type(exc).__name__)
+                parsed_statements = []
 
     current = await store.current_context(principal, turn.conversation_id)
     topic_id = current.get("current_topic_id")
@@ -680,11 +725,14 @@ async def agent_chat(
         trace.record_memory("explicit", "skipped_resolver_paused", "SKIPPED")
     elif resume is None:
         try:
-            memory_outcome = await memory_store.apply_explicit_detailed(
-                principal, message,
-                conversation_id=cid, turn_index=tix, trip_id=trip_id,
-                allow_questions=True,
-            )
+            with use_trace(trace):
+                memory_outcome = await memory_store.apply_explicit_detailed(
+                    principal, message,
+                    conversation_id=cid, turn_index=tix, trip_id=trip_id,
+                    allow_questions=True,
+                    parsed_statements=parsed_statements,
+                    llm=getattr(runner, "memory_llm", None),
+                )
         except Exception as exc:  # noqa: BLE001 - memory failures never block the turn
             logger.warning("[memory] explicit write failed: %s", type(exc).__name__)
     for note in memory_outcome.trace:

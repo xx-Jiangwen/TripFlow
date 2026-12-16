@@ -143,11 +143,17 @@ _MOBILITY_KEYS: tuple[tuple[tuple[str, ...], str], ...] = (
 _COMPANION_KEYS = (
     ("老人", "老人"),
     ("长辈", "老人"),
+    ("爸妈", "老人"),
+    ("父母", "老人"),
+    ("爸爸", "老人"),
+    ("妈妈", "老人"),
     ("孩子", "孩子"),
     ("小孩", "孩子"),
     ("儿童", "孩子"),
     ("婴儿", "孩子"),
     ("伴侣", "伴侣"),
+    ("女朋友", "伴侣"),
+    ("男朋友", "伴侣"),
     ("朋友", "朋友"),
     ("家人", "家人"),
     ("独自", "独自"),
@@ -430,6 +436,130 @@ def opposite_polarity_key(category: str, value: Any) -> str | None:
             return "喜欢 " + key[4:]
         if key.startswith("喜欢 "):
             return "不喜欢 " + key[3:]
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Stage 2B: deterministic pre-filter and canonical scalar validation
+# ---------------------------------------------------------------------------
+
+_PREFILTER_SUBJECT = re.compile(r"我|自己|这次|这趟|本次|行程|旅程|旅途")
+_PREFILTER_IMPLICIT = re.compile(
+    r"轮椅|代步|腿脚|行动不便|过敏|忌口|吃素|吃斋|清真|素食|纯素"
+)
+_PREFILTER_CUE = re.compile(
+    r"吃|喝|碰|忌口|过敏|喜欢|讨厌|反感|兴趣|爱好|吸引|习惯|倾向|偏爱|偏好|"
+    r"不能|住|家|来自|籍贯|老家|定居|行动|腿脚|走|站|爬|楼梯|"
+    r"提|拿|拎|重物|轮椅|代步|同行|一起|带|独自|随行|小孩|老人|伴侣|朋友|家人|"
+    r"累|赶|排|满|松|紧凑|悠闲|节奏|喘|吃力|方便|一个人"
+)
+_PREFILTER_OBVIOUS_DENIAL = re.compile(
+    r"(?:没问题|没有问题|完全正常|行动完全自如|不过敏|没过敏|不会过敏)"
+)
+_PREFILTER_NON_PERSONAL = re.compile(
+    r"(?:帮我|帮忙|推荐|查一下|查询|预订|订一)"
+)
+_SCALAR_VALUE = re.compile(r"^[\u3400-\u9fffA-Za-z0-9·]{1,24}$")
+
+
+def parse_prefilter(text: str) -> bool:
+    """Loose deterministic pre-filter for the LLM parse fallback (§2B.1)."""
+    clause = (text or "").strip()
+    if not clause:
+        return False
+    if _THIRD_PERSON.search(clause):
+        return False
+    if _PREFILTER_OBVIOUS_DENIAL.search(clause):
+        return False
+    if _PREFILTER_NON_PERSONAL.search(clause):
+        return False
+    if not (_PREFILTER_SUBJECT.search(clause) or _PREFILTER_IMPLICIT.search(clause)):
+        return False
+    return bool(_PREFILTER_CUE.search(clause))
+
+
+def parse_trigger_clauses(
+    text: str,
+    rule_memories: list[ExplicitMemory] | None = None,
+) -> list[str]:
+    """Clauses where the rules produced nothing and the 2B pre-filter fires."""
+    clauses = split_clauses(text)
+    memories = explicit_memories(text) if rule_memories is None else rule_memories
+    recognized = {item.evidence for item in memories}
+    return [
+        clause for clause in clauses
+        if clause not in recognized and parse_prefilter(clause)
+    ]
+
+
+def stored_value_from_scalar(category: str, value: Any, polarity_value: str) -> Any | None:
+    """Validate a model-produced canonical scalar and return the stored shape."""
+    normalized = normalize_category(category)
+    polarity_value = str(polarity_value or "").strip().lower()
+    if polarity_value not in {"positive", "negative"}:
+        return None
+    if not isinstance(value, str):
+        return None
+    text = re.sub(r"\s+", "", value.strip()).strip("。，,;；")
+    if not text or not _SCALAR_VALUE.fullmatch(text):
+        return None
+
+    if normalized == "diet":
+        if polarity_value == "negative":
+            religious = {
+                "素": "素食", "斋": "素食", "吃素": "素食", "吃斋": "素食",
+                "素食": "素食", "纯素": "纯素",
+                "清真": "清真", "宗教饮食": "宗教饮食",
+            }.get(text)
+            if religious:
+                return {"religious": religious, "restriction": "宗教饮食"}
+            if text.startswith(("不", "没", "吃", "喝", "忌")):
+                return None
+            return {"restriction": text}
+        if text.startswith(("不", "没", "忌")):
+            return None
+        return {"accepts": text}
+
+    if normalized == "mobility":
+        if polarity_value != "negative":
+            return None
+        key = _mobility_key_from(text)
+        if not key or key.startswith(("不", "没")):
+            return None
+        return {"limitation": key}
+
+    if normalized == "interest":
+        if text.startswith(_INTEREST_DEMONSTRATIVES):
+            return None
+        stored: dict[str, Any] = {"description": text}
+        if polarity_value == "negative":
+            stored["polarity"] = "negative"
+        return stored
+
+    if normalized == "home":
+        if polarity_value != "positive":
+            return None
+        city = _canonical_home(text)
+        if not city or city.startswith(("不", "没")):
+            return None
+        return {"description": city}
+
+    if normalized == "companion":
+        if polarity_value != "positive":
+            return None
+        partner = _canonical_companion(text)
+        if not partner:
+            return None
+        return {"description": partner}
+
+    if normalized == "pace":
+        if polarity_value != "positive":
+            return None
+        pace = _canonical_pace(text)
+        if not pace:
+            return None
+        return {"preference": pace}
+
     return None
 
 

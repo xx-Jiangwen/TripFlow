@@ -306,11 +306,13 @@ plan → validate ─┬─ passed ───────────────
 `/api/agent/chat` 的长期记忆注入混为一谈。当前新链路会在稳定前缀注入 active
 `memory_items`，并禁止第三方插件参数携带这些值。
 
-长期记忆写入契约（Stage 2A）：
+长期记忆写入契约（Stage 2A/2B）：
 
-- 只有 `explicit_memories()` 规则能从用户原话写出 `active`；模型 `memory_propose` 只能写 `proposed`。
+- 只有宿主规则能把一条记忆写成 `active`；模型 `memory_propose` 只能写 `proposed`。Stage 2B 中快模型可对规则漏掉的显式陈述做解析兜底，但必须通过宿主 schema 校验、且 `evidence` 是用户原话的逐字连续子串；激活仍规则门控在这段逐字引文上，敏感类别（行动能力、宗教饮食）无引文即丢弃，scope 由 `default_scope(category)` 决定。
 - 写入按 `canonical_key(category, value)` 比较；旧整句行尽量从原值推导 key，推导不出视为 unknown，按不同值处理，不静默合并。
 - 决策表：规范值相同 → `same`（追加证据）；同一规范值极性相反且无纠错提示 → `conflict`；明确纠错且找到相反极性目标 → 仅归档目标后新建；单值类别不同值 → `conflict`；多值类别同极性、不同值且相似度 ≥ `memory.semantic.same` → 问「同一个意思吗？」；其余 → `compatible` 新建。新条目总在提问前创建。
+- Stage 2B 关系分类带：多值类别、规范值不同、相似度 ≥ `memory.semantic.near`（任意极性），一次最多列 3 条最近旧记忆；模型逐条给出 `same|compatible|conflict`+一句理由。`same` → 同一个意思问题，`conflict` → 改成新的问题，`compatible` → 静默新建；失败/无效输出退回 row 7（新建、不提问）。任何情况都不静默合并或替换。
+- 解析兜底先经过确定性预过滤（第一人称/行程主语 + 个人事实线索且规则无产出），与 Turn Resolver 并发；JSON、temperature 0。模型调用以 purpose `memory_parse` / `memory_relation` 写入轮次追踪的 LLM span（model、duration、status、tokens）。开关是 `memory.semantic.llm_parse` 与 `llm_relation`（默认 true，环境变量 `TRIPFLOW_SEMANTIC_LLM_PARSE` / `TRIPFLOW_SEMANTIC_LLM_RELATION` 可覆盖）；关闭时回到 2A 行为。
 - 记忆问题复用 `pending_need_input`（`kind: "memory"`），不暂停本轮，且不与 Turn Resolver 问题互相覆盖。回答由宿主处理、无模型调用；「改成新的」归档旧条目，「同一个意思」归档新条目并把新原话追加到旧条目证据（最多 5 条），其余保留两条。
 - 记忆召回/写入的向量文本来自规范短语 `canonical_phrase(category, value)`（如 `饮食 不吃 海鲜`、`节奏 慢`）；向量不可用时退回确定性规则。
 

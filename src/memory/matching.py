@@ -44,6 +44,7 @@ class ExistingMemory:
     polarity: str
     similarity: float | None = None
     updated_at: str | None = None
+    quote: str = ""
 
     @classmethod
     def from_item(cls, item: Any, similarity: float | None = None) -> "ExistingMemory":
@@ -55,7 +56,18 @@ class ExistingMemory:
             polarity=value_polarity(item.category, item.value),
             similarity=similarity,
             updated_at=getattr(item, "updated_at", None),
+            quote=_item_quote(item),
         )
+
+
+def _item_quote(item: Any) -> str:
+    evidence = getattr(item, "evidence", None)
+    if not isinstance(evidence, dict):
+        return ""
+    quotes = evidence.get("quotes")
+    if isinstance(quotes, list) and quotes:
+        return str(quotes[-1] or "")
+    return str(evidence.get("quote") or "")
 
 
 @dataclass(frozen=True)

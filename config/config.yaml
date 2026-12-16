@@ -27,6 +27,8 @@ memory:
   semantic:
     near: 0.40
     same: 0.86
+    llm_parse: true
+    llm_relation: true
   dialogue_ttl_sec: 1800
   dialogue_turns: 5
   temp_cache_ttl_sec: 300

@@ -78,8 +78,23 @@
 ```bash
 .venv/bin/python evals/run_memory_semantic_evals.py             # 原句向量
 .venv/bin/python evals/run_memory_semantic_evals.py --canonical # 规范短语向量
-.venv/bin/python evals/run_memory_statement_evals.py            # 48 条规则覆盖
+.venv/bin/python evals/run_memory_statement_evals.py            # 76 条语句规则覆盖（48 基础 + 28 对抗）
 ```
+
+### 模型辅助（Stage 2B）
+
+规则漏掉的显式陈述可以由模型解析：先经过确定性预过滤（第一人称/行程主语 + 个人事实线索），在规则没有产出时与 Turn Resolver **并发**调用快模型（JSON、temperature 0、purpose=`memory_parse`），不额外占用首字等待。模型只能给出 `{category, value, polarity, evidence}`；宿主强制校验类别白名单、规范值 schema、极性，并要求 `evidence` 是用户原话的逐字子串。**模型可以解析，但激活仍由规则门控在逐字用户引文上**；行动能力与宗教饮食等敏感类别尤其必须带原话引文，scope 永远由宿主按类别决定。无效输出或调用失败一律丢弃（后台抽取仍可提出 `proposed`）。
+
+写入时关系分类在窄带内运行：多值类别（饮食、行动能力、兴趣）、规范值不同、向量相似度 ≥ `near` 时，一次把新陈述与最多 3 条最近旧记忆交给快模型（purpose=`memory_relation`），逐条得到 `same | compatible | conflict` 与一句理由。映射与 2A 一致：`same` 问「同一个意思吗？」、`conflict` 问「改成新的 / 两条都留」、`compatible` 直接新建；任何结果都不静默合并或替换，失败/无效输出退回第 7 行（直接新建、不提问）。`memory.semantic.llm_parse` 与 `llm_relation` 控制两个开关（默认均为 `true`，环境变量 `TRIPFLOW_SEMANTIC_LLM_PARSE` / `TRIPFLOW_SEMANTIC_LLM_RELATION` 可覆盖），模型调用在轮次追踪中以 `memory_parse` / `memory_relation` purpose 记录 model、duration、status 与 token。
+
+离线复现 2B 门控（默认读录制输出，`--live --record` 才调用模型）：
+
+```bash
+.venv/bin/python evals/run_memory_llm_evals.py
+.venv/bin/python evals/run_memory_latency.py   # 测试后端 8781/8782，flag off/on 各 3 次
+```
+
+当前录制结果（`deepseek-v4.1-flash-1214`）：关系分类 35/36 = 97.2%（same 11/11、compatible 8/8、conflict 16/17；多值 17/18 = 94.4%；conflict→compatible 1 次，门控通过）；解析 b 行 19/20 = 95.0%、c 行误报 0/12、d 行负例误报 0/14（门控通过），预过滤 b 20/20、c 1/12、d 20/28。首字延迟（测试后端，主/Resolver 为瞬时 fake，仅解析调用真实模型）：flag off 中位数 19.7 ms，flag on 2166.9 ms（3 次：1981.1 / 2166.9 / 2252.4 ms）。
 
 ## 快速开始
 
@@ -99,7 +114,7 @@ cp .env.example .env        # 填 DASHSCOPE_API_KEY
 ## 测试与评测
 
 ```bash
-.venv/bin/python -m pytest tests -q            # 后端：985 通过，23 跳过（无 Key 时跳过真实模型测试）
+.venv/bin/python -m pytest tests -q            # 后端：1038 通过，23 跳过（无 Key 时跳过真实模型测试）
 cd frontend && npm test && npm run build       # 前端：46 个测试
 
 .venv/bin/python -m evals.run_step3b_evals     # 离线评测（录制的模型响应，不花钱）
