@@ -84,6 +84,30 @@ describe('stream state reducer', () => {
     )).toBe(false)
   })
 
+  it('shows one stopped notice for each stopped turn', () => {
+    let state = beginUserTurn(emptyChatState(), '第一次', 'c1')
+    state = stopChat(state)
+    expect(state.feed[state.feed.length - 1]).toMatchObject({
+      kind: 'notice', text: '已停止',
+    })
+
+    state = beginUserTurn(state, '第二次', 'c1')
+    state = stopChat(state)
+    expect(state.feed[state.feed.length - 1]).toMatchObject({
+      kind: 'notice', text: '已停止',
+    })
+
+    state = beginUserTurn(state, '第三次', 'c1')
+    state = apply(state, 'done', { reason: 'stopped' })
+    const noticesAfterDone = state.feed.filter(
+      (item) => item.kind === 'notice' && item.text === '已停止',
+    ).length
+    state = stopChat(state)
+    expect(
+      state.feed.filter((item) => item.kind === 'notice' && item.text === '已停止'),
+    ).toHaveLength(noticesAfterDone)
+  })
+
   it('maps quota errors to a calm notice and preserves the error code', () => {
     let state = beginUserTurn(emptyChatState(), '查航班', null)
     state = apply(state, 'tool_call', {

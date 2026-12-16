@@ -320,9 +320,15 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
 }
 
 export function stopChat(state: ChatState): ChatState {
-  const hasStopped = state.feed.some(
-    (item) => item.kind === 'notice' && item.text === '已停止',
-  )
+  let hasStopped = false
+  for (let index = state.feed.length - 1; index >= 0; index -= 1) {
+    const item = state.feed[index]
+    if (item.kind === 'user') break
+    if (item.kind === 'notice' && item.text === '已停止') {
+      hasStopped = true
+      break
+    }
+  }
   return {
     ...state,
     busy: false,
