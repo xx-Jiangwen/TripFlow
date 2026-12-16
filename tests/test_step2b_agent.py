@@ -61,6 +61,44 @@ def _resolver_json(kind: str = "continue", *, topic_id=None, rewritten="",
 
 
 @pytest.mark.asyncio
+async def test_model_switch_to_current_topic_is_treated_as_continue(trip_pool):
+    from src.agent.store import turn_index_context
+
+    store = MySQLConversationStore(trip_pool)
+    user = "switch-current-topic"
+    first = await store.begin_turn(user, None, "先聊聊")
+    topic = await store.create_topic(
+        user, first.conversation_id, turn_index=first.turn_index,
+        title="日常", destination=None,
+    )
+    await store.finish_turn(
+        user, first.conversation_id, first.turn_index,
+        [{"role": "assistant", "content": "好", "tool_calls": None}],
+        topic_id=topic["topic_id"], trip_id=None,
+    )
+    second = await store.begin_turn(user, first.conversation_id, "算了，改去杭州")
+    llm = ScriptedLLM([
+        _resolver_json(
+            "switch_topic",
+            topic_id=topic["topic_id"],
+            rewritten="改去杭州",
+        ),
+    ])
+
+    with turn_index_context(second.turn_index):
+        resolved = await TurnResolver(store, llm).resolve(
+            user, first.conversation_id,
+            message="算了，改去杭州", turn_index=second.turn_index,
+            history=second.history,
+        )
+
+    assert resolved.intent.kind == "continue"
+    assert resolved.topic["topic_id"] == topic["topic_id"]
+    state = (await store.current_context(user, first.conversation_id))["travel_state"]
+    assert state["dest"]["value"] == "杭州"
+
+
+@pytest.mark.asyncio
 async def test_pending_date_short_answer_is_rule_only_and_template_rewritten(trip_pool):
     store = MySQLConversationStore(trip_pool)
     user = "resolver-date"

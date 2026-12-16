@@ -47,6 +47,7 @@ from .builtin_tools import (
     history_search,
     memory_propose,
 )
+from .guide_intent import guide_intent
 from .subagents import DELEGATE_SPECS, DelegateSpec, SubAgentReport, parse_report
 from .trace import get_current_trace
 from .transcript import TurnRecorder
@@ -55,6 +56,10 @@ logger = logging.getLogger("tripflow")
 
 AGENTS_CONFIG = Path(__file__).resolve().parent.parent.parent / "config" / "agents.yaml"
 _SENTINEL = object()
+_GUIDE_TOOL = "guide_search__search_guides"
+_GUIDE_PREFETCH_NOTE = (
+    "宿主已针对本轮问题预先调用过攻略搜索；仅当还需要另一个主题或城市时再调用。"
+)
 
 BASE_PROMPT = """你是 TripFlow 旅行助手，通过对话帮助用户了解目的地、交通住宿与景点。
 今天是 {today}。
@@ -592,7 +597,10 @@ class AgentRunner:
             idempotent_key = (plugin_name, call["name"], key[1])
             idempotent = bool(
                 entry is not None
-                and getattr(getattr(entry, "spec", None), "idempotent", False)
+                and (
+                    getattr(getattr(entry, "spec", None), "idempotent", False)
+                    or call["name"] == _GUIDE_TOOL
+                )
             )
 
             async def invoke() -> ToolOutcome:
@@ -665,9 +673,224 @@ class AgentRunner:
         self._artifact_ids: list[str] = []
         immediate: tuple[str, dict[str, Any]] | None = None
 
+        async def run_tool_calls(
+            calls: list[Any],
+            *,
+            assistant_text: str = "",
+            model_note: str | None = None,
+        ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+            """Normalize, execute, record, and stream one batch of tool calls."""
+            nonlocal immediate, reason
+            normalized: list[dict[str, str]] = []
+            signatures: set[tuple[str, str]] = set()
+            for raw in calls:
+                if isinstance(raw, dict):
+                    name = str(raw.get("name") or "")
+                    arguments = str(raw.get("arguments") or "{}")
+                    requested_id = raw.get("id")
+                else:
+                    name = str(getattr(raw, "name", "") or "")
+                    arguments = str(getattr(raw, "arguments", None) or "{}")
+                    requested_id = getattr(raw, "id", None)
+                signature = (name, arguments)
+                if signature in signatures:
+                    continue
+                signatures.add(signature)
+                call_id = str(requested_id or f"call_{uuid.uuid4().hex[:12]}")
+                if call_id in used_ids:
+                    call_id = f"{call_id}_{uuid.uuid4().hex[:6]}"
+                used_ids.add(call_id)
+                normalized.append({"id": call_id, "name": name, "arguments": arguments})
+
+            recorded_calls = []
+            for c in normalized:
+                try:
+                    parsed = json.loads(c["arguments"] or "{}")
+                except (TypeError, ValueError):
+                    parsed = c["arguments"]
+                recorded_calls.append({
+                    **c,
+                    "arguments": json.dumps(self._redacted(parsed), ensure_ascii=False)
+                    if not isinstance(parsed, str) else parsed,
+                })
+            recorder.assistant(assistant_text, recorded_calls)
+            messages.append({"role": "assistant", "content": assistant_text or "", "tool_calls": [
+                {"id": c["id"], "type": "function", "function": {
+                    "name": c["name"], "arguments": c["arguments"],
+                }}
+                for c in normalized
+            ]})
+            for c in normalized:
+                try:
+                    redacted_args = self._redacted(json.loads(c["arguments"] or "{}"))
+                except (TypeError, ValueError):
+                    redacted_args = "[invalid JSON]"
+                yield ev.TOOL_CALL, {
+                    "call_id": c["id"], "parent_call_id": parent_call_id,
+                    "agent": agent_name, "tool": c["name"],
+                    "display_name": self._display(c["name"]),
+                    "args_preview": json.dumps(redacted_args, ensure_ascii=False)[:200],
+                }
+
+            async def run_one(c: dict[str, str]):
+                async with sem:
+                    started = time.monotonic()
+                    remaining = max(0.0, deadline - time.monotonic())
+                    try:
+                        result = await asyncio.wait_for(
+                            self._execute(
+                                c, blocked, empty_cache, blocked_plugins, plugin_locks,
+                                context=context, parent_call_id=c["id"], deadline=deadline,
+                            ),
+                            timeout=remaining,
+                        )
+                    except (asyncio.TimeoutError, TimeoutError):
+                        result = (
+                            failure(
+                                ToolStatus.TIMEOUT,
+                                "工具调用超过本轮剩余时间，已取消",
+                                code="turn_timeout",
+                            ),
+                            None,
+                            True,
+                            [],
+                        )
+                    trace = get_current_trace()
+                    if trace is not None:
+                        trace.record_tool(
+                            c["name"],
+                            str(result[0].status),
+                            int((time.monotonic() - started) * 1000),
+                            agent_name,
+                        )
+                    return c, *result
+
+            results: dict[str, tuple[ToolOutcome, Any, list[ev.AgentEvent]]] = {}
+            for future in asyncio.as_completed([run_one(c) for c in normalized]):
+                c, outcome, args, _, nested = await future
+                results[c["id"]] = (outcome, args, nested)
+                for nested_event, nested_data in nested:
+                    if nested_event == ev.ARTIFACT:
+                        artifact_id = nested_data.get("id")
+                        if artifact_id and artifact_id not in self._artifact_ids:
+                            self._artifact_ids.append(artifact_id)
+                    if nested_event == ev.TOOL_CALL:
+                        nested_data = {
+                            **nested_data,
+                            "agent": nested_data.get("agent", spec_target(c)),
+                        }
+                        recorder.child_tool_call(
+                            call_id=str(nested_data["call_id"]),
+                            parent_call_id=str(nested_data["parent_call_id"]),
+                            name=str(nested_data.get("tool") or ""),
+                            display_name=str(nested_data.get("display_name") or ""),
+                            args_preview=str(nested_data.get("args_preview") or ""),
+                        )
+                    elif nested_event == ev.TOOL_RESULT and nested_data.get("parent_call_id"):
+                        recorder.child_tool_result(
+                            call_id=str(nested_data["call_id"]),
+                            parent_call_id=str(nested_data["parent_call_id"]),
+                            status=str(nested_data.get("status") or "ERROR"),
+                            summary=str(nested_data.get("summary") or ""),
+                            duration_ms=int(nested_data.get("duration_ms") or 0),
+                            error_code=(
+                                str(nested_data["error_code"])
+                                if nested_data.get("error_code") else None
+                            ),
+                        )
+                    yield nested_event, nested_data
+                yield ev.TOOL_RESULT, {
+                    "call_id": c["id"], "status": str(outcome.status),
+                    "summary": outcome.summary, "duration_ms": outcome.duration_ms,
+                    "error_code": outcome.error_code,
+                }
+                if outcome.artifact is not None:
+                    self._artifact_ids.append(outcome.artifact.id)
+                    if not outcome.extra.get("artifact_already_emitted"):
+                        yield ev.ARTIFACT, {
+                            **outcome.artifact.to_event(), "call_id": c["id"],
+                        }
+                if (
+                    outcome.status in (ToolStatus.TIMEOUT, ToolStatus.ERROR)
+                    and outcome.error_code != "bad_arguments"
+                ):
+                    failures.append((
+                        self._display(c["name"]), outcome.status, outcome.error_code,
+                    ))
+                if outcome.status is ToolStatus.NEEDS_AUTH:
+                    entry = self.host.entry(c["name"]) if hasattr(self.host, "entry") else None
+                    if entry is not None:
+                        needs_auth.setdefault(entry.plugin, entry.display_name)
+
+            for c in normalized:  # model-facing replies in call order
+                outcome, args, _ = results[c["id"]]
+                content = outcome.content
+                if model_note and c["name"] == _GUIDE_TOOL:
+                    content = f"{content}\n{model_note}"
+                messages.append({
+                    "role": "tool", "tool_call_id": c["id"], "content": content,
+                })
+                recorder.tool(
+                    call_id=c["id"], name=c["name"], args=self._redacted(args),
+                    status=str(outcome.status), content=outcome.content,
+                    summary=outcome.summary,
+                    artifact_id=outcome.artifact.id if outcome.artifact else None,
+                    duration_ms=outcome.duration_ms, error_code=outcome.error_code,
+                )
+            for c in normalized:
+                outcome, _, _ = results[c["id"]]
+                need = outcome.extra.get("need_input")
+                if need:
+                    immediate = (ev.NEED_INPUT, dict(need))
+                    reason = "need_input"
+                    break
+                confirm = outcome.extra.get("confirm_required")
+                if confirm:
+                    confirm_data = dict(confirm)
+                    confirm_data["args"] = self._redacted(confirm_data.get("args") or {})
+                    immediate = (
+                        ev.CONFIRM_REQUIRED,
+                        {**confirm_data, "call_id": c["id"]},
+                    )
+                    reason = "confirm"
+                    break
+
         try:
             step = 0
-            while True:
+            guide_tool_mounted = any(
+                (
+                    getattr(tool, "name", None)
+                    or (
+                        tool.get("function", {}).get("name")
+                        if isinstance(tool, dict) else None
+                    )
+                ) == _GUIDE_TOOL
+                for tool in tool_entries
+            )
+            user_text = context.get("user_text")
+            guide = (
+                guide_intent(user_text if isinstance(user_text, str) else None)
+                if self.mount == "main" and agent_name == "main" and guide_tool_mounted
+                else None
+            )
+            if guide is not None:
+                city, topic = guide
+                args: dict[str, Any] = {"city": city}
+                if topic is not None:
+                    args["topic"] = topic
+                host_call = {
+                    "id": f"host_guide_{uuid.uuid4().hex[:12]}",
+                    "name": _GUIDE_TOOL,
+                    "arguments": json.dumps(args, ensure_ascii=False),
+                }
+                async for item in run_tool_calls(
+                    [host_call],
+                    model_note=_GUIDE_PREFETCH_NOTE,
+                ):
+                    yield item
+            while immediate is None:
+                if time.monotonic() >= deadline:
+                    raise asyncio.TimeoutError
                 final_forced = step >= cfg.max_steps
                 out: dict[str, Any] = {}
                 async for item in self._llm_step(
@@ -683,147 +906,8 @@ class AgentRunner:
                     if final_forced:
                         reason = "max_steps"
                     break
-
-                normalized = []
-                signatures: set[tuple[str, str]] = set()
-                for c in calls:
-                    signature = (c.name, c.arguments or "{}")
-                    if signature in signatures:
-                        continue
-                    signatures.add(signature)
-                    cid = c.id or f"call_{uuid.uuid4().hex[:12]}"
-                    if cid in used_ids:
-                        cid = f"{cid}_{uuid.uuid4().hex[:6]}"
-                    used_ids.add(cid)
-                    normalized.append({"id": cid, "name": c.name, "arguments": c.arguments or "{}"})
-                recorded_calls = []
-                for c in normalized:
-                    try:
-                        parsed = json.loads(c["arguments"] or "{}")
-                    except (TypeError, ValueError):
-                        parsed = c["arguments"]
-                    recorded_calls.append({
-                        **c,
-                        "arguments": json.dumps(self._redacted(parsed), ensure_ascii=False)
-                        if not isinstance(parsed, str) else parsed,
-                    })
-                recorder.assistant(text, recorded_calls)
-                messages.append({"role": "assistant", "content": text or "", "tool_calls": [
-                    {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
-                    for c in normalized]})
-                for c in normalized:
-                    try:
-                        redacted_args = self._redacted(json.loads(c["arguments"] or "{}"))
-                    except (TypeError, ValueError):
-                        redacted_args = "[invalid JSON]"
-                    yield ev.TOOL_CALL, {"call_id": c["id"], "parent_call_id": parent_call_id,
-                                         "agent": agent_name, "tool": c["name"],
-                                         "display_name": self._display(c["name"]),
-                                         "args_preview": json.dumps(redacted_args, ensure_ascii=False)[:200]}
-
-                async def run_one(c: dict[str, str]):
-                    async with sem:
-                        started = time.monotonic()
-                        remaining = max(0.0, deadline - time.monotonic())
-                        try:
-                            result = await asyncio.wait_for(
-                                self._execute(
-                                    c, blocked, empty_cache, blocked_plugins, plugin_locks,
-                                    context=context,
-                                    parent_call_id=c["id"],
-                                    deadline=deadline,
-                                ),
-                                timeout=remaining,
-                            )
-                        except (asyncio.TimeoutError, TimeoutError):
-                            result = (
-                                failure(
-                                    ToolStatus.TIMEOUT,
-                                    "工具调用超过本轮剩余时间，已取消",
-                                    code="turn_timeout",
-                                ),
-                                None,
-                                True,
-                                [],
-                            )
-                        trace = get_current_trace()
-                        if trace is not None:
-                            trace.record_tool(
-                                c["name"],
-                                str(result[0].status),
-                                int((time.monotonic() - started) * 1000),
-                                agent_name,
-                            )
-                        return c, *result
-
-                results: dict[str, tuple[ToolOutcome, Any, list[ev.AgentEvent]]] = {}
-                for fut in asyncio.as_completed([run_one(c) for c in normalized]):
-                    c, outcome, args, _, nested = await fut
-                    results[c["id"]] = (outcome, args, nested)
-                    for nested_event, nested_data in nested:
-                        if nested_event == ev.ARTIFACT:
-                            artifact_id = nested_data.get("id")
-                            if artifact_id and artifact_id not in self._artifact_ids:
-                                self._artifact_ids.append(artifact_id)
-                        if nested_event == ev.TOOL_CALL:
-                            nested_data = {**nested_data, "agent": nested_data.get("agent", spec_target(c))}
-                            recorder.child_tool_call(
-                                call_id=str(nested_data["call_id"]),
-                                parent_call_id=str(nested_data["parent_call_id"]),
-                                name=str(nested_data.get("tool") or ""),
-                                display_name=str(nested_data.get("display_name") or ""),
-                                args_preview=str(nested_data.get("args_preview") or ""),
-                            )
-                        elif nested_event == ev.TOOL_RESULT and nested_data.get("parent_call_id"):
-                            recorder.child_tool_result(
-                                call_id=str(nested_data["call_id"]),
-                                parent_call_id=str(nested_data["parent_call_id"]),
-                                status=str(nested_data.get("status") or "ERROR"),
-                                summary=str(nested_data.get("summary") or ""),
-                                duration_ms=int(nested_data.get("duration_ms") or 0),
-                                error_code=(
-                                    str(nested_data["error_code"])
-                                    if nested_data.get("error_code") else None
-                                ),
-                            )
-                        yield nested_event, nested_data
-                    yield ev.TOOL_RESULT, {"call_id": c["id"], "status": str(outcome.status),
-                                           "summary": outcome.summary, "duration_ms": outcome.duration_ms,
-                                           "error_code": outcome.error_code}
-                    if outcome.artifact is not None:
-                        self._artifact_ids.append(outcome.artifact.id)
-                        if not outcome.extra.get("artifact_already_emitted"):
-                            yield ev.ARTIFACT, {**outcome.artifact.to_event(), "call_id": c["id"]}
-                    if outcome.status in (ToolStatus.TIMEOUT, ToolStatus.ERROR) and outcome.error_code != "bad_arguments":
-                        failures.append((self._display(c["name"]), outcome.status, outcome.error_code))
-                    if outcome.status is ToolStatus.NEEDS_AUTH:
-                        entry = self.host.entry(c["name"]) if hasattr(self.host, "entry") else None
-                        if entry is not None:
-                            needs_auth.setdefault(entry.plugin, entry.display_name)
-
-                for c in normalized:  # model-facing replies in call order
-                    outcome, args, _ = results[c["id"]]
-                    messages.append({"role": "tool", "tool_call_id": c["id"], "content": outcome.content})
-                    recorder.tool(call_id=c["id"], name=c["name"], args=self._redacted(args),
-                                  status=str(outcome.status),
-                                  content=outcome.content, summary=outcome.summary,
-                                  artifact_id=outcome.artifact.id if outcome.artifact else None,
-                                  duration_ms=outcome.duration_ms,
-                                  error_code=outcome.error_code)
-                for c in normalized:
-                    outcome, _, _ = results[c["id"]]
-                    need = outcome.extra.get("need_input")
-                    if need:
-                        immediate = (ev.NEED_INPUT, dict(need))
-                        reason = "need_input"
-                        break
-                    confirm = outcome.extra.get("confirm_required")
-                    if confirm:
-                        confirm_data = dict(confirm)
-                        confirm_data["args"] = self._redacted(confirm_data.get("args") or {})
-                        immediate = (ev.CONFIRM_REQUIRED, {**confirm_data, "call_id": c["id"]})
-                        reason = "confirm"
-                        break
+                async for item in run_tool_calls(calls, assistant_text=text):
+                    yield item
                 if immediate is not None:
                     break
                 if time.monotonic() >= deadline:

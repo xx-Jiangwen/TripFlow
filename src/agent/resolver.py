@@ -805,8 +805,15 @@ class TurnResolver:
             topic_id = output.topic_id
             if topic_id is None and current is not None and output.kind in ("continue", "switch_topic"):
                 topic_id = current["topic_id"]
+            kind = output.kind
+            if (
+                kind == "switch_topic"
+                and current is not None
+                and topic_id == current["topic_id"]
+            ):
+                kind = "continue"
             return TurnIntent(
-                kind=output.kind, topic_id=topic_id,
+                kind=kind, topic_id=topic_id,
                 rewritten=output.rewritten or message,
                 related=related, needs_history=output.needs_history,
                 confidence=output.confidence, source="model",
