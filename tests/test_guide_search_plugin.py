@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -10,12 +11,14 @@ from src.agent import events as ev
 from src.knowledge.paths import xhs_available
 from src.agent.loop import AgentConfig, AgentRunner
 from src.agent.transcript import TurnRecorder
+from src.llm import LLMResponse, ToolCall
 from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus, failure
 from src.plugin_host.registry import PluginRegistry
 from src.plugin_host.runtime import PluginHost
 from tests.agent_fakes import ScriptedLLM, call
 
 TOOL = "guide_search__search_guides"
+OTHER_TOOL = "utility__lookup"
 requires_snapshot = pytest.mark.skipif(
     not xhs_available(),
     reason="XHS snapshot unavailable (set TRIPFLOW_XHS_DIR)",
@@ -23,9 +26,18 @@ requires_snapshot = pytest.mark.skipif(
 
 
 class _GuideHost:
-    def __init__(self, *, mounted: bool = True, status: ToolStatus = ToolStatus.OK):
+    def __init__(
+        self,
+        *,
+        mounted: bool = True,
+        status: ToolStatus = ToolStatus.OK,
+        extra_tool: bool = False,
+        other_status: ToolStatus = ToolStatus.OK,
+    ):
         self.mounted = mounted
         self.status = status
+        self.extra_tool = extra_tool
+        self.other_status = other_status
         self.calls: list[tuple[str, dict]] = []
         self.entry_obj = SimpleNamespace(
             name=TOOL,
@@ -33,15 +45,36 @@ class _GuideHost:
             display_name="攻略搜索",
             spec=SimpleNamespace(idempotent=False),
         )
+        self.other_entry = SimpleNamespace(
+            name=OTHER_TOOL,
+            plugin="utility",
+            display_name="其他工具",
+            spec=SimpleNamespace(idempotent=False),
+        )
 
     async def tools_for_async(self, mount, user_id=None):
-        return [self.entry_obj] if self.mounted and mount in ("main", "research") else []
+        if not self.mounted or mount not in ("main", "research"):
+            return []
+        return [self.entry_obj, *([self.other_entry] if self.extra_tool else [])]
 
     def entry(self, name):
-        return self.entry_obj if name == TOOL else None
+        if name == TOOL:
+            return self.entry_obj
+        if name == OTHER_TOOL and self.extra_tool:
+            return self.other_entry
+        return None
 
     async def call(self, name, args, **kwargs):
         self.calls.append((name, args))
+        if name == OTHER_TOOL:
+            if self.other_status is ToolStatus.EMPTY:
+                return failure(ToolStatus.EMPTY, "其他工具没有结果", code="no_results")
+            return ToolOutcome(
+                ToolStatus.OK,
+                "其他工具结果",
+                duration_ms=1,
+                extra={"summary": "其他工具完成"},
+            )
         if self.status is ToolStatus.EMPTY:
             return failure(ToolStatus.EMPTY, "成都暂无采集攻略", code="no_results")
         if self.status is ToolStatus.ERROR:
@@ -231,9 +264,8 @@ async def test_prefetch_is_limited_to_main_turns_with_original_user_text(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [ToolStatus.EMPTY, ToolStatus.ERROR])
-async def test_empty_or_error_prefetch_still_continues_to_model_answer(status):
-    host = _GuideHost(status=status)
+async def test_error_prefetch_still_continues_to_model_answer():
+    host = _GuideHost(status=ToolStatus.ERROR)
     llm = ScriptedLLM(["根据攻略结果回答。"])
 
     events, _ = await _run_agent(host, llm, "成都怎么玩")
@@ -241,7 +273,166 @@ async def test_empty_or_error_prefetch_still_continues_to_model_answer(status):
     assert len(host.calls) == 1
     assert len(llm.calls) == 1
     result = next(data for name, data in events if name == ev.TOOL_RESULT)
-    assert result["status"] == str(status)
+    assert result["status"] == str(ToolStatus.ERROR)
+    assert events[-1] == (ev.DONE, {"reason": "completed"})
+
+
+@pytest.mark.asyncio
+async def test_empty_prefetch_ends_main_turn_without_calling_model():
+    host = _GuideHost(status=ToolStatus.EMPTY)
+    llm = ScriptedLLM(["模型不应被调用"])
+
+    events, recorder = await _run_agent(host, llm, "介绍一下大阪")
+
+    assert host.calls == [(TOOL, {"city": "大阪"})]
+    assert llm.calls == []
+    assert [
+        data for name, data in events if name == ev.TEXT_DELTA
+    ] == [{"agent": "main", "delta": "暂无相关数据"}]
+    assert [
+        row["content"] for row in recorder.rows
+        if row["role"] == "assistant" and row["content"]
+    ] == ["暂无相关数据"]
+    assert events[-1] == (ev.DONE, {"reason": "completed"})
+
+
+@pytest.mark.asyncio
+async def test_model_guide_empty_ends_turn_without_second_llm_call():
+    host = _GuideHost(status=ToolStatus.EMPTY)
+    llm = ScriptedLLM([
+        call(TOOL, {"city": "大阪"}, "model-guide-empty"),
+        "模型不应被调用",
+    ])
+
+    events, recorder = await _run_agent(host, llm, "帮我处理大阪")
+
+    assert len(llm.calls) == 1
+    assert host.calls == [(TOOL, {"city": "大阪"})]
+    assert [
+        data for name, data in events if name == ev.TEXT_DELTA
+    ] == [{"agent": "main", "delta": "暂无相关数据"}]
+    assert [
+        row["content"] for row in recorder.rows
+        if row["role"] == "assistant" and row["content"]
+    ] == ["暂无相关数据"]
+    assert events[-1] == (ev.DONE, {"reason": "completed"})
+
+
+@pytest.mark.asyncio
+async def test_other_tool_in_same_batch_finishes_before_guide_empty_answer():
+    host = _GuideHost(extra_tool=True, status=ToolStatus.EMPTY)
+    llm = ScriptedLLM([
+        LLMResponse(tool_calls=[
+            ToolCall(id="guide-empty", name=TOOL, arguments='{"city":"大阪"}'),
+            ToolCall(id="other-ok", name=OTHER_TOOL, arguments="{}"),
+        ]),
+        "模型不应被调用",
+    ])
+
+    events, recorder = await _run_agent(host, llm, "帮我处理大阪")
+
+    assert len(llm.calls) == 1
+    assert {name for name, _ in host.calls} == {TOOL, OTHER_TOOL}
+    assert {data["call_id"] for name, data in events if name == ev.TOOL_RESULT} == {
+        "guide-empty", "other-ok",
+    }
+    assert {
+        row["tool_calls"]["call_id"] for row in recorder.rows if row["role"] == "tool"
+    } == {"guide-empty", "other-ok"}
+    assert events[-1] == (ev.DONE, {"reason": "completed"})
+
+
+@pytest.mark.asyncio
+async def test_subagent_refuses_different_guide_arguments_after_empty():
+    host = _GuideHost(extra_tool=True, status=ToolStatus.EMPTY)
+    parent = ScriptedLLM([
+        call("delegate_research", {"task": "大阪介绍", "context": {}}, "delegate-guide"),
+        "主模型不应被调用",
+    ])
+    child = ScriptedLLM([
+        call(TOOL, {"city": "大阪", "topic": "美食"}, "guide-first"),
+        LLMResponse(tool_calls=[
+            ToolCall(
+                id="guide-again",
+                name=TOOL,
+                arguments='{"city":"大阪","topic":"景点","top_k":8}',
+            ),
+            ToolCall(id="other-tool", name=OTHER_TOOL, arguments="{}"),
+        ]),
+        json.dumps({
+            "status": "OK", "summary": "已查询其他工具", "artifacts": [], "issues": [],
+        }, ensure_ascii=False),
+    ])
+    runner = AgentRunner(
+        parent,
+        host,
+        AgentConfig(max_steps=2),
+        subagent_llms={"research": child},
+    )
+    recorder = TurnRecorder()
+    events = [
+        item async for item in runner.run(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "帮我处理大阪"}],
+            recorder,
+            context={"user_text": "帮我处理大阪"},
+        )
+    ]
+
+    assert len(parent.calls) == 1
+    assert len(child.calls) == 3
+    assert host.calls == [
+        (TOOL, {"city": "大阪", "topic": "美食"}),
+        (OTHER_TOOL, {}),
+    ]
+    refused = next(
+        data for name, data in events
+        if name == ev.TOOL_RESULT and data.get("call_id") == "delegate-guide:guide-again"
+    )
+    assert refused["status"] == str(ToolStatus.EMPTY)
+    assert refused["error_code"] == "not_retried"
+    assert refused["summary"] == "本轮攻略搜索已确认没有结果，不要再试"
+    other = next(
+        data for name, data in events
+        if name == ev.TOOL_RESULT and data.get("call_id") == "delegate-guide:other-tool"
+    )
+    assert other["status"] == str(ToolStatus.OK)
+    child_messages = child.calls[1]["messages"]
+    first_empty = next(
+        message for message in reversed(child_messages)
+        if message["role"] == "tool" and message["tool_call_id"] == "guide-first"
+    )
+    assert "该城市暂无笔记" in first_empty["content"]
+    assert "更换主题或其他参数也不会有结果" in first_empty["content"]
+    assert events[-1] == (ev.DONE, {"reason": "completed"})
+
+
+@pytest.mark.asyncio
+async def test_other_tool_empty_keeps_existing_retry_behavior():
+    host = _GuideHost(extra_tool=True, other_status=ToolStatus.EMPTY)
+    llm = ScriptedLLM([
+        call(OTHER_TOOL, {"query": "a"}, "other-empty-one"),
+        call(OTHER_TOOL, {"query": "b"}, "other-empty-two"),
+        "换了参数后继续回答。",
+    ])
+    runner = AgentRunner(llm, host, AgentConfig(max_steps=3))
+    recorder = TurnRecorder()
+    events = [
+        item async for item in runner.run(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "查普通数据"}],
+            recorder,
+            context={"user_text": "查普通数据"},
+        )
+    ]
+
+    assert llm.calls and len(llm.calls) == 3
+    assert host.calls == [
+        (OTHER_TOOL, {"query": "a"}),
+        (OTHER_TOOL, {"query": "b"}),
+    ]
+    assert all(
+        data["status"] == str(ToolStatus.EMPTY)
+        for name, data in events if name == ev.TOOL_RESULT
+    )
     assert events[-1] == (ev.DONE, {"reason": "completed"})
 
 

@@ -60,6 +60,9 @@ _GUIDE_TOOL = "guide_search__search_guides"
 _GUIDE_PREFETCH_NOTE = (
     "宿主已针对本轮问题预先调用过攻略搜索；仅当还需要另一个主题或城市时再调用。"
 )
+_GUIDE_EMPTY_NOTE = (
+    "攻略采集快照中该城市暂无笔记；更换主题或其他参数也不会有结果。"
+)
 
 BASE_PROMPT = """你是 TripFlow 旅行助手，通过对话帮助用户了解目的地、交通住宿与景点。
 今天是 {today}。
@@ -109,6 +112,7 @@ class _TurnCallState:
 
     idempotent: dict[tuple[str, str, str], ToolOutcome] = dataclasses.field(default_factory=dict)
     locks: dict[tuple[str, str, str], asyncio.Lock] = dataclasses.field(default_factory=dict)
+    guide_empty: bool = False
 
 
 def _already_shown(outcome: ToolOutcome) -> ToolOutcome:
@@ -558,6 +562,17 @@ class AgentRunner:
                 service=self.memory_service,
             )
             return outcome, args, False, []
+        if call["name"] == _GUIDE_TOOL and self._call_state.guide_empty:
+            return (
+                failure(
+                    ToolStatus.EMPTY,
+                    "本轮攻略搜索已确认没有结果，不要再试",
+                    code="not_retried",
+                ),
+                args,
+                False,
+                [],
+            )
         spec = next((s for s in DELEGATE_SPECS.values() if s.name == call["name"]), None)
         if spec is not None:
             try:
@@ -636,6 +651,8 @@ class AgentRunner:
             outcome = failure(ToolStatus.ERROR, f"工具执行异常（{type(exc).__name__}）", code="host_error")
         if outcome.status in (ToolStatus.NEEDS_AUTH, ToolStatus.DENIED):
             blocked[call["name"]] = outcome
+        elif call["name"] == _GUIDE_TOOL and outcome.status is ToolStatus.EMPTY:
+            self._call_state.guide_empty = True
         elif outcome.error_code == "quota_exceeded" and entry is not None:
             blocked_plugins[entry.plugin] = copy.deepcopy(outcome)
         elif outcome.status is ToolStatus.EMPTY:
@@ -650,6 +667,8 @@ class AgentRunner:
                   emit_text: bool = True, emit_done: bool = True) -> AsyncIterator[ev.AgentEvent]:
         cfg = self.config
         context = context or {}
+        if self.mount == "main" and agent_name == "main":
+            self._call_state.guide_empty = False
         deadline = time.monotonic() + cfg.turn_deadline_s
         tool_entries = await self._tools_for(
             self.mount,
@@ -672,6 +691,7 @@ class AgentRunner:
         sem = asyncio.Semaphore(max(1, cfg.max_parallel_tool_calls))
         self._artifact_ids: list[str] = []
         immediate: tuple[str, dict[str, Any]] | None = None
+        guide_empty_answer = False
 
         async def run_tool_calls(
             calls: list[Any],
@@ -680,7 +700,7 @@ class AgentRunner:
             model_note: str | None = None,
         ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
             """Normalize, execute, record, and stream one batch of tool calls."""
-            nonlocal immediate, reason
+            nonlocal immediate, reason, guide_empty_answer
             normalized: list[dict[str, str]] = []
             signatures: set[tuple[str, str]] = set()
             for raw in calls:
@@ -827,6 +847,8 @@ class AgentRunner:
                 content = outcome.content
                 if model_note and c["name"] == _GUIDE_TOOL:
                     content = f"{content}\n{model_note}"
+                if c["name"] == _GUIDE_TOOL and outcome.status is ToolStatus.EMPTY:
+                    content = f"{content}\n{_GUIDE_EMPTY_NOTE}"
                 messages.append({
                     "role": "tool", "tool_call_id": c["id"], "content": content,
                 })
@@ -854,6 +876,18 @@ class AgentRunner:
                     )
                     reason = "confirm"
                     break
+            if (
+                self.mount == "main"
+                and agent_name == "main"
+                and self._call_state.guide_empty
+            ):
+                recorder.assistant("暂无相关数据")
+                immediate = (
+                    ev.TEXT_DELTA,
+                    {"agent": "main", "delta": "暂无相关数据"},
+                )
+                reason = "completed"
+                guide_empty_answer = True
 
         try:
             step = 0
@@ -921,21 +955,22 @@ class AgentRunner:
         if immediate is not None:
             yield immediate
 
-        # Host-enforced disclosure of failed sources.
-        missing = []
-        for display, status, error_code in failures:
-            if error_code == "quota_exceeded":
-                continue
-            keyword = ("超时",) if status is ToolStatus.TIMEOUT else ("失败", "出错", "错误")
-            if not any(k in reply_text for k in keyword) and (display, status, error_code) not in missing:
-                missing.append((display, status, error_code))
-        if missing:
-            parts = [f"{d}{'查询超时' if s is ToolStatus.TIMEOUT else '调用失败'}" for d, s, _ in missing]
-            notice = f"\n\n（系统提示：{'；'.join(parts)}，本次回复未包含这些来源的结果。）"
-            recorder.assistant(notice)
-            yield ev.TEXT_DELTA, {"agent": "host", "delta": notice}
-        for plugin, display in needs_auth.items():
-            yield ev.AUTH_REQUIRED, {"plugin": plugin, "display_name": display}
+        if not guide_empty_answer:
+            # Host-enforced disclosure of failed sources.
+            missing = []
+            for display, status, error_code in failures:
+                if error_code == "quota_exceeded":
+                    continue
+                keyword = ("超时",) if status is ToolStatus.TIMEOUT else ("失败", "出错", "错误")
+                if not any(k in reply_text for k in keyword) and (display, status, error_code) not in missing:
+                    missing.append((display, status, error_code))
+            if missing:
+                parts = [f"{d}{'查询超时' if s is ToolStatus.TIMEOUT else '调用失败'}" for d, s, _ in missing]
+                notice = f"\n\n（系统提示：{'；'.join(parts)}，本次回复未包含这些来源的结果。）"
+                recorder.assistant(notice)
+                yield ev.TEXT_DELTA, {"agent": "host", "delta": notice}
+            for plugin, display in needs_auth.items():
+                yield ev.AUTH_REQUIRED, {"plugin": plugin, "display_name": display}
         if emit_done:
             yield ev.DONE, {"reason": reason}
 
