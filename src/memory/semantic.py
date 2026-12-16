@@ -19,6 +19,7 @@ DEFAULT_NEAR = 0.40
 DEFAULT_SAME = 0.86
 DEFAULT_LLM_PARSE = True
 DEFAULT_LLM_RELATION = True
+DEFAULT_MERGE_PAIRS_PER_RUN = 5
 
 
 def _float_env(name: str, fallback: Any) -> float:
@@ -47,6 +48,19 @@ def _bool_env(name: str, fallback: Any) -> bool:
     if isinstance(fallback, str):
         return fallback.strip().lower() in {"1", "true", "yes", "on"}
     return bool(fallback)
+
+
+def _int_env(name: str, fallback: Any) -> int:
+    raw = os.getenv(name)
+    if raw is not None and raw.strip():
+        try:
+            return int(raw.strip())
+        except ValueError:
+            pass
+    try:
+        return int(fallback)
+    except (TypeError, ValueError):
+        return DEFAULT_MERGE_PAIRS_PER_RUN
 
 
 def semantic_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -83,5 +97,12 @@ def semantic_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
         "llm_relation": _bool_env(
             "TRIPFLOW_SEMANTIC_LLM_RELATION",
             section.get("llm_relation", DEFAULT_LLM_RELATION),
+        ),
+        "merge_pairs_per_run": max(
+            0,
+            _int_env(
+                "TRIPFLOW_SEMANTIC_MERGE_PAIRS_PER_RUN",
+                section.get("merge_pairs_per_run", DEFAULT_MERGE_PAIRS_PER_RUN),
+            ),
         ),
     }

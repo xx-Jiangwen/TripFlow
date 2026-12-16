@@ -19,6 +19,11 @@ from src.memory.matching import (
     decide_write,
     match_answer,
 )
+from src.memory.merge import (
+    claim_open_merge_question as claim_merge_question,
+    release_merge_question,
+    resolve_merge_answer,
+)
 from src.memory.context import render_memory_context
 from src.memory.expiry import (
     desired_expiry,
@@ -34,11 +39,13 @@ from src.memory.rules import (
     default_scope,
     evidence_quotes_user,
     explicit_memories,
+    forget_requests,
     has_correction_cue,
     human_value,
     is_sensitive,
     normalize_category,
     polarity as value_polarity,
+    unsuppress_categories,
     value_text,
 )
 from src.memory.semantic import semantic_config
@@ -111,6 +118,18 @@ class ExplicitWriteOutcome:
     archived: list[str] = field(default_factory=list)
     trace: list[dict[str, Any]] = field(default_factory=list)
     unresolved_correction: bool = False
+    suppressed_categories: list[str] = field(default_factory=list)
+    blocked_categories: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ForgetOutcome:
+    archived_count: int = 0
+    archived_ids: list[str] = field(default_factory=list)
+    categories: tuple[str, ...] = ()
+    never_categories: tuple[str, ...] = ()
+    unsuppressed_categories: tuple[str, ...] = ()
+    notes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -345,6 +364,37 @@ class MemoryStore:
     async def archive(self, user_id: str, memory_id: str) -> MemoryItem:
         return await self.update(user_id, memory_id, {"status": "archived"})
 
+    async def suppressed_categories(self, user_id: str) -> set[str]:
+        async with self._tx() as cur:
+            await cur.execute(
+                "SELECT category FROM memory_suppressions WHERE user_id=%s",
+                (user_id,),
+            )
+            return {str(row["category"]) for row in await cur.fetchall()}
+
+    async def list_suppressions(self, user_id: str) -> list[dict[str, Any]]:
+        async with self._tx() as cur:
+            await cur.execute(
+                "SELECT category, created_at FROM memory_suppressions "
+                "WHERE user_id=%s ORDER BY created_at, category",
+                (user_id,),
+            )
+            return [
+                {
+                    "category": str(row["category"]),
+                    "created_at": _timestamp(row.get("created_at")),
+                }
+                for row in await cur.fetchall()
+            ]
+
+    async def unsuppress_category(self, user_id: str, category: str) -> bool:
+        async with self._tx() as cur:
+            await cur.execute(
+                "DELETE FROM memory_suppressions WHERE user_id=%s AND category=%s",
+                (user_id, normalize_category(category)),
+            )
+            return cur.rowcount == 1
+
     async def purge(self, user_id: str, memory_id: str) -> None:
         """Hard-delete one owned row and enqueue its ES delete atomically."""
         async with self._tx() as cur:
@@ -374,6 +424,106 @@ class MemoryStore:
                 await self.enqueue(cur, "memory_items", memory_id, "delete", {})
             return len(ids)
 
+    async def apply_forget_requests(
+        self, user_id: str, text: str, *, now: datetime | None = None,
+    ) -> ForgetOutcome:
+        """Archive forget-request categories and record never-record suppressions."""
+        outcome = ForgetOutcome()
+        requests = forget_requests(text)
+        unsuppress = unsuppress_categories(text)
+        if not requests and not unsuppress:
+            return outcome
+        now = now or utcnow()
+        async with self._tx() as cur:
+            if unsuppress:
+                placeholders = ",".join(["%s"] * len(unsuppress))
+                await cur.execute(
+                    f"DELETE FROM memory_suppressions WHERE user_id=%s "
+                    f"AND category IN ({placeholders})",
+                    (user_id, *unsuppress),
+                )
+                outcome.unsuppressed_categories = tuple(unsuppress)
+
+            requested: list[str] = []
+            never: list[str] = []
+            for request in requests:
+                for category in request.categories:
+                    if category not in requested:
+                        requested.append(category)
+                    if request.intent == "never" and category not in never:
+                        never.append(category)
+            outcome.categories = tuple(requested)
+            outcome.never_categories = tuple(never)
+            archived_by_category: dict[str, int] = {}
+            if requested:
+                placeholders = ",".join(["%s"] * len(requested))
+                await cur.execute(
+                    f"SELECT id, category, evidence FROM memory_items "
+                    f"WHERE user_id=%s AND status IN ('active','proposed') "
+                    f"AND category IN ({placeholders}) FOR UPDATE",
+                    (user_id, *requested),
+                )
+                rows = [dict(row) for row in await cur.fetchall()]
+                for row in rows:
+                    category = str(row["category"])
+                    evidence = _json(row.get("evidence")) or {}
+                    if not isinstance(evidence, dict):
+                        evidence = {}
+                    evidence["forgotten"] = {
+                        "reason": "user_requested",
+                        "at": now.isoformat(sep=" ", timespec="seconds"),
+                    }
+                    await cur.execute(
+                        "UPDATE memory_items SET status='archived', evidence=%s, "
+                        "version=version+1, updated_at=CURRENT_TIMESTAMP(3) "
+                        "WHERE id=%s AND user_id=%s",
+                        (_dumps(evidence), row["id"], user_id),
+                    )
+                    await self.enqueue(
+                        cur, "memory_items", str(row["id"]), "upsert",
+                        {"reason": "user_forget"},
+                    )
+                    outcome.archived_ids.append(str(row["id"]))
+                    archived_by_category[category] = (
+                        archived_by_category.get(category, 0) + 1
+                    )
+                outcome.archived_count = len(outcome.archived_ids)
+
+            if never:
+                for category in never:
+                    await cur.execute(
+                        "INSERT IGNORE INTO memory_suppressions "
+                        "(user_id, category, created_at) VALUES (%s,%s,%s)",
+                        (user_id, category, now),
+                    )
+
+        labels = {
+            "diet": "饮食", "mobility": "行动能力", "home": "常住地",
+            "companion": "同行", "pace": "节奏", "interest": "兴趣",
+        }
+        suffix = '可以在"我的偏好"的已归档里恢复或彻底删除。'
+        for request in requests:
+            names = "、".join(labels.get(category, category)
+                             for category in request.categories)
+            count = sum(archived_by_category.get(category, 0)
+                        for category in request.categories)
+            if request.intent == "never":
+                note = f"已按你的要求不再记录 {names}，共归档 {count} 条。"
+            else:
+                note = f"已归档 {count} 条 {names} 记忆。"
+            outcome.notes.append(note + suffix)
+        return outcome
+
+    async def claim_open_merge_question(
+        self, user_id: str, *, now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        return await claim_merge_question(
+            self.pool, user_id, now=now or utcnow(),
+        )
+
+    async def release_merge_question(self, user_id: str, question_id: str) -> None:
+        await release_merge_question(self.pool, user_id, question_id)
+
     async def propose(self, user_id: str, *, category: str, value: Any,
                       evidence: str, user_text: str,
                       conversation_id: str | None = None,
@@ -381,6 +531,8 @@ class MemoryStore:
                       trip_id: str | None = None) -> MemoryItem | None:
         """Model/tool proposal. This path can never create an active item."""
         category = normalize_category(category)
+        if category in await self.suppressed_categories(user_id):
+            return None
         if is_sensitive(category, value) and not evidence_quotes_user(evidence, user_text):
             logger.info("[memory] rejected sensitive proposal without explicit evidence")
             return None
@@ -449,6 +601,7 @@ class MemoryStore:
         turn_index: int | None = None,
         trip_id: str | None = None,
         allow_questions: bool = True,
+        blocked_categories: set[str] | None = None,
         parsed_statements: list[Any] | None = None,
         llm: Any = None,
         semantic: dict[str, Any] | None = None,
@@ -475,6 +628,37 @@ class MemoryStore:
                     continue
                 seen.add(marker)
                 statements.append(item)
+        try:
+            suppressed = await self.suppressed_categories(user_id)
+        except Exception:  # noqa: BLE001 - missing table must not break writes
+            suppressed = set()
+        blocked = {str(category) for category in (blocked_categories or set())}
+        kept: list[Any] = []
+        for statement in statements:
+            if statement.category in suppressed:
+                if statement.category not in outcome.suppressed_categories:
+                    outcome.suppressed_categories.append(statement.category)
+                outcome.trace.append({
+                    "category": statement.category,
+                    "relation": "suppressed",
+                    "action": "skip_write",
+                    "reason": "category_suppressed",
+                    "status": "SKIPPED",
+                })
+                continue
+            if statement.category in blocked:
+                if statement.category not in outcome.blocked_categories:
+                    outcome.blocked_categories.append(statement.category)
+                outcome.trace.append({
+                    "category": statement.category,
+                    "relation": "blocked",
+                    "action": "skip_write",
+                    "reason": "same_turn_forget",
+                    "status": "SKIPPED",
+                })
+                continue
+            kept.append(statement)
+        statements = kept
         if not statements:
             if has_correction_cue(text):
                 outcome.unresolved_correction = True
@@ -676,6 +860,7 @@ class MemoryStore:
                              conversation_id: str | None = None,
                              turn_index: int | None = None,
                              trip_id: str | None = None,
+                             blocked_categories: set[str] | None = None,
                              parsed_statements: list[Any] | None = None,
                              llm: Any = None,
                              semantic: dict[str, Any] | None = None,
@@ -684,6 +869,7 @@ class MemoryStore:
         outcome = await self.apply_explicit_detailed(
             user_id, text, conversation_id=conversation_id,
             turn_index=turn_index, trip_id=trip_id,
+            blocked_categories=blocked_categories,
             parsed_statements=parsed_statements, llm=llm, semantic=semantic,
         )
         return outcome.applied
@@ -695,6 +881,17 @@ class MemoryStore:
         choice = match_answer(question, message)
         if choice is None:
             return MemoryChoiceResult(answered=False)
+        if str(question.get("relation") or "").startswith("merge_"):
+            resolved = await resolve_merge_answer(
+                self.pool, user_id, question, choice, now=utcnow(),
+            )
+            return MemoryChoiceResult(
+                answered=bool(resolved.get("answered")),
+                choice=str(resolved.get("choice") or choice),
+                confirmation=str(resolved.get("confirmation") or ""),
+                archived=list(resolved.get("archived") or []),
+                updated=None,
+            )
         existing_id = str(question.get("existing_id") or "")
         new_id = str(question.get("new_id") or "")
         if choice == "两条都留":

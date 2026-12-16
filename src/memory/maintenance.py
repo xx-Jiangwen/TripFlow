@@ -17,7 +17,14 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from src.memory.expiry import as_datetime, desired_expiry, load_trip_lifecycles, utcnow
+from src.memory.merge import (
+    classify_merge_candidate,
+    find_merge_candidates,
+    insert_merge_question,
+    mark_stale_questions,
+)
 from src.memory.rules import canonical_key
+from src.memory.semantic import semantic_config
 from src.memory.store import MemoryStore
 
 logger = logging.getLogger("tripflow")
@@ -44,6 +51,10 @@ def empty_counts(*, dry_run: bool = False) -> dict[str, Any]:
         "merged_groups": 0,
         "merged_items": 0,
         "shrunk": 0,
+        "merge_candidates": 0,
+        "merge_questions": 0,
+        "merge_question_stale": 0,
+        "candidate_pairs": [],
     }
 
 
@@ -329,6 +340,9 @@ async def _process_user(
                     touch_updated_at=False,
                 )
 
+        if not dry_run:
+            counts["merge_question_stale"] += await mark_stale_questions(cur, user_id)
+
 
 async def run_maintenance(
     pool: Any,
@@ -337,6 +351,9 @@ async def run_maintenance(
     user_id: str | None = None,
     now: datetime | None = None,
     today: date | None = None,
+    search: Any = None,
+    llm: Any = None,
+    semantic: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run the deterministic per-user maintenance job and return counts."""
     now = now or utcnow()
@@ -364,7 +381,74 @@ async def run_maintenance(
         except BaseException:
             await conn.rollback()
             raise
+    cfg = semantic_config(semantic)
+    if search is not None and users:
+        if not dry_run and (not cfg.get("llm_relation") or llm is None):
+            return counts
+        for uid in users:
+            await _run_semantic_merge(
+                pool, uid, search=search, llm=llm, dry_run=dry_run,
+                now=now, near=float(cfg["near"]),
+                limit=int(cfg.get("merge_pairs_per_run", 5)),
+                counts=counts,
+            )
     return counts
+
+
+async def _run_semantic_merge(
+    pool: Any,
+    user_id: str,
+    *,
+    search: Any,
+    llm: Any,
+    dry_run: bool,
+    now: datetime,
+    near: float,
+    limit: int,
+    counts: dict[str, Any],
+) -> None:
+    store = MemoryStore(pool)
+    items = await store.list_items(user_id, status="active")
+    async with pool.acquire() as conn:
+        try:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT item_a,item_b FROM memory_merge_questions WHERE user_id=%s",
+                    (user_id,),
+                )
+                existing_pairs = {
+                    (str(row["item_a"]), str(row["item_b"]))
+                    for row in await cur.fetchall()
+                }
+        finally:
+            await conn.rollback()
+    candidates = await find_merge_candidates(
+        user_id, items, search=search, near=near,
+        existing_pairs=existing_pairs, limit=limit,
+    )
+    counts["merge_candidates"] += len(candidates)
+    counts["candidate_pairs"].extend(
+        candidate.as_dict() for candidate in candidates
+    )
+    if dry_run:
+        return
+    for candidate in candidates:
+        relation = await classify_merge_candidate(llm, candidate)
+        if relation not in {"same", "conflict"}:
+            continue
+        async with pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    created = await insert_merge_question(
+                        cur, user_id, relation, candidate.item_a,
+                        candidate.item_b, now=now,
+                    )
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
+        if created is not None:
+            counts["merge_questions"] += 1
 
 
 def maintenance_enabled() -> bool:
@@ -397,13 +481,16 @@ async def _redis_lock() -> tuple[Any, str] | None:
         return None
 
 
-async def run_locked(pool: Any) -> dict[str, Any] | None:
+async def run_locked(pool: Any, *, search: Any = None,
+                     llm: Any = None) -> dict[str, Any] | None:
     lock = await _redis_lock()
     if lock is None:
         return None
     client, token = lock
     try:
-        return await run_maintenance(pool, dry_run=False)
+        return await run_maintenance(
+            pool, dry_run=False, search=search, llm=llm,
+        )
     finally:
         try:
             stored = await client.get(LOCK_KEY)
@@ -417,10 +504,17 @@ async def run_locked(pool: Any) -> dict[str, Any] | None:
             pass
 
 
-async def _loop(pool: Any) -> None:
+async def _loop(pool: Any, search: Any = None) -> None:
     while True:
         try:
-            await run_locked(pool)
+            llm = None
+            try:
+                from src.llm import LLM
+
+                llm = LLM(model_name="qwen-fast")
+            except Exception:  # noqa: BLE001 - maintenance runs without a model if unavailable
+                llm = None
+            await run_locked(pool, search=search, llm=llm)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -428,12 +522,14 @@ async def _loop(pool: Any) -> None:
         await asyncio.sleep(LOOP_INTERVAL_S)
 
 
-async def start_maintenance_loop(pool: Any) -> None:
+async def start_maintenance_loop(pool: Any, *, search: Any = None) -> None:
     global _loop_task
     if not maintenance_enabled() or pool is None:
         return
     if _loop_task is None or _loop_task.done():
-        _loop_task = asyncio.create_task(_loop(pool), name="tripflow-memory-maintenance")
+        _loop_task = asyncio.create_task(
+            _loop(pool, search), name="tripflow-memory-maintenance",
+        )
 
 
 async def stop_maintenance_loop() -> None:
@@ -496,9 +592,27 @@ async def _cli(args: argparse.Namespace) -> int:
                 await index.close()
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
-        result = await run_maintenance(
-            pool, dry_run=args.dry_run, user_id=args.user_id,
+        from src.memory.embedding import get_embedding_provider
+        from src.memory.search import ElasticSearchIndex
+
+        index = ElasticSearchIndex(
+            embedding_provider=get_embedding_provider(),
         )
+        llm = None
+        if not args.dry_run:
+            try:
+                from src.llm import LLM
+
+                llm = LLM(model_name="qwen-fast")
+            except Exception:  # noqa: BLE001 - no key/config => classification is skipped
+                llm = None
+        try:
+            result = await run_maintenance(
+                pool, dry_run=args.dry_run, user_id=args.user_id,
+                search=index, llm=llm,
+            )
+        finally:
+            await index.close()
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     finally:

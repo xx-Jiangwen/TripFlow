@@ -29,6 +29,7 @@ memory:
     same: 0.86
     llm_parse: true
     llm_relation: true
+    merge_pairs_per_run: 5
   dialogue_ttl_sec: 1800
   dialogue_turns: 5
   temp_cache_ttl_sec: 300

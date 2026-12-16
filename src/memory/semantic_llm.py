@@ -258,6 +258,7 @@ async def parse_memories_with_llm(
     user_text: str,
     *,
     clauses: list[str] | None = None,
+    excluded_categories: set[str] | None = None,
     force: bool = False,
 ) -> list[ExplicitMemory]:
     if llm is None:
@@ -269,7 +270,13 @@ async def parse_memories_with_llm(
     result = await request_parse_json(llm, user_text, clauses)
     if result.error is not None or result.raw is None:
         return []
-    return validate_parse_response(result.raw, user_text, clauses)
+    memories = validate_parse_response(result.raw, user_text, clauses)
+    if excluded_categories:
+        memories = [
+            memory for memory in memories
+            if memory.category not in excluded_categories
+        ]
+    return memories
 
 
 def build_relation_payload(

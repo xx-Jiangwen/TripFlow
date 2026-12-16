@@ -14,6 +14,19 @@ const REASON_LABELS: Record<string, string> = {
   expired: '已过期',
 }
 
+const CATEGORY_LABELS: Record<string, string> = {
+  diet: '饮食',
+  mobility: '行动能力',
+  home: '常住地',
+  companion: '同行',
+  pace: '节奏',
+  interest: '兴趣',
+}
+
+export function categoryLabel(category: string): string {
+  return CATEGORY_LABELS[category] || category
+}
+
 export function archiveReason(item: ArchivedMemoryLike): string {
   const evidence = item.evidence || {}
   const forgotten = evidence.forgotten

@@ -620,6 +620,21 @@ class ElasticSearchIndex:
         vector = await self._embed_memory_query(text)
         if vector is None:
             return None
+        return await self._knn_memory_hits(
+            user_id, vector, category=category, scope=scope,
+            trip_id=trip_id, k=k,
+        )
+
+    async def _knn_memory_hits(
+        self,
+        user_id: str,
+        vector: list[float],
+        *,
+        category: str,
+        scope: str,
+        trip_id: str | None,
+        k: int,
+    ) -> list[tuple[str, float]]:
         filters: list[dict[str, Any]] = [
             {"term": {"user_id": user_id}},
             {"term": {"status": "active"}},
@@ -657,6 +672,60 @@ class ElasticSearchIndex:
             results.append((memory_id, similarity))
         results.sort(key=lambda item: -item[1])
         return results[:int(k)]
+
+    async def find_similar_memory_batch(
+        self,
+        user_id: str,
+        texts: list[str],
+        *,
+        category: str,
+        scope: str,
+        trip_id: str | None,
+        k: int = 3,
+    ) -> dict[str, list[tuple[str, float]]] | None:
+        """Embed phrases in chunks of 10 and run one kNN per vector.
+
+        Returns a phrase->hits mapping; ``None`` when vectors are unavailable.
+        """
+        if self.embedding_provider is None or int(k) <= 0:
+            return None
+        unique = list(dict.fromkeys(
+            phrase for phrase in texts if isinstance(phrase, str) and phrase.strip()
+        ))
+        if not unique:
+            return {}
+        try:
+            await self.ensure_indices()
+        except Exception as exc:  # noqa: BLE001
+            raise SearchUnavailable("memory index unavailable") from exc
+        provider = self.embedding_provider
+        if int(provider.dimensions) != self.embedding_dimensions:
+            logger.warning("[search] embedding dimensions differ from the index")
+            return None
+        vectors: list[list[float]] = []
+        for start in range(0, len(unique), 10):
+            chunk = unique[start:start + 10]
+            try:
+                batch = await embed_with_trace(provider, chunk)
+            except EmbeddingUnavailable as exc:
+                logger.warning(
+                    "[search] embedding batch unavailable: %s", type(exc).__name__,
+                )
+                return None
+            if (
+                len(batch) != len(chunk)
+                or any(len(vector) != self.embedding_dimensions for vector in batch)
+            ):
+                logger.warning("[search] embedding batch returned the wrong shape")
+                return None
+            vectors.extend(batch)
+        result: dict[str, list[tuple[str, float]]] = {}
+        for phrase, vector in zip(unique, vectors):
+            result[phrase] = await self._knn_memory_hits(
+                user_id, vector, category=category, scope=scope,
+                trip_id=trip_id, k=k,
+            )
+        return result
 
     async def close(self) -> None:
         if self.client is not None and hasattr(self.client, "close"):

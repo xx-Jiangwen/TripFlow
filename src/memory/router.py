@@ -131,6 +131,24 @@ async def memory_candidates(
     }
 
 
+@router.get("/suppressions", dependencies=[Depends(require_csrf)])
+async def list_suppressions(
+    user_id: Annotated[str, Depends(get_principal)],
+    store: Annotated[MemoryStore, Depends(get_memory_store)],
+):
+    return {"suppressions": await store.list_suppressions(user_id)}
+
+
+@router.delete("/suppressions/{category}", dependencies=[Depends(require_csrf)])
+async def unsuppress_category(
+    category: str,
+    user_id: Annotated[str, Depends(get_principal)],
+    store: Annotated[MemoryStore, Depends(get_memory_store)],
+):
+    removed = await store.unsuppress_category(user_id, category)
+    return {"restored": removed, "category": category}
+
+
 @router.post("/candidates/confirm", dependencies=[Depends(require_csrf)])
 async def confirm_candidates(
     payload: ConfirmCandidates,

@@ -469,9 +469,11 @@ def test_semantic_thresholds_come_from_config_and_env(monkeypatch, tmp_path):
     monkeypatch.delenv("TRIPFLOW_SEMANTIC_LLM_RELATION", raising=False)
     cfg = semantic_config({"memory": {"semantic": {
         "near": 0.4, "same": 0.9, "llm_parse": False, "llm_relation": False,
+        "merge_pairs_per_run": 5,
     }}})
     assert cfg == {
-        "near": 0.4, "same": 0.9, "llm_parse": False, "llm_relation": False,
+        "near": 0.4, "same": 0.9, "llm_parse": False,
+        "llm_relation": False, "merge_pairs_per_run": 5,
     }
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_NEAR", "0.55")
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_SAME", "0.91")
@@ -480,7 +482,7 @@ def test_semantic_thresholds_come_from_config_and_env(monkeypatch, tmp_path):
     overridden = semantic_config({"memory": {"semantic": {"near": 0.4, "same": 0.9}}})
     assert overridden == {
         "near": 0.55, "same": 0.91,
-        "llm_parse": True, "llm_relation": True,
+        "llm_parse": True, "llm_relation": True, "merge_pairs_per_run": 5,
     }
     monkeypatch.delenv("TRIPFLOW_SEMANTIC_NEAR")
     monkeypatch.delenv("TRIPFLOW_SEMANTIC_SAME")

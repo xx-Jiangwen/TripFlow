@@ -181,6 +181,99 @@ class ExplicitMemory:
     correction: bool = False
 
 
+@dataclass(frozen=True)
+class ForgetRequest:
+    intent: str
+    categories: tuple[str, ...]
+
+
+FORGET_CATEGORY_ORDER = (
+    "diet", "mobility", "home", "companion", "pace", "interest",
+)
+_FORGET_ALIASES = (
+    ("diet", ("饮食", "忌口", "过敏")),
+    ("mobility", ("行动能力", "腿脚")),
+    ("home", ("常住地", "住址")),
+    ("companion", ("同行", "同伴")),
+    ("pace", ("节奏", "快慢")),
+    ("interest", ("兴趣", "爱好")),
+)
+_FORGET_VERB = re.compile(r"(?:忘掉|忘记|删掉|删除|清除|清空)")
+_NEVER_VERB = re.compile(
+    r"(?:以后不要再记|不要再记|别再记录|不用再记|不要记录|以后别记|别再记)"
+)
+_UNSUPPRESS_VERB = re.compile(
+    r"(?:可以|能|恢复|重新)(?:开始)?(?:再)?记(?:录)?"
+)
+_FORGET_QUESTION = re.compile(
+    r"(?:怎么|如何|为什么|为什么|能不能|可不可以|是否|可以吗|吗$|呢$|[？?])"
+)
+_THIRD_PARTY = re.compile(
+    r"(?:^|[，,。；;\s])(?:他|她|他们|她们|别人|朋友|"
+    r"我(?:的)?(?:朋友|家人|同事|爸妈|父母|老公|老婆|室友|同学|邻居|"
+    r"哥哥|姐姐|弟弟|妹妹|儿子|女儿|叔叔|阿姨|舅舅|姑姑|男朋友|女朋友))"
+)
+
+
+def _positioned(clause: str, term: str, verb_pattern: str) -> bool:
+    """A term counts only directly after the verb or after 我的/关于/有关."""
+    escaped = re.escape(term)
+    return bool(
+        re.search(rf"(?:{verb_pattern})(?:的)?\s*{escaped}", clause)
+        or re.search(rf"(?:我的|关于|有关)\s*{escaped}", clause)
+    )
+
+
+def _request_categories(clause: str, verb_pattern: str) -> tuple[str, ...]:
+    if any(
+        _positioned(clause, term, verb_pattern)
+        for term in ("所有", "全部")
+    ):
+        return FORGET_CATEGORY_ORDER
+    found: set[str] = set()
+    for category, aliases in _FORGET_ALIASES:
+        if any(_positioned(clause, alias, verb_pattern) for alias in aliases):
+            found.add(category)
+    return tuple(category for category in FORGET_CATEGORY_ORDER if category in found)
+
+
+def forget_requests(text: str) -> list[ForgetRequest]:
+    """Return imperative forget/never-record requests in the user's own words."""
+    requests: list[ForgetRequest] = []
+    for clause in split_clauses(text):
+        if _THIRD_PERSON.search(clause) or _THIRD_PARTY.search(clause):
+            continue
+        if _FORGET_QUESTION.search(clause):
+            continue
+        if _NEVER_VERB.search(clause):
+            intent = "never"
+            verb_pattern = _NEVER_VERB.pattern
+        elif _FORGET_VERB.search(clause):
+            intent = "forget"
+            verb_pattern = _FORGET_VERB.pattern
+        else:
+            continue
+        categories = _request_categories(clause, verb_pattern)
+        if categories:
+            requests.append(ForgetRequest(intent, categories))
+    return requests
+
+
+def unsuppress_categories(text: str) -> tuple[str, ...]:
+    """Return categories the user explicitly allows to be recorded again."""
+    found: set[str] = set()
+    for clause in split_clauses(text):
+        if _THIRD_PERSON.search(clause) or _THIRD_PARTY.search(clause):
+            continue
+        if _FORGET_QUESTION.search(clause):
+            continue
+        if not _UNSUPPRESS_VERB.search(clause):
+            continue
+        categories = _request_categories(clause, _UNSUPPRESS_VERB.pattern)
+        found.update(categories)
+    return tuple(category for category in FORGET_CATEGORY_ORDER if category in found)
+
+
 def normalize_category(category: str | None) -> str:
     value = (category or "").strip().lower()
     return value if value in ALLOWED_CATEGORIES else "note"

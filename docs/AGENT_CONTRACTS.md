@@ -317,6 +317,8 @@ plan → validate ─┬─ passed ───────────────
 - 恢复/彻底删除（slice 2）：`PATCH /api/memory/{id}` `{status:"active"}` 恢复并清除 `forgotten`；`DELETE /api/memory/{id}/purge` 与 `DELETE /api/memory/archived/purge` 在同一事务删除 MySQL 行并写 outbox `op=delete`；归档超过 90 天由维护清理；`reconcile_memory_index` 删除 ES 中 MySQL 已不存在的 memory 文档。`POST /api/trips/{id}/end` 标记结束，`POST /api/trips/{id}/activate` 恢复 active 并刷新该行程记忆过期；`user_marked` 归档可随状态恢复还原，`trip_deleted` 永不还原。
 - 压缩与合并（slice 3–4）：`render_memory_context` 对 >5 条同类别活跃记忆输出规范值摘要，预算按渲染文本估算；维护任务合并 `(category, canonical_key)` 相同的活跃重复项（保留 explicit 且最早，其他归档 `merged_into`，引用最多 5 条），并在 60 天未更新后只留最后 2 条引用；key 为 unknown 永不合并。
 - 维护开关：`TRIPFLOW_MAINTENANCE` 默认开，`0`/`off` 关闭（测试与临时后端强制关闭）；维护 CLI 与进程内 24h 循环不调用模型。
+- 语义合并（slice 5）：维护任务按 `memory.semantic.merge_pairs_per_run`（默认 5）查找多值类别中同类别/同作用域桶、不同规范 key、相似度 ≥ `near` 的候选对；`--dry-run` 只输出候选对、不调用模型不写问题。真实运行用现有关系分类器，`same`/`conflict` 写 `memory_merge_questions`（`open`→`asked`→`resolved|dismissed|stale`），`compatible`/失败/无效输出不建问题；已存在行永不新建重复问题。每轮最多一个记忆问题，open 或超过 30 天的 asked 通过 `need_input` 询问；回答为宿主动作无模型调用，条目失效标 stale。
+- 忘记与抑制（slice 6）：`forget_requests` 识别 forget/never 命令，归档对应类别 active/proposed 记忆并写 `evidence.forgotten={reason:"user_requested",...}`；never 写 `memory_suppressions` 并在 `apply_explicit_detailed`、`propose`、解析兜底三条写路径阻断；同轮被请求类别的显式/解析陈述不写。`unsuppress_categories` 与 `DELETE /api/memory/suppressions/{category}` 解除抑制；偏好页列出被抑制类别。
 - 记忆问题复用 `pending_need_input`（`kind: "memory"`），不暂停本轮，且不与 Turn Resolver 问题互相覆盖。回答由宿主处理、无模型调用；「改成新的」归档旧条目，「同一个意思」归档新条目并把新原话追加到旧条目证据（最多 5 条），其余保留两条。
 - 记忆召回/写入的向量文本来自规范短语 `canonical_phrase(category, value)`（如 `饮食 不吃 海鲜`、`节奏 慢`）；向量不可用时退回确定性规则。
 

@@ -520,6 +520,8 @@ memory_items
 
 **压缩与遗忘（切片 1–4）**：行程生命周期由 `trip_lifecycle` 纯函数判定（`planning | ongoing | ended`，依据归档、手动结束、结束日期、出发后窗口、180 天无更新）；标记为已结束可经 `POST /api/trips/{id}/activate` 撤回并刷新过期（`user_marked` 归档随之恢复，`trip_deleted` 永不恢复）；天数范围用 `days_min` / `days_max`（`days = days_max`），结束日期用上界，`X号或Y号` 取较晚日期、`X号到Y号` 仅在相邻两天时取较晚日期否则保留首日。`memory_items.expires_at` 按规则计算并在读路径过滤过期 active/proposed（不写库），编辑 active 行的 scope/trip_id/status 会重算过期；维护任务归档并写 `evidence.forgotten`、恢复行程已不再结束的已归档项、清理 90 天前归档、按规范 key 精确合并重复项（保留 explicit/最早，其他 `merged_into`，引用最多 5 条）、把 60 天未更新的引用缩减到最后 2 条；未知 key 不合并。`render_memory_context` 对超过 5 条的同类别活跃记忆输出规范值摘要，预算按渲染文本估算。维护 CLI 与后端 24 小时去重锁循环都不调用模型；`TRIPFLOW_MAINTENANCE=0|off` 关闭（测试与临时后端关闭）。彻底删除走 `/api/memory/{id}/purge` 与 `/api/memory/archived/purge`，同事务写 outbox delete；`reconcile_memory_index` 清理 ES 中 MySQL 已不存在的 memory 文档。
 
+**语义合并与忘记（切片 5–6）**：维护任务在切片 4 之后对多值类别活跃记忆按 `(scope, trip_id)` 桶找规范 key 不同、相似度 ≥ `near` 的候选对，每用户每次最多 `memory.semantic.merge_pairs_per_run`（默认 5）；`--dry-run` 只打印候选对，不调用模型也不写问题。真实运行用关系分类器，`same`/`conflict` 写 `memory_merge_questions`，`compatible` 或失败不建问题；一次聊天最多问一个（open 或超过 30 天的 asked 行），回答由宿主执行「同一个意思 / 保留旧的 / 保留新的 / 两条都留」，条目失效标 stale。聊天规则识别 `forget`/`never` 命令（疑问句与第三方忽略），归档对应类别 active/proposed 并写 `user_requested`；`never` 写入 `memory_suppressions` 阻断规则、解析兜底与 propose，同轮受影响类别不写入；「可以记我的饮食了 / 恢复记录」或偏好页恢复记录解除抑制。切片 5–6 仅使用 fake 模型/索引测试，dry-run 不发任何模型请求。
+
 - **用到即确认**：回复里用到某条记忆时说一句（「按你不吃海鲜安排了……」），用户不反对则提高置信度，纠正则当场更新。
 - 行程状态按日期由代码推出（规划中 / 出行中 / 已结束），不靠模型猜测行程是否结束。进入「已结束」时，触发 `visited` 的晋升候选。
 - 「我的偏好」页面支持查看、修改、删除、导出；撤销是软删除（`archived`）。

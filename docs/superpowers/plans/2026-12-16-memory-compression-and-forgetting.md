@@ -1,7 +1,7 @@
 # Memory compression and forgetting
 
 > For: Codex. Author: Claude (plan). Date: 2026-12-16.
-> Slices 1–4 are dispatched: rules only, no model calls. Slices 5–6 are written down so the design is complete; do not start them.
+> Slices 1–4 are done and committed (`cb90d49`). Slices 5–6 are dispatched.
 
 ## Goal
 
@@ -115,18 +115,85 @@ def trip_lifecycle(trip: Mapping[str, Any], today: date,
 - Items unchanged for 60 days keep only their last 2 evidence quotes.
 - Tests: the explicit item survives; no merge across trips; unknown keys are never merged; idempotent.
 
-## Slice 5: semantic merge (model proposes; do not start)
+## Slice 5: semantic merge (model proposes, user decides)
 
-- For each user and multi-valued category, kNN over the user's active items for pairs with similarity ≥ `near` and different canonical keys, at most K pairs per user per run; classify with `classify_relations_with_llm`.
-- `same` → card 「这两条是同一个意思吗？」; `conflict` → 「哪条对？」; `compatible` → nothing. No silent merge. Asked pairs are recorded so they are not asked again.
+The write-time band already asks about paraphrases as they arrive. This slice does the same for pairs that already exist, in the maintenance job.
 
-## Slice 6: forget command in chat (rules; do not start)
+### 5.1 Candidate pairs
 
-- Host rule for 「忘掉 / 别再记 / 删掉 (我的) 饮食 | 行动能力 | 常住地 | 同行 | 节奏 | 兴趣」: archive every active item of that category, reply with the count, point to the panel for hard delete.
+In the maintenance job, per user, after expiry, restore, purge and exact merge:
+
+- multi-valued categories only (diet, mobility, interest); active items only; trip-scoped items are paired only within the same `trip_id`;
+- for each item, `find_similar_memory` with its canonical phrase; keep neighbours with similarity ≥ `near` and a different canonical key; pairs are unordered and de-duplicated; items without a vector simply do not appear;
+- at most `memory.semantic.merge_pairs_per_run` pairs per user per run (default 5), highest similarity first;
+- skipped when `memory.semantic.llm_relation` is off, when no LLM is configured, or in `--dry-run`; dry-run prints the candidate pairs and makes no model call.
+
+### 5.2 Classification
+
+`classify_relations_with_llm(llm, statement, existing)` with the older item as the statement and up to 3 neighbours as existing. Invalid output or a failed call skips the pair. `compatible` records nothing.
+
+### 5.3 Questions
+
+Migration `scripts/migrations/012_memory_merge_questions.sql`:
+
+`memory_merge_questions(id CHAR(36) PK, user_id VARCHAR(128), kind VARCHAR(16), item_a CHAR(36), item_b CHAR(36), question TEXT, options JSON, status VARCHAR(16), asked_at DATETIME(3) NULL, created_at DATETIME(3), UNIQUE KEY (user_id, item_a, item_b))`
+
+- `item_a` is the older item, `item_b` the newer. `status` ∈ `open`, `asked`, `resolved`, `dismissed`, `stale`.
+- `same`: 「你之前记的是『A』，还记了『B』。这两条是同一个意思吗？」 options 同一个意思 / 两条都留.
+- `conflict`: 「你之前记的是『A』，还记了『B』。哪一条对？」 options 保留旧的 / 保留新的 / 两条都留.
+- A pair that already has a row is never asked again.
+
+### 5.4 Asking
+
+- At the start of a chat turn, when no memory question is pending, take the user's oldest question with status `open`, or `asked` more than 30 days ago.
+- Put it in the conversation's pending slot with `kind: "memory"`, `relation: "merge_same"` or `"merge_conflict"`, `question_id`, `existing_id` (item_a), `new_id` (item_b), both texts and the options; mark it `asked`; emit a `need_input` card.
+- One question per turn. If the next message is not an answer, the pending slot closes as it does today, and the question is not asked again for 30 days.
+
+### 5.5 Answering (host work, no model call)
+
+- `merge_same` + 同一个意思: archive item_b with `evidence.merged_into = item_a` and append item_b's quote to item_a; status `resolved`.
+- `merge_conflict` + 保留旧的: archive item_b; 保留新的: archive item_a; status `resolved`.
+- 两条都留: status `dismissed`.
+- The job marks a question `stale` when either item is no longer active.
+
+### 5.6 Tests (fakes)
+
+Pair finding with a fake index; the cap; dry-run without a model call; classification mapping for same / compatible / conflict and for a failed call; asked once and the 30-day cooldown; each answer and the resulting rows; stale; flags off produce no questions.
+
+## Slice 6: forget command in chat (rules)
+
+### 6.1 Rule
+
+`forget_requests(text)` in `src/memory/rules.py` returns the categories and the intent:
+
+- intent `forget` for 「忘掉 / 删掉 / 删除 / 清除 (我的) X」: archive now.
+- intent `never` for 「别再记 / 不要再记 / 以后别记 (我的) X」: archive now and stop recording that category.
+- X maps: 饮食 / 忌口 / 过敏 / 吃的 → diet; 行动能力 / 腿脚 / 走路 → mobility; 常住地 / 住址 / 住哪 / 城市 → home; 同行 / 同伴 / 和谁 → companion; 节奏 / 快慢 → pace; 兴趣 / 爱好 / 喜欢 → interest.
+- 「所有 / 全部 (记忆)」 → all six.
+- Only first-person requests count; a question (「怎么删掉记忆？」) and a third person (「我朋友不吃辣」) do not.
+
+### 6.2 Action
+
+In the router, before the write path, host work, no model call:
+
+- archive every active and proposed item of the requested categories with `evidence.forgotten = {"reason": "user_requested", "at": ...}`;
+- for intent `never`, record the categories in `memory_suppressions` (migration `013_memory_suppressions.sql`: user_id, category, created_at, PK (user_id, category));
+- in the same turn, explicit and parsed statements of an affected category are not written;
+- a note at DONE: 「已按你的要求不再记录 X，共归档 N 条。」 for `never`, 「已归档 N 条 X 记忆。」 for `forget`, followed by 「可以在"我的偏好"的已归档里恢复或彻底删除。」
+
+### 6.3 Suppression
+
+- `apply_explicit_detailed`, `propose` and the parse fallback skip suppressed categories; `apply_explicit_detailed` reports them so the note can say 「按你的要求未记录」.
+- 「可以记我的饮食了」 / 「恢复记录我的饮食」 removes the suppression.
+- The panel lists suppressed categories with a 恢复记录 button (`DELETE /api/memory/suppressions/{category}`).
+
+### 6.4 Tests
+
+Each phrase and its category; questions and third persons ignored; archive counts; suppression blocks writes and proposals in all three paths; a same-turn statement is not written; unsuppress by phrase and by endpoint; panel.
 
 ## Constraints
 
-- Slices 1–4: no chat model calls; no embedding requests.
+- Slices 1–4: no chat model calls; no embedding requests. Slices 5–6: at most 10 real chat model calls in total for a smoke check; every other check uses fakes. The maintenance `--dry-run` never calls a model.
 - Do not stop or restart the shared Elasticsearch on 9200, the backend on 8000 or the frontend on 5173. Temporary backends on other ports must set `TRIPFLOW_MAINTENANCE=0`.
 - Never read, print or modify `.env`. `config/models.yaml` is the user's file: leave it alone.
 - Tests use the test database and the test index prefix only. Do not run the maintenance CLI against the development database.
@@ -143,6 +210,9 @@ def trip_lifecycle(trip: Mapping[str, Any], today: date,
 7. Panel: archived section, restore, purge; frontend test counts; `npm run build`.
 8. Full backend suite counts with live-model tests skipped; frontend test counts.
 9. Files changed, migration added, config and environment keys, anything slice 5 depends on.
+10. Merge: candidate pairs on a seeded user (dry-run output, no model call), classification with a fake model for same / compatible / conflict and for a failed call, card text and options, each answer with the resulting rows, asked once and the cooldown, stale.
+11. Forget: the phrase table, archive counts, suppression in the three write paths, a same-turn statement, unsuppress by phrase and by endpoint, the panel.
+12. The final backend suite counts with live-model tests skipped; frontend test counts; `npm run build`.
 
 ## Deliverable
 

@@ -30,12 +30,13 @@ from src.plugin_host.manifest import tool_name
 from src.plugin_host.runtime import PluginHost
 from src.memory.extraction import schedule_memory_extraction
 from src.memory.context import render_memory_context
-from src.memory.rules import human_value, parse_trigger_clauses
+from src.memory.rules import forget_requests, human_value, parse_trigger_clauses
 from src.memory.search import ElasticSearchIndex
 from src.memory.semantic import semantic_config
 from src.memory.semantic_llm import parse_memories_with_llm
 from src.memory.store import (
     ExplicitWriteOutcome,
+    ForgetOutcome,
     MemoryChoiceResult,
     MemoryStore,
 )
@@ -80,6 +81,15 @@ class _NoopMemoryStore:
         return MemoryChoiceResult(answered=False)
 
     async def find_similar(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def apply_forget_requests(self, *_args: Any, **_kwargs: Any) -> ForgetOutcome:
+        return ForgetOutcome()
+
+    async def suppressed_categories(self, *_args: Any, **_kwargs: Any) -> set[str]:
+        return set()
+
+    async def claim_open_merge_question(self, *_args: Any, **_kwargs: Any) -> None:
         return None
 
     async def active_for_context(self, *_args: Any, **_kwargs: Any) -> list[Any]:
@@ -559,6 +569,9 @@ async def agent_chat(
     resume: tuple[str, dict[str, Any]] | None = None
     resolution: TurnResolution | None = None
     parsed_statements: list[Any] = []
+    had_pending_memory_question = False
+    forget_outcome = ForgetOutcome()
+    forget_preview: list[Any] = []
     if req.confirm is not None:
         cid, pending = await store.take_pending_confirm(
             principal, req.confirm.call_id, req.session_id,
@@ -581,6 +594,7 @@ async def agent_chat(
                 )
                 memory_pending = None
         if memory_pending is not None:
+            had_pending_memory_question = True
             choice = await memory_store.resolve_memory_choice(
                 principal, memory_pending, message,
             )
@@ -637,6 +651,17 @@ async def agent_chat(
                 )
             # Not an answer: ask once, keep both, and continue this turn.
             trace.record_memory("question", "closed_unanswered", "SKIPPED")
+        forget_preview = forget_requests(message)
+        try:
+            suppressed_now = await memory_store.suppressed_categories(principal)
+        except Exception:  # noqa: BLE001
+            suppressed_now = set()
+        preview_categories = {
+            category
+            for request in forget_preview
+            for category in request.categories
+        }
+        excluded_parse_categories = set(suppressed_now) | preview_categories
         parse_task: asyncio.Task | None = None
         try:
             semantic_cfg = semantic_config(getattr(memory_store, "semantic", None))
@@ -648,6 +673,7 @@ async def agent_chat(
                         with use_trace(trace):
                             return await parse_memories_with_llm(
                                 parse_llm, message, clauses=parse_clauses,
+                                excluded_categories=excluded_parse_categories,
                             )
 
                     parse_task = asyncio.create_task(_parse_fallback())
@@ -722,13 +748,23 @@ async def agent_chat(
         # The paused stream only shows the resolver question.  Do not write
         # explicit memories silently on a turn whose reply never runs.
         trace.record_memory("explicit", "skipped_resolver_paused", "SKIPPED")
+        if forget_preview:
+            trace.record_memory("forget", "skipped_resolver_paused", "SKIPPED")
     elif resume is None:
+        try:
+            forget_outcome = await memory_store.apply_forget_requests(
+                principal, message,
+            )
+        except Exception as exc:  # noqa: BLE001 - forget command must not break the turn
+            logger.warning("[memory] forget request failed: %s", type(exc).__name__)
+            forget_outcome = ForgetOutcome()
         try:
             with use_trace(trace):
                 memory_outcome = await memory_store.apply_explicit_detailed(
                     principal, message,
                     conversation_id=cid, turn_index=tix, trip_id=trip_id,
                     allow_questions=True,
+                    blocked_categories=set(forget_outcome.categories),
                     parsed_statements=parsed_statements,
                     llm=getattr(runner, "memory_llm", None),
                 )
@@ -749,6 +785,22 @@ async def agent_chat(
             )
     explicit_memories: list[Any] = list(memory_outcome.applied)
     memory_ack = _memory_ack(explicit_memories)
+    suppressed_labels: list[str] = []
+    category_labels = {
+        "diet": "饮食", "mobility": "行动能力", "home": "常住地",
+        "companion": "同行", "pace": "节奏", "interest": "兴趣",
+    }
+    skipped_suppressed = list(dict.fromkeys([
+        *memory_outcome.suppressed_categories,
+        *memory_outcome.blocked_categories,
+    ]))
+    if skipped_suppressed:
+        suppressed_labels = [category_labels.get(cat, cat) for cat in skipped_suppressed]
+        memory_ack = (
+            memory_ack + (" " if memory_ack else "")
+            + f"按你的要求未记录：{'、'.join(suppressed_labels)}。"
+        )
+    host_note = memory_ack + "".join(forget_outcome.notes)
 
     if resolver_paused:
         intent = resolution.intent
@@ -979,12 +1031,12 @@ async def agent_chat(
                     fields = {k: data[k] for k in ("id", "renderer", "title", "data", "provenance")}
                     await store.save_artifact(principal, cid, tix, data.get("call_id") or "", Artifact(**fields))
                 elif event == ev.DONE:
-                    ack_appended = _append_assistant_note(recorder, memory_ack)
+                    ack_appended = _append_assistant_note(recorder, host_note)
                     if ack_appended:
                         trace.mark_first_token()
                         yield ev.sse(
                             ev.TEXT_DELTA,
-                            {"agent": "host", "delta": "\n\n" + memory_ack},
+                            {"agent": "host", "delta": "\n\n" + host_note},
                         )
                     if explicit_memories:
                         yield ev.sse(ev.MEMORY_APPLIED, [
@@ -996,17 +1048,69 @@ async def agent_chat(
                             }
                             for item in explicit_memories
                         ])
-                    if memory_question is not None:
-                        pending_busy = False
-                        getter = getattr(store, "get_pending_need_input", None)
-                        setter = getattr(store, "set_pending_memory_question", None)
-                        if callable(getter):
+                    pending_busy = False
+                    getter = getattr(store, "get_pending_need_input", None)
+                    setter = getattr(store, "set_pending_memory_question", None)
+                    if callable(getter):
+                        try:
+                            pending_busy = (
+                                await getter(principal, cid)
+                            ) is not None
+                        except Exception:  # noqa: BLE001
+                            pending_busy = False
+                    merge_question_emitted = False
+                    if (
+                        not had_pending_memory_question
+                        and not resolver_paused
+                        and not pending_busy
+                        and callable(setter)
+                        and hasattr(memory_store, "claim_open_merge_question")
+                    ):
+                        merge_payload = None
+                        try:
+                            merge_payload = await memory_store.claim_open_merge_question(
+                                principal,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "[memory] merge question claim failed: %s",
+                                type(exc).__name__,
+                            )
+                        if merge_payload is not None:
                             try:
-                                pending_busy = (
-                                    await getter(principal, cid)
-                                ) is not None
-                            except Exception:  # noqa: BLE001
-                                pending_busy = False
+                                stored = bool(await setter(
+                                    principal, cid,
+                                    merge_payload,
+                                ))
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning(
+                                    "[memory] merge question store failed: %s",
+                                    type(exc).__name__,
+                                )
+                                stored = False
+                            if stored:
+                                yield ev.sse(ev.NEED_INPUT, {
+                                    "question": merge_payload.get("question") or "",
+                                    "options": merge_payload.get("options") or [],
+                                    "field": "memory",
+                                })
+                                trace.record_memory(
+                                    str(merge_payload.get("relation") or "merge"),
+                                    "asked", "OK",
+                                )
+                                merge_question_emitted = True
+                            else:
+                                release = getattr(
+                                    memory_store, "release_merge_question", None,
+                                )
+                                if callable(release) and merge_payload.get("question_id"):
+                                    try:
+                                        await release(
+                                            principal, merge_payload["question_id"],
+                                        )
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                    if memory_question is not None and not merge_question_emitted:
                         if pending_busy or not callable(setter):
                             trace.record_memory(
                                 memory_question.kind,
@@ -1052,7 +1156,12 @@ async def agent_chat(
                     trace.set_outcome_from_reason(str(data.get("reason") or "completed"))
                     await persist_trace()
                     yield ev.sse(event, data)
-                    if not extraction_scheduled and not explicit_memories:
+                    if (
+                        not extraction_scheduled
+                        and not explicit_memories
+                        and not forget_outcome.categories
+                        and not memory_outcome.suppressed_categories
+                    ):
                         extraction_scheduled = True
                         with use_model_purpose("memory_extract"):
                             schedule_memory_extraction(

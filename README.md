@@ -105,6 +105,11 @@
 - **精确合并与证据缩减**：维护任务按 `(category, canonical_key)` 合并重复的活跃记忆（全局跨行程、trip 限同一 `trip_id`），保留 `user_explicit` 且最早的，其他归档并记录 `merged_into`，引用合并到最多 5 条；超过 60 天未更新的记忆只保留最后 2 条证据引用。未知 key 永不合并。
 - **维护运行**：CLI `python -m src.memory.maintenance [--dry-run] [--user-id ID]`，幂等；后端 lifespan 启动后台任务，立即跑一次后每 24 小时一次，用 Redis 锁 `tripflow:memory:maintenance`（TTL 1 小时）去重。环境变量 `TRIPFLOW_MAINTENANCE` 默认开启，设为 `0` 或 `off` 关闭；测试套件与临时后端必须设置 `TRIPFLOW_MAINTENANCE=0`。切片 1–4 不改配置模型文件，也不调用聊天模型或 embedding。
 
+### 语义合并与忘记命令（切片 5–6）
+
+- **语义合并问题**：维护任务在过期/恢复/清理/精确合并之后，对多值类别（饮食、行动能力、兴趣）的活跃记忆用相似度找规范值不同的候选对（全局跨行程、trip 仅同 `trip_id`；每用户每次最多 `memory.semantic.merge_pairs_per_run` 对，默认 5，环境变量 `TRIPFLOW_SEMANTIC_MERGE_PAIRS_PER_RUN` 可覆盖；未知 key 不参与）。`--dry-run` 只打印候选对，不调用分类模型也不写问题；真实运行在 `llm_relation` 开启且配置了 LLM 时调用现有关系分类器，`same` / `conflict` 写入 `memory_merge_questions`（迁移 `012_memory_merge_questions.sql`），`compatible` 或失败/无效输出不建问题。一次聊天最多问一个问题：有 open 或超过 30 天的 asked 问题时在下一轮通过 `need_input` 卡片询问，标记 asked；下一轮不是回答则关闭卡片且 30 天内不再问。回答由宿主处理、无模型调用：「同一个意思」归档新条目并把它合并进旧条目；「保留旧的 / 保留新的」归档另一条；「两条都留」关闭问题且不删除。任一条目不再活跃时问题标 stale。
+- **忘记命令**：聊天规则只把精确类别词 `饮食 / 忌口 / 过敏`、`行动能力 / 腿脚`、`常住地 / 住址`、`同行 / 同伴`、`节奏 / 快慢`、`兴趣 / 爱好` 当作类别；只有在分句含有对应的遗忘或停止记录动词，且这些词直接跟在动词（可带一个「的」）之后，或直接跟在 `我的 / 关于 / 有关` 之后时才命中，`所有 / 全部` 也只在上述位置生效。命中遗忘动词（`忘掉 / 忘记 / 删掉 / 删除 / 清除 / 清空`）时为 `forget`，命中停止记录动词（`别再记 / 不要再记 / 以后别记 …`）时为 `never`；普通句子「帮我删掉不喜欢的景点」不会产生请求，疑问句与第三方请求也忽略。命中后先归档该类别所有 active/proposed 记忆（`evidence.forgotten.reason=user_requested`），`never` 还写入 `memory_suppressions`（迁移 `013_memory_suppressions.sql`），阻断规则写入、模型解析兜底和 `propose`；同轮该类别陈述也不写入。回复在 DONE 追加归档/不再记录条数与“我的偏好”提示。「可以记我的饮食了 / 恢复记录我的饮食」或偏好页「不再记录」区的「恢复记录」（`DELETE /api/memory/suppressions/{category}`）解除限制。切片 5–6 的测试全部使用 fake 模型/索引，维护 dry-run 不调用任何模型，不修改 `config/models.yaml`。
+
 ## 快速开始
 
 前置：Docker Desktop、Python 3.12、Node。
@@ -123,7 +128,7 @@ cp .env.example .env        # 填 DASHSCOPE_API_KEY
 ## 测试与评测
 
 ```bash
-.venv/bin/python -m pytest tests -q            # 后端：1075 通过，23 跳过（无 Key 时跳过真实模型测试）
+.venv/bin/python -m pytest tests -q            # 后端：1127 通过，23 跳过（无 Key 时跳过真实模型测试）
 cd frontend && npm test && npm run build       # 前端：48 个测试
 
 .venv/bin/python -m evals.run_step3b_evals     # 离线评测（录制的模型响应，不花钱）

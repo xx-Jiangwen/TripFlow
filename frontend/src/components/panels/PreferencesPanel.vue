@@ -3,7 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { Download, Heart, Pencil, RotateCcw, ShieldCheck, Trash2, X } from '@lucide/vue'
 import { apiBlob, apiRequest } from '../../api/client'
 import { humanValue } from '../../utils/links'
-import { archiveReason, archiveTime, archivedItems } from '../../utils/memory'
+import { archiveReason, archiveTime, archivedItems, categoryLabel } from '../../utils/memory'
 
 interface MemoryItem {
   id: string
@@ -30,6 +30,7 @@ interface MemoryCandidate {
 
 const items = ref<MemoryItem[]>([])
 const candidates = ref<MemoryCandidate[]>([])
+const suppressions = ref<Array<{ category: string; created_at?: string | null }>>([])
 const loading = ref(true), error = ref('')
 const selectedCandidates = ref<string[]>([])
 const editingId = ref<string | null>(null)
@@ -50,12 +51,14 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const [memory, pending] = await Promise.all([
+    const [memory, pending, suppressed] = await Promise.all([
       apiRequest<{ items: MemoryItem[] }>('/api/memory'),
       apiRequest<{ candidates: MemoryCandidate[] }>('/api/memory/candidates'),
+      apiRequest<{ suppressions: Array<{ category: string; created_at?: string | null }> }>('/api/memory/suppressions'),
     ])
     items.value = memory.items
     candidates.value = pending.candidates
+    suppressions.value = suppressed.suppressions
   } catch (exc) {
     error.value = exc instanceof Error ? exc.message : '偏好加载失败'
   } finally {
@@ -134,6 +137,15 @@ async function purgeArchived() {
   }
 }
 
+async function restoreRecording(category: string) {
+  try {
+    await apiRequest(`/api/memory/suppressions/${encodeURIComponent(category)}`, { method: 'DELETE' })
+    suppressions.value = suppressions.value.filter((row) => row.category !== category)
+  } catch (exc) {
+    error.value = exc instanceof Error ? exc.message : '恢复记录失败'
+  }
+}
+
 async function exportMemory() {
   try {
     const blob = await apiBlob('/api/memory/export')
@@ -183,6 +195,14 @@ onMounted(load)
         <span><strong>{{ candidate.category }}</strong>{{ humanValue(candidate.value) }}<small>出现在 {{ candidate.trip_count }} 趟行程中</small></span>
       </label>
       <button type="button" class="primary-button" :disabled="!selectedCandidates.length" @click="confirmCandidates">确认选中项</button>
+    </section>
+    <section v-if="suppressions.length" class="suppression-section">
+      <h3>不再记录</h3>
+      <p>你要求过这些类别不要再记录；恢复后新的明确陈述会重新被记住。</p>
+      <div v-for="row in suppressions" :key="row.category" class="suppression-row">
+        <span>{{ categoryLabel(row.category) }}</span>
+        <button type="button" class="quiet-button" @click="restoreRecording(row.category)">恢复记录</button>
+      </div>
     </section>
 
     <div v-if="loading" class="empty-state">正在读取偏好…</div>
@@ -281,6 +301,10 @@ h2 { margin: 7px 0 5px; font-size: 22px; font-weight: 500; }
 .archived-header h3 { margin: 0; font-size: 12px; font-weight: 600; }
 .archived-header span { color: var(--app-text-tertiary); font-size: 10px; }
 .archived-item { opacity: .86; }
+.suppression-section { margin-bottom: 24px; padding: 14px; border: 1px solid var(--app-border); border-radius: var(--app-radius-xl); background: var(--app-bg-card); }
+.suppression-section h3 { margin: 0 0 4px; font-size: 13px; }
+.suppression-section p { margin: 0 0 8px; color: var(--app-text-tertiary); font-size: 11px; line-height: 1.6; }
+.suppression-row { display: flex; align-items: center; justify-content: space-between; padding: 7px 0; border-top: 1px solid var(--app-border-subtle); font-size: 12px; }
 @media (max-width: 680px) {
   .preferences-page { padding: 24px 16px; }
   .page-header { flex-direction: column; }

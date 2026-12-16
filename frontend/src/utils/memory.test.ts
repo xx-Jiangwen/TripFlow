@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { archiveReason, archiveTime, archivedItems } from './memory'
+import { archiveReason, archiveTime, archivedItems, categoryLabel } from './memory'
 
 describe('archived memory presentation', () => {
   it('filters archived rows and explains forgotten and merged rows', () => {
@@ -27,5 +27,7 @@ describe('archived memory presentation', () => {
     expect(archiveReason(items[2])).toBe('已合并到另一条记忆')
     expect(archiveTime(items[2])).toBe('2026-12-13T10:00:00Z')
     expect(archiveReason({ status: 'archived', evidence: {} })).toBe('手动归档')
+    expect(categoryLabel('diet')).toBe('饮食')
+    expect(categoryLabel('custom')).toBe('custom')
   })
 })

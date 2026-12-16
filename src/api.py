@@ -41,7 +41,10 @@ async def _lifespan(app: FastAPI):
     await _startup_search()
     from src.memory.maintenance import start_maintenance_loop
 
-    await start_maintenance_loop(getattr(app.state, "trip_pool", None))
+    await start_maintenance_loop(
+        getattr(app.state, "trip_pool", None),
+        search=getattr(app.state, "search_index", None),
+    )
     try:
         yield
     finally:
