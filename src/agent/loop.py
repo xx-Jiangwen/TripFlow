@@ -27,6 +27,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -34,9 +35,11 @@ from typing import Any
 
 import yaml
 
+from src.models import TripState
 from src.plugin_host.outcome import ToolOutcome, ToolStatus, failure
 from src.plugin_host.runtime import new_artifact_id
 from src.progress import cleanup_progress, get_progress
+from src.state import TravelState
 
 from . import events as ev
 from .builtin_tools import (
@@ -357,18 +360,21 @@ class AgentRunner:
                             artifact_lister=self.artifact_lister,
                             call_state=self._call_state)
         emitted: list[tuple[str, dict[str, Any]]] = []
-        async for event, data in child.run(messages, recorder, context=context, agent_name=target,
-                                           parent_call_id=parent_call_id, emit_text=False,
-                                           emit_done=False):
-            data = dict(data)
-            if "call_id" in data:
-                nested_id = f"{parent_call_id}:{data['call_id']}"
-                if len(nested_id) > 128:
-                    nested_id = nested_id[:120] + uuid.uuid4().hex[:8]
-                data["call_id"] = nested_id
-            if event in (ev.TOOL_CALL, ev.TOOL_RESULT, ev.ARTIFACT):
-                data["parent_call_id"] = parent_call_id
-            emitted.append((event, data))
+        stream = child.run(
+            messages, recorder, context=context, agent_name=target,
+            parent_call_id=parent_call_id, emit_text=False, emit_done=False,
+        )
+        async with aclosing(stream):
+            async for event, data in stream:
+                data = dict(data)
+                if "call_id" in data:
+                    nested_id = f"{parent_call_id}:{data['call_id']}"
+                    if len(nested_id) > 128:
+                        nested_id = nested_id[:120] + uuid.uuid4().hex[:8]
+                    data["call_id"] = nested_id
+                if event in (ev.TOOL_CALL, ev.TOOL_RESULT, ev.ARTIFACT):
+                    data["parent_call_id"] = parent_call_id
+                emitted.append((event, data))
         report = parse_report(recorder.full_text, artifacts=list(getattr(child, "_artifact_ids", [])))
         outcome = self._delegate_outcome(report)
         return outcome, emitted
@@ -398,6 +404,19 @@ class AgentRunner:
         cfg = AgentConfig.load("trip_planner")
         request = str(args.get(spec.arg_name) or args.get("request") or "")
         constraints = args.get(spec.context_name) or {}
+        resume_snapshot = context.get("planner_snapshot")
+        resume_requested = bool(context.get("planner_resume"))
+        resume_note = context.get("planner_resume_note")
+        if isinstance(resume_snapshot, dict):
+            request = str(resume_snapshot.get("request") or request)
+            constraints = resume_snapshot.get("constraints") or constraints
+            if not resume_note and resume_snapshot.get("resume_note"):
+                resume_note = str(resume_snapshot["resume_note"])
+        thread_id = str(
+            (resume_snapshot or {}).get("thread_id")
+            or context.get("planner_thread_id")
+            or f"planner_{uuid.uuid4().hex[:16]}"
+        )
         rid = f"planner_{uuid.uuid4().hex[:12]}"
         emitted: list[ev.AgentEvent] = []
         factory = self.orchestrator_factory
@@ -416,6 +435,8 @@ class AgentRunner:
                 "src.orchestrator", fromlist=["Orchestrator"],
             ).Orchestrator(disable_thinking=cfg.disable_thinking)
         previous_itinerary = context.get("previous_itinerary")
+        if isinstance(resume_snapshot, dict) and resume_snapshot.get("previous_itinerary"):
+            previous_itinerary = resume_snapshot["previous_itinerary"]
         if isinstance(previous_itinerary, dict):
             try:
                 previous_itinerary = __import__("src.models", fromlist=["Itinerary"]).Itinerary.model_validate(
@@ -424,16 +445,75 @@ class AgentRunner:
             except ValueError:
                 previous_itinerary = None
         travel_state = context.get("travel_state")
-        task = asyncio.create_task(orch.run(
-            request,
-            accumulated_params=constraints,
-            previous_itinerary=previous_itinerary,
-            user_id=context.get("user_id"),
-            session_id=context.get("conversation_id"),
-            request_id=rid,
-            travel_state=travel_state,
-            skip_transport=True,
-        ))
+        if isinstance(resume_snapshot, dict) and resume_snapshot.get("travel_state") is not None:
+            raw_state = resume_snapshot["travel_state"]
+            travel_state = (
+                TravelState.model_validate(raw_state)
+                if isinstance(raw_state, (dict, str)) else raw_state
+            )
+        snapshot = {
+            "thread_id": thread_id,
+            "request": request,
+            "constraints": constraints,
+            "previous_itinerary": (
+                previous_itinerary.model_dump(mode="json")
+                if hasattr(previous_itinerary, "model_dump") else previous_itinerary
+            ),
+            "travel_state": (
+                travel_state.model_dump(mode="json")
+                if hasattr(travel_state, "model_dump") else travel_state
+            ),
+            "skip_transport": True,
+            "disable_thinking": cfg.disable_thinking,
+        }
+        if resume_note:
+            snapshot["resume_note"] = str(resume_note)
+        holder = context.get("planner_checkpoint")
+        if isinstance(holder, dict):
+            holder.clear()
+            holder.update(copy.deepcopy(snapshot))
+
+        async def run_fresh(query_text: str) -> TripState:
+            return await orch.run(
+                query_text,
+                accumulated_params=constraints,
+                previous_itinerary=previous_itinerary,
+                user_id=context.get("user_id"),
+                session_id=context.get("conversation_id"),
+                request_id=rid,
+                travel_state=travel_state,
+                skip_transport=True,
+                thread_id=thread_id,
+            )
+
+        async def run_planner() -> TripState:
+            if resume_requested and callable(getattr(orch, "resume", None)):
+                try:
+                    resume_kwargs = {
+                        "thread_id": thread_id,
+                        "note": str(resume_note) if resume_note else None,
+                    }
+                    params = inspect.signature(orch.resume).parameters
+                    if "request_id" in params or any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    ):
+                        resume_kwargs["request_id"] = rid
+                    return await orch.resume(**resume_kwargs)
+                except Exception as exc:
+                    from src.orchestrator import PlannerCheckpointMissing
+
+                    if not isinstance(exc, PlannerCheckpointMissing):
+                        raise
+                    trace = get_current_trace()
+                    if trace is not None:
+                        trace.record_tool(
+                            "trip_planner_checkpoint_missing", "OK", 0, "trip_planner",
+                        )
+                    suffix = f"\n用户补充：{resume_note}" if resume_note else ""
+                    return await run_fresh(f"{request}{suffix}")
+            return await run_fresh(request)
+
+        task = asyncio.create_task(run_planner())
         last = None
         started = time.monotonic()
         try:
@@ -446,6 +526,8 @@ class AgentRunner:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
                     cleanup_progress(rid)
+                    if isinstance(holder, dict):
+                        holder.clear()
                     logger.warning("[agent] trip planner exceeded turn deadline")
                     return failure(
                         ToolStatus.TIMEOUT,
@@ -466,11 +548,15 @@ class AgentRunner:
             raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("[agent] trip planner failed: %s", type(exc).__name__)
+            if isinstance(holder, dict):
+                holder.clear()
             return failure(ToolStatus.ERROR, "行程规划生成失败"), emitted
         snapshot = get_progress(rid)
         if snapshot is not None and snapshot != last:
             emitted.append((ev.PROGRESS, {"call_id": parent_call_id, "steps": snapshot}))
         cleanup_progress(rid)
+        if isinstance(holder, dict):
+            holder.clear()
         param = getattr(result, "param_result", None)
         if param is not None and getattr(param, "complete", True) is False:
             missing = [m.field for m in getattr(getattr(result, "travel_state", None), "missing", []) if m.blocking]
@@ -734,6 +820,12 @@ class AgentRunner:
                   emit_text: bool = True, emit_done: bool = True) -> AsyncIterator[ev.AgentEvent]:
         cfg = self.config
         context = context or {}
+        resume_task = context.get("resume_task")
+        if isinstance(resume_task, dict):
+            snapshot = resume_task.get("planner")
+            context["planner_resume"] = bool(isinstance(snapshot, dict) and snapshot)
+            context["planner_snapshot"] = snapshot if isinstance(snapshot, dict) else None
+            context["planner_resume_note"] = resume_task.get("note")
         if self.mount == "main" and agent_name == "main":
             self._call_state.guide_empty = False
             self._call_state.guide_ok = False
@@ -857,69 +949,76 @@ class AgentRunner:
                         )
                     return c, *result
 
+            tasks = [asyncio.create_task(run_one(c)) for c in normalized]
             results: dict[str, tuple[ToolOutcome, Any, list[ev.AgentEvent]]] = {}
-            for future in asyncio.as_completed([run_one(c) for c in normalized]):
-                c, outcome, args, _, nested = await future
-                results[c["id"]] = (outcome, args, nested)
-                if outcome.artifact is not None:
-                    self._remember_artifact(outcome.artifact)
-                for nested_event, nested_data in nested:
-                    if nested_event == ev.ARTIFACT:
-                        self._remember_artifact(nested_data)
-                        artifact_id = nested_data.get("id")
-                        if artifact_id and artifact_id not in self._artifact_ids:
-                            self._artifact_ids.append(artifact_id)
-                    if nested_event == ev.TOOL_CALL:
-                        nested_data = {
-                            **nested_data,
-                            "agent": nested_data.get("agent", spec_target(c)),
-                        }
-                        recorder.child_tool_call(
-                            call_id=str(nested_data["call_id"]),
-                            parent_call_id=str(nested_data["parent_call_id"]),
-                            name=str(nested_data.get("tool") or ""),
-                            display_name=str(nested_data.get("display_name") or ""),
-                            args_preview=str(nested_data.get("args_preview") or ""),
+            try:
+                for future in asyncio.as_completed(tasks):
+                    c, outcome, args, _, nested = await future
+                    results[c["id"]] = (outcome, args, nested)
+                    if outcome.artifact is not None:
+                        self._remember_artifact(outcome.artifact)
+                    for nested_event, nested_data in nested:
+                        if nested_event == ev.ARTIFACT:
+                            self._remember_artifact(nested_data)
+                            artifact_id = nested_data.get("id")
+                            if artifact_id and artifact_id not in self._artifact_ids:
+                                self._artifact_ids.append(artifact_id)
+                        if nested_event == ev.TOOL_CALL:
+                            nested_data = {
+                                **nested_data,
+                                "agent": nested_data.get("agent", spec_target(c)),
+                            }
+                            recorder.child_tool_call(
+                                call_id=str(nested_data["call_id"]),
+                                parent_call_id=str(nested_data["parent_call_id"]),
+                                name=str(nested_data.get("tool") or ""),
+                                display_name=str(nested_data.get("display_name") or ""),
+                                args_preview=str(nested_data.get("args_preview") or ""),
+                            )
+                        elif nested_event == ev.TOOL_RESULT and nested_data.get("parent_call_id"):
+                            recorder.child_tool_result(
+                                call_id=str(nested_data["call_id"]),
+                                parent_call_id=str(nested_data["parent_call_id"]),
+                                status=str(nested_data.get("status") or "ERROR"),
+                                summary=str(nested_data.get("summary") or ""),
+                                duration_ms=int(nested_data.get("duration_ms") or 0),
+                                error_code=(
+                                    str(nested_data["error_code"])
+                                    if nested_data.get("error_code") else None
+                                ),
+                            )
+                        yield nested_event, nested_data
+                    yield ev.TOOL_RESULT, {
+                        "call_id": c["id"], "status": str(outcome.status),
+                        "summary": outcome.summary, "duration_ms": outcome.duration_ms,
+                        "error_code": outcome.error_code,
+                    }
+                    if outcome.artifact is not None:
+                        self._artifact_ids.append(outcome.artifact.id)
+                        if not outcome.extra.get("artifact_already_emitted"):
+                            yield ev.ARTIFACT, {
+                                **outcome.artifact.to_event(), "call_id": c["id"],
+                            }
+                    if (
+                        outcome.status in (ToolStatus.TIMEOUT, ToolStatus.ERROR)
+                        and outcome.error_code != "bad_arguments"
+                        and not (
+                            c["name"] == "artifact_get"
+                            and outcome.error_code == "not_found"
                         )
-                    elif nested_event == ev.TOOL_RESULT and nested_data.get("parent_call_id"):
-                        recorder.child_tool_result(
-                            call_id=str(nested_data["call_id"]),
-                            parent_call_id=str(nested_data["parent_call_id"]),
-                            status=str(nested_data.get("status") or "ERROR"),
-                            summary=str(nested_data.get("summary") or ""),
-                            duration_ms=int(nested_data.get("duration_ms") or 0),
-                            error_code=(
-                                str(nested_data["error_code"])
-                                if nested_data.get("error_code") else None
-                            ),
-                        )
-                    yield nested_event, nested_data
-                yield ev.TOOL_RESULT, {
-                    "call_id": c["id"], "status": str(outcome.status),
-                    "summary": outcome.summary, "duration_ms": outcome.duration_ms,
-                    "error_code": outcome.error_code,
-                }
-                if outcome.artifact is not None:
-                    self._artifact_ids.append(outcome.artifact.id)
-                    if not outcome.extra.get("artifact_already_emitted"):
-                        yield ev.ARTIFACT, {
-                            **outcome.artifact.to_event(), "call_id": c["id"],
-                        }
-                if (
-                    outcome.status in (ToolStatus.TIMEOUT, ToolStatus.ERROR)
-                    and outcome.error_code != "bad_arguments"
-                    and not (
-                        c["name"] == "artifact_get"
-                        and outcome.error_code == "not_found"
-                    )
-                ):
-                    failures.append((
-                        self._display(c["name"]), outcome.status, outcome.error_code,
-                    ))
-                if outcome.status is ToolStatus.NEEDS_AUTH:
-                    entry = self.host.entry(c["name"]) if hasattr(self.host, "entry") else None
-                    if entry is not None:
-                        needs_auth.setdefault(entry.plugin, entry.display_name)
+                    ):
+                        failures.append((
+                            self._display(c["name"]), outcome.status, outcome.error_code,
+                        ))
+                    if outcome.status is ToolStatus.NEEDS_AUTH:
+                        entry = self.host.entry(c["name"]) if hasattr(self.host, "entry") else None
+                        if entry is not None:
+                            needs_auth.setdefault(entry.plugin, entry.display_name)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
             for c in normalized:  # model-facing replies in call order
                 outcome, args, _ = results[c["id"]]
@@ -986,6 +1085,23 @@ class AgentRunner:
 
         try:
             step = 0
+            if (
+                self.mount == "main"
+                and agent_name == "main"
+                and isinstance(context.get("planner_snapshot"), dict)
+            ):
+                snapshot = context["planner_snapshot"]
+                planner_args = {
+                    "request": snapshot.get("request") or "",
+                    "constraints": snapshot.get("constraints") or {},
+                }
+                planner_call = {
+                    "id": f"host_planner_{uuid.uuid4().hex[:12]}",
+                    "name": "delegate_trip_planner",
+                    "arguments": json.dumps(planner_args, ensure_ascii=False),
+                }
+                async for item in run_tool_calls([planner_call]):
+                    yield item
             guide_tool_mounted = any(
                 (
                     getattr(tool, "name", None)

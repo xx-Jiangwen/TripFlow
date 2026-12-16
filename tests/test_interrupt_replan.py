@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 from typing import Any, AsyncIterator
 
 import pytest
@@ -11,7 +12,7 @@ import pytest_asyncio
 
 from src.agent import events as ev
 from src.agent.intent import TurnIntent
-from src.agent.loop import AgentConfig
+from src.agent.loop import AgentConfig, AgentRunner
 from src.agent.provenance import constraints_fingerprint
 from src.agent.router import (
     AgentChatRequest,
@@ -26,10 +27,10 @@ from src.agent.trace import TurnTrace, TurnTraceStore
 from src.agent.transcript import TurnRecorder, assemble_topic_context
 from src.agent.turns import TURN_REGISTRY, TurnInProgress
 from src.llm import LLMResponse
-from src.plugin_host.outcome import Artifact
+from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus
 from src.state import FieldStatus, TravelState, apply_updates
 from src.trips.errors import Conflict
-from tests.agent_fakes import parse_sse
+from tests.agent_fakes import ScriptedLLM, call, parse_sse
 
 
 class _Runner:
@@ -85,6 +86,48 @@ class _Runner:
             if event == ev.TEXT_DELTA:
                 recorder.assistant(str(data.get("delta") or ""))
             yield event, data
+
+
+class _SlowToolHost:
+    """Host with one tool that only ends by completing or being cancelled."""
+
+    def __init__(self, *, delay: float = 0.45, mounts: tuple[str, ...] = ("main",)):
+        self.delay = delay
+        self.mounts = mounts
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.finished = asyncio.Event()
+
+    def tools_for(self, mount: str):
+        if mount not in self.mounts:
+            return []
+        return [SimpleNamespace(
+            name="slow__wait",
+            openai_schema=lambda: {
+                "type": "function",
+                "function": {
+                    "name": "slow__wait",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        )]
+
+    def entry(self, name: str):
+        return SimpleNamespace(display_name="慢工具", plugin="slow")
+
+    async def call(self, name: str, args: dict[str, Any], **kwargs: Any):
+        self.started.set()
+        try:
+            await asyncio.sleep(self.delay)
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+        self.finished.set()
+        return ToolOutcome(
+            ToolStatus.OK,
+            "[OK] 慢工具完成",
+            extra={"summary": "慢工具完成"},
+        )
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -197,6 +240,91 @@ async def test_cancel_endpoint_stops_without_disconnect(trip_pool):
     assert runner.cancelled.is_set()
     trace_rows = await TurnTraceStore(trip_pool).rows(user_id="stop-owner", days=1)
     assert [row["outcome"] for row in trace_rows] == ["stopped"]
+
+
+@pytest.mark.parametrize(
+    ("reason", "done_reason"),
+    [
+        ("paused", "paused"),
+        ("stopped", "stopped"),
+        ("superseded", "interrupted"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_turn_cancellation_cancels_inflight_tool(
+    trip_pool, reason, done_reason,
+):
+    user = f"tool-cancel-{reason}"
+    store = MySQLConversationStore(trip_pool)
+    host = _SlowToolHost()
+    runner = AgentRunner(
+        ScriptedLLM([call("slow__wait", {}, "slow-1"), "这条不应出现"]),
+        host,
+        AgentConfig(max_steps=2),
+    )
+    response = await _response({"message": "慢工具"}, store, runner, user)
+    iterator = response.body_iterator
+    first_event = parse_sse(await anext(iterator))[0]
+    session_id = first_event[1]["session_id"]
+    collector = asyncio.create_task(_collect(iterator))
+    await asyncio.wait_for(host.started.wait(), 2)
+
+    active = TURN_REGISTRY.get(session_id)
+    assert active is not None
+    TURN_REGISTRY.cancel(active, reason)
+
+    await asyncio.wait_for(host.cancelled.wait(), 0.3)
+    old_events = [first_event, *await asyncio.wait_for(collector, 2)]
+    assert old_events[-1] == (ev.DONE, {"reason": done_reason})
+    assert not host.finished.is_set()
+
+    newer = await _response(
+        {"session_id": session_id, "message": "新一轮"},
+        store,
+        _Runner([[(ev.DONE, {"reason": "completed"})]]),
+        user,
+    )
+    assert (await _collect(newer))[-1] == (ev.DONE, {"reason": "completed"})
+    await asyncio.sleep(0.5)
+    assert not host.finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_turn_cancellation_cancels_subagent_inflight_tool(trip_pool):
+    user = "subagent-tool-cancel"
+    store = MySQLConversationStore(trip_pool)
+    host = _SlowToolHost(mounts=("research",))
+    runner = AgentRunner(
+        ScriptedLLM([
+            call("delegate_research", {"task": "查一下慢工具"}, "delegate-1"),
+            "这条不应出现",
+        ]),
+        host,
+        AgentConfig(max_steps=2),
+        subagent_llms={
+            "research": ScriptedLLM([
+                call("slow__wait", {}, "child-slow-1"),
+                "这条也不应出现",
+            ]),
+        },
+    )
+    response = await _response({"message": "查一下"}, store, runner, user)
+    iterator = response.body_iterator
+    first_event = parse_sse(await anext(iterator))[0]
+    session_id = first_event[1]["session_id"]
+    collector = asyncio.create_task(_collect(iterator))
+    await asyncio.wait_for(host.started.wait(), 2)
+
+    active = TURN_REGISTRY.get(session_id)
+    assert active is not None
+    TURN_REGISTRY.cancel(active, "stopped")
+
+    await asyncio.wait_for(host.cancelled.wait(), 0.3)
+    events = [first_event, *await asyncio.wait_for(collector, 2)]
+    assert events[-1] == (ev.DONE, {"reason": "stopped"})
+    assert not host.finished.is_set()
+    await asyncio.sleep(0.5)
+    assert not host.finished.is_set()
 
 
 @pytest.mark.asyncio

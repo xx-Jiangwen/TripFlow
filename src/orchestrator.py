@@ -1,11 +1,13 @@
 """Orchestrator — LangGraph 状态机编排多 Agent"""
 
 import asyncio
+import inspect
 import logging
 import time
 import uuid
 import weakref
 from contextlib import asynccontextmanager
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import StateGraph
 from src.models import TripState, Itinerary
 from src.llm import LLM
@@ -31,6 +33,12 @@ if not logger.handlers:
     handler = logging.StreamHandler()
     handler.setFormatter(logging.Formatter("[%(asctime)s] [%(name)s] %(message)s", datefmt="%H:%M:%S"))
     logger.addHandler(handler)
+
+_PLANNER_CHECKPOINTER = InMemorySaver()
+
+
+class PlannerCheckpointMissing(Exception):
+    """The in-process planner checkpoint no longer exists."""
 
 
 async def parse_node(state: TripState) -> dict:
@@ -1127,7 +1135,21 @@ class Orchestrator:
         # 重检索后**重新规划**而不是直接复校：数据变了，行程必须基于新数据
         # 重写；直接复校只会用旧行程对着新数据报错。
         builder.add_edge("re_retrieve", "plan")
-        return builder.compile()
+        return builder.compile(checkpointer=_PLANNER_CHECKPOINTER)
+
+    async def _invoke(self, payload: TripState | None, config: dict) -> dict:
+        """Call ainvoke with config when the graph implementation supports it."""
+        try:
+            params = inspect.signature(self.graph.ainvoke).parameters
+            accepts_config = (
+                len(params) >= 2
+                or any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params.values())
+            )
+        except (TypeError, ValueError):
+            accepts_config = True
+        if accepts_config:
+            return await self.graph.ainvoke(payload, config)
+        return await self.graph.ainvoke(payload)
 
     async def run(self, query: str, context: str | None = None,
                   accumulated_params: dict | None = None,
@@ -1136,7 +1158,8 @@ class Orchestrator:
                   session_id: str | None = None,
                   request_id: str | None = None,
                   travel_state: TravelState | None = None,
-                  skip_transport: bool = False) -> TripState:
+                  skip_transport: bool = False,
+                  thread_id: str | None = None) -> TripState:
         """执行一次完整行程规划"""
         rid = request_id or f"req_{uuid.uuid4().hex[:8]}"
         init_progress(rid)
@@ -1153,7 +1176,36 @@ class Orchestrator:
             disable_thinking=self.disable_thinking,
             t_start=time.perf_counter(),
         )
-        result = await self.graph.ainvoke(initial)
+        config = {"configurable": {"thread_id": thread_id or rid}}
+        result = await self._invoke(initial, config)
         # 结果返回后延迟清理进度（给前端足够时间轮询最后一次）
         # 由调用方决定何时 cleanup
+        return TripState(**result)
+
+    async def resume(
+        self,
+        *,
+        thread_id: str,
+        note: str | None = None,
+        request_id: str | None = None,
+    ) -> TripState:
+        """Resume the last interrupted planner node from its checkpoint."""
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = await self.graph.aget_state(config)
+        values = getattr(snapshot, "values", None) or {}
+        if not values:
+            raise PlannerCheckpointMissing(thread_id)
+        updates: dict = {}
+        if request_id:
+            init_progress(request_id)
+            updates["request_id"] = request_id
+        if note:
+            previous = str(values.get("context") or "").strip()
+            addition = f"用户补充：{note}"
+            if addition not in previous:
+                next_context = f"{previous}\n\n{addition}" if previous else addition
+                updates["context"] = next_context
+        if updates:
+            await self.graph.aupdate_state(config, updates)
+        result = await self.graph.ainvoke(None, config)
         return TripState(**result)

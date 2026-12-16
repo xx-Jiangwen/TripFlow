@@ -81,7 +81,7 @@ class TurnTrace:
     def set_outcome(self, outcome: str, error_code: str | None = None) -> None:
         allowed = {
             "completed", "need_input", "confirm", "max_steps",
-            "deadline", "error", "aborted", "interrupted", "stopped",
+            "deadline", "error", "aborted", "interrupted", "stopped", "paused",
         }
         if outcome not in allowed:
             raise ValueError(f"unsupported turn outcome: {outcome}")
@@ -98,6 +98,7 @@ class TurnTrace:
             "deadline": "deadline",
             "interrupted": "interrupted",
             "stopped": "stopped",
+            "paused": "paused",
         }
         self.set_outcome(mapping.get(reason, "error"))
 

@@ -12,11 +12,21 @@ from typing import Literal
 
 from src.trips.errors import TripError
 
-TurnCancelReason = Literal["superseded", "stopped", "disconnected"]
+TurnCancelReason = Literal["superseded", "stopped", "paused", "disconnected"]
 
 
 class TurnInProgress(TripError):
     code = "turn_in_progress"
+    http_status = 409
+
+
+class TaskAlreadySuspended(TripError):
+    code = "task_already_suspended"
+    http_status = 409
+
+
+class TaskConflict(TripError):
+    code = "task_conflict"
     http_status = 409
 
 
@@ -28,6 +38,11 @@ class ActiveTurn:
     task: asyncio.Task | None = None
     closed: asyncio.Event = field(default_factory=asyncio.Event)
     finished: bool = False
+    origin_text: str | None = None
+    resume_task_id: str | None = None
+    resume_task_count: int = 0
+    resume_task_max: int = 3
+    planner_checkpoint: dict = field(default_factory=dict)
 
     def attach(self, task: asyncio.Task) -> None:
         """Attach the task that owns this turn's current phase."""

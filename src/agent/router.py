@@ -14,9 +14,11 @@ a ``done`` the client would trust.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import time
+from contextlib import aclosing
 from functools import partial
 from typing import Annotated, Any
 
@@ -46,12 +48,18 @@ from .store import (
     SessionStoreUnavailable,
     TurnFenced,
     TurnHandle,
+    task_payload,
     turn_index_context,
 )
 from .topics import schedule_topic_summary
 from .trace import TurnTrace, TurnTraceStore, aggregate_traces, use_trace
 from .transcript import TurnRecorder, assemble_context, assemble_topic_context
-from .turns import ActiveTurn, TURN_REGISTRY, TurnInProgress
+from .turns import (
+    ActiveTurn,
+    TURN_REGISTRY,
+    TaskAlreadySuspended,
+    TurnInProgress,
+)
 
 logger = logging.getLogger("tripflow")
 
@@ -61,6 +69,26 @@ _background: set[asyncio.Task] = set()
 _INTERRUPT_WAIT_S = 5.0
 _PERSIST_WAIT_S = 5.0
 _PUMP_QUEUE_SIZE = 64
+
+
+def _cancel_done_reason(reason: str | None) -> str | None:
+    if reason == "stopped":
+        return "stopped"
+    if reason == "paused":
+        return "paused"
+    if reason == "superseded":
+        return "interrupted"
+    return None
+
+
+def _cancel_trace_outcome(reason: str | None) -> str:
+    if reason == "stopped":
+        return "stopped"
+    if reason == "paused":
+        return "paused"
+    if reason == "superseded":
+        return "interrupted"
+    return "aborted"
 
 
 class _NoopMemoryStore:
@@ -96,6 +124,13 @@ class LockAction(BaseModel):
     item_index: int = Field(ge=0, le=1000)
 
 
+class ResumeAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    task_id: str = Field(min_length=1, max_length=64)
+    version: int = Field(ge=1)
+    discard: bool = False
+
+
 class AgentChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -103,14 +138,26 @@ class AgentChatRequest(BaseModel):
     message: str | None = Field(default=None, max_length=4000)
     confirm: ConfirmAction | None = None
     lock: LockAction | None = None
+    resume: ResumeAction | None = None
     refresh: bool = False
     interrupt: bool = False
+    pause: bool = False
 
     @model_validator(mode="after")
     def _exactly_one(self) -> "AgentChatRequest":
+        if self.resume is not None:
+            if any(value is not None for value in (self.confirm, self.lock)):
+                raise ValueError("resume 不能与 confirm / lock 同时使用")
+            if not self.session_id:
+                raise ValueError("resume 操作必须提供 session_id")
+            if self.refresh or self.interrupt or self.pause:
+                raise ValueError("resume 不能与 refresh / interrupt / pause 同时使用")
+            if self.message is not None and not self.message.strip():
+                raise ValueError("message 不能为空")
+            return self
         given = [k for k in ("message", "confirm", "lock") if getattr(self, k) is not None]
         if len(given) != 1:
-            raise ValueError("message / confirm / lock 三者必须恰有其一")
+            raise ValueError("message / confirm / lock / resume 必须恰有其一")
         if self.message is not None and not self.message.strip():
             raise ValueError("message 不能为空")
         if self.lock is not None and not self.session_id:
@@ -119,6 +166,12 @@ class AgentChatRequest(BaseModel):
             raise ValueError("refresh 只能与 message 一起使用")
         if self.interrupt and self.message is None:
             raise ValueError("interrupt 只能与 message 一起使用")
+        if self.pause and self.message is None:
+            raise ValueError("pause 只能与 message 一起使用")
+        if self.pause and not self.session_id:
+            raise ValueError("pause 操作必须提供 session_id")
+        if self.pause and self.interrupt:
+            raise ValueError("pause 与 interrupt 不能同时使用")
         return self
 
 
@@ -194,17 +247,13 @@ def _pumped_stream(
     deferred_terminal: Any | None = None
 
     def terminal_reason() -> str | None:
-        if turn.reason == "stopped":
-            return "stopped"
-        if turn.reason == "superseded":
-            return "interrupted"
-        return None
+        return _cancel_done_reason(turn.reason)
 
     async def finalize_prestart() -> None:
         nonlocal deferred_terminal
         reason = terminal_reason()
         if reason is not None and trace.outcome is None:
-            trace.set_outcome(reason if reason == "stopped" else "interrupted")
+            trace.set_outcome(_cancel_trace_outcome(turn.reason))
             deferred_terminal = ev.sse(ev.DONE, {"reason": reason})
         elif trace.outcome is None:
             trace.set_outcome("aborted")
@@ -474,7 +523,7 @@ def _conversation_payload(data: dict[str, Any]) -> dict[str, Any]:
     return {
         **{key: data.get(key) for key in (
             "id", "title", "created_at", "updated_at",
-            "pending_need_input", "pending_confirm", "locks",
+            "pending_need_input", "pending_confirm", "locks", "paused_task",
         )},
         "messages": messages,
         "topics": [
@@ -620,22 +669,30 @@ async def agent_chat(
     trace_store: Annotated[TurnTraceStore, Depends(get_trace_store)],
 ):
     request_kind = (
-        "lock" if req.lock is not None
+        "resume" if req.resume is not None
+        else "lock" if req.lock is not None
         else "confirm" if req.confirm is not None
         else "refresh" if req.refresh
         else "message"
     )
     trace = TurnTrace(principal, request_kind)
     superseded = False
+    paused_task: dict[str, Any] | None = None
+    resume_task: dict[str, Any] | None = None
 
-    async def reserve(session_id: str | None) -> ActiveTurn:
+    async def reserve(session_id: str | None) -> tuple[ActiveTurn, ActiveTurn | None]:
         nonlocal superseded
         active = TURN_REGISTRY.get(session_id) if session_id else None
+        canceled: ActiveTurn | None = None
         if active is not None:
-            if not req.interrupt:
+            if not req.interrupt and not req.pause:
                 raise TurnInProgress("该对话已有一轮正在执行")
-            superseded = True
-            TURN_REGISTRY.cancel(active, "superseded")
+            canceled = active
+            if req.interrupt:
+                superseded = True
+                TURN_REGISTRY.cancel(active, "superseded")
+            else:
+                TURN_REGISTRY.cancel(active, "paused")
             try:
                 await asyncio.wait_for(active.closed.wait(), _INTERRUPT_WAIT_S)
                 active = None
@@ -646,7 +703,7 @@ async def agent_chat(
                 )
         return TURN_REGISTRY.open(
             session_id, replace=(active is not None),
-        )
+        ), canceled
 
     def finish(user_id: str, conversation_id: str, turn_index: int, rows: list[dict[str, Any]],
                topic_id: str | None, trip_id: str | None):
@@ -657,7 +714,118 @@ async def agent_chat(
             )
         return store.finish_turn(user_id, conversation_id, turn_index, rows)
 
-    active = await reserve(req.session_id)
+    paused_old: ActiveTurn | None = None
+    active: ActiveTurn | None = None
+    task_finalized = False
+
+    async def finalize_resume_task(status: str) -> None:
+        nonlocal task_finalized
+        if resume_task is None or task_finalized:
+            return
+        finish_task = getattr(store, "finish_task", None)
+        if callable(finish_task):
+            try:
+                await finish_task(str(resume_task["task_id"]), status)
+                task_finalized = True
+            except Exception as exc:  # noqa: BLE001 - task state must not break the turn
+                logger.warning(
+                    "[agent] task transition failed: %s", type(exc).__name__,
+                )
+        else:
+            task_finalized = True
+
+    async def rollback_claimed_task() -> None:
+        if resume_task is None or task_finalized:
+            return
+        cleanup = asyncio.create_task(finalize_resume_task("SUSPENDED"))
+        _background.add(cleanup)
+        cleanup.add_done_callback(_background.discard)
+        try:
+            await asyncio.shield(cleanup)
+        except BaseException:
+            pass
+
+    def _canceled_task_status(
+        reason: str | None, turn: ActiveTurn | None = None,
+    ) -> str:
+        target = turn or active
+        if reason in ("paused", "disconnected"):
+            if target is not None and target.resume_task_count >= target.resume_task_max:
+                return "FAILED"
+            return "SUSPENDED"
+        if reason in ("stopped", "superseded"):
+            return "CANCELED"
+        return "FAILED"
+
+    if req.resume is not None:
+        if TURN_REGISTRY.get(req.session_id) is not None:
+            raise TurnInProgress("该对话已有一轮正在执行")
+        try:
+            if req.resume.discard:
+                task = await store.discard_task(
+                    principal,
+                    req.session_id,
+                    req.resume.task_id,
+                    req.resume.version,
+                )
+                return task_payload(task)
+            resume_task = await store.claim_resume(
+                principal,
+                req.session_id,
+                req.resume.task_id,
+                req.resume.version,
+            )
+            active = TURN_REGISTRY.open(req.session_id)
+            active.resume_task_id = str(resume_task["task_id"])
+            active.resume_task_count = int(resume_task["resume_count"])
+            active.resume_task_max = int(resume_task["max_resume_count"])
+            active.origin_text = str(resume_task["origin_text"])
+        except BaseException:
+            await rollback_claimed_task()
+            if active is not None:
+                TURN_REGISTRY.close(active)
+            raise
+    else:
+        if req.pause:
+            existing_task = await store.get_suspended_task(
+                principal, req.session_id,
+            )
+            if existing_task is not None:
+                raise TaskAlreadySuspended(
+                    "该对话已有暂停中的任务",
+                    {"task": task_payload(existing_task)},
+                )
+        active, paused_old = await reserve(req.session_id)
+        if req.pause and paused_old is not None:
+            snapshot = copy.deepcopy(paused_old.planner_checkpoint) or None
+            if paused_old.resume_task_id:
+                task = await store.get_task(
+                    principal, req.session_id, paused_old.resume_task_id,
+                )
+                if task["status"] == "RESUMING":
+                    parked = _canceled_task_status("paused", paused_old)
+                    task = await store.finish_task(task["task_id"], parked) or task
+                updated = await store.update_task_planner(task["task_id"], snapshot)
+                if updated is not None:
+                    task = updated
+                paused_task = task
+            else:
+                paused_task = await store.create_task(
+                    principal,
+                    req.session_id,
+                    origin_turn_index=int(paused_old.turn_index or 1),
+                    origin_text=paused_old.origin_text or "已暂停的任务",
+                    planner=snapshot,
+                    max_resume_count=3,
+                )
+
+    def completed_task_status() -> str:
+        return (
+            "FAILED"
+            if active.resume_task_count >= active.resume_task_max
+            else "COMPLETED"
+        )
+
     try:
         if req.lock is not None:
             locked = await store.lock_artifact(
@@ -714,11 +882,7 @@ async def agent_chat(
                     if not persisted and not persist_attempted:
                         persist_attempted = True
                         persisted = await _persist_cancelled()
-                    trace.set_outcome(
-                        "stopped" if reason == "stopped"
-                        else "interrupted" if reason == "superseded"
-                        else "aborted",
-                    )
+                    trace.set_outcome(_cancel_trace_outcome(reason))
                     if not trace_saved:
                         await _persist_turn_trace(trace, trace_store)
                         trace_saved = True
@@ -729,11 +893,7 @@ async def agent_chat(
                         persisted = await _persist_cancelled()
                     if not trace_saved:
                         if trace.outcome is None:
-                            trace.set_outcome(
-                                "stopped" if active.reason == "stopped"
-                                else "interrupted" if active.reason == "superseded"
-                                else "aborted",
-                            )
+                            trace.set_outcome(_cancel_trace_outcome(active.reason))
                         await _persist_turn_trace(trace, trace_store)
 
             return StreamingResponse(
@@ -742,7 +902,7 @@ async def agent_chat(
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )
 
-        resume: tuple[str, dict[str, Any]] | None = None
+        confirm_resume: tuple[str, dict[str, Any]] | None = None
         resolution: TurnResolution | None = None
         if req.confirm is not None:
             cid, pending = await store.take_pending_confirm(
@@ -754,18 +914,32 @@ async def agent_chat(
             TURN_REGISTRY.rekey(active, cid)
             message = "用户已确认执行该操作" if req.confirm.approve else "用户已取消该操作"
             turn = await store.begin_turn(principal, cid, message)
-            resume = (cid, pending)
+            confirm_resume = (cid, pending)
         else:
-            message = req.message.strip()
+            if resume_task is not None:
+                note = req.message.strip() if req.message else None
+                message = note or f"继续已暂停的任务：{resume_task['origin_text']}"
+            else:
+                message = req.message.strip()
             turn = await store.begin_turn(principal, req.session_id, message)
 
         cid, tix = turn.conversation_id, turn.turn_index
         active.turn_index = tix
+        if resume_task is None:
+            active.origin_text = message
+        if paused_task is not None:
+            paused_task = await store.set_task_inserted_turn(
+                str(paused_task["task_id"]), tix,
+            )
         # Keep this synchronous: begin_turn to registry visibility must be atomic.
         TURN_REGISTRY.rekey(active, cid)
         trace.bind_turn(cid, tix)
 
-        if resume is None and hasattr(store, "resolver_context"):
+        skip_resolver = (
+            confirm_resume is not None
+            or (resume_task is not None and not req.message)
+        )
+        if not skip_resolver and hasattr(store, "resolver_context"):
             resolver = TurnResolver(
                 store,
                 getattr(runner, "resolver_llm", None),
@@ -789,10 +963,11 @@ async def agent_chat(
                 resolution = await resolver_task
             except asyncio.CancelledError:
                 reason = active.reason
+                await finalize_resume_task(_canceled_task_status(reason))
                 TURN_REGISTRY.close(active)
                 if reason is not None:
-                    terminal = "stopped" if reason == "stopped" else "interrupted"
-                    trace.set_outcome(terminal)
+                    terminal = _cancel_done_reason(reason) or "interrupted"
+                    trace.set_outcome(_cancel_trace_outcome(reason))
                     await _persist_turn_trace(trace, trace_store)
                     return StreamingResponse(
                         _traced_stream(_terminal_stream(cid, terminal), trace),
@@ -800,7 +975,7 @@ async def agent_chat(
                         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
                     )
                 raise
-        elif resume is None:
+        elif not skip_resolver:
             resolution = TurnResolution(
                 intent=TurnIntent(
                     kind="continue", rewritten=message,
@@ -812,9 +987,10 @@ async def agent_chat(
             )
 
         if active.reason is not None:
+            await finalize_resume_task(_canceled_task_status(active.reason))
             TURN_REGISTRY.close(active)
-            terminal = "stopped" if active.reason == "stopped" else "interrupted"
-            trace.set_outcome(terminal)
+            terminal = _cancel_done_reason(active.reason) or "interrupted"
+            trace.set_outcome(_cancel_trace_outcome(active.reason))
             await _persist_turn_trace(trace, trace_store)
             return StreamingResponse(
                 _traced_stream(_terminal_stream(cid, terminal), trace),
@@ -832,7 +1008,7 @@ async def agent_chat(
         state_version = int(current.get("state_version") or 0)
 
         explicit_memories: list[Any] = []
-        if resume is None:
+        if confirm_resume is None:
             try:
                 explicit_memories = await memory_store.apply_explicit(
                     principal, message,
@@ -854,7 +1030,7 @@ async def agent_chat(
         memory_context = _memory_context(active_memories)
 
         retrieved_snippets = ""
-        if resume is None and resolution is not None and resolution.intent.needs_history:
+        if confirm_resume is None and resolution is not None and resolution.intent.needs_history:
             query = resolution.intent.rewritten or message
             try:
                 retrieved_snippets = await runner.history_searcher.history_text(
@@ -885,11 +1061,18 @@ async def agent_chat(
                 "\n\n上一轮在执行中被用户的新消息打断；其结果基于旧约束，"
                 "除非仍然适用，不要直接沿用。"
             )
+        if resume_task is not None:
+            system_prompt += (
+                f"\n\n继续已暂停的任务“{resume_task['origin_text']}”；"
+                "先前的工具调用与结果已在上文；请考虑插入的对话；"
+                "不要重复已完成的搜索。"
+            )
 
         if active.reason is not None:
+            await finalize_resume_task(_canceled_task_status(active.reason))
             TURN_REGISTRY.close(active)
-            terminal = "stopped" if active.reason == "stopped" else "interrupted"
-            trace.set_outcome(terminal)
+            terminal = _cancel_done_reason(active.reason) or "interrupted"
+            trace.set_outcome(_cancel_trace_outcome(active.reason))
             await _persist_turn_trace(trace, trace_store)
             return StreamingResponse(
                 _traced_stream(_terminal_stream(cid, terminal), trace),
@@ -897,7 +1080,7 @@ async def agent_chat(
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )
 
-        if resume is None and resolution is not None:
+        if confirm_resume is None and resolution is not None:
             topics = list(resolution.topics)
             if resolution.topic:
                 existing = next(
@@ -970,6 +1153,16 @@ async def agent_chat(
             "intent": resolution.intent.model_dump(mode="json") if resolution else None,
             "rewritten": resolution.intent.rewritten if resolution else message,
             "refresh": req.refresh,
+            "resume_task": (
+                {
+                    "task_id": resume_task["task_id"],
+                    "origin_text": resume_task["origin_text"],
+                    "note": req.message.strip() if req.message else None,
+                    "planner": resume_task.get("planner"),
+                }
+                if resume_task is not None else None
+            ),
+            "planner_checkpoint": active.planner_checkpoint,
         }
 
         async def _persist_shielded(recorder_rows: list[dict[str, Any]]) -> bool:
@@ -1006,32 +1199,31 @@ async def agent_chat(
                     trace.set_outcome("need_input")
                     await _persist_turn_trace(trace, trace_store)
                     trace_saved = True
-                    yield ev.sse(ev.DONE, {"reason": "need_input"})
+                    await finalize_resume_task(completed_task_status())
+                    done_data = {"reason": "need_input"}
+                    if paused_task is not None:
+                        done_data["paused_task"] = task_payload(paused_task)
+                    yield ev.sse(ev.DONE, done_data)
                 except asyncio.CancelledError:
                     reason = active.reason or "disconnected"
+                    await finalize_resume_task(_canceled_task_status(reason))
                     if not persisted and not persist_attempted:
                         persist_attempted = True
                         persisted = await _persist_shielded(recorder_rows=[])
-                    trace.set_outcome(
-                        "stopped" if reason == "stopped"
-                        else "interrupted" if reason == "superseded"
-                        else "aborted",
-                    )
+                    trace.set_outcome(_cancel_trace_outcome(reason))
                     if not trace_saved:
                         await _persist_turn_trace(trace, trace_store)
                         trace_saved = True
                     raise
                 finally:
+                    if not task_finalized and active.reason is not None:
+                        await finalize_resume_task(_canceled_task_status(active.reason))
                     if not persisted and not persist_attempted:
                         persist_attempted = True
                         persisted = await _persist_shielded(recorder_rows=[])
                     if not trace_saved:
                         if trace.outcome is None:
-                            trace.set_outcome(
-                                "stopped" if active.reason == "stopped"
-                                else "interrupted" if active.reason == "superseded"
-                                else "aborted",
-                            )
+                            trace.set_outcome(_cancel_trace_outcome(active.reason))
                         await _persist_turn_trace(trace, trace_store)
 
             return StreamingResponse(
@@ -1061,8 +1253,8 @@ async def agent_chat(
                 yield ev.sse(ev.SESSION, {"session_id": cid})
                 if resolution is not None:
                     yield ev.sse(ev.INTENT, resolution.event())
-                if resume is not None:
-                    _, pending = resume
+                if confirm_resume is not None:
+                    _, pending = confirm_resume
                     confirm_started = time.monotonic()
                     if req.confirm.approve:
                         confirmed_tool = tool_name(pending["plugin"], pending["tool"])
@@ -1102,91 +1294,99 @@ async def agent_chat(
                         "summary": outcome.summary, "duration_ms": outcome.duration_ms,
                         "error_code": outcome.error_code,
                     })
-                async for event, data in runner.run(messages, recorder, context=run_context):
-                    if event == ev.TEXT_DELTA:
-                        trace.mark_first_token()
-                    if event == ev.NEED_INPUT:
-                        if isinstance(store, MySQLConversationStore):
-                            await store.set_pending_need_input(
-                                principal, cid, {
+                async with aclosing(
+                    runner.run(messages, recorder, context=run_context),
+                ) as runner_events:
+                    async for event, data in runner_events:
+                        if event == ev.TEXT_DELTA:
+                            trace.mark_first_token()
+                        if event == ev.NEED_INPUT:
+                            if isinstance(store, MySQLConversationStore):
+                                await store.set_pending_need_input(
+                                    principal, cid, {
+                                        "topic_id": topic_id,
+                                        "slot": data.get("field"),
+                                        "question": data.get("question"),
+                                        "options": data.get("options") or [],
+                                    }, turn_index=tix,
+                                )
+                            else:
+                                await store.set_pending_need_input(principal, cid, {
                                     "topic_id": topic_id,
                                     "slot": data.get("field"),
                                     "question": data.get("question"),
                                     "options": data.get("options") or [],
-                                }, turn_index=tix,
-                            )
-                        else:
-                            await store.set_pending_need_input(principal, cid, {
-                                "topic_id": topic_id,
-                                "slot": data.get("field"),
-                                "question": data.get("question"),
-                                "options": data.get("options") or [],
-                            })
-                    elif event == ev.CONFIRM_REQUIRED:
-                        if isinstance(store, MySQLConversationStore):
-                            await store.set_pending_confirm(
-                                principal, cid, {
+                                })
+                        elif event == ev.CONFIRM_REQUIRED:
+                            if isinstance(store, MySQLConversationStore):
+                                await store.set_pending_confirm(
+                                    principal, cid, {
+                                        "call_id": data["call_id"],
+                                        "plugin": data["plugin"],
+                                        "tool": data["tool"],
+                                        "args": data.get("args") or {},
+                                    }, turn_index=tix,
+                                )
+                            else:
+                                await store.set_pending_confirm(principal, cid, {
                                     "call_id": data["call_id"],
                                     "plugin": data["plugin"],
                                     "tool": data["tool"],
                                     "args": data.get("args") or {},
-                                }, turn_index=tix,
+                                })
+                        if event == ev.ARTIFACT:
+                            fields = {
+                                k: data[k]
+                                for k in ("id", "renderer", "title", "data", "provenance")
+                            }
+                            provenance = {
+                                **(fields.get("provenance") or {}),
+                                "trip_id": canonical_trip_id,
+                                "state_version": state_version,
+                                "constraints": constraints_fingerprint(
+                                    str(fields.get("renderer") or ""),
+                                    current.get("travel_state"),
+                                ),
+                            }
+                            fields["provenance"] = provenance
+                            await store.save_artifact(
+                                principal, cid, tix, data.get("call_id") or "",
+                                Artifact(**fields),
                             )
-                        else:
-                            await store.set_pending_confirm(principal, cid, {
-                                "call_id": data["call_id"],
-                                "plugin": data["plugin"],
-                                "tool": data["tool"],
-                                "args": data.get("args") or {},
-                            })
-                    if event == ev.ARTIFACT:
-                        fields = {
-                            k: data[k]
-                            for k in ("id", "renderer", "title", "data", "provenance")
-                        }
-                        provenance = {
-                            **(fields.get("provenance") or {}),
-                            "trip_id": canonical_trip_id,
-                            "state_version": state_version,
-                            "constraints": constraints_fingerprint(
-                                str(fields.get("renderer") or ""),
-                                current.get("travel_state"),
-                            ),
-                        }
-                        fields["provenance"] = provenance
-                        await store.save_artifact(
-                            principal, cid, tix, data.get("call_id") or "",
-                            Artifact(**fields),
-                        )
-                        yield ev.sse(ev.ARTIFACT, {**data, "provenance": provenance})
-                        continue
-                    if event == ev.DONE:
-                        ack_appended = _append_assistant_note(recorder, memory_ack)
-                        if ack_appended:
-                            trace.mark_first_token()
-                            yield ev.sse(
-                                ev.TEXT_DELTA,
-                                {"agent": "host", "delta": "\n\n" + memory_ack},
+                            yield ev.sse(ev.ARTIFACT, {**data, "provenance": provenance})
+                            continue
+                        if event == ev.DONE:
+                            ack_appended = _append_assistant_note(recorder, memory_ack)
+                            if ack_appended:
+                                trace.mark_first_token()
+                                yield ev.sse(
+                                    ev.TEXT_DELTA,
+                                    {"agent": "host", "delta": "\n\n" + memory_ack},
+                                )
+                            await persist()
+                            trace.set_outcome_from_reason(
+                                str(data.get("reason") or "completed")
                             )
-                        await persist()
-                        trace.set_outcome_from_reason(
-                            str(data.get("reason") or "completed")
-                        )
-                        await persist_trace()
+                            await persist_trace()
+                            await finalize_resume_task(completed_task_status())
+                            done_data = dict(data)
+                            if paused_task is not None:
+                                done_data["paused_task"] = task_payload(paused_task)
+                            yield ev.sse(event, done_data)
+                            if not extraction_scheduled and not explicit_memories:
+                                extraction_scheduled = True
+                                schedule_memory_extraction(
+                                    memory_store, getattr(runner, "memory_llm", None),
+                                    user_id=principal, user_text=message,
+                                    assistant_text=recorder.full_text,
+                                    conversation_id=cid, turn_index=tix,
+                                    trip_id=trip_id,
+                                )
+                            return
                         yield ev.sse(event, data)
-                        if not extraction_scheduled and not explicit_memories:
-                            extraction_scheduled = True
-                            schedule_memory_extraction(
-                                memory_store, getattr(runner, "memory_llm", None),
-                                user_id=principal, user_text=message,
-                                assistant_text=recorder.full_text,
-                                conversation_id=cid, turn_index=tix,
-                                trip_id=trip_id,
-                            )
-                        return
-                    yield ev.sse(event, data)
             except TurnFenced:
                 reason = "interrupted"
+                await finalize_resume_task("CANCELED")
                 if not persisted:
                     await persist()
                 trace.set_outcome(reason)
@@ -1195,14 +1395,10 @@ async def agent_chat(
                 return
             except asyncio.CancelledError:
                 cancel_reason = active.reason or "disconnected"
+                await finalize_resume_task(_canceled_task_status(cancel_reason))
                 if not persisted:
                     await persist()
-                outcome = (
-                    "stopped" if cancel_reason == "stopped"
-                    else "interrupted" if cancel_reason == "superseded"
-                    else "aborted"
-                )
-                trace.set_outcome(outcome)
+                trace.set_outcome(_cancel_trace_outcome(cancel_reason))
                 if not trace_saved:
                     await persist_trace()
                 raise
@@ -1213,6 +1409,7 @@ async def agent_chat(
                 yield ev.sse(ev.ERROR, {"code": exc.code, "message": exc.message})
             except Exception as exc:  # noqa: BLE001 - LLM / unexpected failure ends the turn visibly
                 logger.warning("[agent] turn failed: %s", type(exc).__name__, exc_info=True)
+                await finalize_resume_task("FAILED")
                 if not persisted and recorder.rows:
                     await persist()
                 trace.set_outcome("error", "llm_error")
@@ -1220,15 +1417,13 @@ async def agent_chat(
                     await persist_trace()
                 yield ev.sse(ev.ERROR, _llm_error(exc))
             finally:
+                if not task_finalized and active.reason is not None:
+                    await finalize_resume_task(_canceled_task_status(active.reason))
                 if not persisted and not persist_attempted and recorder.rows:
                     await persist()
                 if not trace_saved:
                     if trace.outcome is None:
-                        trace.set_outcome(
-                            "stopped" if active.reason == "stopped"
-                            else "interrupted" if active.reason == "superseded"
-                            else "aborted",
-                        )
+                        trace.set_outcome(_cancel_trace_outcome(active.reason))
                     await _persist_turn_trace(trace, trace_store)
 
         return StreamingResponse(
@@ -1237,6 +1432,7 @@ async def agent_chat(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
     except BaseException:
+        await rollback_claimed_task()
         if not active.finished:
             if active.task is not None and not active.task.done():
                 active.task.cancel()

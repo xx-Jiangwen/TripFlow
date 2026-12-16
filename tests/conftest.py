@@ -148,7 +148,7 @@ async def _truncate(pool) -> None:
             async with conn.cursor() as cur:
                 await cur.execute("SET SESSION lock_wait_timeout=10")
                 await cur.execute("SET FOREIGN_KEY_CHECKS=0")
-                for t in ("outbox", "memory_items", "agent_turn_traces", "plugin_credentials", "plugin_user_state", "artifacts", "conversation_messages", "conversation_topics", "conversations", "auth_sessions", "travel_documents", "itinerary_items", "itinerary_days",
+                for t in ("outbox", "memory_items", "agent_turn_traces", "agent_tasks", "plugin_credentials", "plugin_user_state", "artifacts", "conversation_messages", "conversation_topics", "conversations", "auth_sessions", "travel_documents", "itinerary_items", "itinerary_days",
                           "trips", "users"):
                     await cur.execute(f"TRUNCATE TABLE {t}")
                 await cur.execute("SET FOREIGN_KEY_CHECKS=1")
