@@ -19,6 +19,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.agent.trace import TurnTraceStore, aggregate_traces  # noqa: E402
+from src.memory.outbox import outbox_stats  # noqa: E402
+from src.memory.search import index_config  # noqa: E402
 from src.trips.db import close_pool, create_pool  # noqa: E402
 
 
@@ -32,7 +34,13 @@ def _value(value: Any, *, percent: bool = False, decimals: int = 2) -> str:
     return str(value)
 
 
-def format_report(summary: dict[str, Any], *, days: int, user: str | None) -> str:
+def format_report(
+    summary: dict[str, Any],
+    *,
+    days: int,
+    user: str | None,
+    outbox: dict[str, Any] | None = None,
+) -> str:
     owner = user or "all users"
     lines = [
         f"Agent turn metrics - last {days} days - {owner}",
@@ -104,6 +112,16 @@ def format_report(summary: dict[str, Any], *, days: int, user: str | None) -> st
         lines.extend(f"  {name}: {count}" for name, count in statuses.items())
     else:
         lines.append("  n/a")
+    outbox = outbox or {}
+    age = outbox.get("oldest_pending_age_s")
+    age_text = "n/a" if age is None else f"{float(age):.1f}"
+    lines.extend([
+        "",
+        "Outbox:",
+        f"  pending: {outbox.get('pending', 'n/a')}",
+        f"  dead: {outbox.get('dead', 'n/a')}",
+        f"  oldest_pending_age_s: {age_text}",
+    ])
     lines.extend([
         "",
         "Definitions:",
@@ -130,9 +148,16 @@ async def main() -> None:
     pool = await create_pool()
     try:
         rows = await TurnTraceStore(pool).rows(user_id=args.user, days=args.days)
+        outbox = await outbox_stats(
+            pool, max_attempts=int(index_config()["max_attempts"]),
+        )
     finally:
         await close_pool(pool)
-    print(format_report(aggregate_traces(rows), days=args.days, user=args.user))
+    print(
+        format_report(
+            aggregate_traces(rows), days=args.days, user=args.user, outbox=outbox,
+        )
+    )
 
 
 if __name__ == "__main__":

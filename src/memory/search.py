@@ -6,9 +6,10 @@ import asyncio
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Literal
 
 logger = logging.getLogger("tripflow")
 
@@ -19,6 +20,42 @@ FALLBACK_ANALYZER = "cjk"
 
 class SearchUnavailable(RuntimeError):
     """Elasticsearch cannot answer a history/memory query right now."""
+
+
+OutboxFailureKind = Literal["unavailable", "rejected"]
+
+
+def classify_outbox_failure(exc: BaseException) -> OutboxFailureKind:
+    """Classify an outbox failure by exception type, never by message text.
+
+    Unavailable failures are safe to retry without consuming an attempt.
+    Anything ambiguous is treated as unavailable: losing a row is worse than
+    retrying a bad one.
+    """
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return "rejected" if 400 <= status < 500 else "unavailable"
+
+    try:
+        from elasticsearch import exceptions as es_errors
+    except ImportError:  # pragma: no cover - dependency is declared
+        es_errors = None
+
+    if es_errors is not None:
+        # SerializationError inherits TransportError, so check it first.
+        if isinstance(exc, es_errors.SerializationError):
+            return "rejected"
+        if isinstance(exc, es_errors.ApiError):
+            # An ApiError without a status code is ambiguous.
+            return "unavailable"
+        if isinstance(exc, es_errors.TransportError):
+            return "unavailable"
+
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return "unavailable"
+    if isinstance(exc, (ValueError, TypeError, KeyError, UnicodeError, OverflowError)):
+        return "rejected"
+    return "unavailable"
 
 
 def _json(value: Any) -> Any:
@@ -332,13 +369,17 @@ class ElasticSearchIndex:
         if self.client is not None and hasattr(self.client, "close"):
             await self.client.close()
 
+    async def ping(self) -> bool:
+        return bool(await self.es.ping())
+
 
 class OutboxWorker:
-    """Polling worker with bounded retries and an observable health flag."""
+    """Polling worker with rejection retries and an outage circuit breaker."""
 
     def __init__(self, pool: Any, search: ElasticSearchIndex, *,
                  interval_s: float = 0.4, max_attempts: int = 8,
-                 batch_size: int = 50):
+                 batch_size: int = 50,
+                 clock: Callable[[], float] | None = None):
         self.pool = pool
         self.search = search
         self.interval_s = interval_s
@@ -346,10 +387,17 @@ class OutboxWorker:
         self.batch_size = batch_size
         self.healthy = True
         self.last_error: str | None = None
+        self._clock = clock
+        self._health_check_delay = 1.0
+        self._next_health_check: float | None = None
+        self._last_dead_count: int | None = None
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
         self._processing = 0
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
 
     async def start(self) -> None:
         if self._task is None:
@@ -388,7 +436,6 @@ class OutboxWorker:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                self.healthy = False
                 self.last_error = f"{type(exc).__name__}: {exc}"[:2000]
                 logger.warning("[search] outbox worker tick failed: %s", type(exc).__name__)
             try:
@@ -397,21 +444,90 @@ class OutboxWorker:
                 pass
             self._wake.clear()
 
-    async def process_once(self) -> int:
+    def _observe_dead_count(self, count: int) -> None:
+        if self._last_dead_count == 0 and count > 0:
+            logger.error("[search] outbox dead rows detected: count=%s", count)
+        self._last_dead_count = count
+
+    async def _dead_count(self) -> int:
         async with self.pool.acquire() as conn:
             try:
                 async with conn.cursor() as cur:
                     await cur.execute(
-                        "SELECT id, aggregate, aggregate_id, op FROM outbox "
+                        "SELECT COUNT(*) AS n FROM outbox "
+                        "WHERE processed_at IS NULL AND attempts >= %s",
+                        (self.max_attempts,),
+                    )
+                    row = await cur.fetchone()
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
+        return int((row or {}).get("n") or 0)
+
+    def _open_breaker(self, exc: BaseException) -> None:
+        self.last_error = f"{type(exc).__name__}: {exc}"[:2000]
+        if self.healthy:
+            self.healthy = False
+            self._health_check_delay = 1.0
+            self._next_health_check = self._now() + self._health_check_delay
+            logger.warning(
+                "[search] outbox index unavailable; circuit opened: %s",
+                type(exc).__name__,
+            )
+        else:
+            self._health_check_delay = min(30.0, self._health_check_delay * 2)
+            self._next_health_check = self._now() + self._health_check_delay
+
+    async def _health_check(self) -> bool:
+        try:
+            healthy = await self.search.ping()
+        except Exception as exc:  # noqa: BLE001 - keep the circuit open
+            self._open_breaker(exc)
+            return False
+        if not healthy:
+            self._open_breaker(ConnectionError("elasticsearch ping returned false"))
+            return False
+        if not self.healthy:
+            self.healthy = True
+            self.last_error = None
+            logger.warning("[search] outbox index recovered; circuit closed")
+        self._health_check_delay = 1.0
+        self._next_health_check = None
+        return True
+
+    async def process_once(self) -> int:
+        if not self.healthy:
+            now = self._now()
+            if self._next_health_check is not None and now < self._next_health_check:
+                return 0
+            if not await self._health_check():
+                return 0
+
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT id, aggregate, aggregate_id, op, attempts FROM outbox "
                         "WHERE processed_at IS NULL AND attempts < %s "
                         "ORDER BY id LIMIT %s FOR UPDATE SKIP LOCKED",
                         (self.max_attempts, self.batch_size),
                     )
                     rows = list(await cur.fetchall())
+                    await cur.execute(
+                        "SELECT COUNT(*) AS n FROM outbox "
+                        "WHERE processed_at IS NULL AND attempts >= %s",
+                        (self.max_attempts,),
+                    )
+                    dead = await cur.fetchone()
                 await conn.commit()
             except BaseException:
                 await conn.rollback()
                 raise
+
+        self._observe_dead_count(int((dead or {}).get("n") or 0))
+        if not rows:
+            return 0
 
         for row in rows:
             self._processing += 1
@@ -431,25 +547,44 @@ class OutboxWorker:
                         raise
                 self.healthy = True
                 self.last_error = None
-            except Exception as exc:  # noqa: BLE001 - retry later, bounded by attempts
+            except Exception as exc:  # noqa: BLE001 - classified below
                 message = f"{type(exc).__name__}: {exc}"[:2000]
-                async with self.pool.acquire() as conn:
-                    try:
-                        async with conn.cursor() as cur:
-                            await cur.execute(
-                                "UPDATE outbox SET attempts=attempts+1, last_error=%s "
-                                "WHERE id=%s",
-                                (message, row["id"]),
-                            )
-                        await conn.commit()
-                    except BaseException:
-                        await conn.rollback()
-                        raise
-                self.healthy = False
                 self.last_error = message
-                logger.warning(
-                    "[search] outbox %s failed: %s", row["id"], type(exc).__name__,
-                )
+                failure = classify_outbox_failure(exc)
+                if failure == "rejected":
+                    becomes_dead = int(row.get("attempts") or 0) + 1 >= self.max_attempts
+                    async with self.pool.acquire() as conn:
+                        try:
+                            async with conn.cursor() as cur:
+                                await cur.execute(
+                                    "UPDATE outbox SET attempts=attempts+1, last_error=%s "
+                                    "WHERE id=%s",
+                                    (message, row["id"]),
+                                )
+                            await conn.commit()
+                        except BaseException:
+                            await conn.rollback()
+                            raise
+                    if becomes_dead:
+                        self._observe_dead_count(await self._dead_count())
+                    logger.warning(
+                        "[search] outbox %s rejected: %s",
+                        row["id"], type(exc).__name__,
+                    )
+                else:
+                    async with self.pool.acquire() as conn:
+                        try:
+                            async with conn.cursor() as cur:
+                                await cur.execute(
+                                    "UPDATE outbox SET last_error=%s WHERE id=%s",
+                                    (message, row["id"]),
+                                )
+                            await conn.commit()
+                        except BaseException:
+                            await conn.rollback()
+                            raise
+                    self._open_breaker(exc)
+                    break
             finally:
                 self._processing -= 1
         return len(rows)
