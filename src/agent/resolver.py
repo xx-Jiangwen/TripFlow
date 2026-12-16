@@ -16,6 +16,7 @@ from src.agents.json_utils import extract_json
 from src.destinations import SUPPORTED_CITIES, resolve_dest
 from src.state.travel_state import TravelState
 
+from .guide_intent import guide_queries
 from .intent import Ambiguity, RelatedTopic, ResolverModelOutput, TurnIntent
 from .store import ResolverContext
 
@@ -463,6 +464,7 @@ class TurnResolver:
         pending = await self.store.get_pending_need_input(user_id, conversation_id)
         current = ctx.current_topic
         switched = False
+        planned_queries = guide_queries(message)
 
         pending_answer = self._pending_answer(pending, message, ctx.conversation_date)
         if pending_answer:
@@ -558,6 +560,7 @@ class TurnResolver:
                             current, ctx.topics, ctx.conversation_date,
                         )
 
+        intent.guide_queries = planned_queries
         if not pending_answer:
             rewrite, rejected = guard_rewrite(
                 intent.rewritten, message, history,

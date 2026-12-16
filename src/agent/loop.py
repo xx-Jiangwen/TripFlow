@@ -47,7 +47,7 @@ from .builtin_tools import (
     history_search,
     memory_propose,
 )
-from .guide_intent import guide_intent
+from .intent import GuideQuery
 from .subagents import DELEGATE_SPECS, DelegateSpec, SubAgentReport, parse_report
 from .trace import get_current_trace
 from .transcript import TurnRecorder
@@ -58,11 +58,21 @@ AGENTS_CONFIG = Path(__file__).resolve().parent.parent.parent / "config" / "agen
 _SENTINEL = object()
 _GUIDE_TOOL = "guide_search__search_guides"
 _GUIDE_PREFETCH_NOTE = (
-    "宿主已针对本轮问题预先调用过攻略搜索；仅当还需要另一个主题或城市时再调用。"
+    "宿主已按本轮问题为每个城市各搜索过一次攻略；只根据这些攻略结果回答，"
+    "仅在还需要另一个主题或城市时再次调用攻略工具。"
 )
-_GUIDE_EMPTY_NOTE = (
-    "攻略采集快照中该城市暂无笔记；更换主题或其他参数也不会有结果。"
+_GUIDE_COMPARE_NOTE = (
+    "回答必须覆盖每个城市，并从城市气质、必去景点、美食、适合人群、节奏逐项比较；"
+    "缺失信息要明确说明，不得用自身知识补全。"
 )
+
+
+def _guide_empty_note(city: str | None = None) -> str:
+    label = city or "该城市"
+    return (
+        f"{label}在攻略采集快照中暂无笔记，更换主题或其他参数也不会有结果；"
+        f"回答时必须明确说明{label}没有相关数据，不要猜测或用自身知识补全。"
+    )
 
 BASE_PROMPT = """你是 TripFlow 旅行助手，通过对话帮助用户了解目的地、交通住宿与景点。
 今天是 {today}。
@@ -113,6 +123,7 @@ class _TurnCallState:
     idempotent: dict[tuple[str, str, str], ToolOutcome] = dataclasses.field(default_factory=dict)
     locks: dict[tuple[str, str, str], asyncio.Lock] = dataclasses.field(default_factory=dict)
     guide_empty: bool = False
+    guide_ok: bool = False
     artifacts: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
 
 
@@ -509,6 +520,7 @@ class AgentRunner:
                        plugin_locks: dict[str, asyncio.Lock], *, context: dict[str, Any],
                        parent_call_id: str | None = None,
                        deadline: float | None = None,
+                       refuse_guide: bool = False,
                        ) -> tuple[ToolOutcome, Any, bool, list[ev.AgentEvent]]:
         """Returns (outcome, parsed_args, reached_plugin, nested_events)."""
         try:
@@ -614,7 +626,7 @@ class AgentRunner:
                 service=self.memory_service,
             )
             return outcome, args, False, []
-        if call["name"] == _GUIDE_TOOL and self._call_state.guide_empty:
+        if call["name"] == _GUIDE_TOOL and refuse_guide:
             return (
                 failure(
                     ToolStatus.EMPTY,
@@ -703,8 +715,11 @@ class AgentRunner:
             outcome = failure(ToolStatus.ERROR, f"工具执行异常（{type(exc).__name__}）", code="host_error")
         if outcome.status in (ToolStatus.NEEDS_AUTH, ToolStatus.DENIED):
             blocked[call["name"]] = outcome
-        elif call["name"] == _GUIDE_TOOL and outcome.status is ToolStatus.EMPTY:
-            self._call_state.guide_empty = True
+        elif call["name"] == _GUIDE_TOOL:
+            if outcome.status is ToolStatus.EMPTY:
+                self._call_state.guide_empty = True
+            elif outcome.status is ToolStatus.OK:
+                self._call_state.guide_ok = True
         elif outcome.error_code == "quota_exceeded" and entry is not None:
             blocked_plugins[entry.plugin] = copy.deepcopy(outcome)
         elif outcome.status is ToolStatus.EMPTY:
@@ -721,6 +736,7 @@ class AgentRunner:
         context = context or {}
         if self.mount == "main" and agent_name == "main":
             self._call_state.guide_empty = False
+            self._call_state.guide_ok = False
             self._call_state.artifacts.clear()
         deadline = time.monotonic() + cfg.turn_deadline_s
         tool_entries = await self._tools_for(
@@ -751,10 +767,11 @@ class AgentRunner:
             calls: list[Any],
             *,
             assistant_text: str = "",
-            model_note: str | None = None,
+            guide_notes: dict[str, str] | None = None,
         ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
             """Normalize, execute, record, and stream one batch of tool calls."""
             nonlocal immediate, reason, guide_empty_answer, stop_after_batch
+            refuse_guide = self._call_state.guide_empty
             normalized: list[dict[str, str]] = []
             signatures: set[tuple[str, str]] = set()
             for raw in calls:
@@ -815,6 +832,7 @@ class AgentRunner:
                             self._execute(
                                 c, blocked, empty_cache, blocked_plugins, plugin_locks,
                                 context=context, parent_call_id=c["id"], deadline=deadline,
+                                refuse_guide=refuse_guide,
                             ),
                             timeout=remaining,
                         )
@@ -906,10 +924,12 @@ class AgentRunner:
             for c in normalized:  # model-facing replies in call order
                 outcome, args, _ = results[c["id"]]
                 content = outcome.content
-                if model_note and c["name"] == _GUIDE_TOOL:
-                    content = f"{content}\n{model_note}"
+                note = (guide_notes or {}).get(c["id"])
+                if note and c["name"] == _GUIDE_TOOL:
+                    content = f"{content}\n{note}"
                 if c["name"] == _GUIDE_TOOL and outcome.status is ToolStatus.EMPTY:
-                    content = f"{content}\n{_GUIDE_EMPTY_NOTE}"
+                    city = args.get("city") if isinstance(args, dict) else None
+                    content = f"{content}\n{_guide_empty_note(city)}"
                 messages.append({
                     "role": "tool", "tool_call_id": c["id"], "content": content,
                 })
@@ -937,23 +957,30 @@ class AgentRunner:
                     )
                     reason = "confirm"
                     break
-            if self._call_state.guide_empty:
-                if self.mount == "main" and agent_name == "main":
+            batch_guide_empty = any(
+                c["name"] == _GUIDE_TOOL
+                and results[c["id"]][0].status is ToolStatus.EMPTY
+                for c in normalized
+            )
+            if self.mount == "main" and agent_name == "main":
+                if self._call_state.guide_empty and not self._call_state.guide_ok:
                     recorder.assistant("暂无相关数据")
                     immediate = (
                         ev.TEXT_DELTA,
                         {"agent": "main", "delta": "暂无相关数据"},
                     )
                     reason = "completed"
-                else:
-                    self._artifact_ids.clear()
-                    recorder.assistant(json.dumps({
-                        "status": "PARTIAL",
-                        "summary": "攻略搜索没有结果",
-                        "artifacts": [],
-                        "issues": [],
-                    }, ensure_ascii=False))
-                    reason = "completed"
+                    stop_after_batch = True
+                    guide_empty_answer = True
+            elif batch_guide_empty:
+                self._artifact_ids.clear()
+                recorder.assistant(json.dumps({
+                    "status": "PARTIAL",
+                    "summary": "攻略搜索没有结果",
+                    "artifacts": [],
+                    "issues": [],
+                }, ensure_ascii=False))
+                reason = "completed"
                 stop_after_batch = True
                 guide_empty_answer = True
 
@@ -969,25 +996,40 @@ class AgentRunner:
                 ) == _GUIDE_TOOL
                 for tool in tool_entries
             )
-            user_text = context.get("user_text")
-            guide = (
-                guide_intent(user_text if isinstance(user_text, str) else None)
-                if self.mount == "main" and agent_name == "main" and guide_tool_mounted
-                else None
-            )
-            if guide is not None:
-                city, topic = guide
-                args: dict[str, Any] = {"city": city}
-                if topic is not None:
-                    args["topic"] = topic
-                host_call = {
-                    "id": f"host_guide_{uuid.uuid4().hex[:12]}",
-                    "name": _GUIDE_TOOL,
-                    "arguments": json.dumps(args, ensure_ascii=False),
-                }
+            guide_plan: list[GuideQuery] = []
+            intent_context = context.get("intent")
+            if (
+                self.mount == "main"
+                and agent_name == "main"
+                and guide_tool_mounted
+                and isinstance(intent_context, dict)
+                and isinstance(intent_context.get("guide_queries"), list)
+            ):
+                for item in intent_context["guide_queries"][:3]:
+                    try:
+                        guide_plan.append(GuideQuery.model_validate(item))
+                    except (TypeError, ValueError):
+                        continue
+            if guide_plan:
+                host_calls = []
+                notes: dict[str, str] = {}
+                note = _GUIDE_PREFETCH_NOTE
+                if len(guide_plan) >= 2:
+                    note = f"{note}\n{_GUIDE_COMPARE_NOTE}"
+                for query in guide_plan:
+                    args: dict[str, Any] = {"city": query.city}
+                    if query.topic is not None:
+                        args["topic"] = query.topic
+                    call_id = f"host_guide_{uuid.uuid4().hex[:12]}"
+                    host_calls.append({
+                        "id": call_id,
+                        "name": _GUIDE_TOOL,
+                        "arguments": json.dumps(args, ensure_ascii=False),
+                    })
+                    notes[call_id] = note
                 async for item in run_tool_calls(
-                    [host_call],
-                    model_note=_GUIDE_PREFETCH_NOTE,
+                    host_calls,
+                    guide_notes=notes,
                 ):
                     yield item
             while immediate is None and not stop_after_batch:
