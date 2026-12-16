@@ -16,16 +16,28 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.memory.search import ElasticSearchIndex, document_for
+from src.memory.embedding import (
+    EmbeddingEnricher,
+    EmbeddingProvider,
+    get_embedding_provider,
+)
 from src.trips.db import close_pool, create_pool
 
 
 async def reindex(prefix: str | None = None, *, pool: object | None = None,
-                  index: ElasticSearchIndex | None = None) -> dict[str, int]:
+                  index: ElasticSearchIndex | None = None,
+                  embedding_provider: EmbeddingProvider | None = None) -> dict[str, int]:
     if prefix is not None:
         os.environ["TRIPFLOW_ES_INDEX_PREFIX"] = prefix
     owned_pool = pool is None
     owned_index = index is None
     index = index or ElasticSearchIndex()
+    provider = (
+        embedding_provider
+        if embedding_provider is not None
+        else getattr(index, "embedding_provider", None)
+    )
+    enricher = EmbeddingEnricher(provider)
     pool = pool or await create_pool()
     counts = {"conv_messages": 0, "conv_topics": 0, "memory_items": 0}
     try:
@@ -65,9 +77,12 @@ async def reindex(prefix: str | None = None, *, pool: object | None = None,
                     )
                     for row in await cur.fetchall():
                         row = dict(row)
+                        document = await enricher.enrich(
+                            document_for("memory_items", row),
+                        )
                         await index.upsert(
                             "memory_items", str(row["id"]),
-                            document_for("memory_items", row),
+                            document,
                         )
                         counts["memory_items"] += 1
                 await conn.commit()
@@ -85,7 +100,12 @@ async def reindex(prefix: str | None = None, *, pool: object | None = None,
 
 async def main() -> int:
     try:
-        counts = await reindex()
+        provider = get_embedding_provider()
+        index = ElasticSearchIndex(embedding_provider=provider)
+        try:
+            counts = await reindex(index=index, embedding_provider=provider)
+        finally:
+            await index.close()
     except Exception as exc:  # noqa: BLE001
         print(f"[error] reindex failed: {exc}", file=sys.stderr)
         return 1

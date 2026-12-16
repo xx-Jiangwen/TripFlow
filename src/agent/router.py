@@ -146,7 +146,11 @@ def get_memory_store(request: Request) -> MemoryStore | _NoopMemoryStore:
 def get_history_searcher(request: Request) -> Any:
     searcher = getattr(request.app.state, "search_index", None)
     if searcher is None:
-        searcher = ElasticSearchIndex()
+        from src.memory.embedding import get_embedding_provider
+
+        searcher = ElasticSearchIndex(
+            embedding_provider=get_embedding_provider(),
+        )
         request.app.state.search_index = searcher
     return searcher
 

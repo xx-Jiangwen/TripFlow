@@ -28,6 +28,9 @@ import pytest_asyncio
 # Legacy trip API/eval contracts intentionally exercise explicit principals.
 # Dedicated auth tests override this to verify production mode has no header bypass.
 os.environ["TRIPFLOW_ENV"] = "dev"
+# The embedding provider loads the developer's .env at import. Tests must
+# never construct the real network provider or spend real embedding requests.
+os.environ["TRIPFLOW_EMBEDDING_PROVIDER"] = "none"
 
 from src.trips import db as trip_db
 from src.trips.migrate import apply_migrations

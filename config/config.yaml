@@ -17,6 +17,13 @@ memory:
   index_interval_sec: 0.4
   index_batch_size: 50
   index_max_attempts: 8
+  embedding:
+    provider: dashscope
+    model: text-embedding-v4
+    dimensions: 1024
+    timeout_s: 5
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    api_key_env: DASHSCOPE_API_KEY
   dialogue_ttl_sec: 1800
   dialogue_turns: 5
   temp_cache_ttl_sec: 300

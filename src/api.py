@@ -365,9 +365,11 @@ async def _shutdown_trip_workspace():
 
 async def _startup_search():
     """Start the ES outbox worker without making it a startup dependency."""
+    from src.memory.embedding import get_embedding_provider
     from src.memory.search import ElasticSearchIndex, OutboxWorker, index_config
 
-    index = ElasticSearchIndex()
+    embedding_provider = get_embedding_provider()
+    index = ElasticSearchIndex(embedding_provider=embedding_provider)
     app.state.search_index = index
     app.state.outbox_worker = None
     pool = getattr(app.state, "trip_pool", None)
@@ -379,6 +381,7 @@ async def _startup_search():
         interval_s=float(settings["interval_s"]),
         batch_size=int(settings["batch_size"]),
         max_attempts=int(settings["max_attempts"]),
+        embedding_provider=embedding_provider,
     )
     try:
         await worker.start()

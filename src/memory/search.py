@@ -11,6 +11,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+from src.memory.embedding import (
+    EmbeddingEnricher,
+    EmbeddingProvider,
+    EmbeddingUnavailable,
+    embed_with_trace,
+    embedding_config,
+)
+
 logger = logging.getLogger("tripflow")
 
 ANALYZER = "zh_analyzer"
@@ -109,7 +117,21 @@ def index_config() -> dict[str, float | int]:
     }
 
 
-def mapping_for(aggregate: str, tokenizer: str = IK_ANALYZER) -> dict[str, Any]:
+def _embedding_field(dimensions: int) -> dict[str, Any]:
+    return {
+        "type": "dense_vector",
+        "dims": int(dimensions),
+        "index": True,
+        "similarity": "cosine",
+    }
+
+
+def mapping_for(
+    aggregate: str,
+    tokenizer: str = IK_ANALYZER,
+    *,
+    embedding_dimensions: int | None = None,
+) -> dict[str, Any]:
     settings = {
         "number_of_shards": 1,
         "number_of_replicas": 0,
@@ -144,6 +166,11 @@ def mapping_for(aggregate: str, tokenizer: str = IK_ANALYZER) -> dict[str, Any]:
             "updated_at": {"type": "date"},
         }
     elif aggregate == "memory_items":
+        dims = (
+            int(embedding_dimensions)
+            if embedding_dimensions is not None
+            else int(embedding_config()["dimensions"])
+        )
         properties = {
             "user_id": {"type": "keyword"},
             "memory_id": {"type": "keyword"},
@@ -154,6 +181,7 @@ def mapping_for(aggregate: str, tokenizer: str = IK_ANALYZER) -> dict[str, Any]:
             "status": {"type": "keyword"},
             "source": {"type": "keyword"},
             "updated_at": {"type": "date"},
+            "embedding": _embedding_field(dims),
         }
     else:
         raise ValueError(aggregate)
@@ -219,10 +247,22 @@ def document_for(aggregate: str, row: dict[str, Any]) -> dict[str, Any]:
 
 class ElasticSearchIndex:
     def __init__(self, client: Any = None, *, names: dict[str, str] | None = None,
-                 tokenizer: str = IK_ANALYZER):
+                 tokenizer: str = IK_ANALYZER,
+                 embedding_dimensions: int | None = None,
+                 embedding_provider: EmbeddingProvider | None = None,
+                 rrf_supported: bool | None = None):
         self.client = client
         self.names = names or index_names()
         self.tokenizer = tokenizer
+        self.embedding_dimensions = int(
+            embedding_dimensions
+            if embedding_dimensions is not None
+            else embedding_config()["dimensions"]
+        )
+        self.embedding_provider = embedding_provider
+        self.rrf_supported = rrf_supported
+        self.last_recall_mode: str | None = None
+        self._embedding_unavailable = False
         self._initialized = False
 
     @property
@@ -243,7 +283,12 @@ class ElasticSearchIndex:
             if not await self.es.indices.exists(index=name):
                 try:
                     await self.es.indices.create(
-                        index=name, **mapping_for(aggregate, self.tokenizer),
+                        index=name,
+                        **mapping_for(
+                            aggregate,
+                            self.tokenizer,
+                            embedding_dimensions=self.embedding_dimensions,
+                        ),
                     )
                 except Exception:
                     if self.tokenizer != FALLBACK_ANALYZER:
@@ -252,12 +297,49 @@ class ElasticSearchIndex:
                         )
                         await self.es.indices.create(
                             index=name,
-                            **mapping_for(aggregate, FALLBACK_ANALYZER),
+                            **mapping_for(
+                                aggregate,
+                                FALLBACK_ANALYZER,
+                                embedding_dimensions=self.embedding_dimensions,
+                            ),
                         )
                         self.tokenizer = FALLBACK_ANALYZER
                     else:
                         raise
+            elif aggregate == "memory_items":
+                await self._ensure_embedding_mapping(name)
         self._initialized = True
+
+    async def _ensure_embedding_mapping(self, index: str) -> None:
+        """Add embedding to an existing memory index; never recreate it."""
+        get_mapping = getattr(self.es.indices, "get_mapping", None)
+        if get_mapping is None:
+            return
+        response = await get_mapping(index=index)
+        node = (response or {}).get(index)
+        if node is None and isinstance(response, dict) and response:
+            node = next(iter(response.values()))
+        properties = (((node or {}).get("mappings") or {}).get("properties") or {})
+        existing = properties.get("embedding")
+        if existing:
+            if not isinstance(existing, dict) or existing.get("type") != "dense_vector":
+                raise RuntimeError(
+                    "memory_items.embedding has an incompatible mapping; reindex"
+                )
+            existing_dims = existing.get("dims")
+            if existing_dims is not None and int(existing_dims) != self.embedding_dimensions:
+                raise RuntimeError(
+                    "memory_items.embedding dimensions mismatch "
+                    f"(existing {existing_dims}, configured {self.embedding_dimensions}); "
+                    "reindex the memory_items index"
+                )
+            return
+        await self.es.indices.put_mapping(
+            index=index,
+            properties={
+                "embedding": _embedding_field(self.embedding_dimensions),
+            },
+        )
 
     async def upsert(self, aggregate: str, aggregate_id: str,
                      document: dict[str, Any]) -> None:
@@ -340,30 +422,175 @@ class ElasticSearchIndex:
             raise SearchUnavailable("topic index unavailable") from exc
         return [dict(hit.get("_source") or {}) for hit in response["hits"]["hits"]]
 
+    def _memory_filters(self, user_id: str) -> list[dict[str, Any]]:
+        return [
+            {"term": {"user_id": user_id}},
+            {"term": {"status": "active"}},
+        ]
+
+    @staticmethod
+    def _memory_ids(response: dict[str, Any]) -> list[str]:
+        return [
+            str((hit.get("_source") or {}).get("memory_id"))
+            for hit in ((response or {}).get("hits") or {}).get("hits") or []
+            if (hit.get("_source") or {}).get("memory_id")
+        ]
+
+    @staticmethod
+    def _fuse_rankings(rankings: list[list[str]], limit: int) -> list[str]:
+        scores: dict[str, float] = {}
+        first_seen: dict[str, int] = {}
+        order = 0
+        for ranking in rankings:
+            for rank, memory_id in enumerate(dict.fromkeys(ranking), start=1):
+                scores[memory_id] = scores.get(memory_id, 0.0) + 1.0 / (60 + rank)
+                if memory_id not in first_seen:
+                    first_seen[memory_id] = order
+                    order += 1
+        return sorted(
+            scores,
+            key=lambda memory_id: (-scores[memory_id], first_seen[memory_id]),
+        )[:limit]
+
+    async def _embed_memory_query(self, query: str) -> list[float] | None:
+        provider = self.embedding_provider
+        if provider is None or not query.strip():
+            return None
+        try:
+            if int(provider.dimensions) != self.embedding_dimensions:
+                raise EmbeddingUnavailable("embedding dimensions differ from the index")
+            vectors = await embed_with_trace(provider, [query])
+            if (
+                len(vectors) != 1
+                or len(vectors[0]) != self.embedding_dimensions
+            ):
+                raise EmbeddingUnavailable("embedding query returned the wrong shape")
+            self._embedding_unavailable = False
+            return vectors[0]
+        except EmbeddingUnavailable as exc:
+            if not self._embedding_unavailable:
+                logger.warning(
+                    "[search] embedding recall unavailable; using BM25: %s",
+                    type(exc).__name__,
+                )
+                self._embedding_unavailable = True
+            return None
+
+    async def _bm25_memory_response(
+        self,
+        index: str,
+        user_id: str,
+        query_text: str,
+        size: int,
+    ) -> dict[str, Any]:
+        return await self.es.search(
+            index=index,
+            query={
+                "bool": {
+                    "filter": self._memory_filters(user_id),
+                    "must": [{"match": {"content": {"query": query_text}}}],
+                },
+            },
+            size=size,
+        )
+
+    async def _knn_memory_response(
+        self,
+        index: str,
+        user_id: str,
+        vector: list[float],
+        size: int,
+    ) -> dict[str, Any]:
+        return await self.es.search(
+            index=index,
+            knn={
+                "field": "embedding",
+                "query_vector": vector,
+                "k": size,
+                "num_candidates": max(size * 2, 50),
+                "filter": {
+                    "bool": {"filter": self._memory_filters(user_id)},
+                },
+            },
+            size=size,
+        )
+
     async def relevant_memory_ids(self, user_id: str, query: str,
                                   limit: int = 12) -> list[str]:
         try:
             await self.ensure_indices()
-            response = await self.es.search(
-                index=self.names["memory_items"],
-                query={
-                    "bool": {
-                        "filter": [
-                            {"term": {"user_id": user_id}},
-                            {"term": {"status": "active"}},
-                        ],
-                        "must": [{"match": {"content": {"query": query}}}],
-                    },
-                },
-                size=limit,
-            )
         except Exception as exc:  # noqa: BLE001
             raise SearchUnavailable("memory index unavailable") from exc
-        return [
-            str((hit.get("_source") or {}).get("memory_id"))
-            for hit in response["hits"]["hits"]
-            if (hit.get("_source") or {}).get("memory_id")
-        ]
+        vector = await self._embed_memory_query(query)
+        index = self.names["memory_items"]
+        filters = self._memory_filters(user_id)
+        try:
+            if vector is not None and self.rrf_supported is not False:
+                window = max(limit * 4, 50)
+                try:
+                    response = await self.es.search(
+                        index=index,
+                        retriever={
+                            "rrf": {
+                                "retrievers": [
+                                    {
+                                        "standard": {
+                                            "query": {
+                                                "bool": {
+                                                    "filter": filters,
+                                                    "must": [
+                                                        {"match": {"content": {"query": query}}},
+                                                    ],
+                                                },
+                                            },
+                                        },
+                                    },
+                                    {
+                                        "knn": {
+                                            "field": "embedding",
+                                            "query_vector": vector,
+                                            "k": window,
+                                            "num_candidates": max(window * 2, 50),
+                                            "filter": {
+                                                "bool": {"filter": filters},
+                                            },
+                                        },
+                                    },
+                                ],
+                                "rank_constant": 60,
+                                "rank_window_size": window,
+                            },
+                        },
+                        size=limit,
+                    )
+                    self.rrf_supported = True
+                    self.last_recall_mode = "rrf"
+                    return self._memory_ids(response)
+                except Exception:
+                    if self.rrf_supported is None:
+                        self.rrf_supported = False
+                    else:
+                        raise
+
+            if vector is not None:
+                window = max(limit * 4, 50)
+                bm25_response = await self._bm25_memory_response(
+                    index, user_id, query, window,
+                )
+                knn_response = await self._knn_memory_response(
+                    index, user_id, vector, window,
+                )
+                self.last_recall_mode = "client_side_rrf"
+                return self._fuse_rankings(
+                    [self._memory_ids(bm25_response), self._memory_ids(knn_response)],
+                    limit,
+                )
+
+            response = await self._bm25_memory_response(index, user_id, query, limit)
+            self.last_recall_mode = "bm25"
+            return self._memory_ids(response)
+        except Exception as exc:  # noqa: BLE001
+            raise SearchUnavailable("memory index unavailable") from exc
 
     async def close(self) -> None:
         if self.client is not None and hasattr(self.client, "close"):
@@ -379,7 +606,8 @@ class OutboxWorker:
     def __init__(self, pool: Any, search: ElasticSearchIndex, *,
                  interval_s: float = 0.4, max_attempts: int = 8,
                  batch_size: int = 50,
-                 clock: Callable[[], float] | None = None):
+                 clock: Callable[[], float] | None = None,
+                 embedding_provider: EmbeddingProvider | None = None):
         self.pool = pool
         self.search = search
         self.interval_s = interval_s
@@ -391,6 +619,12 @@ class OutboxWorker:
         self._health_check_delay = 1.0
         self._next_health_check: float | None = None
         self._last_dead_count: int | None = None
+        provider = (
+            embedding_provider
+            if embedding_provider is not None
+            else getattr(search, "embedding_provider", None)
+        )
+        self._embedding_enricher = EmbeddingEnricher(provider)
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
@@ -599,6 +833,8 @@ class OutboxWorker:
         if document is None:
             await self.search.delete(aggregate, aggregate_id)
             return
+        if aggregate == "memory_items":
+            document = await self._embedding_enricher.enrich(document)
         await self.search.upsert(aggregate, aggregate_id, document)
 
     async def _load_document(self, aggregate: str, aggregate_id: str) -> dict[str, Any] | None:

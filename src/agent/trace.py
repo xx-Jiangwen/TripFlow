@@ -185,6 +185,20 @@ class TurnTrace:
                 "agent": _short_name(agent, 64),
             })
 
+    def record_embedding(
+        self,
+        model: str,
+        duration_ms: int,
+        status: str = "OK",
+    ) -> None:
+        with self._lock:
+            self._append_span({
+                "kind": "embedding",
+                "model": _short_name(model, 255),
+                "status": _short_name(status, 32),
+                "duration_ms": max(0, int(duration_ms)),
+            })
+
     def _append_span(self, span: dict[str, Any]) -> None:
         """Append while enforcing both the entry cap and the JSON byte cap."""
         if len(self._spans) >= MAX_SPANS:
