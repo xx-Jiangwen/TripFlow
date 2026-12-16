@@ -13,7 +13,7 @@
 | 景点 | OSM Nominatim + Overpass，多镜像容错；全部失败时降级并标注"降级数据" | 真实或降级 |
 | 攻略 | 规划器内部的本地攻略库 RAG | 真实 |
 | 行程规划 | LangGraph 编排：解析 → 检索 → 规划 → 校验 → 修订 | — |
-| 记忆 | 显式说出的偏好立即生效并可撤销；模型抽取的只进待确认列表；全局与行程两种作用域 | — |
+| 记忆 | 显式说出的偏好立即生效并可撤销；模型抽取的只进待确认列表；全局与行程两种作用域；过期自动归档、可恢复或彻底删除 | — |
 | 我的行程 | 在对话里确认后保存；行程卡片可锁机酒 | — |
 | 插件 | 内置 5 个；用户自定义只支持远程 MCP（表单创建、SSRF 校验、导出） | — |
 | 运行指标 | 每轮记录耗时、token、工具结果；`GET /api/agent/metrics` 与 `scripts/metrics_report.py` | — |
@@ -96,6 +96,15 @@
 
 当前录制结果（`deepseek-v4.1-flash-1214`）：关系分类 35/36 = 97.2%（same 11/11、compatible 8/8、conflict 16/17；多值 17/18 = 94.4%；conflict→compatible 1 次，门控通过）；解析 b 行 19/20 = 95.0%、c 行误报 0/12、d 行负例误报 0/14（门控通过），预过滤 b 20/20、c 1/12、d 20/28。首字延迟（测试后端，主/Resolver 为瞬时 fake，仅解析调用真实模型）：flag off 中位数 19.7 ms，flag on 2166.9 ms（3 次：1981.1 / 2166.9 / 2252.4 ms）。
 
+### 压缩与遗忘（切片 1–4）
+
+- **行程生命周期**：`src/trips/lifecycle.py` 用规则把行程分成规划中 / 进行中 / 已结束，依据归档时间、手动结束、结束日期、出发后 14 天窗口（有排期时取最后排期日）和 180 天无更新。行程详情/列表带 `lifecycle_state`，可在行程页「标记为已结束」，也可以「恢复为进行中」（`POST /api/trips/{id}/activate`）；手动结束随后撤回时，按 `user_marked` 归档的记忆会由维护任务恢复（`trip_deleted` 不可恢复）。
+- **过期与归档**：`memory_items.expires_at`（迁移 `011_memory_expiry.sql`）按规则计算：行程结束的记忆 +30 天（删行程为 0 天）、无行程的 trip 记忆 +180 天、待确认 proposal +14 天，全局记忆不过期。读路径（`list_items(status=active|proposed)`、上下文召回）过滤已过期行，但不写入数据库；后台维护任务负责归档并写入 `evidence.forgotten`。
+- **恢复与彻底删除**：归档项在偏好页「已归档」区显示原因和时间，可恢复（`PATCH status: active`）；彻底删除调用 `DELETE /api/memory/{id}/purge`（`DELETE /api/memory/archived/purge` 清空已归档），MySQL 删除与 outbox `delete` 同一事务，ES worker 随后删除文档；归档超过 90 天的项由维护任务清理。`python -m src.memory.maintenance --reconcile-index --dry-run` 可打印 ES 中 MySQL 已不存在的文档数。
+- **上下文压缩**：`render_memory_context` 把同一类别超过 5 条的活跃记忆压成一行规范值摘要（如 `- [diet] 不吃 海鲜；不吃 辣`），未知规范值保留各自一行；`active_for_context` 的预算按渲染后的文本估算。
+- **精确合并与证据缩减**：维护任务按 `(category, canonical_key)` 合并重复的活跃记忆（全局跨行程、trip 限同一 `trip_id`），保留 `user_explicit` 且最早的，其他归档并记录 `merged_into`，引用合并到最多 5 条；超过 60 天未更新的记忆只保留最后 2 条证据引用。未知 key 永不合并。
+- **维护运行**：CLI `python -m src.memory.maintenance [--dry-run] [--user-id ID]`，幂等；后端 lifespan 启动后台任务，立即跑一次后每 24 小时一次，用 Redis 锁 `tripflow:memory:maintenance`（TTL 1 小时）去重。环境变量 `TRIPFLOW_MAINTENANCE` 默认开启，设为 `0` 或 `off` 关闭；测试套件与临时后端必须设置 `TRIPFLOW_MAINTENANCE=0`。切片 1–4 不改配置模型文件，也不调用聊天模型或 embedding。
+
 ## 快速开始
 
 前置：Docker Desktop、Python 3.12、Node。
@@ -114,8 +123,8 @@ cp .env.example .env        # 填 DASHSCOPE_API_KEY
 ## 测试与评测
 
 ```bash
-.venv/bin/python -m pytest tests -q            # 后端：1038 通过，23 跳过（无 Key 时跳过真实模型测试）
-cd frontend && npm test && npm run build       # 前端：46 个测试
+.venv/bin/python -m pytest tests -q            # 后端：1075 通过，23 跳过（无 Key 时跳过真实模型测试）
+cd frontend && npm test && npm run build       # 前端：48 个测试
 
 .venv/bin/python -m evals.run_step3b_evals     # 离线评测（录制的模型响应，不花钱）
 .venv/bin/python -m evals.run_evals_multiagent # 多 Agent 场景

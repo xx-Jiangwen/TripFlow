@@ -141,6 +141,8 @@ class TripOut(BaseModel):
     end_date: date | None
     notes: str | None
     origin: Literal["topic", "saved"]
+    status: str = "active"
+    lifecycle_state: Literal["planning", "ongoing", "ended"] | None = None
     version: int
     created_at: datetime
     updated_at: datetime

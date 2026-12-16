@@ -16,6 +16,12 @@ from src.agents.json_utils import extract_json
 from src.destinations import SUPPORTED_CITIES, resolve_dest
 from src.state.travel_state import TravelState
 
+from .travel_state import (
+    AgentTravelState,
+    day_max_value,
+    ensure_day_fields,
+    parse_day_range_from_text,
+)
 from .intent import Ambiguity, RelatedTopic, ResolverModelOutput, TurnIntent
 from .store import ResolverContext
 
@@ -124,6 +130,55 @@ def parse_date_value(text: str, reference: date) -> date | None:
         return reference + timedelta(days=1)
     if "今天" in raw:
         return reference
+
+    # Narrow start-date range: only 「X号或Y号」/「X号到Y号」 takes the later
+    # date. Two unrelated dates (「20号去，21号回」) keep the legacy first-date
+    # behaviour below.
+    date_range = re.search(
+        r"(?:(?P<m1>\d{1,2})\s*月)?\s*(?P<d1>\d{1,2})\s*(?:日|号)\s*"
+        r"(?P<sep>或|到)\s*(?:(?P<m2>\d{1,2})\s*月)?\s*"
+        r"(?P<d2>\d{1,2})\s*(?:日|号)",
+        raw,
+    )
+    if date_range:
+        candidates: list[date] = []
+        for month_text, day_text in (
+            (date_range.group("m1"), date_range.group("d1")),
+            (date_range.group("m2"), date_range.group("d2")),
+        ):
+            day = int(day_text)
+            if month_text:
+                month = int(month_text)
+                try:
+                    candidate = date(reference.year, month, day)
+                except ValueError:
+                    continue
+                if candidate < reference:
+                    try:
+                        candidate = date(reference.year + 1, month, day)
+                    except ValueError:
+                        continue
+            else:
+                try:
+                    candidate = date(reference.year, reference.month, day)
+                except ValueError:
+                    continue
+                if candidate < reference:
+                    year, month = _next_month(reference.year, reference.month)
+                    try:
+                        candidate = date(year, month, day)
+                    except ValueError:
+                        continue
+            candidates.append(candidate)
+        if candidates:
+            first, second = candidates[0], candidates[-1]
+            if date_range.group("sep") == "或":
+                return max(first, second)
+            # 「到」 can introduce a trip span (1月20号到1月25号).  Only an
+            # adjacent pair is an alternative date; longer spans fall through
+            # to the legacy first-date behaviour below.
+            if abs((second - first).days) <= 1:
+                return max(first, second)
 
     month_day = re.search(r"(?<!\d)(\d{1,2})\s*(?:月|[./-])\s*(\d{1,2})\s*(?:日|号)?", raw)
     if month_day:
@@ -265,11 +320,11 @@ def _heuristic_params(text: str, reference: date) -> dict[str, Any]:
     parsed_date = parse_date_value(text, reference)
     if parsed_date:
         params["start_date"] = parsed_date.isoformat()
-    days = re.search(r"(\d+|[一二两三四五六七八九十]+)\s*(?:天|日游)", text)
-    if days:
-        value = _number(days.group(1))
-        if value and 1 <= value <= 30:
-            params["days"] = value
+    day_range = parse_day_range_from_text(text)
+    if day_range:
+        params["days"] = day_range[1]
+        if day_range[0] != day_range[1]:
+            params["days_min"], params["days_max"] = day_range
     people = _people_value(text)
     if people:
         params["members"] = people
@@ -297,9 +352,13 @@ def _parse_slot(slot: str, text: str, reference: date) -> dict[str, Any]:
         parsed = find_destination(text) or find_mentioned_city(text)
         return {"dest": parsed} if parsed else {}
     if slot in ("days", "天数"):
-        match = re.search(r"(\d+|[一二两三四五六七八九十]+)\s*(?:天|日游)", text)
-        value = _number(match.group(1)) if match else None
-        return {"days": value} if value and 1 <= value <= 30 else {}
+        day_range = parse_day_range_from_text(text)
+        if not day_range:
+            return {}
+        parsed = {"days": day_range[1]}
+        if day_range[0] != day_range[1]:
+            parsed["days_min"], parsed["days_max"] = day_range
+        return parsed
     return _heuristic_params(text, reference)
 
 
@@ -309,7 +368,8 @@ def _state_summary(topic: dict[str, Any] | None) -> str:
     state = _topic_state(topic)
     values = []
     for name in (
-        "dest", "origin", "start_date", "days", "members", "budget_cny", "interests",
+        "dest", "origin", "start_date", "days", "days_min", "days_max",
+        "members", "budget_cny", "interests",
     ):
         value = state.get(name)
         if value is not None:
@@ -319,14 +379,17 @@ def _state_summary(topic: dict[str, Any] | None) -> str:
 
 def _topic_state(topic: dict[str, Any] | None) -> TravelState:
     if not topic:
-        return TravelState()
+        return AgentTravelState()
     raw = topic.get("travel_state")
     try:
-        return TravelState.model_validate(raw) if isinstance(raw, dict) else (
-            TravelState.model_validate_json(raw) if isinstance(raw, str) and raw else TravelState()
+        state = AgentTravelState.model_validate(raw) if isinstance(raw, dict) else (
+            AgentTravelState.model_validate_json(raw)
+            if isinstance(raw, str) and raw else AgentTravelState()
         )
+        ensure_day_fields(state)
+        return state
     except ValueError:
-        return TravelState()
+        return AgentTravelState()
 
 
 def _topic_destination(topic: dict[str, Any] | None) -> str | None:
@@ -349,7 +412,7 @@ def _topic_date_range(topic: dict[str, Any] | None) -> tuple[date | None, date |
         end = None
     if start and end is None:
         try:
-            end = start + timedelta(days=max(0, int(state.get("days", 1)) - 1))
+            end = start + timedelta(days=max(0, int(day_max_value(state) or 1) - 1))
         except (TypeError, ValueError):
             end = start
     return start, end
@@ -365,7 +428,8 @@ def _dates_overlap_or_missing(topic: dict[str, Any] | None,
         return True
     try:
         new_start = date.fromisoformat(str(raw_new))
-        new_end = new_start + timedelta(days=max(0, int(new_params.get("days", 1)) - 1))
+        new_max = new_params.get("days_max") or new_params.get("days", 1)
+        new_end = new_start + timedelta(days=max(0, int(new_max or 1) - 1))
     except (TypeError, ValueError):
         return True
     current_end = current_end or current_start

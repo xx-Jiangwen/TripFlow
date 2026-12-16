@@ -8,7 +8,7 @@ import logging
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from src.memory.matching import (
@@ -18,6 +18,12 @@ from src.memory.matching import (
     build_question,
     decide_write,
     match_answer,
+)
+from src.memory.context import render_memory_context
+from src.memory.expiry import (
+    desired_expiry,
+    load_trip_lifecycles,
+    utcnow,
 )
 from src.memory.models import MemoryCandidate, MemoryItem
 from src.memory.rules import (
@@ -150,6 +156,7 @@ class MemoryStore:
             value=_json(row.get("value")), source=row["source"],
             status=row["status"], evidence=_json(row.get("evidence")) or {},
             updated_at=_timestamp(row.get("updated_at")),
+            expires_at=_timestamp(row.get("expires_at")),
             version=int(row.get("version") or 1),
         )
 
@@ -184,10 +191,12 @@ class MemoryStore:
         if trip_id:
             clauses.append("trip_id=%s")
             values.append(trip_id)
+        if status in {"active", "proposed"}:
+            clauses.append("(expires_at IS NULL OR expires_at > NOW())")
         async with self._tx() as cur:
             await cur.execute(
                 "SELECT id, user_id, scope, trip_id, category, value, source, status, "
-                "evidence, updated_at, version FROM memory_items WHERE "
+                "evidence, updated_at, expires_at, version FROM memory_items WHERE "
                 + " AND ".join(clauses)
                 + " ORDER BY updated_at DESC, id DESC",
                 tuple(values),
@@ -198,7 +207,7 @@ class MemoryStore:
         async with self._tx() as cur:
             await cur.execute(
                 "SELECT id, user_id, scope, trip_id, category, value, source, status, "
-                "evidence, updated_at, version FROM memory_items "
+                "evidence, updated_at, expires_at, version FROM memory_items "
                 "WHERE id=%s AND user_id=%s",
                 (memory_id, user_id),
             )
@@ -219,14 +228,19 @@ class MemoryStore:
             trip_id = None
         memory_id = str(uuid.uuid4())
         evidence = evidence or {}
+        expires_at = (
+            utcnow() + timedelta(days=14)
+            if status == "proposed" else None
+        )
         async with self._tx() as cur:
             await cur.execute("INSERT IGNORE INTO users (user_id) VALUES (%s)", (user_id,))
             await cur.execute(
                 "INSERT INTO memory_items "
-                "(id, user_id, scope, trip_id, category, value, source, status, evidence, version) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,1)",
+                "(id, user_id, scope, trip_id, category, value, source, status, evidence, "
+                "expires_at, version) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,1)",
                 (memory_id, user_id, scope, trip_id, category, _dumps(value), source,
-                 status, _dumps(evidence)),
+                 status, _dumps(evidence), expires_at),
             )
             await self.enqueue(
                 cur, "memory_items", memory_id, "upsert",
@@ -234,7 +248,7 @@ class MemoryStore:
             )
             await cur.execute(
                 "SELECT id, user_id, scope, trip_id, category, value, source, status, "
-                "evidence, updated_at, version FROM memory_items WHERE id=%s",
+                "evidence, updated_at, expires_at, version FROM memory_items WHERE id=%s",
                 (memory_id,),
             )
             row = await cur.fetchone()
@@ -242,24 +256,80 @@ class MemoryStore:
 
     async def update(self, user_id: str, memory_id: str,
                      changes: dict[str, Any]) -> MemoryItem:
-        allowed = {"scope", "trip_id", "category", "value", "source", "status", "evidence"}
+        allowed = {
+            "scope", "trip_id", "category", "value", "source", "status",
+            "evidence", "expires_at",
+        }
         clean = {
             key: value for key, value in changes.items()
-            if key in allowed and value is not None
+            if key in allowed and (value is not None or key == "expires_at")
         }
         if clean.get("scope") == "global":
             clean["trip_id"] = None
         if not clean:
             return await self.get(user_id, memory_id)
-        columns: list[str] = []
-        values: list[Any] = []
-        for key, value in clean.items():
-            if key in {"value", "evidence"}:
-                value = _dumps(value)
-            columns.append(f"{key}=%s")
-            values.append(value)
-        columns.extend(["version=version+1", "updated_at=CURRENT_TIMESTAMP(3)"])
         async with self._tx() as cur:
+            if any(key in clean for key in ("scope", "trip_id", "status")):
+                await cur.execute(
+                    "SELECT scope, trip_id, status, updated_at, expires_at, evidence "
+                    "FROM memory_items WHERE id=%s AND user_id=%s",
+                    (memory_id, user_id),
+                )
+                row = await cur.fetchone()
+                if row is None:
+                    raise NotFound("记忆不存在")
+                previous_status = str(row.get("status") or "")
+                final_status = str(clean.get("status", previous_status))
+                status_changed = (
+                    "status" in clean and final_status != previous_status
+                )
+                if (
+                    final_status == "active"
+                    and previous_status != "active"
+                    and "evidence" not in clean
+                ):
+                    evidence = _json(row.get("evidence")) or {}
+                    if isinstance(evidence, dict) and "forgotten" in evidence:
+                        evidence = {k: v for k, v in evidence.items() if k != "forgotten"}
+                        clean["evidence"] = evidence
+                final_scope = str(clean.get("scope", row.get("scope")) or "trip")
+                final_trip = (
+                    clean.get("trip_id", row.get("trip_id"))
+                    if final_scope == "trip" else None
+                )
+                scope_changed = (
+                    "scope" in clean
+                    and str(clean.get("scope")) != str(row.get("scope"))
+                )
+                trip_changed = (
+                    "trip_id" in clean
+                    and clean.get("trip_id") != row.get("trip_id")
+                )
+                if (
+                    final_status == "active"
+                    and (status_changed or scope_changed or trip_changed)
+                    and "expires_at" not in clean
+                ):
+                    lifecycles = await load_trip_lifecycles(cur, user_id)
+                    lifecycle = (
+                        lifecycles.get(str(final_trip), (None, None))[1]
+                        if final_trip else None
+                    )
+                    clean["expires_at"] = desired_expiry(
+                        scope=final_scope,
+                        status="active",
+                        trip_id=final_trip,
+                        updated_at=utcnow(),
+                        lifecycle=lifecycle,
+                    )
+            columns = []
+            values = []
+            for key, value in clean.items():
+                if key in {"value", "evidence"}:
+                    value = _dumps(value)
+                columns.append(f"{key}=%s")
+                values.append(value)
+            columns.extend(["version=version+1", "updated_at=CURRENT_TIMESTAMP(3)"])
             await cur.execute(
                 "UPDATE memory_items SET " + ", ".join(columns)
                 + " WHERE id=%s AND user_id=%s",
@@ -274,6 +344,35 @@ class MemoryStore:
 
     async def archive(self, user_id: str, memory_id: str) -> MemoryItem:
         return await self.update(user_id, memory_id, {"status": "archived"})
+
+    async def purge(self, user_id: str, memory_id: str) -> None:
+        """Hard-delete one owned row and enqueue its ES delete atomically."""
+        async with self._tx() as cur:
+            await cur.execute(
+                "DELETE FROM memory_items WHERE id=%s AND user_id=%s",
+                (memory_id, user_id),
+            )
+            if cur.rowcount != 1:
+                raise NotFound("记忆不存在")
+            await self.enqueue(cur, "memory_items", memory_id, "delete", {})
+
+    async def purge_archived(self, user_id: str) -> int:
+        """Hard-delete all archived rows of one user and enqueue deletes."""
+        async with self._tx() as cur:
+            await cur.execute(
+                "SELECT id FROM memory_items WHERE user_id=%s AND status='archived'",
+                (user_id,),
+            )
+            ids = [str(row["id"]) for row in await cur.fetchall()]
+            if not ids:
+                return 0
+            await cur.execute(
+                "DELETE FROM memory_items WHERE user_id=%s AND status='archived'",
+                (user_id,),
+            )
+            for memory_id in ids:
+                await self.enqueue(cur, "memory_items", memory_id, "delete", {})
+            return len(ids)
 
     async def propose(self, user_id: str, *, category: str, value: Any,
                       evidence: str, user_text: str,
@@ -653,20 +752,16 @@ class MemoryStore:
             item for item in items
             if item.scope == "global" or (trip_id and item.trip_id == trip_id)
         ]
-        from src.agent.transcript import estimate_tokens
-
         def fit(candidates: list[MemoryItem]) -> list[MemoryItem]:
             selected: list[MemoryItem] = []
-            used = 0
             for item in candidates:
-                cost = estimate_tokens(str(item.value)) + 12
-                if selected and used + cost > budget_tokens:
+                cost = render_memory_context([*selected, item])[1]
+                if selected and cost > budget_tokens:
                     break
                 selected.append(item)
-                used += cost
             return selected
 
-        if sum(estimate_tokens(str(item.value)) + 12 for item in items) <= budget_tokens:
+        if render_memory_context(items)[1] <= budget_tokens:
             return items
         if search is not None:
             try:

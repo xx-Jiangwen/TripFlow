@@ -39,9 +39,15 @@ async def _lifespan(app: FastAPI):
     """
     await _startup_trip_workspace()
     await _startup_search()
+    from src.memory.maintenance import start_maintenance_loop
+
+    await start_maintenance_loop(getattr(app.state, "trip_pool", None))
     try:
         yield
     finally:
+        from src.memory.maintenance import stop_maintenance_loop
+
+        await stop_maintenance_loop()
         await _shutdown_search()
         await _shutdown_trip_workspace()
 

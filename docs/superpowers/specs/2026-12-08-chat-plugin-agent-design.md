@@ -518,6 +518,8 @@ memory_items
 
 关系分类只用于多值类别（饮食、行动能力、兴趣）、规范值不同、向量相似度 ≥ `near` 的窄带（任意极性）：一次调用列出新陈述与最多 3 条最近旧记忆（purpose=`memory_relation`，JSON、temperature 0），逐条返回 `same | compatible | conflict` 加一句理由。映射：`same` → 问「同一个意思吗？」、`conflict` → 问「改成新的 / 两条都留」、`compatible` → 直接新建；任何映射都不静默合并或替换，失败或无效输出退回第 7 行（直接新建、不提问）。两个开关是 `memory.semantic.llm_parse` 与 `llm_relation`（按 Stage 2B.3 门控设为默认 `true`；环境变量可覆盖），关闭时保持 2A 行为。模型调用由现有 LLM 追踪记录 model、duration、status 与 token purpose。2B 门控与录制结果见 `evals/run_memory_llm_evals.py`：关系 35/36（97.2%，conflict→compatible 1 次，门控通过），解析 b 行 19/20（95.0%）、c 行误报 0/12、d 行负例误报 0/14（门控通过）；首字延迟测试见 `evals/run_memory_latency.py`（测试后端 flag off 中位数 19.7 ms，on 2166.9 ms）。
 
+**压缩与遗忘（切片 1–4）**：行程生命周期由 `trip_lifecycle` 纯函数判定（`planning | ongoing | ended`，依据归档、手动结束、结束日期、出发后窗口、180 天无更新）；标记为已结束可经 `POST /api/trips/{id}/activate` 撤回并刷新过期（`user_marked` 归档随之恢复，`trip_deleted` 永不恢复）；天数范围用 `days_min` / `days_max`（`days = days_max`），结束日期用上界，`X号或Y号` 取较晚日期、`X号到Y号` 仅在相邻两天时取较晚日期否则保留首日。`memory_items.expires_at` 按规则计算并在读路径过滤过期 active/proposed（不写库），编辑 active 行的 scope/trip_id/status 会重算过期；维护任务归档并写 `evidence.forgotten`、恢复行程已不再结束的已归档项、清理 90 天前归档、按规范 key 精确合并重复项（保留 explicit/最早，其他 `merged_into`，引用最多 5 条）、把 60 天未更新的引用缩减到最后 2 条；未知 key 不合并。`render_memory_context` 对超过 5 条的同类别活跃记忆输出规范值摘要，预算按渲染文本估算。维护 CLI 与后端 24 小时去重锁循环都不调用模型；`TRIPFLOW_MAINTENANCE=0|off` 关闭（测试与临时后端关闭）。彻底删除走 `/api/memory/{id}/purge` 与 `/api/memory/archived/purge`，同事务写 outbox delete；`reconcile_memory_index` 清理 ES 中 MySQL 已不存在的 memory 文档。
+
 - **用到即确认**：回复里用到某条记忆时说一句（「按你不吃海鲜安排了……」），用户不反对则提高置信度，纠正则当场更新。
 - 行程状态按日期由代码推出（规划中 / 出行中 / 已结束），不靠模型猜测行程是否结束。进入「已结束」时，触发 `visited` 的晋升候选。
 - 「我的偏好」页面支持查看、修改、删除、导出；撤销是软删除（`archived`）。

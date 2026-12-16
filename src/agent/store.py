@@ -25,10 +25,16 @@ from datetime import date, timedelta
 from typing import Any
 
 from src.plugin_host.outcome import Artifact
+from src.memory.expiry import refresh_trip_item_expiries
 from src.memory.store import MemoryStore
 from src.state.travel_state import FieldStatus, TravelState
 from src.trips.errors import Conflict, NotFound, TripError
 from src.state.updates import add_lock, apply_updates
+from src.agent.travel_state import (
+    AgentTravelState,
+    ensure_day_fields,
+    normalize_day_params,
+)
 
 logger = logging.getLogger("tripflow")
 
@@ -654,7 +660,7 @@ class MySQLConversationStore:
             await cur.execute("INSERT IGNORE INTO users (user_id) VALUES (%s)", (user_id,))
             if destination:
                 trip_id = str(uuid.uuid4())
-                state = TravelState()
+                state = AgentTravelState()
                 apply_updates(
                     state, {"dest": destination, **({"start_date": start_date} if start_date else {})},
                     status=FieldStatus.USER_PROVIDED,
@@ -752,23 +758,36 @@ class MySQLConversationStore:
                 topic["state_version"] = 0
             raw = topic.get("travel_state")
             if isinstance(raw, (str, bytes, bytearray)):
-                state = TravelState.model_validate_json(raw) if raw else TravelState()
+                state = AgentTravelState.model_validate_json(raw) if raw else AgentTravelState()
             elif isinstance(raw, dict):
-                state = TravelState.model_validate(raw)
+                state = AgentTravelState.model_validate(raw)
             else:
-                state = TravelState()
+                state = AgentTravelState()
+            ensure_day_fields(state)
+            params, invalid_days = normalize_day_params(params)
             outcome = apply_updates(
                 state, params, status=FieldStatus.USER_PROVIDED,
                 source=source, turn=turn_index,
                 explicit_fields=explicit_fields or set(params),
             )
+            if invalid_days:
+                outcome.rejected["days"] = "无效天数"
+            if "days" in outcome.applied:
+                pair = (
+                    int(params["days_min"]), int(params["days_max"]),
+                )
+                source_field = state.days
+                state.days_min = source_field.model_copy(update={"value": pair[0]})
+                state.days_max = source_field.model_copy(update={"value": pair[1]})
+                state.days = source_field.model_copy(update={"value": pair[1]})
             destinations = [state.dest.value] if state.get("dest") else []
             start_date = state.get("start_date")
             end_date = None
             if start_date:
                 try:
                     start = date.fromisoformat(str(start_date))
-                    end_date = (start + timedelta(days=max(0, int(state.get("days", 1)) - 1))).isoformat()
+                    days_max = state.get("days_max") or state.get("days", 1)
+                    end_date = (start + timedelta(days=max(0, int(days_max) - 1))).isoformat()
                 except (ValueError, TypeError):
                     end_date = None
             await cur.execute(
@@ -786,6 +805,7 @@ class MySQLConversationStore:
                 cur, "conv_topics", topic_id, "upsert",
                 {"reason": "apply_topic_state"},
             )
+            await refresh_trip_item_expiries(cur, user_id, trip_id)
             await cur.execute(
                 "UPDATE conversations SET current_topic_id=%s, current_trip_id=%s "
                 "WHERE id=%s AND user_id=%s",
@@ -967,11 +987,12 @@ class MySQLConversationStore:
                 raise NotFound("当前行程不存在")
             raw_state = trip["travel_state"]
             if isinstance(raw_state, (str, bytes, bytearray)):
-                state = TravelState.model_validate_json(raw_state)
+                state = AgentTravelState.model_validate_json(raw_state)
             elif isinstance(raw_state, dict):
-                state = TravelState.model_validate(raw_state)
+                state = AgentTravelState.model_validate(raw_state)
             else:
-                state = TravelState()
+                state = AgentTravelState()
+            ensure_day_fields(state)
             add_lock(state, kind, name, detail=detail, source=f"artifact:{artifact_id}")
             next_version = int(trip["state_version"]) + 1
             await cur.execute(

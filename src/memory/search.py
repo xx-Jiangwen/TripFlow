@@ -665,6 +665,27 @@ class ElasticSearchIndex:
     async def ping(self) -> bool:
         return bool(await self.es.ping())
 
+    async def list_memory_ids(self) -> list[str]:
+        """Return every memory document id currently present in ES."""
+        await self.ensure_indices()
+        index = self.names["memory_items"]
+        try:
+            response = await self.es.search(
+                index=index,
+                query={"match_all": {}},
+                _source=["memory_id"],
+                size=10000,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise SearchUnavailable("memory index unavailable") from exc
+        ids: list[str] = []
+        for hit in ((response or {}).get("hits") or {}).get("hits") or []:
+            source = hit.get("_source") or {}
+            memory_id = source.get("memory_id") or hit.get("_id")
+            if memory_id:
+                ids.append(str(memory_id))
+        return ids
+
 
 class OutboxWorker:
     """Polling worker with rejection retries and an outage circuit breaker."""

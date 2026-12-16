@@ -29,6 +29,7 @@ from src.plugin_host.outcome import Artifact, ToolStatus, failure
 from src.plugin_host.manifest import tool_name
 from src.plugin_host.runtime import PluginHost
 from src.memory.extraction import schedule_memory_extraction
+from src.memory.context import render_memory_context
 from src.memory.rules import human_value, parse_trigger_clauses
 from src.memory.search import ElasticSearchIndex
 from src.memory.semantic import semantic_config
@@ -464,14 +465,12 @@ def _llm_error(exc: BaseException) -> dict[str, Any]:
 def _memory_context(items: list[Any]) -> str:
     if not items:
         return ""
+    body, _ = render_memory_context(items)
     lines = [
         "用户长期记忆（仅含已生效项；这些是已确认的用户事实）：",
         "若本轮回复确实使用了其中一条，请在回复中自然说明依据。",
     ]
-    for item in items:
-        lines.append(
-            f"- [{item.category}] {human_value(item.category, item.value)}"
-        )
+    lines.append(body)
     return "\n".join(lines)
 
 

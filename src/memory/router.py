@@ -85,6 +85,25 @@ async def delete_memory(
     return {"archived": True, "item": item.model_dump(mode="json")}
 
 
+@router.delete("/archived/purge", dependencies=[Depends(require_csrf)])
+async def purge_archived_memory(
+    user_id: Annotated[str, Depends(get_principal)],
+    store: Annotated[MemoryStore, Depends(get_memory_store)],
+):
+    purged = await store.purge_archived(user_id)
+    return {"purged": purged}
+
+
+@router.delete("/{memory_id}/purge", dependencies=[Depends(require_csrf)])
+async def purge_memory(
+    memory_id: str,
+    user_id: Annotated[str, Depends(get_principal)],
+    store: Annotated[MemoryStore, Depends(get_memory_store)],
+):
+    await store.purge(user_id, memory_id)
+    return {"purged": True, "id": memory_id}
+
+
 @router.get("/export", dependencies=[Depends(require_csrf)])
 async def export_memory(
     user_id: Annotated[str, Depends(get_principal)],

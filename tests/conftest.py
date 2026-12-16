@@ -31,6 +31,7 @@ os.environ["TRIPFLOW_ENV"] = "dev"
 # The embedding provider loads the developer's .env at import. Tests must
 # never construct the real network provider or spend real embedding requests.
 os.environ["TRIPFLOW_EMBEDDING_PROVIDER"] = "none"
+os.environ["TRIPFLOW_MAINTENANCE"] = "0"
 
 from src.trips import db as trip_db
 from src.trips.migrate import apply_migrations

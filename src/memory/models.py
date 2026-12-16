@@ -22,6 +22,7 @@ class MemoryItem(BaseModel):
     status: MemoryStatus
     evidence: dict[str, Any] = Field(default_factory=dict)
     updated_at: str | None = None
+    expires_at: str | None = None
     version: int = 1
 
 

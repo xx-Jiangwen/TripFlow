@@ -109,6 +109,7 @@ async def _measure_flag(
         "ES_URL": "http://127.0.0.1:9",
         "TRIPFLOW_SEMANTIC_LLM_PARSE": "1" if flag else "0",
         "TRIPFLOW_SEMANTIC_LLM_RELATION": "0",
+        "TRIPFLOW_MAINTENANCE": "0",
         "TRIPFLOW_SEMANTIC_NEAR": "0.40",
         "TRIPFLOW_SEMANTIC_SAME": "0.86",
     })

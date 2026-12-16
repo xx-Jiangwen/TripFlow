@@ -1,4 +1,11 @@
 export type TripOrigin = 'topic' | 'saved'
+export type TripLifecycleState = 'planning' | 'ongoing' | 'ended'
+
+export function lifecycleLabel(state?: TripLifecycleState | string | null): string {
+  if (state === 'ongoing') return '进行中'
+  if (state === 'ended') return '已结束'
+  return '规划中'
+}
 
 export interface TripListItem {
   trip_id: string

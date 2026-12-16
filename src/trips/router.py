@@ -195,6 +195,22 @@ async def delete_trip(trip_id: str,
     await svc.delete_trip(trip_id, user_id, expected_version)
 
 
+@router.post("/{trip_id}/end", response_model=schemas.TripOut)
+async def mark_trip_ended(trip_id: str,
+                          expected_version: Annotated[int, Query(ge=1)],
+                          user_id: Annotated[str, Depends(get_principal)],
+                          svc: Annotated[TripService, Depends(get_service)]):
+    return await svc.mark_trip_ended(trip_id, user_id, expected_version)
+
+
+@router.post("/{trip_id}/activate", response_model=schemas.TripOut)
+async def mark_trip_active(trip_id: str,
+                           expected_version: Annotated[int, Query(ge=1)],
+                           user_id: Annotated[str, Depends(get_principal)],
+                           svc: Annotated[TripService, Depends(get_service)]):
+    return await svc.mark_trip_active(trip_id, user_id, expected_version)
+
+
 # ---------------------------------------------------------------------------
 # Day
 # ---------------------------------------------------------------------------
