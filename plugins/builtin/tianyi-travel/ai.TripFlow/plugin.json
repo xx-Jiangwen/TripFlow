@@ -1,9 +1,6 @@
 {
   "schemaVersion": "1.0.0",
-  "mount": [
-    "main",
-    "transport"
-  ],
+  "mount": ["transport"],
   "dataClass": "real",
   "servers": {
     "tianyi-travel": {

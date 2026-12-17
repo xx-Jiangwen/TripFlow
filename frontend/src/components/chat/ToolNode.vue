@@ -51,7 +51,7 @@ const statusLabel: Record<string, string> = {
       <span class="tool-status">{{ quota ? '额度用完' : statusLabel[step.status] || step.status }}</span>
       <span v-if="step.durationMs != null" class="duration">{{ step.durationMs }} ms</span>
     </button>
-    <div v-if="step.progress.length" class="progress-line">
+    <div v-if="step.status === 'RUNNING' && step.progress.length" class="progress-line">
       <span class="progress-fill" />
       <small>{{ step.progress[step.progress.length - 1] }}</small>
     </div>

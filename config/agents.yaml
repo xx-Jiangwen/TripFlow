@@ -2,7 +2,7 @@
 # applied in code (src/agent/loop.py), never as prompt text.
 main:
   kind: llm_loop
-  description: 负责理解用户目标、直接调用已挂载工具，或把工作分派给交通住宿、目的地研究和行程规划子 Agent
+  description: 识别用户意图，把事实查询分派给交通住宿、目的地研究和行程规划子 Agent，并负责澄清与最终答复
   model: qwen-fast          # routing / dialogue: short output, low latency
   disable_thinking: true    # thinking tokens starve the output budget on DashScope
   max_steps: 6              # LLM calls with tools per turn; then one forced final answer without tools

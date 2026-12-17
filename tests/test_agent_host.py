@@ -38,7 +38,7 @@ def test_builtin_packages_validate_cleanly():
     expected = {
         "flight-hotel-mock": ("transport",),
         "poi-search": ("research",),
-        "guide-search": ("main", "research"),
+        "guide-search": ("research",),
         "trip-workspace": ("main",),
         "ctrip-wendao": ("transport",),
     }
@@ -381,12 +381,10 @@ async def test_builtin_registry_projects_plugins_on_their_agent_mounts():
         "poi_search__search_pois",
         "guide_search__search_guides",
     }
-    assert {t.name for t in registry.tools_for("main")} >= {
-        "trip_workspace__save_itinerary",
-        "tianyi_travel__check_flight",
-        "tianyi_travel__check_hotel",
-        "tianyi_travel__check_weather",
-    }
+    main_tools = {t.name for t in registry.tools_for("main")}
+    assert "trip_workspace__save_itinerary" in main_tools
+    assert not any(name.startswith("guide_search__") for name in main_tools)
+    assert not any(name.startswith("tianyi_travel__") for name in main_tools)
     schema = registry.entries["flight_hotel_mock__search_flights"].openai_schema()
     assert schema["function"]["parameters"]["required"] == ["dest"]
 
