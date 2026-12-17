@@ -1,3 +1,4 @@
+import { ApiError } from '../api/client'
 import type { ChatState, PausedTask } from '../types/chat'
 import type { QueuedMessage } from './queue'
 
@@ -150,5 +151,50 @@ export function resumeRequest(
       resume: { task_id: task.task_id, version: task.version },
     },
     localUser: `继续已暂停的任务：${task.origin_text}`,
+  }
+}
+
+export interface DiscardPausedTaskOptions {
+  sessionId: string
+  task: PausedTask
+  request: (path: string, init: RequestInit) => Promise<unknown>
+  onSuccess: () => void | Promise<void>
+  onConflict: (current: unknown) => void | Promise<void>
+  onTurnInProgress: () => void
+  onError: (error: unknown) => void
+}
+
+export async function discardPausedTask(
+  options: DiscardPausedTaskOptions,
+): Promise<'discarded' | 'task_conflict' | 'turn_in_progress' | 'error'> {
+  const body = {
+    session_id: options.sessionId,
+    resume: {
+      task_id: options.task.task_id,
+      version: options.task.version,
+      discard: true,
+    },
+  }
+  try {
+    await options.request('/api/agent/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    await options.onSuccess()
+    return 'discarded'
+  } catch (error) {
+    if (error instanceof ApiError) {
+      if (error.code === 'task_conflict') {
+        await options.onConflict(error.details.task)
+        return 'task_conflict'
+      }
+      if (error.code === 'turn_in_progress') {
+        options.onTurnInProgress()
+        return 'turn_in_progress'
+      }
+    }
+    options.onError(error)
+    return 'error'
   }
 }

@@ -35,6 +35,26 @@ export function parsePausedTask(value: unknown): PausedTask | null {
   }
 }
 
+export function clearPausedTask(state: ChatState): ChatState {
+  return state.pausedTask === null ? state : { ...state, pausedTask: null }
+}
+
+function lastUserIndex(feed: ChatItem[]): number {
+  for (let index = feed.length - 1; index >= 0; index -= 1) {
+    if (feed[index].kind === 'user') return index
+  }
+  return -1
+}
+
+function skipRunningToolsAfterLastUser(feed: ChatItem[]): ChatItem[] {
+  const boundary = lastUserIndex(feed)
+  return feed.map((item, index) =>
+    item.kind === 'tool' && index > boundary && item.step.status === 'RUNNING'
+      ? { ...item, step: { ...item.step, status: 'SKIPPED' } }
+      : item,
+  )
+}
+
 function replacePending(feed: ChatItem[], kinds: ChatItem['kind'][]): ChatItem[] {
   return feed.filter((item) => !kinds.includes(item.kind))
 }
@@ -298,16 +318,10 @@ export function reduceChatEvent(
       const reason = String(data.reason || 'completed')
       let feed = state.feed
       if (reason === 'paused') {
-        let lastUserIndex = -1
-        for (let index = feed.length - 1; index >= 0; index -= 1) {
-          if (feed[index].kind === 'user') {
-            lastUserIndex = index
-            break
-          }
-        }
-        const boundary = lastUserIndex >= 0 ? lastUserIndex : feed.length
+        const boundary = lastUserIndex(feed)
+        const toolBoundary = boundary >= 0 ? boundary : feed.length
         feed = feed.map((item, index) =>
-          item.kind === 'tool' && index < boundary && item.step.status === 'RUNNING'
+          item.kind === 'tool' && index < toolBoundary && item.step.status === 'RUNNING'
             ? { ...item, step: { ...item.step, status: 'SKIPPED' } }
             : item,
         )
@@ -317,8 +331,8 @@ export function reduceChatEvent(
           text: '已暂停',
           tone: 'neutral',
         }
-        feed = lastUserIndex >= 0
-          ? [...feed.slice(0, lastUserIndex), notice, ...feed.slice(lastUserIndex)]
+        feed = boundary >= 0
+          ? [...feed.slice(0, boundary), notice, ...feed.slice(boundary)]
           : [...feed, notice]
       } else if (
         reason === 'max_steps' ||
@@ -326,6 +340,9 @@ export function reduceChatEvent(
         reason === 'interrupted' ||
         reason === 'stopped'
       ) {
+        if (reason === 'stopped' || reason === 'interrupted') {
+          feed = skipRunningToolsAfterLastUser(feed)
+        }
         feed = [
           ...feed,
           {
@@ -356,7 +373,7 @@ export function reduceChatEvent(
         ...state,
         busy: false,
         pausedTask: options.resume ? null : state.pausedTask,
-        feed: [...state.feed, {
+        feed: [...skipRunningToolsAfterLastUser(state.feed), {
           id: itemId('interrupted'),
           kind: 'notice',
           text: '已按新需求重开',
@@ -389,6 +406,7 @@ export function stopChat(
   state: ChatState,
   options: { resume?: boolean } = {},
 ): ChatState {
+  const feed = skipRunningToolsAfterLastUser(state.feed)
   let hasStopped = false
   for (let index = state.feed.length - 1; index >= 0; index -= 1) {
     const item = state.feed[index]
@@ -404,8 +422,8 @@ export function stopChat(
     stopped: true,
     pausedTask: options.resume ? null : state.pausedTask,
     feed: hasStopped
-      ? state.feed
-      : [...state.feed, { id: itemId('stopped'), kind: 'notice', text: '已停止', tone: 'neutral' }],
+      ? feed
+      : [...feed, { id: itemId('stopped'), kind: 'notice', text: '已停止', tone: 'neutral' }],
   }
 }
 

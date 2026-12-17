@@ -148,6 +148,54 @@ describe('stream state reducer', () => {
     })
   })
 
+  it('skips only the ended turn tools for stopped, interrupted and stopChat', () => {
+    const setup = () => {
+      let state = beginUserTurn(emptyChatState(), '第一轮', 'c1')
+      state = apply(state, 'tool_call', {
+        call_id: 'older-open', tool: 'older', display_name: '旧工具',
+      })
+      state = beginUserTurn(state, '第二轮', 'c1')
+      state = apply(state, 'tool_call', {
+        call_id: 'current-open', tool: 'current', display_name: '当前工具',
+      })
+      return state
+    }
+    const status = (state: ChatState, callId: string) => {
+      const item = state.feed.find(
+        (entry) => entry.kind === 'tool' && entry.step.callId === callId,
+      )
+      return item?.kind === 'tool' ? item.step.status : null
+    }
+
+    let stopped = apply(setup(), 'done', { reason: 'stopped' })
+    expect(status(stopped, 'older-open')).toBe('RUNNING')
+    expect(status(stopped, 'current-open')).toBe('SKIPPED')
+    expect(stopped.feed[stopped.feed.length - 1]).toMatchObject({
+      kind: 'notice', text: '已停止',
+    })
+
+    let interrupted = apply(setup(), 'done', { reason: 'interrupted' })
+    expect(status(interrupted, 'older-open')).toBe('RUNNING')
+    expect(status(interrupted, 'current-open')).toBe('SKIPPED')
+    expect(interrupted.feed[interrupted.feed.length - 1]).toMatchObject({
+      kind: 'notice', text: '已按新需求重开',
+    })
+
+    let clientStopped = stopChat(setup())
+    expect(status(clientStopped, 'older-open')).toBe('RUNNING')
+    expect(status(clientStopped, 'current-open')).toBe('SKIPPED')
+    expect(clientStopped.feed[clientStopped.feed.length - 1]).toMatchObject({
+      kind: 'notice', text: '已停止',
+    })
+
+    const clientInterrupted = reduceChatEvent(setup(), 'interrupted', {})
+    expect(status(clientInterrupted, 'older-open')).toBe('RUNNING')
+    expect(status(clientInterrupted, 'current-open')).toBe('SKIPPED')
+    expect(clientInterrupted.feed[clientInterrupted.feed.length - 1]).toMatchObject({
+      kind: 'notice', text: '已按新需求重开',
+    })
+  })
+
   it('sets pausedTask from paused_task and clears it only when a resume ends', () => {
     const task = {
       task_id: 'task-1',

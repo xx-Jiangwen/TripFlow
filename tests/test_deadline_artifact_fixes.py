@@ -216,6 +216,42 @@ async def test_planner_inside_deadline_completes():
     assert events[-1] == ("done", {"reason": "completed"})
     assert any(name == ev.ARTIFACT for name, _ in events)
     assert trace.summarize()["outcome"] == "completed"
+    result = next(
+        data for name, data in events
+        if name == ev.TOOL_RESULT and data.get("call_id") == "plan-1"
+    )
+    assert result["status"] == "OK"
+    assert result["duration_ms"] > 0
+
+
+@pytest.mark.asyncio
+async def test_planner_exception_outcome_reports_elapsed_duration():
+    class BrokenPlanner:
+        async def run(self, query, **kwargs):
+            await asyncio.sleep(0.02)
+            raise RuntimeError("planner failed")
+
+    runner = AgentRunner(
+        ScriptedLLM([
+            call("delegate_trip_planner", {"request": "成都1天"}, "plan-error"),
+            "行程规划失败。",
+        ]),
+        FakeHost(),
+        AgentConfig(max_steps=2),
+        orchestrator_factory=lambda: BrokenPlanner(),
+    )
+    events = [
+        item async for item in runner.run(
+            [{"role": "user", "content": "成都1天"}], TurnRecorder(),
+            context={"user_id": "planner-error", "conversation_id": "c3"},
+        )
+    ]
+    result = next(
+        data for name, data in events
+        if name == ev.TOOL_RESULT and data.get("call_id") == "plan-error"
+    )
+    assert result["status"] == "ERROR"
+    assert result["duration_ms"] > 0
 
 
 @pytest.mark.asyncio

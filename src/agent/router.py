@@ -1264,8 +1264,7 @@ async def agent_chat(
             async def persist() -> None:
                 nonlocal persisted, persist_attempted
                 persist_attempted = True
-                if active.reason == "paused":
-                    _skip_unfinished_tool_calls(recorder.rows)
+                _skip_unfinished_tool_calls(recorder.rows)
                 persisted = await _persist_shielded(recorder.rows)
 
             async def persist_trace() -> None:

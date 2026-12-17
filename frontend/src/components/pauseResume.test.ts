@@ -92,4 +92,54 @@ describe('pause and resume UI', () => {
     action.click()
     expect(onQueuePauseInsert).toHaveBeenCalledWith(item)
   })
+
+  it('requires a second click to discard and never discards while busy', async () => {
+    const onDiscard = vi.fn()
+    const task: PausedTask = {
+      task_id: 'task-2',
+      origin_text: '杭州两天',
+      version: 3,
+      status: 'SUSPENDED',
+      resume_count: 0,
+      max_resume_count: 3,
+    }
+    const busy = ref(true)
+    const Host = defineComponent({
+      setup() {
+        return () => h(PausedTaskCard, {
+          task,
+          busy: busy.value,
+          onDiscard,
+        })
+      },
+    })
+    const root = mount(Host, {})
+    const button = (text: string) => [...root.querySelectorAll('button')]
+      .find((entry) => entry.textContent?.trim() === text)
+
+    expect(button('放弃')?.disabled).toBe(true)
+    button('放弃')?.click()
+    await nextTick()
+    expect(onDiscard).not.toHaveBeenCalled()
+
+    busy.value = false
+    await nextTick()
+    button('放弃')?.click()
+    await nextTick()
+    expect(button('确认放弃')).toBeTruthy()
+    expect(onDiscard).not.toHaveBeenCalled()
+
+    busy.value = true
+    await nextTick()
+    button('放弃')?.click()
+    expect(onDiscard).not.toHaveBeenCalled()
+
+    busy.value = false
+    await nextTick()
+    button('放弃')?.click()
+    await nextTick()
+    button('确认放弃')?.click()
+    await nextTick()
+    expect(onDiscard).toHaveBeenCalledOnce()
+  })
 })

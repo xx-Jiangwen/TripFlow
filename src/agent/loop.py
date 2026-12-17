@@ -163,6 +163,10 @@ def _canonical(args: Any) -> str:
     return json.dumps(args, ensure_ascii=False, sort_keys=True)
 
 
+def _elapsed_ms(started: float) -> int:
+    return max(1, int((time.monotonic() - started) * 1000))
+
+
 class AgentRunner:
     def __init__(self, llm: Any, host: Any, config: AgentConfig | None = None, *, mount: str = "main",
                  subagent_llms: dict[str, Any] | None = None,
@@ -330,6 +334,7 @@ class AgentRunner:
 
     async def _run_llm_delegate(self, spec: DelegateSpec, args: dict[str, Any], context: dict[str, Any],
                                 parent_call_id: str) -> tuple[ToolOutcome, list[tuple[str, dict[str, Any]]]]:
+        started = time.monotonic()
         target = spec.target
         cfg = AgentConfig.load(target)
         skills = await self.skills_for(target, context.get("user_id"))
@@ -377,6 +382,7 @@ class AgentRunner:
                 emitted.append((event, data))
         report = parse_report(recorder.full_text, artifacts=list(getattr(child, "_artifact_ids", [])))
         outcome = self._delegate_outcome(report)
+        outcome.duration_ms = _elapsed_ms(started)
         return outcome, emitted
 
     @staticmethod
@@ -401,6 +407,7 @@ class AgentRunner:
         *,
         deadline: float | None = None,
     ) -> tuple[ToolOutcome, list[ev.AgentEvent]]:
+        started = time.monotonic()
         cfg = AgentConfig.load("trip_planner")
         request = str(args.get(spec.arg_name) or args.get("request") or "")
         constraints = args.get(spec.context_name) or {}
@@ -515,7 +522,6 @@ class AgentRunner:
 
         task = asyncio.create_task(run_planner())
         last = None
-        started = time.monotonic()
         try:
             while not task.done():
                 remaining = (
@@ -550,7 +556,11 @@ class AgentRunner:
             logger.warning("[agent] trip planner failed: %s", type(exc).__name__)
             if isinstance(holder, dict):
                 holder.clear()
-            return failure(ToolStatus.ERROR, "行程规划生成失败"), emitted
+            return failure(
+                ToolStatus.ERROR,
+                "行程规划生成失败",
+                duration_ms=_elapsed_ms(started),
+            ), emitted
         snapshot = get_progress(rid)
         if snapshot is not None and snapshot != last:
             emitted.append((ev.PROGRESS, {"call_id": parent_call_id, "steps": snapshot}))
@@ -573,6 +583,7 @@ class AgentRunner:
                 },
             )
             out = self._delegate_outcome(report)
+            out.duration_ms = _elapsed_ms(started)
             return out, emitted
         itinerary = getattr(result, "itinerary", None)
         if itinerary is None or getattr(itinerary, "status", None) == "error":
@@ -580,6 +591,7 @@ class AgentRunner:
             report = SubAgentReport(status="ERROR", summary=(errors[0] if errors else "行程生成失败")[:500],
                                     issues=list(errors))
             out = self._delegate_outcome(report)
+            out.duration_ms = _elapsed_ms(started)
             return out, emitted
         artifact_id = new_artifact_id()
         artifact = __import__("src.plugin_host.outcome", fromlist=["Artifact"]).Artifact(
@@ -593,6 +605,7 @@ class AgentRunner:
         report = SubAgentReport(status=status, summary=f"已生成{len(getattr(itinerary, 'days', []))}天行程",
                                 artifacts=[artifact_id])
         out = self._delegate_outcome(report)
+        out.duration_ms = _elapsed_ms(started)
         out.artifact = artifact
         out.extra["artifact_already_emitted"] = True
         emitted.extend([
@@ -725,6 +738,7 @@ class AgentRunner:
             )
         spec = next((s for s in DELEGATE_SPECS.values() if s.name == call["name"]), None)
         if spec is not None:
+            delegate_started = time.monotonic()
             try:
                 if spec.target == "trip_planner":
                     outcome, nested = await self._run_trip_planner(
@@ -735,7 +749,11 @@ class AgentRunner:
                 return outcome, args, True, nested
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[agent] delegate %s failed: %s", spec.target, type(exc).__name__)
-                return failure(ToolStatus.ERROR, f"{spec.name} 执行失败"), args, True, []
+                return failure(
+                    ToolStatus.ERROR,
+                    f"{spec.name} 执行失败",
+                    duration_ms=_elapsed_ms(delegate_started),
+                ), args, True, []
         entry = self.host.entry(call["name"]) if hasattr(self.host, "entry") else None
         if entry is not None and entry.plugin in blocked_plugins:
             previous = copy.deepcopy(blocked_plugins[entry.plugin])

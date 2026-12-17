@@ -17,6 +17,7 @@ import {
   Trash2,
 } from '@lucide/vue'
 import type { ConversationSummary } from '../../types/chat'
+import { age, groupLabel } from '../../utils/time'
 
 const props = defineProps<{
   conversations: ConversationSummary[]
@@ -47,30 +48,6 @@ const userMenuOpen = ref(false)
 const renamingId = ref<string | null>(null)
 const renameValue = ref('')
 const searchInput = ref<HTMLInputElement | null>(null)
-
-function age(value: string): string {
-  const delta = Math.max(0, Date.now() - new Date(value).getTime())
-  const minutes = Math.floor(delta / 60_000)
-  if (minutes < 1) return '刚刚'
-  if (minutes < 60) return `${minutes}分钟前`
-  const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours}小时前`
-  const days = Math.floor(hours / 24)
-  if (days < 7) return days === 1 ? '昨天' : `${days}天前`
-  const weeks = Math.floor(days / 7)
-  if (weeks < 5) return `${weeks}周前`
-  return new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' }).format(new Date(value))
-}
-
-function groupLabel(value: string): string {
-  const date = new Date(value)
-  const now = new Date()
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
-  const time = date.getTime()
-  if (time >= start) return '今天'
-  if (time >= start - 86_400_000) return '昨天'
-  return '更早'
-}
 
 const groups = computed(() => {
   const map = new Map<string, ConversationSummary[]>()

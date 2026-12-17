@@ -1,7 +1,13 @@
-import { describe, expect, it } from 'vitest'
-import { beginUserTurn, reduceChatEvent } from './chat'
+import { describe, expect, it, vi } from 'vitest'
+import {
+  appendNotice,
+  beginUserTurn,
+  clearPausedTask,
+  reduceChatEvent,
+} from './chat'
 import {
   ChatRunRegistry,
+  discardPausedTask,
   pauseAndInsertQueued,
   resultForDoneReason,
   resumeRequest,
@@ -112,13 +118,13 @@ describe('concurrent chat runs', () => {
         return 'task_already_suspended'
       },
       onAlreadySuspended: () => {
-        notice = '已有一个暂停中的任务，请先在卡片上继续它'
+        notice = '已有一个暂停中的任务，请先在卡片上继续或放弃它'
       },
     })
 
     expect(result).toBe('task_already_suspended')
     expect(queue.map((queued) => queued.id)).toEqual(['two', 'one'])
-    expect(notice).toBe('已有一个暂停中的任务，请先在卡片上继续它')
+    expect(notice).toBe('已有一个暂停中的任务，请先在卡片上继续或放弃它')
     expect(running.controller.signal.aborted).toBe(false)
     expect(runs.busy).toBe(true)
     runs.close(running)
@@ -171,5 +177,46 @@ describe('resume requests', () => {
       resume: { task_id: 'task-7', version: 4 },
     })
     expect(request.localUser).toBe('天气不好，改成室内')
+  })
+})
+
+describe('discard requests', () => {
+  const task = {
+    task_id: 'task-7',
+    origin_text: '成都三天',
+    version: 4,
+    status: 'SUSPENDED' as const,
+    resume_count: 1,
+    max_resume_count: 3,
+  }
+
+  it('sends only task_id, version and discard, then clears the card and notices success', async () => {
+    let state: ChatState = { ...emptyChatState(), pausedTask: task }
+    const request = vi.fn().mockResolvedValue({ ...task, status: 'CANCELED' })
+    const outcome = await discardPausedTask({
+      sessionId: 'c1',
+      task,
+      request,
+      onSuccess: () => {
+        state = appendNotice(clearPausedTask(state), '已放弃暂停的任务')
+      },
+      onConflict: vi.fn(),
+      onTurnInProgress: vi.fn(),
+      onError: vi.fn(),
+    })
+
+    expect(outcome).toBe('discarded')
+    expect(request).toHaveBeenCalledOnce()
+    const [path, init] = request.mock.calls[0] as [string, RequestInit]
+    expect(path).toBe('/api/agent/chat')
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(String(init.body))).toEqual({
+      session_id: 'c1',
+      resume: { task_id: 'task-7', version: 4, discard: true },
+    })
+    expect(state.pausedTask).toBeNull()
+    expect(state.feed[state.feed.length - 1]).toMatchObject({
+      kind: 'notice', text: '已放弃暂停的任务',
+    })
   })
 })

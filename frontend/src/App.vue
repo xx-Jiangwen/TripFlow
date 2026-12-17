@@ -19,6 +19,7 @@ import TopBar from './components/shell/TopBar.vue'
 import {
   appendNotice,
   beginUserTurn,
+  clearPausedTask,
   hydrateConversation,
   parsePausedTask,
   reduceChatEvent,
@@ -26,6 +27,7 @@ import {
 } from './stores/chat'
 import {
   ChatRunRegistry,
+  discardPausedTask,
   pauseAndInsertQueued,
   resumeRequest,
   resultForDoneReason,
@@ -102,6 +104,7 @@ const searchQuery = ref('')
 const draft = ref('')
 const queuedMessages = ref<QueuedMessage[]>([])
 const chatState = ref(emptyChatState())
+const discarding = ref(false)
 const runs = new ChatRunRegistry((busy) => {
   chatState.value = syncChatBusy(chatState.value, busy)
 })
@@ -364,6 +367,19 @@ async function refreshPausedTask(
   }
 }
 
+async function reconcileTaskConflict(
+  rawTask: unknown,
+  sessionId = currentId.value || chatState.value.sessionId,
+): Promise<void> {
+  const current = parsePausedTask(rawTask)
+  setChatState({
+    ...chatState.value,
+    pausedTask: current?.status === 'SUSPENDED' ? current : null,
+  })
+  pushChatNotice('任务状态已变化')
+  await refreshPausedTask(sessionId)
+}
+
 async function runStream(
   action: Record<string, unknown>,
   options: StreamOptions,
@@ -417,13 +433,7 @@ async function runStream(
       }
       if (error.code === 'task_conflict') {
         removeOptimisticUser()
-        const current = parsePausedTask(error.details.task)
-        setChatState({
-          ...chatState.value,
-          pausedTask: current?.status === 'SUSPENDED' ? current : null,
-        })
-        pushChatNotice('任务状态已变化')
-        await reconcilePausedTask()
+        await reconcileTaskConflict(error.details.task, sessionId)
         return 'task_conflict'
       }
       if (error.code === 'turn_in_progress') {
@@ -661,7 +671,7 @@ async function pauseAndInsert(item: QueuedMessage) {
       { localUser: queued.text, kind: 'pause-insert' },
     ),
     onAlreadySuspended: () => {
-      pushChatNotice('已有一个暂停中的任务，请先在卡片上继续它')
+      pushChatNotice('已有一个暂停中的任务，请先在卡片上继续或放弃它')
     },
   })
   if (result === 'task_already_suspended' || result === 'turn_in_progress') return
@@ -678,6 +688,40 @@ async function resumePausedTask(note?: string) {
     localUser: request.localUser,
     kind: 'resume',
   }))
+}
+
+async function giveUpPausedTask() {
+  const task = chatState.value.pausedTask
+  const sessionId = currentId.value || chatState.value.sessionId
+  if (!task || !sessionId || chatState.value.busy || discarding.value) return
+  discarding.value = true
+  try {
+    await discardPausedTask({
+      sessionId,
+      task,
+      request: (path, init) => apiRequest(path, init),
+      onSuccess: () => {
+        setChatState(appendNotice(
+          clearPausedTask(chatState.value),
+          '已放弃暂停的任务',
+        ))
+      },
+      onConflict: async (current) => {
+        await reconcileTaskConflict(current, sessionId)
+      },
+      onTurnInProgress: () => {
+        pushChatNotice('该对话已有一轮正在执行')
+      },
+      onError: (error) => {
+        pushChatNotice(
+          error instanceof Error ? error.message : '放弃暂停任务失败',
+          'error',
+        )
+      },
+    })
+  } finally {
+    discarding.value = false
+  }
 }
 
 function editQueuedMessage(value: { id: string; text: string }) {
@@ -847,9 +891,10 @@ onUnmounted(() => {
           <PausedTaskCard
             v-if="!conversationLoading && chatState.pausedTask"
             :task="chatState.pausedTask"
-            :busy="chatState.busy"
+            :busy="chatState.busy || discarding"
             @resume="resumePausedTask()"
             @resume-note="resumePausedTask($event)"
+            @discard="giveUpPausedTask"
           />
           <Composer
             v-model="draft"

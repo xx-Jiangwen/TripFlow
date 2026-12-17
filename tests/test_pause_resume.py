@@ -317,7 +317,7 @@ async def test_paused_turn_detail_marks_unfinished_tool_calls_skipped(trip_pool)
 
 
 @pytest.mark.asyncio
-async def test_stopped_turn_detail_keeps_unfinished_tool_calls_running(trip_pool):
+async def test_stopped_turn_detail_marks_unfinished_tool_calls_skipped(trip_pool):
     store = MySQLConversationStore(trip_pool)
     runner = _PendingToolRunner()
     response = await _call({"message": "开始慢工具"}, store, runner)
@@ -342,8 +342,8 @@ async def test_stopped_turn_detail_keeps_unfinished_tool_calls_running(trip_pool
         for message in detail["messages"]
         for step in message["tool_steps"]
     }
-    assert steps["pending-call"] == "RUNNING"
-    assert steps["pending-call:child"] == "RUNNING"
+    assert steps["pending-call"] == "SKIPPED"
+    assert steps["pending-call:child"] == "SKIPPED"
 
 
 @pytest.mark.asyncio

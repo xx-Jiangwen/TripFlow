@@ -13,17 +13,27 @@ const props = withDefaults(
 const emit = defineEmits<{
   resume: []
   resumeNote: [note: string]
+  discard: []
 }>()
 
 const showNote = ref(false)
 const note = ref('')
 const noteInput = ref<HTMLInputElement | null>(null)
+const confirmingDiscard = ref(false)
 
 watch(
   () => props.task.task_id,
   () => {
     showNote.value = false
     note.value = ''
+    confirmingDiscard.value = false
+  },
+)
+
+watch(
+  () => props.busy,
+  (busy) => {
+    if (busy) confirmingDiscard.value = false
   },
 )
 
@@ -45,6 +55,16 @@ function sendNote() {
   emit('resumeNote', value)
   showNote.value = false
   note.value = ''
+}
+
+function discardTask() {
+  if (props.busy) return
+  if (!confirmingDiscard.value) {
+    confirmingDiscard.value = true
+    return
+  }
+  confirmingDiscard.value = false
+  emit('discard')
 }
 </script>
 
@@ -68,6 +88,15 @@ function sendNote() {
           @click="openNote"
         >
           其他
+        </button>
+        <button
+          type="button"
+          class="paused-card-button discard"
+          :class="{ confirm: confirmingDiscard }"
+          :disabled="busy"
+          @click="discardTask"
+        >
+          {{ confirmingDiscard ? '确认放弃' : '放弃' }}
         </button>
       </div>
     </div>
@@ -158,6 +187,8 @@ function sendNote() {
   color: var(--app-text-primary);
   font-weight: 500;
 }
+.paused-card-button.discard { color: var(--app-text-tertiary); }
+.paused-card-button.discard.confirm { color: var(--app-error); }
 .paused-card-button:disabled {
   cursor: not-allowed;
   opacity: 0.42;

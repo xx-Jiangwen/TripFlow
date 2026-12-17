@@ -650,6 +650,57 @@ async def test_idempotent_card_is_shared_by_main_and_subagent_and_emitted_once(t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("delegate_name", "target"),
+    [("delegate_research", "research"), ("delegate_transport", "transport")],
+)
+async def test_llm_delegate_outcome_and_tool_result_report_duration(delegate_name, target):
+    async def delayed_report(_messages, _tools):
+        await asyncio.sleep(0.02)
+        return json.dumps({
+            "status": "OK",
+            "summary": "子任务完成",
+            "artifacts": [],
+            "issues": [],
+        }, ensure_ascii=False)
+
+    host = FakeHost()
+    main_llm = ScriptedLLM([
+        call(delegate_name, {"task": "查一下", "context": {}}, "delegate-1"),
+        "已汇总。",
+    ])
+    child_llm = ScriptedLLM([delayed_report])
+    outcomes: list[ToolOutcome] = []
+
+    class RecordingRunner(AgentRunner):
+        async def _run_llm_delegate(self, *args, **kwargs):
+            outcome, emitted = await super()._run_llm_delegate(*args, **kwargs)
+            outcomes.append(outcome)
+            return outcome, emitted
+
+    runner = RecordingRunner(
+        main_llm,
+        host,
+        AgentConfig(),
+        subagent_llms={target: child_llm},
+    )
+    events = [
+        event async for event in runner.run(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "查一下"}],
+            TurnRecorder(),
+        )
+    ]
+    assert len(outcomes) == 1
+    assert outcomes[0].duration_ms > 0
+    result = next(
+        data for event, data in events
+        if event == ev.TOOL_RESULT and data.get("call_id") == "delegate-1"
+    )
+    assert result["duration_ms"] == outcomes[0].duration_ms
+    assert result["duration_ms"] > 0
+
+
+@pytest.mark.asyncio
 async def test_non_idempotent_repeated_tool_keeps_existing_card_behavior():
     artifact = Artifact(
         id="a-first", renderer="markdown", title="结果", data={"markdown": "x"},
