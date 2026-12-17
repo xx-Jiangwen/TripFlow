@@ -32,6 +32,7 @@ const emit = defineEmits<{
   stop: []
   'queue-edit': [value: { id: string; text: string }]
   'queue-delete': [id: string]
+  'queue-pause-insert': [item: QueuedMessage]
   'queue-send-now': [item: QueuedMessage]
 }>()
 
@@ -123,6 +124,13 @@ defineExpose({ focus })
             <span>{{ item.text }}</span>
             <button type="button" class="queued-action" @click="startEdit(item)">编辑</button>
             <button type="button" class="queued-action" @click="emit('queue-delete', item.id)">删除</button>
+            <button
+              type="button"
+              class="queued-action"
+              @click="emit('queue-pause-insert', item)"
+            >
+              暂停并插入
+            </button>
             <button type="button" class="queued-action primary" @click="emit('queue-send-now', item)">立即发送</button>
           </template>
         </div>
@@ -202,7 +210,7 @@ defineExpose({ focus })
 .queued-list > p { margin: 0 4px 2px; color: var(--app-text-tertiary); font-size: 10px; }
 .queued-item {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto auto auto;
   align-items: center;
   gap: 7px;
   padding: 4px;

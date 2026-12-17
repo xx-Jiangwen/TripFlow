@@ -5,6 +5,7 @@ import {
   type ChatItem,
   type ChatState,
   type ConversationDetail,
+  type PausedTask,
   type ToolStep,
 } from '../types/chat'
 
@@ -18,6 +19,20 @@ function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {}
+}
+
+export function parsePausedTask(value: unknown): PausedTask | null {
+  const data = object(value)
+  const taskId = String(data.task_id || '')
+  if (!taskId) return null
+  return {
+    task_id: taskId,
+    origin_text: String(data.origin_text || ''),
+    version: Number(data.version || 0),
+    status: String(data.status || 'SUSPENDED') as PausedTask['status'],
+    resume_count: Number(data.resume_count || 0),
+    max_resume_count: Number(data.max_resume_count || 0),
+  }
 }
 
 function replacePending(feed: ChatItem[], kinds: ChatItem['kind'][]): ChatItem[] {
@@ -63,7 +78,23 @@ export function beginUserTurn(state: ChatState, text: string, sessionId: string 
   }
 }
 
-export function reduceChatEvent(state: ChatState, event: string, payload: unknown): ChatState {
+export function appendNotice(
+  state: ChatState,
+  text: string,
+  tone: 'neutral' | 'error' | 'success' = 'neutral',
+): ChatState {
+  return {
+    ...state,
+    feed: [...state.feed, { id: itemId('notice'), kind: 'notice', text, tone }],
+  }
+}
+
+export function reduceChatEvent(
+  state: ChatState,
+  event: string,
+  payload: unknown,
+  options: { resume?: boolean } = {},
+): ChatState {
   const data = object(payload)
   let next: ChatState = { ...state }
   const append = (item: ChatItem) => {
@@ -266,7 +297,35 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
     case 'done': {
       const reason = String(data.reason || 'completed')
       let feed = state.feed
-      if (reason === 'max_steps' || reason === 'deadline' || reason === 'interrupted' || reason === 'stopped') {
+      if (reason === 'paused') {
+        let lastUserIndex = -1
+        for (let index = feed.length - 1; index >= 0; index -= 1) {
+          if (feed[index].kind === 'user') {
+            lastUserIndex = index
+            break
+          }
+        }
+        const boundary = lastUserIndex >= 0 ? lastUserIndex : feed.length
+        feed = feed.map((item, index) =>
+          item.kind === 'tool' && index < boundary && item.step.status === 'RUNNING'
+            ? { ...item, step: { ...item.step, status: 'SKIPPED' } }
+            : item,
+        )
+        const notice: ChatItem = {
+          id: itemId('notice'),
+          kind: 'notice',
+          text: '已暂停',
+          tone: 'neutral',
+        }
+        feed = lastUserIndex >= 0
+          ? [...feed.slice(0, lastUserIndex), notice, ...feed.slice(lastUserIndex)]
+          : [...feed, notice]
+      } else if (
+        reason === 'max_steps' ||
+        reason === 'deadline' ||
+        reason === 'interrupted' ||
+        reason === 'stopped'
+      ) {
         feed = [
           ...feed,
           {
@@ -284,13 +343,19 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
           },
         ]
       }
-      next = { ...next, busy: false, feed }
+      const pausedTask = options.resume
+        ? null
+        : 'paused_task' in data
+          ? parsePausedTask(data.paused_task)
+          : state.pausedTask
+      next = { ...next, busy: false, feed, pausedTask }
       break
     }
     case 'interrupted':
       next = {
         ...state,
         busy: false,
+        pausedTask: options.resume ? null : state.pausedTask,
         feed: [...state.feed, {
           id: itemId('interrupted'),
           kind: 'notice',
@@ -309,6 +374,7 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
         ...next,
         busy: false,
         error: message,
+        pausedTask: options.resume ? null : next.pausedTask,
         feed: [...state.feed, { id: itemId('error'), kind: 'notice', text: message, tone: 'error' }],
       }
       break
@@ -319,7 +385,10 @@ export function reduceChatEvent(state: ChatState, event: string, payload: unknow
   return next
 }
 
-export function stopChat(state: ChatState): ChatState {
+export function stopChat(
+  state: ChatState,
+  options: { resume?: boolean } = {},
+): ChatState {
   let hasStopped = false
   for (let index = state.feed.length - 1; index >= 0; index -= 1) {
     const item = state.feed[index]
@@ -333,6 +402,7 @@ export function stopChat(state: ChatState): ChatState {
     ...state,
     busy: false,
     stopped: true,
+    pausedTask: options.resume ? null : state.pausedTask,
     feed: hasStopped
       ? state.feed
       : [...state.feed, { id: itemId('stopped'), kind: 'notice', text: '已停止', tone: 'neutral' }],
@@ -442,5 +512,10 @@ export function hydrateConversation(detail: ConversationDetail): ChatState {
       callId: detail.pending_confirm.call_id,
     })
   }
-  return { ...emptyChatState(), sessionId: detail.id, feed: dedupeArtifactCards(feed) }
+  return {
+    ...emptyChatState(),
+    sessionId: detail.id,
+    feed: dedupeArtifactCards(feed),
+    pausedTask: parsePausedTask(detail.paused_task),
+  }
 }

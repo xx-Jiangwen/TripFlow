@@ -84,6 +84,109 @@ describe('stream state reducer', () => {
     )).toBe(false)
   })
 
+  it('labels a paused turn without calling it stopped or restarted', () => {
+    let state = beginUserTurn(emptyChatState(), '先看成都', 'c1')
+    state = apply(state, 'done', { reason: 'paused' })
+
+    expect(state.feed.some(
+      (item) => item.kind === 'notice' && item.text === '已暂停',
+    )).toBe(true)
+    expect(state.feed.some(
+      (item) => item.kind === 'notice' && item.text === '已停止',
+    )).toBe(false)
+    expect(state.feed.some(
+      (item) => item.kind === 'notice' && item.text === '已按新需求重开',
+    )).toBe(false)
+  })
+
+  it('places the paused notice before the inserted bubble and skips only earlier running tools', () => {
+    let state = beginUserTurn(emptyChatState(), '原任务', 'c1')
+    state = apply(state, 'tool_call', {
+      call_id: 'old-open', tool: 'slow', display_name: '慢工具',
+    })
+    state = apply(state, 'tool_call', {
+      call_id: 'old-done', tool: 'done', display_name: '已完成工具',
+    })
+    state = apply(state, 'tool_result', {
+      call_id: 'old-done', status: 'OK', summary: '完成',
+    })
+    state = beginUserTurn(state, '插入的问题', 'c1')
+    state = apply(state, 'tool_call', {
+      call_id: 'new-open', tool: 'new', display_name: '新工具',
+    })
+    state = apply(state, 'done', { reason: 'paused' })
+
+    const insertedIndex = state.feed.findIndex(
+      (item) => item.kind === 'user' && item.text === '插入的问题',
+    )
+    const noticeIndex = state.feed.findIndex(
+      (item) => item.kind === 'notice' && item.text === '已暂停',
+    )
+    expect(noticeIndex).toBe(insertedIndex - 1)
+    const status = (callId: string) => {
+      const item = state.feed.find(
+        (entry) => entry.kind === 'tool' && entry.step.callId === callId,
+      )
+      return item?.kind === 'tool' ? item.step.status : null
+    }
+    expect(status('old-open')).toBe('SKIPPED')
+    expect(status('old-done')).toBe('OK')
+    expect(status('new-open')).toBe('RUNNING')
+  })
+
+  it('appends the paused notice and skips running tools when there is no user item', () => {
+    let state = emptyChatState()
+    state = apply(state, 'tool_call', {
+      call_id: 'open', tool: 'slow', display_name: '慢工具',
+    })
+    state = apply(state, 'done', { reason: 'paused' })
+    expect(state.feed[state.feed.length - 1]).toMatchObject({
+      kind: 'notice', text: '已暂停',
+    })
+    expect(state.feed[0]).toMatchObject({
+      kind: 'tool', step: { status: 'SKIPPED' },
+    })
+  })
+
+  it('sets pausedTask from paused_task and clears it only when a resume ends', () => {
+    const task = {
+      task_id: 'task-1',
+      origin_text: '成都三天',
+      version: 3,
+      status: 'SUSPENDED' as const,
+      resume_count: 1,
+      max_resume_count: 3,
+    }
+    let state = beginUserTurn(emptyChatState(), '插一句', 'c1')
+    state = apply(state, 'done', { reason: 'completed', paused_task: task })
+    expect(state.pausedTask).toEqual(task)
+
+    state = beginUserTurn(state, '普通追问', 'c1')
+    state = apply(state, 'done', { reason: 'completed' })
+    expect(state.pausedTask).toEqual(task)
+
+    state = beginUserTurn(state, '继续已暂停的任务：成都三天', 'c1')
+    state = reduceChatEvent(state, 'done', { reason: 'completed' }, { resume: true })
+    expect(state.pausedTask).toBeNull()
+
+    state = { ...state, pausedTask: task }
+    state = beginUserTurn(state, '继续后停止', 'c1')
+    state = reduceChatEvent(state, 'done', { reason: 'stopped' }, { resume: true })
+    expect(state.pausedTask).toBeNull()
+
+    state = { ...state, pausedTask: task }
+    state = reduceChatEvent(state, 'done', { reason: 'deadline' }, { resume: true })
+    expect(state.pausedTask).toBeNull()
+
+    state = { ...state, pausedTask: task }
+    state = reduceChatEvent(state, 'error', { message: 'failed' }, { resume: true })
+    expect(state.pausedTask).toBeNull()
+
+    state = { ...state, pausedTask: task }
+    state = stopChat(state, { resume: true })
+    expect(state.pausedTask).toBeNull()
+  })
+
   it('shows one stopped notice for each stopped turn', () => {
     let state = beginUserTurn(emptyChatState(), '第一次', 'c1')
     state = stopChat(state)
@@ -172,6 +275,25 @@ describe('stream state reducer', () => {
 })
 
 describe('conversation hydration', () => {
+  it('restores a suspended task from conversation detail', () => {
+    const pausedTask = {
+      task_id: 'task-9',
+      origin_text: '杭州行程',
+      version: 2,
+      status: 'SUSPENDED' as const,
+      resume_count: 0,
+      max_resume_count: 3,
+    }
+    const state = hydrateConversation({
+      id: 'c1',
+      title: '杭州',
+      messages: [],
+      topics: [],
+      paused_task: pausedTask,
+    })
+    expect(state.pausedTask).toEqual(pausedTask)
+  })
+
   it('restores text, raw cards, intent, and pending prompts', () => {
     const state = hydrateConversation({
       id: 'c1',

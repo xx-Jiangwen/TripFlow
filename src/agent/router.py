@@ -476,7 +476,7 @@ def _conversation_payload(data: dict[str, Any]) -> dict[str, Any]:
                     args = call.get("arguments")
                 steps.append(_step(
                     str(call["id"]), str(call.get("name") or ""), args,
-                    status_value="RUNNING",
+                    status_value=str(call.get("status") or "RUNNING"),
                 ))
         messages.append({
             "id": row.get("id"),
@@ -659,6 +659,32 @@ def _append_assistant_note(recorder: TurnRecorder, note: str) -> bool:
     return True
 
 
+def _skip_unfinished_tool_calls(rows: list[dict[str, Any]]) -> None:
+    """Mark unfinished tool calls when the turn was paused mid-call."""
+    result_ids: set[str] = set()
+    for row in rows:
+        if row.get("role") != "tool":
+            continue
+        meta = row.get("tool_calls")
+        if isinstance(meta, dict) and meta.get("call_id"):
+            result_ids.add(str(meta["call_id"]))
+    for row in rows:
+        if row.get("role") == "assistant" and isinstance(row.get("tool_calls"), list):
+            for call in row["tool_calls"]:
+                if not isinstance(call, dict) or not call.get("id"):
+                    continue
+                if str(call["id"]) not in result_ids:
+                    call["status"] = "SKIPPED"
+        elif row.get("role") == "tool":
+            meta = row.get("tool_calls")
+            if (
+                isinstance(meta, dict)
+                and meta.get("parent_call_id")
+                and meta.get("status") == "RUNNING"
+            ):
+                meta["status"] = "SKIPPED"
+
+
 @router.post("/chat", dependencies=[Depends(require_csrf)])
 async def agent_chat(
     req: AgentChatRequest,
@@ -820,11 +846,7 @@ async def agent_chat(
                 )
 
     def completed_task_status() -> str:
-        return (
-            "FAILED"
-            if active.resume_task_count >= active.resume_task_max
-            else "COMPLETED"
-        )
+        return "COMPLETED"
 
     try:
         if req.lock is not None:
@@ -1242,6 +1264,8 @@ async def agent_chat(
             async def persist() -> None:
                 nonlocal persisted, persist_attempted
                 persist_attempted = True
+                if active.reason == "paused":
+                    _skip_unfinished_tool_calls(recorder.rows)
                 persisted = await _persist_shielded(recorder.rows)
 
             async def persist_trace() -> None:

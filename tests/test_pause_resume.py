@@ -19,6 +19,7 @@ from src.agent.router import (
     AgentChatRequest,
     CancelTurnRequest,
     _NoopMemoryStore,
+    _conversation_payload,
     agent_chat,
     cancel_agent_turn,
 )
@@ -74,6 +75,38 @@ class _Runner:
             if event == ev.TEXT_DELTA:
                 recorder.assistant(str(data.get("delta") or ""))
             yield event, data
+
+
+class _PendingToolRunner(_Runner):
+    async def run(self, messages, recorder, *, context=None, **_kwargs) -> AsyncIterator:
+        self.messages_seen.append(json.loads(json.dumps(messages, ensure_ascii=False)))
+        self.contexts.append(dict(context or {}))
+        recorder.assistant("", [{
+            "id": "pending-call",
+            "name": "slow__tool",
+            "arguments": "{}",
+        }])
+        recorder.child_tool_call(
+            call_id="pending-call:child",
+            parent_call_id="pending-call",
+            name="child__tool",
+            display_name="子工具",
+            args_preview="{}",
+        )
+        yield ev.TOOL_CALL, {
+            "call_id": "pending-call",
+            "parent_call_id": None,
+            "agent": "main",
+            "tool": "slow__tool",
+            "display_name": "慢工具",
+            "args_preview": "{}",
+        }
+        self.started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
 
 
 class _BlockingBeginStore(MySQLConversationStore):
@@ -248,6 +281,69 @@ def test_paused_is_a_valid_trace_outcome():
     second = TurnTrace(USER, "message")
     second.set_outcome_from_reason("paused")
     assert second.summarize()["outcome"] == "paused"
+
+
+@pytest.mark.asyncio
+async def test_paused_turn_detail_marks_unfinished_tool_calls_skipped(trip_pool):
+    store = MySQLConversationStore(trip_pool)
+    runner = _PendingToolRunner()
+    response = await _call({"message": "开始慢工具"}, store, runner)
+    iterator = response.body_iterator
+    first = parse_sse(await anext(iterator))[0]
+    session_id = first[1]["session_id"]
+    collector = asyncio.create_task(_events(iterator))
+    await asyncio.wait_for(runner.started.wait(), 2)
+
+    inserted = await _call(
+        {"session_id": session_id, "message": "插入的问题", "pause": True},
+        store,
+        _Runner(),
+    )
+    await _events(inserted)
+    old_events = [first, *await asyncio.wait_for(collector, 2)]
+    assert old_events[-1] == (ev.DONE, {"reason": "paused"})
+
+    detail = _conversation_payload(
+        await store.get_conversation(USER, session_id),
+    )
+    steps = {
+        step["call_id"]: step["status"]
+        for message in detail["messages"]
+        if message["turn_index"] == 1
+        for step in message["tool_steps"]
+    }
+    assert steps["pending-call"] == "SKIPPED"
+    assert steps["pending-call:child"] == "SKIPPED"
+
+
+@pytest.mark.asyncio
+async def test_stopped_turn_detail_keeps_unfinished_tool_calls_running(trip_pool):
+    store = MySQLConversationStore(trip_pool)
+    runner = _PendingToolRunner()
+    response = await _call({"message": "开始慢工具"}, store, runner)
+    iterator = response.body_iterator
+    first = parse_sse(await anext(iterator))[0]
+    session_id = first[1]["session_id"]
+    collector = asyncio.create_task(_events(iterator))
+    await asyncio.wait_for(runner.started.wait(), 2)
+
+    result = await cancel_agent_turn(
+        CancelTurnRequest(session_id=session_id), USER, store,
+    )
+    assert result == {"cancelled": True, "turn_index": 1}
+    events = [first, *await asyncio.wait_for(collector, 2)]
+    assert events[-1] == (ev.DONE, {"reason": "stopped"})
+
+    detail = _conversation_payload(
+        await store.get_conversation(USER, session_id),
+    )
+    steps = {
+        step["call_id"]: step["status"]
+        for message in detail["messages"]
+        for step in message["tool_steps"]
+    }
+    assert steps["pending-call"] == "RUNNING"
+    assert steps["pending-call:child"] == "RUNNING"
 
 
 @pytest.mark.asyncio
@@ -593,7 +689,7 @@ async def test_task_idempotency_key_is_unique_within_conversation(trip_pool):
 
 
 @pytest.mark.asyncio
-async def test_resume_count_limit_marks_completed_resumed_turn_failed(trip_pool):
+async def test_resume_count_limit_allows_completed_turn_but_refuses_another_resume(trip_pool):
     store = MySQLConversationStore(trip_pool)
     cid, task = await _seed_conversation(store, max_resume_count=1)
     response = await _call(
@@ -610,7 +706,7 @@ async def test_resume_count_limit_marks_completed_resumed_turn_failed(trip_pool)
     events = await _events(response)
     assert events[-1] == (ev.DONE, {"reason": "completed"})
     current = await store.get_task(USER, cid, task["task_id"])
-    assert current["status"] == "FAILED"
+    assert current["status"] == "COMPLETED"
     assert current["resume_count"] == current["max_resume_count"] == 1
     with pytest.raises(TaskConflict):
         await _call(

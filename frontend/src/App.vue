@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ApiError, apiFetch, apiRequest } from './api/client'
 import { parseSSEData, readSSE } from './api/sse'
 import MessageList from './components/chat/MessageList.vue'
+import PausedTaskCard from './components/chat/PausedTaskCard.vue'
 import ArtifactPanel from './components/panels/ArtifactPanel.vue'
 import MapPanel from './components/panels/MapPanel.vue'
 import PluginPanel from './components/panels/PluginPanel.vue'
@@ -16,11 +17,24 @@ import Sidebar from './components/shell/Sidebar.vue'
 import Toast from './components/shell/Toast.vue'
 import TopBar from './components/shell/TopBar.vue'
 import {
+  appendNotice,
   beginUserTurn,
   hydrateConversation,
+  parsePausedTask,
   reduceChatEvent,
   stopChat,
 } from './stores/chat'
+import {
+  ChatRunRegistry,
+  pauseAndInsertQueued,
+  resumeRequest,
+  resultForDoneReason,
+  shouldPauseQueue,
+  syncChatBusy,
+  type RunEntry,
+  type RunKind,
+  type RunResult,
+} from './stores/chatRuns'
 import {
   addToQueue,
   conflictRetryDelay,
@@ -40,7 +54,6 @@ import {
 import { artifactMapPoints } from './utils/map'
 
 type View = 'home' | 'conversation' | 'preferences' | 'trips'
-type RunResult = 'done' | 'error' | 'stopped' | 'interrupted' | 'conflict'
 interface User { user_id: string; email: string }
 interface PluginChoice {
   id: string
@@ -51,6 +64,11 @@ interface PluginChoice {
   source: 'builtin' | 'user'
 }
 interface MemoryItem { id: string; updated_at?: string | null; status: string }
+interface StreamOptions {
+  localUser?: string
+  lock?: { artifact_id: string; item_index: number }
+  kind?: RunKind
+}
 
 const initialTheme = (): 'light' | 'dark' => {
   try {
@@ -84,6 +102,9 @@ const searchQuery = ref('')
 const draft = ref('')
 const queuedMessages = ref<QueuedMessage[]>([])
 const chatState = ref(emptyChatState())
+const runs = new ChatRunRegistry((busy) => {
+  chatState.value = syncChatBusy(chatState.value, busy)
+})
 const locked = ref<Record<string, number>>({})
 const plugins = ref<PluginChoice[]>([])
 const pluginOpen = ref(false), pluginFocus = ref<string | null>(null)
@@ -103,9 +124,6 @@ const detailArtifact = ref<Artifact | null>(null)
 const mapArtifact = ref<Artifact | null>(null)
 const toast = ref('')
 const toastTone = ref<'neutral' | 'error'>('neutral')
-let controller: AbortController | null = null
-let activeRun: Promise<RunResult> | null = null
-let abortReason: 'stop' | 'interrupt' | null = null
 let interruptRestart = false
 let queuePaused = false
 let drainingQueue = false
@@ -199,7 +217,7 @@ function handleAuthenticated(value: User) {
 }
 
 function handleUnauthorized() {
-  controller?.abort()
+  runs.abortAll('dispose')
   authenticated.value = false
   user.value = null
   pluginOpen.value = false
@@ -208,7 +226,7 @@ function handleUnauthorized() {
 }
 
 async function logout() {
-  controller?.abort()
+  runs.abortAll('dispose')
   try {
     await apiRequest('/api/auth/logout', { method: 'POST' })
   } catch {
@@ -225,15 +243,13 @@ async function logout() {
 }
 
 function newTask() {
-  controller?.abort()
-  controller = null
+  runs.abortAll('dispose')
   view.value = 'home'
   currentId.value = null
   conversationTitle.value = '新建任务'
   chatState.value = emptyChatState()
   queuedMessages.value = []
   queuePaused = false
-  abortReason = null
   interruptRestart = false
   locked.value = {}
   detailArtifact.value = null
@@ -241,10 +257,9 @@ function newTask() {
 }
 
 async function openConversation(id: string) {
-  controller?.abort()
+  runs.abortAll('dispose')
   queuedMessages.value = []
   queuePaused = false
-  abortReason = null
   interruptRestart = false
   conversationLoading.value = true
   view.value = 'conversation'
@@ -307,7 +322,7 @@ async function deleteConversation(id: string) {
 }
 
 function selectView(next: View) {
-  controller?.abort()
+  runs.abortAll('dispose')
   view.value = next
   mapArtifact.value = null
   detailArtifact.value = null
@@ -322,96 +337,182 @@ function openPlugins(plugin?: string) {
   mapArtifact.value = null
 }
 
+function setChatState(next: ReturnType<typeof emptyChatState>) {
+  chatState.value = syncChatBusy(next, runs.busy)
+}
+
+function pushChatNotice(message: string, tone: 'neutral' | 'error' | 'success' = 'neutral') {
+  setChatState(appendNotice(chatState.value, message, tone))
+}
+
+async function refreshPausedTask(
+  sessionId = currentId.value || chatState.value.sessionId,
+): Promise<void> {
+  if (!sessionId || !authenticated.value) return
+  try {
+    const detail = await apiRequest<ConversationDetail>(
+      `/api/agent/conversations/${encodeURIComponent(sessionId)}`,
+    )
+    const activeSession = currentId.value || chatState.value.sessionId
+    if (activeSession !== sessionId) return
+    setChatState({
+      ...chatState.value,
+      pausedTask: parsePausedTask(detail.paused_task),
+    })
+  } catch {
+    // A failed reconciliation must not replace the last known task card.
+  }
+}
+
 async function runStream(
   action: Record<string, unknown>,
-  options: { localUser?: string; lock?: { artifact_id: string; item_index: number } } = {},
+  options: StreamOptions,
+  entry: RunEntry,
 ): Promise<RunResult> {
-  const previousState = chatState.value
+  const resumeRun = entry.kind === 'resume'
+  let optimisticUserId: string | null = null
   if (options.localUser) {
-    chatState.value = beginUserTurn(chatState.value, options.localUser, currentId.value)
+    setChatState(beginUserTurn(
+      chatState.value,
+      options.localUser,
+      currentId.value || chatState.value.sessionId,
+    ))
+    const added = chatState.value.feed[chatState.value.feed.length - 1]
+    if (added?.kind === 'user') optimisticUserId = added.id
   }
-  const turnController = new AbortController()
-  controller = turnController
+  const removeOptimisticUser = () => {
+    if (!optimisticUserId) return
+    setChatState({
+      ...chatState.value,
+      feed: chatState.value.feed.filter((item) => item.id !== optimisticUserId),
+    })
+    optimisticUserId = null
+  }
+  const sessionId = currentId.value || chatState.value.sessionId
+  const reconcilePausedTask = () => refreshPausedTask(
+    currentId.value || chatState.value.sessionId || sessionId,
+  )
   let completed = false
   try {
     const body: Record<string, unknown> = { ...action }
-    if (currentId.value) body.session_id = currentId.value
+    if (sessionId) body.session_id = sessionId
     else if (action.lock) throw new Error('还没有可操作的对话')
     const response = await apiFetch('/api/agent/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal: turnController.signal,
+      signal: entry.controller.signal,
     })
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}))
       const error = new ApiError(response.status, payload)
+      if (error.code === 'task_already_suspended') {
+        removeOptimisticUser()
+        const current = parsePausedTask(error.details.task)
+        if (current?.status === 'SUSPENDED') {
+          setChatState({ ...chatState.value, pausedTask: current })
+        }
+        await reconcilePausedTask()
+        return 'task_already_suspended'
+      }
+      if (error.code === 'task_conflict') {
+        removeOptimisticUser()
+        const current = parsePausedTask(error.details.task)
+        setChatState({
+          ...chatState.value,
+          pausedTask: current?.status === 'SUSPENDED' ? current : null,
+        })
+        pushChatNotice('任务状态已变化')
+        await reconcilePausedTask()
+        return 'task_conflict'
+      }
       if (error.code === 'turn_in_progress') {
-        chatState.value = previousState
+        removeOptimisticUser()
+        if (entry.kind === 'resume' || entry.kind === 'pause-insert') {
+          pushChatNotice('该对话已有一轮正在执行')
+          return 'turn_in_progress'
+        }
         return 'conflict'
       }
-      chatState.value = reduceChatEvent(chatState.value, 'error', {
+      setChatState(reduceChatEvent(chatState.value, 'error', {
         code: error.code,
         message: error.message,
-      })
+      }, { resume: resumeRun }))
+      await reconcilePausedTask()
       return 'error'
     }
     if (!response.body) throw new Error('服务没有返回对话内容')
     let doneReason = ''
+    let streamError = false
     await readSSE(response.body, (message) => {
+      if (entry.abortReason === 'dispose') return
       const data = parseSSEData(message.data)
       if (data !== null) {
         if (message.event === 'done') doneReason = String((data as Record<string, unknown>).reason || 'completed')
+        if (message.event === 'error') streamError = true
         if (message.event === 'artifact') detailArtifact.value = data as unknown as Artifact
-        chatState.value = reduceChatEvent(chatState.value, message.event, data)
+        setChatState(reduceChatEvent(chatState.value, message.event, data, { resume: resumeRun }))
       }
     })
     completed = true
     if (options.lock) locked.value = { ...locked.value, [options.lock.artifact_id]: options.lock.item_index }
-    if (doneReason === 'stopped') return 'stopped'
-    if (doneReason === 'interrupted') return 'interrupted'
-    return 'done'
+    if (streamError) {
+      await reconcilePausedTask()
+      return 'error'
+    }
+    if (!doneReason) {
+      await reconcilePausedTask()
+      return 'error'
+    }
+    const result = resultForDoneReason(doneReason)
+    if (result === 'stopped' || result === 'interrupted') {
+      await reconcilePausedTask()
+    }
+    return result
   } catch (exc) {
     if (exc instanceof DOMException && exc.name === 'AbortError') {
-      if (abortReason === 'interrupt') {
-        chatState.value = reduceChatEvent(chatState.value, 'interrupted', {})
+      if (entry.abortReason === 'dispose') return 'stopped'
+      if (entry.abortReason === 'interrupt') {
+        setChatState(reduceChatEvent(chatState.value, 'interrupted', {}, { resume: resumeRun }))
+        await reconcilePausedTask()
         return 'interrupted'
       }
-      chatState.value = stopChat(chatState.value)
+      setChatState(stopChat(chatState.value, { resume: resumeRun }))
+      await reconcilePausedTask()
       return 'stopped'
     } else {
       const message = exc instanceof Error ? exc.message : '请求失败'
-      chatState.value = reduceChatEvent(chatState.value, 'error', {
+      setChatState(reduceChatEvent(chatState.value, 'error', {
         code: message.includes('session_store_unavailable') ? 'session_store_unavailable' : 'request_error',
         message,
-      })
+      }, { resume: resumeRun }))
+      await reconcilePausedTask()
     }
     return 'error'
   } finally {
-    if (controller === turnController) controller = null
-    if (chatState.value.sessionId) {
-      currentId.value = chatState.value.sessionId
-      if (conversationTitle.value === '新建任务') {
-        const first = chatState.value.feed.find((item) => item.kind === 'user')
-        conversationTitle.value = first?.kind === 'user' ? first.text.slice(0, 60) : '对话'
+    if (entry.abortReason !== 'dispose') {
+      if (chatState.value.sessionId) {
+        currentId.value = chatState.value.sessionId
+        if (conversationTitle.value === '新建任务') {
+          const first = chatState.value.feed.find((item) => item.kind === 'user')
+          conversationTitle.value = first?.kind === 'user' ? first.text.slice(0, 60) : '对话'
+        }
       }
-    }
-    if (completed) {
-      await refreshSidebarAndRemembered()
+      if (completed) {
+        await refreshSidebarAndRemembered()
+      }
     }
   }
 }
 
 function executeTurn(
   action: Record<string, unknown>,
-  options: { localUser?: string; lock?: { artifact_id: string; item_index: number } } = {},
+  options: StreamOptions = {},
 ): Promise<RunResult> {
-  const run = runStream(action, options)
-  activeRun = run
-  void run.finally(() => {
-    if (activeRun === run) activeRun = null
-  })
-  return run
+  const kind: RunKind = options.kind || (
+    action.resume ? 'resume' : action.pause ? 'pause-insert' : 'turn'
+  )
+  return runs.run(kind, (entry) => runStream(action, options, entry))
 }
 
 async function drainQueue() {
@@ -447,7 +548,7 @@ async function drainQueue() {
 async function settleRun(result: RunResult) {
   if (result === 'interrupted' && interruptRestart) return
   if (result === 'done') await drainQueue()
-  else if (result === 'error' || result === 'stopped' || result === 'interrupted') {
+  else if (shouldPauseQueue(result)) {
     queuePaused = true
   }
 }
@@ -511,36 +612,32 @@ function openArtifact(artifact: Artifact) {
 }
 
 async function stopGenerating() {
-  if (!chatState.value.busy) return
+  if (!runs.busy) return
   queuePaused = true
-  abortReason = 'stop'
+  const target = runs.newest
+  const sessionId = currentId.value || chatState.value.sessionId
   try {
-    if (currentId.value) {
+    if (sessionId) {
       await apiRequest('/api/agent/chat/cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ session_id: currentId.value }),
+        body: JSON.stringify({ session_id: sessionId }),
       })
     }
   } catch {
     // The abort still releases the local stream if the cancel call races a done.
   } finally {
-    controller?.abort()
+    if (target) runs.abort(target, 'stop')
   }
-  if (activeRun) await activeRun
-  abortReason = null
+  if (target?.promise) await target.promise
 }
 
 async function sendQueuedNow(item: QueuedMessage) {
   queuedMessages.value = removeFromQueue(queuedMessages.value, item.id)
   queuePaused = false
   interruptRestart = true
-  abortReason = 'interrupt'
-  if (controller) {
-    controller.abort()
-    if (activeRun) await activeRun
-  }
-  abortReason = null
+  const target = runs.abortNewest('interrupt')
+  if (target?.promise) await target.promise
   if (view.value !== 'conversation') view.value = 'conversation'
   const result = await executeTurn(
     { message: item.text, interrupt: true },
@@ -548,6 +645,39 @@ async function sendQueuedNow(item: QueuedMessage) {
   )
   interruptRestart = false
   await settleRun(result)
+}
+
+async function pauseAndInsert(item: QueuedMessage) {
+  queuePaused = false
+  const result = await pauseAndInsertQueued(item, {
+    remove: (queued) => {
+      queuedMessages.value = removeFromQueue(queuedMessages.value, queued.id)
+    },
+    restore: (queued) => {
+      queuedMessages.value = putFirst(queuedMessages.value, queued)
+    },
+    start: (queued) => executeTurn(
+      { message: queued.text, pause: true },
+      { localUser: queued.text, kind: 'pause-insert' },
+    ),
+    onAlreadySuspended: () => {
+      pushChatNotice('已有一个暂停中的任务，请先在卡片上继续它')
+    },
+  })
+  if (result === 'task_already_suspended' || result === 'turn_in_progress') return
+  await settleRun(result)
+}
+
+async function resumePausedTask(note?: string) {
+  const task = chatState.value.pausedTask
+  if (!task || chatState.value.busy) return
+  queuePaused = false
+  if (view.value !== 'conversation') view.value = 'conversation'
+  const request = resumeRequest(task, note)
+  await settleRun(await executeTurn(request.action, {
+    localUser: request.localUser,
+    kind: 'resume',
+  }))
 }
 
 function editQueuedMessage(value: { id: string; text: string }) {
@@ -631,7 +761,7 @@ onMounted(() => {
 })
 onUnmounted(() => {
   window.removeEventListener('tripflow:unauthorized', handleUnauthorized)
-  controller?.abort()
+  runs.abortAll('dispose')
   if (searchTimer) clearTimeout(searchTimer)
   if (toastTimer) clearTimeout(toastTimer)
 })
@@ -690,6 +820,7 @@ onUnmounted(() => {
             @stop="stopGenerating"
             @queue-edit="editQueuedMessage"
             @queue-delete="removeQueuedMessage"
+            @queue-pause-insert="pauseAndInsert"
             @queue-send-now="sendQueuedNow"
           />
         </div>
@@ -713,6 +844,13 @@ onUnmounted(() => {
             @undo="undoMemory"
             @retry="sendMessage"
           />
+          <PausedTaskCard
+            v-if="!conversationLoading && chatState.pausedTask"
+            :task="chatState.pausedTask"
+            :busy="chatState.busy"
+            @resume="resumePausedTask()"
+            @resume-note="resumePausedTask($event)"
+          />
           <Composer
             v-model="draft"
             :busy="chatState.busy"
@@ -722,6 +860,7 @@ onUnmounted(() => {
             @stop="stopGenerating"
             @queue-edit="editQueuedMessage"
             @queue-delete="removeQueuedMessage"
+            @queue-pause-insert="pauseAndInsert"
             @queue-send-now="sendQueuedNow"
           />
         </div>
@@ -777,7 +916,7 @@ onUnmounted(() => {
 .main { display: flex; min-width: 0; height: 100%; min-height: 0; flex-direction: column; overflow: hidden; background: var(--app-bg-content); }
 .workspace { display: flex; width: 100%; height: 0; min-width: 0; min-height: 0; flex: 1 1 0; overflow: hidden; }
 .main-content { display: flex; width: 100%; height: 100%; min-width: 0; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; }
-.main-content.conversation-view { display: grid; height: 100%; grid-template-rows: minmax(0, 1fr) auto; }
+.main-content.conversation-view { display: grid; height: 100%; grid-template-rows: minmax(0, 1fr) auto auto; }
 .page-shell { min-width: 0; min-height: 0; flex: 1; }
 .boot-screen { display: grid; height: 100%; place-items: center; align-content: center; gap: 12px; background: var(--app-bg-page); color: var(--app-text-tertiary); font-size: 11px; }
 .boot-mark { display: grid; width: 42px; height: 42px; place-items: center; border-radius: 13px; background: var(--app-bg-strong); color: var(--app-text-inverse); font-size: 18px; font-weight: 600; }
