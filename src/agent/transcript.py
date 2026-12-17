@@ -275,6 +275,7 @@ def assemble_topic_context(
 
     card_lines = [
         f"- {card.get('id')} | {card.get('title') or card.get('renderer') or '结果卡片'}"
+        + ("（旧需求下的结果）" if card.get("stale") else "")
         for card in (artifact_cards or [])
     ]
     state_text = _summary_state(travel_state)

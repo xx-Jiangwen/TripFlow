@@ -218,7 +218,7 @@ async def test_end_date_uses_days_max_and_state_keeps_days_min_max(trip_pool):
     assert params["days"] == 5 and params["days_min"] == 3 and params["days_max"] == 5
     await conversation.apply_topic_state(
         "range-owner", turn.conversation_id, topic["topic_id"],
-        params=params, turn_index=turn.turn_index + 1, source="test",
+        params=params, turn_index=turn.turn_index, source="test",
     )
     rows = await _sql(
         trip_pool, "SELECT start_date,end_date,travel_state FROM trips WHERE trip_id=%s",
@@ -236,7 +236,7 @@ async def test_end_date_uses_days_max_and_state_keeps_days_min_max(trip_pool):
     for raw_days, expected in (("3至5天", (3, 5)), ([3, 5], (3, 5))):
         applied, rejected, state_out = await conversation.apply_topic_state(
             "range-owner", turn.conversation_id, topic["topic_id"],
-            params={"days": raw_days}, turn_index=turn.turn_index + 2,
+            params={"days": raw_days}, turn_index=turn.turn_index,
             source="model-like", explicit_fields={"days"},
         )
         assert "days" in applied
@@ -245,7 +245,7 @@ async def test_end_date_uses_days_max_and_state_keeps_days_min_max(trip_pool):
         assert state_out["days_max"]["value"] == expected[1]
     applied_bad, rejected_bad, state_bad = await conversation.apply_topic_state(
         "range-owner", turn.conversation_id, topic["topic_id"],
-        params={"days": "many"}, turn_index=turn.turn_index + 3,
+        params={"days": "many"}, turn_index=turn.turn_index,
         source="model-like", explicit_fields={"days"},
     )
     assert "days" in rejected_bad

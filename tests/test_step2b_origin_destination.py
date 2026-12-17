@@ -113,28 +113,32 @@ async def test_ambiguous_destination_still_asks_but_bare_location_does_not(trip_
     user = "origin-ambiguity"
     cid, _ = await _seed_chengdu_topic(store, user)
     turn = await store.begin_turn(user, cid, "也想顺便去杭州")
-    resolved = await TurnResolver(
-        store,
-        ScriptedLLM([_resolver_reply(
-            rewritten="继续成都行程，也想顺便去杭州",
-        )]),
-    ).resolve(
-        user, cid, message="也想顺便去杭州",
-        turn_index=turn.turn_index, history=turn.history,
-    )
+    from src.agent.store import turn_index_context
+
+    with turn_index_context(turn.turn_index):
+        resolved = await TurnResolver(
+            store,
+            ScriptedLLM([_resolver_reply(
+                rewritten="继续成都行程，也想顺便去杭州",
+            )]),
+        ).resolve(
+            user, cid, message="也想顺便去杭州",
+            turn_index=turn.turn_index, history=turn.history,
+        )
     assert resolved.paused is True
     assert resolved.intent.ambiguity is not None
     assert resolved.intent.ambiguity.options == ["替换", "另开"]
 
-    await store.clear_pending_need_input(user, cid)
+    await store.clear_pending_need_input(user, cid, turn_index=turn.turn_index)
     bare_turn = await store.begin_turn(user, cid, "我在杭州")
-    bare = await TurnResolver(
-        store,
-        ScriptedLLM([_resolver_reply(kind="new_topic", rewritten="杭州")]),
-    ).resolve(
-        user, cid, message="我在杭州",
-        turn_index=bare_turn.turn_index, history=bare_turn.history,
-    )
+    with turn_index_context(bare_turn.turn_index):
+        bare = await TurnResolver(
+            store,
+            ScriptedLLM([_resolver_reply(kind="new_topic", rewritten="杭州")]),
+        ).resolve(
+            user, cid, message="我在杭州",
+            turn_index=bare_turn.turn_index, history=bare_turn.history,
+        )
     assert bare.paused is False
     assert bare.intent.kind == "continue"
     state = (await store.current_context(user, cid))["travel_state"]

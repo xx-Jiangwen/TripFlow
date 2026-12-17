@@ -120,6 +120,7 @@ memory → query_rewrite → intent → param_extract → travel_state
 | `search_attractions` | `agents/search_agent.py` | provider, `parsed` | `list[dict]` | 同上 |
 | `rag`（分支） | `agents/rag_agent.py`：`retrieve_guides` | `RAGStore`, `parsed`, `limit=5` | `list[KnowledgeChunk]` | 异常 → 写 `errors`，继续。**同步实现经 `asyncio.to_thread` 执行**。检索**按城市硬过滤**（Agent 3）：无该城市数据时返回空，不用其他城市结果填充 |
 | `knowledge`（解析层） | `knowledge/xhs_parser.py`：`load_xhs_docs` | `data/xhs_travel_dataset/posts.csv` | `list[KnowledgeDoc]` | 纯函数、只读快照。缺必要字段的行跳过；快照缺失 → `FileNotFoundError`（不静默返回空）。ID 为 `xhs:{城市}:{note_id}` |
+| `knowledge`（攻略检索） | `knowledge/search.py`：`search_guides` | `city`, `topic`, `top_k`, `dataset_dir` | `GuideSearchResult`（命中、摘要、卡片行） | 城市经 `resolve_dest` 归一化并硬过滤可用笔记；主题按标题 > 标签 > 正文加权排序；快照缺失 → `FileNotFoundError` |
 | `search_agent`（兼容入口） | `agents/search_agent.py` | `llm`, mcp, `parsed`, provider | `{flights,hotels,attractions}` | 串行调用上面三个函数。编排层已不再使用，保留给测试与外部调用方 |
 | `rag_agent`（兼容入口） | `agents/rag_agent.py` | `llm`, `RAGStore`, `parsed` | `list[KnowledgeChunk]`（≤5） | 等价于 `retrieve_guides(limit=5)` |
 | `aggregate_node` | `orchestrator.py` | `retrieval_reports`, 各分支产物 | `searches`, `knowledge` | **只聚合不判断**；无报告时返回 `{}` |
@@ -157,7 +158,7 @@ memory → query_rewrite → intent → param_extract → travel_state
 
 **`src/destinations.py` 是"目的地是否有资料支撑"的唯一判定**，`route_by_intent`、`plan_node`、`parse_agent`、`param_extract_node` 共用。放在独立模块是因为编排层与 `parse_agent` 都要用它，而 `orchestrator` 已 import `parse_agent`——反向 import 会成环。
 
-- **从数据推导，不手抄**：城市集合来自 `data/xhs_travel_dataset/cities.json`（`city`/`short`）+ `data/guides/*攻略.md`，当前 **34 个城市**。手抄的名单会与数据漂移且无人察觉——**那正是原缺陷的成因**。
+- **从数据推导，不手抄**：城市集合来自小红书快照的 `cities.json`（`city`/`short`）+ `data/guides/*攻略.md`，当前 **34 个城市**。`destinations.py` 现在通过 `knowledge/paths.py` 读取配置的 `knowledge.xhs_dir`（可由 `TRIPFLOW_XHS_DIR` 覆盖），相对路径始终以仓库根目录解析。手抄的名单会与数据漂移且无人察觉——**那正是原缺陷的成因**。
 - **匹配规则**：剥掉行政区后缀、再剥掉一层省名前缀，然后要求结果**恰好等于**一个受支持城市名。**不做包含匹配**。
 - **为什么必须由代码判定**：原实现把白名单只写在 `parse_agent` 的 SYSTEM_PROMPT 里（代码里 `ParsedConstraint(**data)` 直接返回，无任何校验），而 `param_extract` 那条路**连提示词都没有白名单**。**提示词只是建议，模型可以不遵守**：实测 `param_extract("火星玩3天")` 5 次里 1 次放行 `dest='火星'`，planner 随即编出《火星三日地表探索概念行程》（`llm:推理` 来源能通过核验、状态还是 `partial`）。
 - **闸门位置**：路由层（本轮决策）+ `plan_node`（真正会编内容的地方）+ `parse_agent`（模型层）。只放路由层不够——state 可能来自历史或测试。
@@ -612,10 +613,35 @@ ToolOutcome {
 | `memory_applied` | `[{id, category, value, text}]` — 本轮生效（新建或追加证据）的记忆，`text` 为 `human_value(category, value)`（如「不吃海鲜」）；只要应用了记忆就发送，不依赖已记住提示是否追加；前端每条渲染一张撤销卡片，显示「已记住：`text`」；回答记忆问题的宿主轮次不产生新卡片 |
 | `confirm_required` | `{call_id, plugin, tool, args, description}` |
 | `auth_required` | `{plugin, display_name}` |
-| `done` | `{reason: completed\|need_input\|confirm\|max_steps\|deadline}` |
+| `done` | `{reason: completed\|need_input\|confirm\|max_steps\|deadline\|interrupted\|stopped}` |
 | `error` | `{code, message}` |
 
-### 7.5 用户插件的后端契约
+### 7.5 单活轮次、取消、围栏与结果来源
+
+- 每个会话在服务进程内最多有一个活动轮次。普通 `POST /api/agent/chat`
+  在同一会话已有活动轮次时返回 `409 turn_in_progress`，不会先建立 SSE。
+- 请求体可带 `interrupt: true`，但必须同时带 `message`。服务会以
+  `superseded` 取消旧轮次并短暂等待关闭；旧流以
+  `done {reason: "interrupted"}` 结束，新轮次随后启动。
+- `POST /api/agent/chat/cancel` 接收 `{session_id}`，需要登录和 CSRF，且会话
+  必须属于调用者。它不等待关闭，返回
+  `{cancelled: bool, turn_index: int|null}`；活动轮次以
+  `done {reason: "stopped"}` 结束。
+- SSE 生产者由独立任务拥有；客户端断开只会取消该任务，不会取消整轮的服务端
+  所有权。断开、取消和完成都会先尝试持久化本轮已有消息，再释放注册项。
+- `conversations.fence_turn` 记录最新允许写入的轮次。轮次级写入在同一事务中
+  先对会话行执行 `FOR SHARE`，`fence_turn` 不匹配即抛 `turn_fenced`。因此被取消
+  轮次的迟到 artifact、pending、topic/state 写入无法落到下一轮；`finish_turn`
+  仍可保存该轮自己的消息行。
+- artifact `provenance` 新增
+  `{trip_id, state_version, constraints}`。`constraints` 是 renderer 所依赖
+  TravelState 字段**值**的短哈希，FieldValue 的 status/source/turn 元数据不参与；
+  POI 结果同时依赖 `dest` 与 `interests`。卡片只在 `trip_id` 相同且
+  `constraints` 仍匹配当前状态时可作为 `previous_itinerary` 或锁定项；否则列表
+  标 `stale`，上下文标“（旧需求下的结果）”，`artifact_get` 加旧需求警告，
+  锁定返回 409。缺少 `constraints` 的旧卡片返回“缺少需求标记”，不冒充旧需求。
+
+### 7.6 用户插件的后端契约
 
 - 输入表单：名称、中英展示名/简介、远程 MCP URL、认证方式（无 / 请求头 token）、
   头名、可选前缀、token 字段名、技能 description/instructions、挂载 Agent。
@@ -635,7 +661,7 @@ ToolOutcome {
 .venv/bin/python -m evals.run_step3b_evals --self-test-broken  # 预期 exit 1
 ```
 
-### 7.6 远端 MCP 超时、重试与错误映射
+### 7.7 远端 MCP 超时、重试与错误映射
 
 `ai.TripFlow/plugin.json` 的 server 字段：
 
@@ -669,7 +695,7 @@ HTTP 401/403、JSON-RPC `error`、`isError` 或首个有数据响应立即结束
 非 stateless 服务继续使用 SDK initialize+call；只有 idempotent 工具在
 `attemptTimeoutS` 超时后重试，最多 3 次，受 `totalTimeoutS` 限制。
 
-### 7.7 结果缓存与额度保护
+### 7.8 结果缓存与额度保护
 
 工具可声明 `cache: {"ttlS": 1800}`，但仅 idempotent 工具有效，默认关闭。缓存为
 进程内 200 条总上限的 LRU，key 为：
@@ -697,7 +723,7 @@ loop 还用每轮 plugin lock + blocked-plugin 表阻止同一轮第二次调用
 和所有链接/价格。JSON 顶层 `error` 非空时映射 ERROR；认证字样映射 NEEDS_AUTH，
 错误消息中的已存凭据与 token 形态内容必须脱敏。EMPTY 只表示真正空结果。
 
-### 7.8 逐轮可观测性契约（2026-12-14）
+### 7.9 逐轮可观测性契约（2026-12-14）
 
 每个通过身份、CSRF 与请求体校验并进入 `POST /api/agent/chat` 生命周期的请求，
 在 `agent_turn_traces` 恰好写入一行。`message`、`confirm`、`lock`、`refresh` 分别

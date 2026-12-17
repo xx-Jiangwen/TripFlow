@@ -1111,9 +1111,12 @@ async def test_pending_slots_do_not_clobber_each_other(trip_pool):
     conversation = MySQLConversationStore(trip_pool)
     turn = await conversation.begin_turn("slot-owner", None, "hello")
     cid = turn.conversation_id
-    await conversation.set_pending_need_input("slot-owner", cid, {
-        "slot": "date", "question": "哪天出发？", "options": ["明天"],
-    })
+    await conversation.set_pending_need_input(
+        "slot-owner", cid, {
+            "slot": "date", "question": "哪天出发？", "options": ["明天"],
+        },
+        turn_index=turn.turn_index,
+    )
     stored = await conversation.set_pending_memory_question("slot-owner", cid, {
         "question": "要改成新的，还是两条都留？", "options": ["改成新的", "两条都留"],
         "existing_id": "old", "new_id": "new",
@@ -1121,16 +1124,21 @@ async def test_pending_slots_do_not_clobber_each_other(trip_pool):
     assert stored is False
     assert (await conversation.get_pending_need_input("slot-owner", cid))["question"] == "哪天出发？"
 
-    await conversation.clear_pending_need_input("slot-owner", cid)
+    await conversation.clear_pending_need_input(
+        "slot-owner", cid, turn_index=turn.turn_index,
+    )
     stored = await conversation.set_pending_memory_question("slot-owner", cid, {
         "question": "要改成新的，还是两条都留？", "options": ["改成新的", "两条都留"],
         "existing_id": "old", "new_id": "new",
     })
     assert stored is True
     # A resolver question cannot overwrite a pending memory question.
-    await conversation.set_pending_need_input("slot-owner", cid, {
-        "slot": "date", "question": "哪天出发？", "options": ["明天"],
-    })
+    await conversation.set_pending_need_input(
+        "slot-owner", cid, {
+            "slot": "date", "question": "哪天出发？", "options": ["明天"],
+        },
+        turn_index=turn.turn_index,
+    )
     pending = await conversation.get_pending_memory_question("slot-owner", cid)
     assert pending and pending["kind"] == "memory"
     taken = await conversation.take_pending_memory_question("slot-owner", cid)

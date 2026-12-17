@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
 import { ArrowUp, ChevronDown, Plug, Square } from '@lucide/vue'
+import type { QueuedMessage } from '../../stores/queue'
 
 interface PluginChoice {
   id: string
@@ -15,11 +16,13 @@ const props = withDefaults(
     modelValue: string
     busy?: boolean
     plugins?: PluginChoice[]
+    queued?: QueuedMessage[]
     placeholder?: string
   }>(),
   {
     busy: false,
     plugins: () => [],
+    queued: () => [],
     placeholder: '想去哪里？告诉我日期、人数和偏好',
   },
 )
@@ -27,10 +30,16 @@ const emit = defineEmits<{
   'update:modelValue': [value: string]
   send: [value: string]
   stop: []
+  'queue-edit': [value: { id: string; text: string }]
+  'queue-delete': [id: string]
+  'queue-pause-insert': [item: QueuedMessage]
+  'queue-send-now': [item: QueuedMessage]
 }>()
 
 const input = ref<HTMLTextAreaElement | null>(null)
 const slashOpen = ref(false)
+const editingId = ref<string | null>(null)
+const editingText = ref('')
 const enabledPlugins = computed(() => props.plugins.filter(
   (plugin) => plugin.enabled && (!plugin.requires_auth || plugin.connected),
 ))
@@ -59,9 +68,26 @@ function keydown(event: KeyboardEvent) {
 
 function send() {
   const value = props.modelValue.trim()
-  if (!value || props.busy) return
+  if (!value) return
   slashOpen.value = false
   emit('send', value)
+}
+
+function startEdit(item: QueuedMessage) {
+  editingId.value = item.id
+  editingText.value = item.text
+}
+
+function saveEdit() {
+  if (!editingId.value || !editingText.value.trim()) return
+  emit('queue-edit', { id: editingId.value, text: editingText.value })
+  editingId.value = null
+  editingText.value = ''
+}
+
+function cancelEdit() {
+  editingId.value = null
+  editingText.value = ''
 }
 
 function insertPlugin(name: string) {
@@ -81,6 +107,34 @@ defineExpose({ focus })
 <template>
   <div class="composer-shell">
     <div class="composer">
+      <div v-if="queued.length" class="queued-list">
+        <p>已排队 · {{ queued.length }}</p>
+        <div v-for="item in queued" :key="item.id" class="queued-item">
+          <template v-if="editingId === item.id">
+            <input
+              v-model="editingText"
+              aria-label="编辑排队消息"
+              @keydown.enter.prevent="saveEdit"
+              @keydown.esc="cancelEdit"
+            />
+            <button type="button" class="queued-action primary" @click="saveEdit">保存</button>
+            <button type="button" class="queued-action" @click="cancelEdit">取消</button>
+          </template>
+          <template v-else>
+            <span>{{ item.text }}</span>
+            <button type="button" class="queued-action" @click="startEdit(item)">编辑</button>
+            <button type="button" class="queued-action" @click="emit('queue-delete', item.id)">删除</button>
+            <button
+              type="button"
+              class="queued-action"
+              @click="emit('queue-pause-insert', item)"
+            >
+              暂停并插入
+            </button>
+            <button type="button" class="queued-action primary" @click="emit('queue-send-now', item)">立即发送</button>
+          </template>
+        </div>
+      </div>
       <div class="composer-box">
         <div class="input-wrap">
           <textarea
@@ -113,13 +167,20 @@ defineExpose({ focus })
             <button
               type="button"
               class="send"
-              :class="{ stop: busy }"
-              :disabled="!busy && !modelValue.trim()"
-              :aria-label="busy ? '停止生成' : '发送'"
-              @click="busy ? emit('stop') : send()"
+              :disabled="!modelValue.trim()"
+              aria-label="发送"
+              @click="send()"
             >
-              <Square v-if="busy" :size="12" fill="currentColor" />
-              <ArrowUp v-else :size="17" />
+              <ArrowUp :size="17" />
+            </button>
+            <button
+              v-if="busy"
+              type="button"
+              class="send stop"
+              aria-label="停止生成"
+              @click="emit('stop')"
+            >
+              <Square :size="12" fill="currentColor" />
             </button>
           </div>
         </div>
@@ -140,6 +201,43 @@ defineExpose({ focus })
   box-shadow: var(--app-shadow-float);
   container-type: inline-size;
 }
+.queued-list {
+  display: grid;
+  gap: 4px;
+  padding: 10px 14px 8px;
+  border-bottom: 1px solid var(--app-border);
+}
+.queued-list > p { margin: 0 4px 2px; color: var(--app-text-tertiary); font-size: 10px; }
+.queued-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto auto auto;
+  align-items: center;
+  gap: 7px;
+  padding: 4px;
+  color: var(--app-text-secondary);
+  font-size: 11px;
+}
+.queued-item > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queued-item input {
+  min-width: 0;
+  padding: 5px 7px;
+  border: 1px solid var(--app-border);
+  border-radius: var(--app-radius-md);
+  outline: none;
+  background: var(--app-bg-content);
+  color: var(--app-text-primary);
+  font: inherit;
+}
+.queued-action {
+  padding: 4px 6px;
+  border-radius: var(--app-radius-md);
+  background: transparent;
+  color: var(--app-text-tertiary);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.queued-action:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
+.queued-action.primary { color: var(--app-text-primary); font-weight: 500; }
 .composer-box {
   position: relative;
   display: flex;

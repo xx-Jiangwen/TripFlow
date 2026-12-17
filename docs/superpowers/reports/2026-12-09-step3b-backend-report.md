@@ -420,7 +420,7 @@ token value in `mcp_url`, `token_schema`, errors or SSE.
 - `tests/test_step3b_user_plugins.py`
 - `docs/superpowers/specs/2026-12-08-chat-plugin-agent-design.md` §4.2, §5.1,
   §5.2, §5.3, §5.4
-- `docs/AGENT_CONTRACTS.md` §7.6
+- `docs/AGENT_CONTRACTS.md` §7.7
 
 No commit or migration was created.
 
@@ -547,7 +547,7 @@ stateless calls.
 - `tests/test_agent_host.py`
 - `tests/test_step3b_user_plugins.py`
 - `docs/superpowers/specs/2026-12-08-chat-plugin-agent-design.md` §4.2, §5
-- `docs/AGENT_CONTRACTS.md` §7.6
+- `docs/AGENT_CONTRACTS.md` §7.7
 - this report
 
 The Ctrip skill and error normalization remain unchanged from the prior
@@ -678,7 +678,7 @@ The exported custom package was also rechecked after adding the default
 - `tests/test_step2_agent.py`
 - `tests/test_ctrip_hedged.py`
 - `docs/superpowers/specs/2026-12-08-chat-plugin-agent-design.md` §4.2, §5, §11.1
-- `docs/AGENT_CONTRACTS.md` §7.4, §7.6, §7.7
+- `docs/AGENT_CONTRACTS.md` §7.4, §7.7, §7.8
 - this report
 
 No commit or migration was created.

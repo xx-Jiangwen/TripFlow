@@ -11,7 +11,12 @@ planner 随即编出《火星三日地表探索概念行程》，来源标 `llm:
 """
 
 import json
+import logging
 from pathlib import Path
+
+from src.knowledge.paths import xhs_available, xhs_dir
+
+logger = logging.getLogger("tripflow")
 
 # 行政区后缀。归一化时剥掉，让"北京/北京市"指向同一个城市。
 _ADMIN_SUFFIXES = (
@@ -55,7 +60,8 @@ def _load_data() -> tuple[frozenset[str], tuple[str, ...]]:
     cities: set[str] = set()
     provinces: list[str] = []
 
-    p = _DATA_DIR / "xhs_travel_dataset" / "cities.json"
+    dataset = xhs_dir()
+    p = dataset / "cities.json"
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -80,6 +86,12 @@ def _load_data() -> tuple[frozenset[str], tuple[str, ...]]:
         if city:
             cities.add(city)
 
+    if not xhs_available():
+        logger.warning(
+            "[knowledge] XHS 采集快照缺失，仅加载 %d 个城市: %s",
+            len(cities),
+            dataset,
+        )
     if not cities:
         return _FALLBACK, tuple(provinces)
     return frozenset(cities), tuple(provinces)

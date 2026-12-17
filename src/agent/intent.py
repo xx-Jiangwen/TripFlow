@@ -26,6 +26,11 @@ class Ambiguity(BaseModel):
     options: list[str] = Field(default_factory=list)
 
 
+class GuideQuery(BaseModel):
+    city: str
+    topic: str | None = None
+
+
 class TurnIntent(BaseModel):
     kind: IntentKind
     topic_id: str | None = None
@@ -37,6 +42,7 @@ class TurnIntent(BaseModel):
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     source: IntentSource = "rule"
     ambiguity: Ambiguity | None = None
+    guide_queries: list[GuideQuery] = Field(default_factory=list)
     trace: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("rewritten")
@@ -55,6 +61,7 @@ class TurnIntent(BaseModel):
             "needs_history": self.needs_history,
             "confidence": self.confidence,
             "ambiguity": self.ambiguity.model_dump() if self.ambiguity else None,
+            "guide_queries": [query.model_dump() for query in self.guide_queries],
         }
 
 

@@ -30,6 +30,15 @@ export interface Artifact {
   turn_index?: number
 }
 
+export interface PausedTask {
+  task_id: string
+  origin_text: string
+  version: number
+  status: 'SUSPENDED' | 'RESUMING' | 'COMPLETED' | 'FAILED' | 'CANCELED'
+  resume_count: number
+  max_resume_count: number
+}
+
 export interface ToolStep {
   callId: string
   parentCallId: string | null
@@ -84,6 +93,7 @@ export interface ChatState {
   stopped: boolean
   feed: ChatItem[]
   error: string | null
+  pausedTask: PausedTask | null
 }
 
 export interface ConversationSummary {
@@ -144,10 +154,18 @@ export interface ConversationDetail {
     artifact_id: string
     item_index: number
   }>
+  paused_task?: PausedTask | null
 }
 
 export function emptyChatState(): ChatState {
-  return { sessionId: null, busy: false, stopped: false, feed: [], error: null }
+  return {
+    sessionId: null,
+    busy: false,
+    stopped: false,
+    feed: [],
+    error: null,
+    pausedTask: null,
+  }
 }
 
 export function normalizeToolStatus(raw: unknown): ToolStatus {

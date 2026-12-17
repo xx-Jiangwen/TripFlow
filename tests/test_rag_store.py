@@ -1,10 +1,15 @@
 # tests/test_rag_store.py
 import pytest
 
+from src.knowledge.paths import xhs_available
 from src.rag_store import RAGStore
 
 # 只用手写攻略目录，避免测试依赖 488MB 采集快照
 GUIDES = "data/guides"
+requires_snapshot = pytest.mark.skipif(
+    not xhs_available(),
+    reason="XHS snapshot unavailable (set TRIPFLOW_XHS_DIR)",
+)
 
 
 def test_index_and_search():
@@ -72,6 +77,7 @@ def test_xhs_docs_are_indexed():
     assert store.collection.count() > 3   # 手写 2 篇不足此数，必有采集数据
 
 
+@requires_snapshot
 def test_xhs_search_returns_traceable_source():
     """采集笔记结果必须带可追溯来源。"""
     store = RAGStore(guide_dir=GUIDES)
@@ -85,6 +91,7 @@ def test_xhs_search_returns_traceable_source():
         assert c.metadata.get("author")
 
 
+@requires_snapshot
 def test_xhs_and_guides_coexist():
     """国内城市走采集数据、东京大阪走手写攻略，两条来源都能命中。"""
     store = RAGStore(guide_dir=GUIDES)
@@ -92,6 +99,7 @@ def test_xhs_and_guides_coexist():
     assert store.search("东京", "美食")[0].src.endswith(".md")
 
 
+@requires_snapshot
 def test_thin_notes_are_not_indexed():
     """正文过薄的笔记不作为攻略依据进索引，避免拿口号当依据。"""
     from src.knowledge import load_xhs_docs
@@ -121,6 +129,7 @@ def test_missing_xhs_snapshot_degrades_gracefully():
 
 
 @pytest.mark.parametrize("city", ["成都", "北京", "上海"])
+@requires_snapshot
 def test_multiple_xhs_cities_are_filterable(city):
     store = RAGStore(guide_dir=GUIDES)
     results = store.search(city, "美食")

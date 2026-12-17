@@ -61,6 +61,150 @@ def _resolver_json(kind: str = "continue", *, topic_id=None, rewritten="",
 
 
 @pytest.mark.asyncio
+async def test_model_switch_to_current_topic_is_treated_as_continue(trip_pool):
+    from src.agent.store import turn_index_context
+
+    store = MySQLConversationStore(trip_pool)
+    user = "switch-current-topic"
+    first = await store.begin_turn(user, None, "先聊聊")
+    topic = await store.create_topic(
+        user, first.conversation_id, turn_index=first.turn_index,
+        title="日常", destination=None,
+    )
+    await store.finish_turn(
+        user, first.conversation_id, first.turn_index,
+        [{"role": "assistant", "content": "好", "tool_calls": None}],
+        topic_id=topic["topic_id"], trip_id=None,
+    )
+    second = await store.begin_turn(user, first.conversation_id, "算了，改去杭州")
+    llm = ScriptedLLM([
+        _resolver_json(
+            "switch_topic",
+            topic_id=topic["topic_id"],
+            rewritten="改去杭州",
+        ),
+    ])
+
+    with turn_index_context(second.turn_index):
+        resolved = await TurnResolver(store, llm).resolve(
+            user, first.conversation_id,
+            message="算了，改去杭州", turn_index=second.turn_index,
+            history=second.history,
+        )
+
+    assert resolved.intent.kind == "continue"
+    assert resolved.topic["topic_id"] == topic["topic_id"]
+    state = (await store.current_context(user, first.conversation_id))["travel_state"]
+    assert state["dest"]["value"] == "杭州"
+
+
+@pytest.mark.asyncio
+async def test_resolver_attaches_guide_plan_on_every_path(trip_pool):
+    from src.agent.intent import GuideQuery
+    from src.agent.store import turn_index_context
+
+    store = MySQLConversationStore(trip_pool)
+
+    async def resolve_plan(user: str, message: str, llm: ScriptedLLM):
+        turn = await store.begin_turn(user, None, message)
+        with turn_index_context(turn.turn_index):
+            resolved = await TurnResolver(store, llm).resolve(
+                user,
+                turn.conversation_id,
+                message=message,
+                turn_index=turn.turn_index,
+                history=turn.history,
+            )
+        return resolved
+
+    model_llm = ScriptedLLM([
+        _resolver_json("continue", rewritten="介绍一下成都和杭州"),
+    ])
+    model = await resolve_plan(
+        "guide-plan-model", "介绍一下成都和杭州", model_llm,
+    )
+    assert model.intent.source == "model"
+    assert model.intent.guide_queries == [
+        GuideQuery(city="成都"), GuideQuery(city="杭州"),
+    ]
+
+    fallback_llm = ScriptedLLM([RuntimeError("resolver unavailable")])
+    fallback = await resolve_plan(
+        "guide-plan-fallback", "介绍一下成都和杭州", fallback_llm,
+    )
+    assert fallback.intent.source == "fallback"
+    assert [query.city for query in fallback.intent.guide_queries] == ["成都", "杭州"]
+
+    pending_user = "guide-plan-pending"
+    first = await store.begin_turn(pending_user, None, "问日期")
+    await store.finish_turn(
+        pending_user, first.conversation_id, first.turn_index,
+        [{"role": "assistant", "content": "哪天出发？", "tool_calls": None}],
+    )
+    await store.set_pending_need_input(
+        pending_user,
+        first.conversation_id,
+        {"slot": "start_date", "question": "哪天出发？", "options": []},
+        turn_index=first.turn_index,
+    )
+    pending_turn = await store.begin_turn(
+        pending_user, first.conversation_id, "12月20日介绍一下成都和杭州",
+    )
+    pending_llm = ScriptedLLM([])
+    with turn_index_context(pending_turn.turn_index):
+        pending = await TurnResolver(store, pending_llm).resolve(
+            pending_user,
+            first.conversation_id,
+            message="12月20日介绍一下成都和杭州",
+            turn_index=pending_turn.turn_index,
+            history=pending_turn.history,
+        )
+    assert pending.intent.kind == "answer_pending"
+    assert pending_llm.calls == []
+    assert [query.city for query in pending.intent.guide_queries] == ["成都", "杭州"]
+
+    switch_user = "guide-plan-switch"
+    switch_store = MySQLConversationStore(trip_pool)
+    start = await switch_store.begin_turn(switch_user, None, "成都行程")
+    await switch_store.create_topic(
+        switch_user, start.conversation_id, turn_index=start.turn_index,
+        title="成都行程", destination="成都",
+    )
+    await switch_store.finish_turn(
+        switch_user, start.conversation_id, start.turn_index,
+        [{"role": "assistant", "content": "好", "tool_calls": None}],
+    )
+    second = await switch_store.begin_turn(
+        switch_user, start.conversation_id, "大阪行程",
+    )
+    await switch_store.create_topic(
+        switch_user, start.conversation_id, turn_index=second.turn_index,
+        title="大阪行程", destination="大阪",
+    )
+    await switch_store.finish_turn(
+        switch_user, start.conversation_id, second.turn_index,
+        [{"role": "assistant", "content": "好", "tool_calls": None}],
+    )
+    switch_turn = await switch_store.begin_turn(
+        switch_user, start.conversation_id, "介绍一下杭州和成都",
+    )
+    switch_llm = ScriptedLLM([])
+    with turn_index_context(switch_turn.turn_index):
+        switched = await TurnResolver(switch_store, switch_llm).resolve(
+            switch_user,
+            start.conversation_id,
+            message="介绍一下杭州和成都",
+            turn_index=switch_turn.turn_index,
+            history=switch_turn.history,
+        )
+    assert switched.intent.kind == "switch_topic"
+    assert switch_llm.calls == []
+    assert switched.intent.guide_queries == [
+        GuideQuery(city="杭州"), GuideQuery(city="成都"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_pending_date_short_answer_is_rule_only_and_template_rewritten(trip_pool):
     store = MySQLConversationStore(trip_pool)
     user = "resolver-date"
@@ -77,13 +221,16 @@ async def test_pending_date_short_answer_is_rule_only_and_template_rewritten(tri
     await store.set_pending_need_input(user, first.conversation_id, {
         "topic_id": topic["topic_id"], "slot": "start_date",
         "question": "多久去", "options": [],
-    })
+    }, turn_index=first.turn_index)
     second = await store.begin_turn(user, first.conversation_id, "12.21号")
     model = ScriptedLLM([])
-    resolved = await TurnResolver(store, model).resolve(
-        user, first.conversation_id,
-        message="12.21号", turn_index=second.turn_index, history=second.history,
-    )
+    from src.agent.store import turn_index_context
+
+    with turn_index_context(second.turn_index):
+        resolved = await TurnResolver(store, model).resolve(
+            user, first.conversation_id,
+            message="12.21号", turn_index=second.turn_index, history=second.history,
+        )
 
     assert model.calls == []
     assert resolved.intent.kind == "answer_pending"
@@ -378,10 +525,12 @@ async def test_topic_blocks_merge_ranges_strip_state_and_refuse_stale_write(trip
     assert await store.save_topic_block(
         user, turn.conversation_id, created["topic_id"],
         result.block.model_dump(mode="json"), expected_version=0,
+        turn_index=turn.turn_index,
     )
     assert not await store.save_topic_block(
         user, turn.conversation_id, created["topic_id"],
         result.block.model_dump(mode="json"), expected_version=0,
+        turn_index=turn.turn_index,
     )
 
 
@@ -404,17 +553,49 @@ async def test_topic_summary_failure_degrades_to_index_and_does_not_throw(trip_p
         user, turn.conversation_id, turn_index=turn.turn_index,
         title="东京旅行", destination="东京",
     )
-    schedule_topic_summary(
-        store, ScriptedLLM([RuntimeError("summary down")]),
-        user_id=user, conversation_id=turn.conversation_id,
-        topic=created,
-        evicted_rows=[_row(1, 0, "user", "东京第一天探店。")],
-        travel_state={"dest": {"value": "东京", "status": "user_provided"}},
-    )
+    from src.agent.store import turn_index_context
+
+    with turn_index_context(turn.turn_index):
+        schedule_topic_summary(
+            store, ScriptedLLM([RuntimeError("summary down")]),
+            user_id=user, conversation_id=turn.conversation_id,
+            topic=created,
+            evicted_rows=[_row(1, 0, "user", "东京第一天探店。")],
+            travel_state={"dest": {"value": "东京", "status": "user_provided"}},
+        )
     await wait_background_summaries()
     context = await store.resolver_context(user, turn.conversation_id)
     block = next(topic for topic in context.topics if topic["topic_id"] == created["topic_id"])["block"]
     assert block["degraded_index"] == ["第 1 轮：东京第一天探店。"]
+
+
+@pytest.mark.asyncio
+async def test_fenced_background_summary_is_logged_instead_of_escaping(caplog):
+    from src.agent.store import TurnFenced
+
+    class FencedStore:
+        async def save_topic_block(self, *_args, **_kwargs):
+            raise TurnFenced("new turn began")
+
+        async def save_topic_index(self, *_args, **_kwargs):
+            raise TurnFenced("new turn began")
+
+    task = schedule_topic_summary(
+        FencedStore(),
+        ScriptedLLM([json.dumps({
+            "decisions": ["保留东京"],
+            "rejected": [],
+            "open_questions": [],
+        }, ensure_ascii=False)]),
+        user_id="fenced-summary",
+        conversation_id="conversation",
+        topic={"topic_id": "topic", "title": "东京", "trip_id": None},
+        evicted_rows=[_row(1, 0, "user", "东京第一天")],
+        travel_state=None,
+    )
+    assert task is not None
+    await task
+    assert "fenced summary write refused" in caplog.text
 
 
 @pytest.mark.asyncio

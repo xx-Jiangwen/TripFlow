@@ -7,6 +7,7 @@
 
 import pytest
 
+from src.knowledge.paths import xhs_available, xhs_dir
 from src.knowledge.xhs_parser import (
     INDEX_VERSION,
     SNAPSHOT_DATE,
@@ -18,7 +19,11 @@ from src.knowledge.xhs_parser import (
     parse_post_row,
 )
 
-CITY_MD = "data/xhs_travel_dataset"
+CITY_MD = xhs_dir()
+requires_snapshot = pytest.mark.skipif(
+    not xhs_available(),
+    reason="XHS snapshot unavailable (set TRIPFLOW_XHS_DIR)",
+)
 
 
 # --- 字段解析 ---
@@ -166,12 +171,14 @@ def test_searchable_text_includes_title_tags_body():
 
 # --- 真实快照导入 ---
 
+@requires_snapshot
 def test_loads_all_docs_from_real_snapshot():
     docs = load_xhs_docs(CITY_MD)
     assert len(docs) == 160
     assert len({d.city for d in docs}) == 32
 
 
+@requires_snapshot
 def test_cross_listed_note_is_preserved_for_both_cities():
     """同一 note_id 在两个城市下都要保留——两个城市都是它真实的适用对象。"""
     docs = load_xhs_docs(CITY_MD)
@@ -181,6 +188,7 @@ def test_cross_listed_note_is_preserved_for_both_cities():
     assert len({d.doc_id for d in dup}) == 2   # ID 不同，不互相覆盖
 
 
+@requires_snapshot
 def test_load_is_idempotent():
     """重复调用不产生副作用——索引才能随时从原始快照重建。"""
     a = load_xhs_docs(CITY_MD)
@@ -188,11 +196,13 @@ def test_load_is_idempotent():
     assert [d.doc_id for d in a] == [d.doc_id for d in b]
 
 
+@requires_snapshot
 def test_all_doc_ids_are_unique():
     docs = load_xhs_docs(CITY_MD)
     assert len({d.doc_id for d in docs}) == len(docs)
 
 
+@requires_snapshot
 def test_every_doc_has_provenance():
     """每篇都必须可溯源到原文链接与作者——这是"证据可追溯"的底线。"""
     docs = load_xhs_docs(CITY_MD)
@@ -204,6 +214,7 @@ def test_every_doc_has_provenance():
         assert d.index_version == INDEX_VERSION
 
 
+@requires_snapshot
 def test_no_doc_has_empty_body_in_snapshot():
     """快照中不存在无正文记录——但图片型分支仍需由 classify 覆盖。
 
@@ -214,6 +225,7 @@ def test_no_doc_has_empty_body_in_snapshot():
     assert all(d.body.strip() for d in docs)
 
 
+@requires_snapshot
 def test_snapshot_has_both_thin_and_ok_docs():
     """真实数据同时含可用与过薄笔记——过滤逻辑才有实际意义。"""
     docs = load_xhs_docs(CITY_MD)

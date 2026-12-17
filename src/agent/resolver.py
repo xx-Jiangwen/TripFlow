@@ -16,6 +16,7 @@ from src.agents.json_utils import extract_json
 from src.destinations import SUPPORTED_CITIES, resolve_dest
 from src.state.travel_state import TravelState
 
+from .guide_intent import guide_queries
 from .travel_state import (
     AgentTravelState,
     day_max_value,
@@ -530,6 +531,7 @@ class TurnResolver:
             pending = None
         current = ctx.current_topic
         switched = False
+        planned_queries = guide_queries(message)
 
         pending_answer = self._pending_answer(pending, message, ctx.conversation_date)
         if pending_answer:
@@ -625,6 +627,7 @@ class TurnResolver:
                             current, ctx.topics, ctx.conversation_date,
                         )
 
+        intent.guide_queries = planned_queries
         if not pending_answer:
             rewrite, rejected = guard_rewrite(
                 intent.rewritten, message, history,
@@ -872,8 +875,15 @@ class TurnResolver:
             topic_id = output.topic_id
             if topic_id is None and current is not None and output.kind in ("continue", "switch_topic"):
                 topic_id = current["topic_id"]
+            kind = output.kind
+            if (
+                kind == "switch_topic"
+                and current is not None
+                and topic_id == current["topic_id"]
+            ):
+                kind = "continue"
             return TurnIntent(
-                kind=output.kind, topic_id=topic_id,
+                kind=kind, topic_id=topic_id,
                 rewritten=output.rewritten or message,
                 related=related, needs_history=output.needs_history,
                 confidence=output.confidence, source="model",

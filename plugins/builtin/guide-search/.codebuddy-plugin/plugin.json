@@ -1,0 +1,26 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "guide-search",
+  "version": "1.0.0",
+  "description": "按城市与主题检索小红书城市攻略采集快照，返回带作者与原文链接的笔记",
+  "author": { "name": "TripFlow" },
+  "keywords": ["travel", "guide", "xiaohongshu"],
+  "extensions": {
+    "ai.workbuddy": {
+      "schemaVersion": "1.0.0",
+      "display": {
+        "displayName": { "zh": "攻略搜索", "en": "Guide Search" },
+        "description": { "zh": "查询城市怎么玩、拍照、美食、避雷等攻略笔记", "en": "Search city guide notes for things to do, food, photos and pitfalls" }
+      },
+      "connectors": [
+        {
+          "id": "guide-search.guides",
+          "name": "guides",
+          "displayName": { "zh": "攻略搜索服务", "en": "Guide search service" },
+          "description": { "zh": "提供 search_guides 工具", "en": "Provides search_guides" },
+          "provider": "TripFlow-xhs"
+        }
+      ]
+    }
+  }
+}

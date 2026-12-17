@@ -21,6 +21,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from src.knowledge.paths import xhs_dir
+
 # 数据快照日期。写进每条文档的元信息，保证评估结果可追溯到具体数据版本。
 SNAPSHOT_DATE = "2026-11-01"
 
@@ -229,7 +231,7 @@ def parse_post_row(row: dict) -> KnowledgeDoc | None:
 
 
 def default_dataset_path() -> Path:
-    return Path("data/xhs_travel_dataset")
+    return xhs_dir()
 
 
 def load_xhs_docs(dataset_dir: str | Path | None = None) -> list[KnowledgeDoc]:

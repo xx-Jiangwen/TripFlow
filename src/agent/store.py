@@ -19,7 +19,8 @@ import asyncio
 import json
 import logging
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
@@ -36,6 +37,9 @@ from src.agent.travel_state import (
     normalize_day_params,
 )
 
+from .provenance import artifact_is_stale, constraints_fingerprint
+from .turns import TaskAlreadySuspended, TaskConflict
+
 logger = logging.getLogger("tripflow")
 
 HISTORY_TURNS = 40          # rows loaded per turn; the token budget trims further
@@ -49,6 +53,59 @@ class SessionStoreUnavailable(TripError):
 
 class ConversationNotFound(NotFound):
     pass
+
+
+class TurnFenced(TripError):
+    code = "turn_fenced"
+    http_status = 409
+
+
+_TASK_SELECT = (
+    "SELECT task_id, conversation_id, user_id, "
+    "CASE WHEN status='SUSPENDED' AND suspend_deadline <= CURRENT_TIMESTAMP(3) "
+    "THEN 'CANCELED' ELSE status END AS status, "
+    "origin_turn_index, origin_text, inserted_turn_index, planner, "
+    "resume_count, max_resume_count, version, idempotency_key, "
+    "suspend_deadline, created_at, updated_at FROM agent_tasks"
+)
+
+
+def _task_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    out = dict(row)
+    out["planner"] = _json_value(out.get("planner"))
+    for key in ("suspend_deadline", "created_at", "updated_at"):
+        value = out.get(key)
+        if getattr(value, "isoformat", None):
+            out[key] = value.isoformat()
+    return out
+
+
+def task_payload(task: dict[str, Any] | None) -> dict[str, Any] | None:
+    if task is None:
+        return None
+    return {
+        "task_id": task["task_id"],
+        "origin_text": task["origin_text"],
+        "version": int(task["version"]),
+        "status": task["status"],
+        "resume_count": int(task["resume_count"]),
+        "max_resume_count": int(task["max_resume_count"]),
+    }
+
+
+_turn_index: ContextVar[int | None] = ContextVar("tripflow_store_turn_index", default=None)
+
+
+@contextmanager
+def turn_index_context(turn_index: int):
+    """Carry a turn's fence through existing helper call sites."""
+    token = _turn_index.set(turn_index)
+    try:
+        yield
+    finally:
+        _turn_index.reset(token)
 
 
 @dataclass
@@ -78,6 +135,10 @@ def _unavailable_errors() -> tuple[type[BaseException], ...]:
 
 
 _UNAVAILABLE = _unavailable_errors()
+
+
+def _is_integrity_error(exc: BaseException) -> bool:
+    return type(exc).__name__ == "IntegrityError"
 
 
 def _dumps(value: Any) -> str | None:
@@ -133,6 +194,23 @@ class MySQLConversationStore:
                 except Exception:  # noqa: BLE001 - connection may already be gone
                     pass
             await ctx.__aexit__(None, None, None)
+
+    async def _fence(self, cur: Any, user_id: str, conversation_id: str,
+                     turn_index: int | None = None) -> None:
+        """Lock the conversation row and reject a stale turn in this transaction."""
+        expected = _turn_index.get() if turn_index is None else turn_index
+        if expected is None:
+            raise TurnFenced("缺少轮次围栏，已拒绝写入")
+        await cur.execute(
+            "SELECT fence_turn FROM conversations "
+            "WHERE id=%s AND user_id=%s FOR SHARE",
+            (conversation_id, user_id),
+        )
+        row = await cur.fetchone()
+        if not row:
+            raise ConversationNotFound("会话不存在")
+        if int(row.get("fence_turn") or 0) != int(expected):
+            raise TurnFenced("该轮次已被新消息取代")
 
     async def list_conversations(self, user_id: str, query: str = "") -> list[dict[str, Any]]:
         """Return the sidebar projection, newest first.
@@ -211,6 +289,13 @@ class MySQLConversationStore:
                 (conversation_id, user_id),
             )
             topics = list(await cur.fetchall())
+            await cur.execute(
+                f"{_TASK_SELECT} WHERE conversation_id=%s AND user_id=%s "
+                "AND status='SUSPENDED' AND suspend_deadline > CURRENT_TIMESTAMP(3) "
+                "ORDER BY created_at DESC, task_id DESC LIMIT 1",
+                (conversation_id, user_id),
+            )
+            paused_task = _task_row(await cur.fetchone())
             travel_state = None
             if conversation.get("current_trip_id"):
                 await cur.execute(
@@ -257,6 +342,7 @@ class MySQLConversationStore:
             "artifacts": artifacts,
             "topics": topics,
             "locks": locks,
+            "paused_task": task_payload(paused_task),
         }
 
     async def rename_conversation(self, user_id: str, conversation_id: str, title: str) -> dict[str, Any]:
@@ -282,6 +368,191 @@ class MySQLConversationStore:
             )
             if cur.rowcount != 1:
                 raise ConversationNotFound("会话不存在")
+
+    async def get_task(
+        self, user_id: str, conversation_id: str, task_id: str,
+    ) -> dict[str, Any]:
+        async with self._tx() as cur:
+            await cur.execute(
+                f"{_TASK_SELECT} WHERE task_id=%s AND conversation_id=%s AND user_id=%s",
+                (task_id, conversation_id, user_id),
+            )
+            task = _task_row(await cur.fetchone())
+        if task is None:
+            raise ConversationNotFound("任务不存在")
+        return task
+
+    async def get_suspended_task(
+        self, user_id: str, conversation_id: str,
+    ) -> dict[str, Any] | None:
+        async with self._tx() as cur:
+            await cur.execute(
+                f"{_TASK_SELECT} WHERE conversation_id=%s AND user_id=%s "
+                "AND status='SUSPENDED' AND suspend_deadline > CURRENT_TIMESTAMP(3) "
+                "ORDER BY created_at DESC, task_id DESC LIMIT 1",
+                (conversation_id, user_id),
+            )
+            return _task_row(await cur.fetchone())
+
+    async def create_task(
+        self,
+        user_id: str,
+        conversation_id: str,
+        *,
+        origin_turn_index: int,
+        origin_text: str,
+        planner: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        max_resume_count: int = 3,
+    ) -> dict[str, Any]:
+        task_id = str(uuid.uuid4())
+        key = idempotency_key or f"pause:{task_id}"
+        try:
+            async with self._tx() as cur:
+                await cur.execute(
+                    "SELECT id FROM conversations WHERE id=%s AND user_id=%s FOR UPDATE",
+                    (conversation_id, user_id),
+                )
+                if not await cur.fetchone():
+                    raise ConversationNotFound("会话不存在")
+                await cur.execute(
+                    f"{_TASK_SELECT} WHERE conversation_id=%s AND user_id=%s "
+                    "AND status='SUSPENDED' AND suspend_deadline > CURRENT_TIMESTAMP(3) "
+                    "ORDER BY created_at DESC, task_id DESC LIMIT 1 FOR UPDATE",
+                    (conversation_id, user_id),
+                )
+                existing = _task_row(await cur.fetchone())
+                if existing is not None:
+                    raise TaskAlreadySuspended(
+                        "该对话已有暂停中的任务",
+                        {"task": task_payload(existing)},
+                    )
+                await cur.execute(
+                    "INSERT INTO agent_tasks "
+                    "(task_id, conversation_id, user_id, status, origin_turn_index, "
+                    "origin_text, planner, resume_count, max_resume_count, version, "
+                    "idempotency_key, suspend_deadline) "
+                    "VALUES (%s,%s,%s,'SUSPENDED',%s,%s,%s,0,%s,1,%s,"
+                    "DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL 24 HOUR))",
+                    (
+                        task_id, conversation_id, user_id, origin_turn_index,
+                        origin_text, _dumps(planner), int(max_resume_count), key,
+                    ),
+                )
+                await cur.execute(f"{_TASK_SELECT} WHERE task_id=%s", (task_id,))
+                task = _task_row(await cur.fetchone())
+            return task
+        except Exception as exc:
+            if not _is_integrity_error(exc):
+                raise
+            raise Conflict("任务的幂等键已使用") from exc
+
+    async def set_task_inserted_turn(
+        self, task_id: str, inserted_turn_index: int,
+    ) -> dict[str, Any]:
+        async with self._tx() as cur:
+            await cur.execute(
+                "UPDATE agent_tasks SET inserted_turn_index=%s "
+                "WHERE task_id=%s AND status='SUSPENDED'",
+                (inserted_turn_index, task_id),
+            )
+            await cur.execute(f"{_TASK_SELECT} WHERE task_id=%s", (task_id,))
+            task = _task_row(await cur.fetchone())
+        if task is None:
+            raise ConversationNotFound("任务不存在")
+        return task
+
+    async def claim_resume(
+        self,
+        user_id: str,
+        conversation_id: str,
+        task_id: str,
+        version: int,
+    ) -> dict[str, Any]:
+        async with self._tx() as cur:
+            await cur.execute(
+                "UPDATE agent_tasks SET status='RESUMING', version=version+1, "
+                "resume_count=resume_count+1, updated_at=CURRENT_TIMESTAMP(3) "
+                "WHERE task_id=%s AND conversation_id=%s AND user_id=%s "
+                "AND status='SUSPENDED' AND version=%s "
+                "AND resume_count < max_resume_count "
+                "AND suspend_deadline > CURRENT_TIMESTAMP(3)",
+                (task_id, conversation_id, user_id, int(version)),
+            )
+            claimed = cur.rowcount == 1
+            await cur.execute(
+                f"{_TASK_SELECT} WHERE task_id=%s AND conversation_id=%s AND user_id=%s",
+                (task_id, conversation_id, user_id),
+            )
+            task = _task_row(await cur.fetchone())
+            if task is None:
+                raise ConversationNotFound("任务不存在")
+            if not claimed:
+                raise TaskConflict("任务状态已变化", {"task": task_payload(task)})
+            return task
+
+    async def discard_task(
+        self,
+        user_id: str,
+        conversation_id: str,
+        task_id: str,
+        version: int,
+    ) -> dict[str, Any]:
+        async with self._tx() as cur:
+            await cur.execute(
+                "UPDATE agent_tasks SET status='CANCELED', version=version+1, "
+                "updated_at=CURRENT_TIMESTAMP(3) "
+                "WHERE task_id=%s AND conversation_id=%s AND user_id=%s "
+                "AND status='SUSPENDED' AND version=%s "
+                "AND suspend_deadline > CURRENT_TIMESTAMP(3)",
+                (task_id, conversation_id, user_id, int(version)),
+            )
+            discarded = cur.rowcount == 1
+            await cur.execute(
+                f"{_TASK_SELECT} WHERE task_id=%s AND conversation_id=%s AND user_id=%s",
+                (task_id, conversation_id, user_id),
+            )
+            task = _task_row(await cur.fetchone())
+            if task is None:
+                raise ConversationNotFound("任务不存在")
+            if not discarded:
+                raise TaskConflict("任务状态已变化", {"task": task_payload(task)})
+            return task
+
+    async def update_task_planner(
+        self, task_id: str, planner: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        async with self._tx() as cur:
+            await cur.execute(
+                "UPDATE agent_tasks SET planner=%s, version=version+1, "
+                "updated_at=CURRENT_TIMESTAMP(3) "
+                "WHERE task_id=%s AND status='SUSPENDED'",
+                (_dumps(planner), task_id),
+            )
+            await cur.execute(f"{_TASK_SELECT} WHERE task_id=%s", (task_id,))
+            return _task_row(await cur.fetchone())
+
+    async def finish_task(self, task_id: str, status: str) -> dict[str, Any] | None:
+        if status not in {"SUSPENDED", "COMPLETED", "FAILED", "CANCELED"}:
+            raise ValueError(status)
+        async with self._tx() as cur:
+            if status == "SUSPENDED":
+                await cur.execute(
+                    "UPDATE agent_tasks SET status='SUSPENDED', version=version+1, "
+                    "suspend_deadline=DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL 24 HOUR), "
+                    "updated_at=CURRENT_TIMESTAMP(3) "
+                    "WHERE task_id=%s AND status='RESUMING'",
+                    (task_id,),
+                )
+            else:
+                await cur.execute(
+                    "UPDATE agent_tasks SET status=%s, version=version+1, "
+                    "updated_at=CURRENT_TIMESTAMP(3) "
+                    "WHERE task_id=%s AND status='RESUMING'",
+                    (status, task_id),
+                )
+            await cur.execute(f"{_TASK_SELECT} WHERE task_id=%s", (task_id,))
+            return _task_row(await cur.fetchone())
 
     async def begin_turn(self, user_id: str, conversation_id: str | None, text: str) -> TurnHandle:
         """Create/lock the conversation, append the user row, load recent history."""
@@ -318,17 +589,17 @@ class MySQLConversationStore:
                 cur, "conv_messages", str(message_id), "upsert",
                 {"reason": "begin_turn"},
             )
-            if not created:
-                await cur.execute(
-                    "UPDATE conversations SET pending_confirm=NULL "
-                    "WHERE id=%s AND user_id=%s",
-                    (cid, user_id),
-                )
+            await cur.execute(
+                "UPDATE conversations SET fence_turn=%s, pending_confirm=NULL "
+                "WHERE id=%s AND user_id=%s",
+                (turn, cid, user_id),
+            )
         return TurnHandle(conversation_id=cid, turn_index=turn, history=history, created=created)
 
     async def save_artifact(self, user_id: str, conversation_id: str, turn_index: int,
                             tool_call_id: str, artifact: Artifact) -> None:
         async with self._tx() as cur:
+            await self._fence(cur, user_id, conversation_id, turn_index)
             await cur.execute(
                 "INSERT INTO artifacts (id, conversation_id, user_id, turn_index, tool_call_id, renderer, title, "
                 "data, provenance) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
@@ -339,6 +610,12 @@ class MySQLConversationStore:
                           rows: list[dict[str, Any]], *,
                           topic_id: str | None = None, trip_id: str | None = None) -> None:
         async with self._tx() as cur:
+            await cur.execute(
+                "SELECT id FROM conversations WHERE id=%s AND user_id=%s FOR UPDATE",
+                (conversation_id, user_id),
+            )
+            if not await cur.fetchone():
+                raise ConversationNotFound("会话不存在")
             for seq, row in enumerate(rows, start=1):
                 await cur.execute(
                     "INSERT INTO conversation_messages (conversation_id, user_id, role, content, tool_calls, "
@@ -371,17 +648,40 @@ class MySQLConversationStore:
                 (artifact_id, user_id, conversation_id),
             )
             row = await cur.fetchone()
+            if not row:
+                raise NotFound("结果卡片不存在")
+            await cur.execute(
+                "SELECT c.current_trip_id, t.travel_state "
+                "FROM conversations c LEFT JOIN trips t ON t.trip_id=c.current_trip_id "
+                "WHERE c.id=%s AND c.user_id=%s",
+                (conversation_id, user_id),
+            )
+            context = await cur.fetchone()
         if not row:
             raise NotFound("结果卡片不存在")
-        return {**row, "data": json.loads(row["data"]), "provenance": json.loads(row["provenance"])}
+        provenance = _json_value(row.get("provenance")) or {}
+        state = _json_value((context or {}).get("travel_state"))
+        trip_id = (context or {}).get("current_trip_id")
+        return {
+            **row,
+            "data": _json_value(row.get("data")),
+            "provenance": provenance,
+            "stale": artifact_is_stale(row["renderer"], provenance, trip_id, state),
+        }
 
     async def set_pending_confirm(self, user_id: str, conversation_id: str,
-                                  pending: dict[str, Any]) -> None:
-        await self._set_pending(user_id, conversation_id, "pending_confirm", pending)
+                                  pending: dict[str, Any], *,
+                                  turn_index: int | None = None) -> None:
+        await self._set_pending(
+            user_id, conversation_id, "pending_confirm", pending, turn_index=turn_index,
+        )
 
     async def set_pending_need_input(self, user_id: str, conversation_id: str,
-                                     pending: dict[str, Any]) -> None:
-        await self._set_pending(user_id, conversation_id, "pending_need_input", pending)
+                                     pending: dict[str, Any], *,
+                                     turn_index: int | None = None) -> None:
+        await self._set_pending(
+            user_id, conversation_id, "pending_need_input", pending, turn_index=turn_index,
+        )
 
     async def set_pending_memory_question(self, user_id: str, conversation_id: str,
                                           pending: dict[str, Any]) -> bool:
@@ -465,8 +765,10 @@ class MySQLConversationStore:
                 pending = None
         return pending if isinstance(pending, dict) else None
 
-    async def clear_pending_need_input(self, user_id: str, conversation_id: str) -> None:
+    async def clear_pending_need_input(self, user_id: str, conversation_id: str, *,
+                                       turn_index: int | None = None) -> None:
         async with self._tx() as cur:
+            await self._fence(cur, user_id, conversation_id, turn_index)
             await cur.execute(
                 "UPDATE conversations SET pending_need_input=NULL WHERE id=%s AND user_id=%s",
                 (conversation_id, user_id),
@@ -475,10 +777,12 @@ class MySQLConversationStore:
                 raise ConversationNotFound("会话不存在")
 
     async def _set_pending(self, user_id: str, conversation_id: str, column: str,
-                           pending: dict[str, Any]) -> None:
+                           pending: dict[str, Any], *,
+                           turn_index: int | None = None) -> None:
         if column not in ("pending_confirm", "pending_need_input"):
             raise ValueError(column)
         async with self._tx() as cur:
+            await self._fence(cur, user_id, conversation_id, turn_index)
             if column == "pending_need_input":
                 await cur.execute(
                     "SELECT pending_need_input FROM conversations "
@@ -542,14 +846,14 @@ class MySQLConversationStore:
         async with self._tx() as cur:
             await cur.execute(
                 "SELECT c.current_trip_id, c.current_topic_id, "
-                "t.travel_state, t.title, t.destinations, t.start_date, t.end_date "
+                "t.travel_state, t.state_version, t.title, t.destinations, t.start_date, t.end_date "
                 "FROM conversations c LEFT JOIN trips t ON t.trip_id=c.current_trip_id "
                 "WHERE c.id=%s AND c.user_id=%s",
                 (conversation_id, user_id),
             )
             row = await cur.fetchone()
             await cur.execute(
-                "SELECT data FROM artifacts WHERE conversation_id=%s AND user_id=%s "
+                "SELECT data, provenance FROM artifacts WHERE conversation_id=%s AND user_id=%s "
                 "AND renderer='itinerary' ORDER BY turn_index DESC, created_at DESC LIMIT 1",
                 (conversation_id, user_id),
             )
@@ -563,7 +867,11 @@ class MySQLConversationStore:
             except (ValueError, TypeError):
                 raw_state = None
         previous_itinerary = None
-        if itinerary_row:
+        provenance = _json_value(itinerary_row.get("provenance")) if itinerary_row else None
+        current_trip = row.get("current_trip_id")
+        if itinerary_row and not artifact_is_stale(
+            "itinerary", provenance, current_trip, raw_state,
+        ):
             raw_itinerary = itinerary_row["data"]
             if isinstance(raw_itinerary, (str, bytes, bytearray)):
                 try:
@@ -573,9 +881,10 @@ class MySQLConversationStore:
             if isinstance(raw_itinerary, dict):
                 previous_itinerary = raw_itinerary.get("itinerary") or raw_itinerary
         return {
-            "current_trip_id": row.get("current_trip_id"),
+            "current_trip_id": current_trip,
             "current_topic_id": row.get("current_topic_id"),
             "travel_state": raw_state,
+            "state_version": int(row.get("state_version") or 0),
             "trip_title": row.get("title"),
             "trip_destinations": _json_value(row.get("destinations")),
             "trip_start_date": row.get("start_date"),
@@ -614,12 +923,30 @@ class MySQLConversationStore:
                              *, limit: int = 20) -> list[dict[str, Any]]:
         async with self._tx() as cur:
             await cur.execute(
-                "SELECT id, renderer, title, turn_index FROM artifacts "
+                "SELECT id, renderer, title, turn_index, provenance FROM artifacts "
                 "WHERE conversation_id=%s AND user_id=%s "
                 "ORDER BY turn_index DESC, created_at DESC LIMIT %s",
                 (conversation_id, user_id, limit),
             )
-            return [dict(row) for row in await cur.fetchall()]
+            rows = list(await cur.fetchall())
+            await cur.execute(
+                "SELECT c.current_trip_id, t.travel_state "
+                "FROM conversations c LEFT JOIN trips t ON t.trip_id=c.current_trip_id "
+                "WHERE c.id=%s AND c.user_id=%s",
+                (conversation_id, user_id),
+            )
+            context = await cur.fetchone()
+        state = _json_value((context or {}).get("travel_state"))
+        trip_id = (context or {}).get("current_trip_id")
+        cards = []
+        for row in rows:
+            provenance = _json_value(row.get("provenance")) or {}
+            cards.append({
+                **row,
+                "provenance": provenance,
+                "stale": artifact_is_stale(row["renderer"], provenance, trip_id, state),
+            })
+        return cards
 
     async def create_topic(self, user_id: str, conversation_id: str, *,
                            turn_index: int, title: str, destination: str | None = None,
@@ -629,12 +956,7 @@ class MySQLConversationStore:
         topic_id = str(uuid.uuid4())
         trip_id: str | None = None
         async with self._tx() as cur:
-            await cur.execute(
-                "SELECT id FROM conversations WHERE id=%s AND user_id=%s FOR UPDATE",
-                (conversation_id, user_id),
-            )
-            if not await cur.fetchone():
-                raise ConversationNotFound("会话不存在")
+            await self._fence(cur, user_id, conversation_id, turn_index)
             if reuse_chitchat:
                 await cur.execute(
                     "SELECT topic_id, trip_id FROM conversation_topics "
@@ -702,8 +1024,9 @@ class MySQLConversationStore:
         }
 
     async def switch_topic(self, user_id: str, conversation_id: str,
-                           topic_id: str) -> dict[str, Any]:
+                           topic_id: str, *, turn_index: int | None = None) -> dict[str, Any]:
         async with self._tx() as cur:
+            await self._fence(cur, user_id, conversation_id, turn_index)
             await cur.execute(
                 "SELECT ct.topic_id, ct.conversation_id, ct.user_id, ct.title, ct.trip_id, "
                 "ct.status, ct.block, ct.summary_version, ct.last_turn_index, "
@@ -729,6 +1052,7 @@ class MySQLConversationStore:
                                 ) -> tuple[dict[str, str], dict[str, str], dict[str, Any]]:
         """Apply USER_PROVIDED facts to the topic's trip under lock protection."""
         async with self._tx() as cur:
+            await self._fence(cur, user_id, conversation_id, turn_index)
             await cur.execute(
                 "SELECT ct.topic_id, ct.trip_id, ct.title, t.travel_state, t.state_version "
                 "FROM conversation_topics ct LEFT JOIN trips t ON t.trip_id=ct.trip_id "
@@ -817,6 +1141,7 @@ class MySQLConversationStore:
                                  topic_id: str | None, trip_id: str | None,
                                  intent: dict[str, Any]) -> None:
         async with self._tx() as cur:
+            await self._fence(cur, user_id, conversation_id, turn_index)
             await cur.execute(
                 "UPDATE conversation_messages SET topic_id=%s, trip_id=%s, intent=%s "
                 "WHERE conversation_id=%s AND user_id=%s AND turn_index=%s AND seq=0",
@@ -848,8 +1173,10 @@ class MySQLConversationStore:
                 )
 
     async def save_topic_block(self, user_id: str, conversation_id: str, topic_id: str,
-                               block: dict[str, Any], *, expected_version: int) -> bool:
+                               block: dict[str, Any], *, expected_version: int,
+                               turn_index: int | None = None) -> bool:
         async with self._tx() as cur:
+            await self._fence(cur, user_id, conversation_id, turn_index)
             await cur.execute(
                 "UPDATE conversation_topics SET block=%s, summary_version=%s "
                 "WHERE topic_id=%s AND conversation_id=%s AND user_id=%s "
@@ -866,9 +1193,11 @@ class MySQLConversationStore:
             return applied
 
     async def save_topic_index(self, user_id: str, conversation_id: str, topic_id: str,
-                               block: dict[str, Any]) -> bool:
+                               block: dict[str, Any], *,
+                               turn_index: int | None = None) -> bool:
         """Persist a failed segment as a degraded index; version stays unchanged."""
         async with self._tx() as cur:
+            await self._fence(cur, user_id, conversation_id, turn_index)
             await cur.execute(
                 "UPDATE conversation_topics SET block=%s "
                 "WHERE topic_id=%s AND conversation_id=%s AND user_id=%s",
@@ -931,6 +1260,16 @@ class MySQLConversationStore:
             conversation = await cur.fetchone()
             if not conversation:
                 raise ConversationNotFound("会话不存在")
+            current_trip_id = conversation.get("current_trip_id")
+            current_state = None
+            if current_trip_id:
+                await cur.execute(
+                    "SELECT travel_state FROM trips "
+                    "WHERE trip_id=%s AND user_id=%s AND archived_at IS NULL",
+                    (current_trip_id, user_id),
+                )
+                current_trip = await cur.fetchone()
+                current_state = _json_value((current_trip or {}).get("travel_state"))
             await cur.execute(
                 "SELECT renderer, title, data, provenance FROM artifacts "
                 "WHERE id=%s AND user_id=%s AND conversation_id=%s",
@@ -946,6 +1285,10 @@ class MySQLConversationStore:
             if isinstance(provenance, (str, bytes, bytearray)):
                 provenance = json.loads(provenance)
             renderer = artifact["renderer"]
+            if not isinstance(provenance, dict) or not provenance.get("constraints"):
+                raise Conflict("该结果卡片缺少需求标记，无法确认是否仍适用，请重新查询")
+            if artifact_is_stale(renderer, provenance, current_trip_id, current_state):
+                raise Conflict("该结果卡片基于旧需求，已失效，请重新查询")
             rows_key, kind = {
                 "flight-list": ("flights", "flight"),
                 "hotel-list": ("hotels", "hotel"),
@@ -964,7 +1307,7 @@ class MySQLConversationStore:
                 "item_index": item_index,
                 "dataClass": "demo" if provenance.get("demo") else "real",
             }
-            trip_id = conversation.get("current_trip_id")
+            trip_id = current_trip_id
             if not trip_id:
                 trip_id = str(uuid.uuid4())
                 await cur.execute("INSERT IGNORE INTO users (user_id) VALUES (%s)", (user_id,))

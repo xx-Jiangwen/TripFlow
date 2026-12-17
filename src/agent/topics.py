@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from src.agents.json_utils import extract_json
 from src.state.travel_state import FieldValue, TravelState
+from src.agent.store import TurnFenced
 
 logger = logging.getLogger("tripflow")
 
@@ -345,17 +346,30 @@ def schedule_topic_summary(
                         current.summary_version if current else 0
                     ),
                 }
-                await store.save_topic_index(
-                    user_id, conversation_id, str(topic["topic_id"]), raw,
-                )
+                try:
+                    await store.save_topic_index(
+                        user_id, conversation_id, str(topic["topic_id"]), raw,
+                    )
+                except TurnFenced:
+                    logger.info(
+                        "[topics] fenced summary write refused for %s",
+                        topic["topic_id"],
+                    )
             return
-        applied = await store.save_topic_block(
-            user_id,
-            conversation_id,
-            str(topic["topic_id"]),
-            result.block.model_dump(mode="json"),
-            expected_version=int(topic.get("summary_version") or 0),
-        )
+        try:
+            applied = await store.save_topic_block(
+                user_id,
+                conversation_id,
+                str(topic["topic_id"]),
+                result.block.model_dump(mode="json"),
+                expected_version=int(topic.get("summary_version") or 0),
+            )
+        except TurnFenced:
+            logger.info(
+                "[topics] fenced summary write refused for %s",
+                topic["topic_id"],
+            )
+            return
         if not applied:
             logger.info("[topics] stale summary write refused for %s", topic["topic_id"])
 

@@ -30,12 +30,17 @@ FIXTURES = Path(__file__).parent / "fixtures" / "plugins"
 
 
 def test_builtin_packages_validate_cleanly():
-    expected = {"flight-hotel-mock": "transport", "poi-search": "research",
-                "trip-workspace": "main", "ctrip-wendao": "transport"}
-    for name, mount in expected.items():
+    expected = {
+        "flight-hotel-mock": ("transport",),
+        "poi-search": ("research",),
+        "guide-search": ("main", "research"),
+        "trip-workspace": ("main",),
+        "ctrip-wendao": ("transport",),
+    }
+    for name, mounts in expected.items():
         m = load_manifest(BUILTIN_ROOT / name, builtin=True)
         assert not [w for w in m.warnings if "icon" not in w], m.warnings
-        assert m.mounts == (mount,)
+        assert m.mounts == mounts
         assert m.skills and m.skills[0].description
     assert load_manifest(BUILTIN_ROOT / "flight-hotel-mock", builtin=True).demo is True
     assert load_manifest(BUILTIN_ROOT / "poi-search", builtin=True).demo is False
@@ -367,7 +372,10 @@ async def test_builtin_registry_projects_plugins_on_their_agent_mounts():
         "flight_hotel_mock__search_flights", "flight_hotel_mock__search_hotels",
         "tianyi_travel__check_flight", "tianyi_travel__check_train",
     }
-    assert {t.name for t in registry.tools_for("research")} == {"poi_search__search_pois"}
+    assert {t.name for t in registry.tools_for("research")} == {
+        "poi_search__search_pois",
+        "guide_search__search_guides",
+    }
     assert {t.name for t in registry.tools_for("main")} >= {
         "trip_workspace__save_itinerary",
         "tianyi_travel__check_flight",
@@ -639,6 +647,57 @@ async def test_idempotent_card_is_shared_by_main_and_subagent_and_emitted_once(t
     assert len(artifacts) == 1, f"one card expected, got {len(artifacts)}"
     child_tool_reply = child_llm.calls[1]["messages"][-1]["content"]
     assert "卡片已经展示" in child_tool_reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("delegate_name", "target"),
+    [("delegate_research", "research"), ("delegate_transport", "transport")],
+)
+async def test_llm_delegate_outcome_and_tool_result_report_duration(delegate_name, target):
+    async def delayed_report(_messages, _tools):
+        await asyncio.sleep(0.02)
+        return json.dumps({
+            "status": "OK",
+            "summary": "子任务完成",
+            "artifacts": [],
+            "issues": [],
+        }, ensure_ascii=False)
+
+    host = FakeHost()
+    main_llm = ScriptedLLM([
+        call(delegate_name, {"task": "查一下", "context": {}}, "delegate-1"),
+        "已汇总。",
+    ])
+    child_llm = ScriptedLLM([delayed_report])
+    outcomes: list[ToolOutcome] = []
+
+    class RecordingRunner(AgentRunner):
+        async def _run_llm_delegate(self, *args, **kwargs):
+            outcome, emitted = await super()._run_llm_delegate(*args, **kwargs)
+            outcomes.append(outcome)
+            return outcome, emitted
+
+    runner = RecordingRunner(
+        main_llm,
+        host,
+        AgentConfig(),
+        subagent_llms={target: child_llm},
+    )
+    events = [
+        event async for event in runner.run(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "查一下"}],
+            TurnRecorder(),
+        )
+    ]
+    assert len(outcomes) == 1
+    assert outcomes[0].duration_ms > 0
+    result = next(
+        data for event, data in events
+        if event == ev.TOOL_RESULT and data.get("call_id") == "delegate-1"
+    )
+    assert result["duration_ms"] == outcomes[0].duration_ms
+    assert result["duration_ms"] > 0
 
 
 @pytest.mark.asyncio

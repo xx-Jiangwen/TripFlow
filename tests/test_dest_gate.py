@@ -16,6 +16,13 @@
 """
 import pytest
 
+from src.knowledge.paths import xhs_available
+
+requires_snapshot = pytest.mark.skipif(
+    not xhs_available(),
+    reason="XHS snapshot unavailable (set TRIPFLOW_XHS_DIR)",
+)
+
 
 def _state(query, params, complete=True):
     from src.models import IntentResult, IntentType, ParamResult, TripState
@@ -36,6 +43,7 @@ def test_unsupported_dest_routes_to_incomplete():
     assert route_by_intent(_state("火星玩3天", {"dest": "火星", "days": 3})) == "incomplete"
 
 
+@requires_snapshot
 def test_supported_dest_proceeds():
     from src.orchestrator import route_by_intent
 
@@ -61,11 +69,19 @@ def test_missing_params_still_incomplete():
     "dest,expected",
     [
         # 数据里有：必须放行
-        ("东京", True), ("大阪", True), ("北京", True), ("北京市", True),
-        ("上海", True), ("成都", True), ("昆明", True),
-        ("哈尔滨", True), ("乌鲁木齐", True),
+        pytest.param("东京", True, marks=requires_snapshot),
+        pytest.param("大阪", True, marks=requires_snapshot),
+        pytest.param("北京", True, marks=requires_snapshot),
+        pytest.param("北京市", True, marks=requires_snapshot),
+        pytest.param("上海", True, marks=requires_snapshot),
+        pytest.param("成都", True, marks=requires_snapshot),
+        pytest.param("昆明", True, marks=requires_snapshot),
+        pytest.param("哈尔滨", True, marks=requires_snapshot),
+        pytest.param("乌鲁木齐", True, marks=requires_snapshot),
         # 省名/前缀归一化：能解析出具体城市就放行
-        ("云南省昆明", True), ("广东省广州市", True), ("内蒙古自治区呼和浩特", True),
+        pytest.param("云南省昆明", True, marks=requires_snapshot),
+        pytest.param("广东省广州市", True, marks=requires_snapshot),
+        pytest.param("内蒙古自治区呼和浩特", True, marks=requires_snapshot),
         # 数据里没有：必须挡住（否则 planner 只能编）
         ("火星", False), ("月球", False), ("亚特兰蒂斯", False),
         ("霍格沃茨", False), ("", False), (None, False),
@@ -106,6 +122,7 @@ def test_single_char_stem_is_rejected():
     assert is_supported_dest("市") is False
 
 
+@requires_snapshot
 def test_whitelist_is_derived_from_data_not_hardcoded():
     """受支持城市规模必须反映真实数据量，而不是内置的那一小撮兜底城市。
 
@@ -130,6 +147,7 @@ def test_whitelist_is_derived_from_data_not_hardcoded():
         ("内蒙古自治区呼和浩特", "呼和浩特"),
     ],
 )
+@requires_snapshot
 def test_resolve_dest_normalizes_to_searchable_city(dest, expected_city):
     """归一化必须给出**检索层能用的城市名**。
 
