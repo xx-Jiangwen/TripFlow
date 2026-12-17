@@ -968,7 +968,7 @@ async def agent_chat(
                 persisted = False
                 persist_attempted = False
                 recorder = TurnRecorder()
-                message = f"已锁定「{locked['name']}」，旅行状态版本更新为 {locked['state_version']}。"
+                message = f"已锁定「{locked['name']}」。"
                 recorder.assistant(message)
                 try:
                     yield ev.sse(ev.SESSION, {"session_id": cid})

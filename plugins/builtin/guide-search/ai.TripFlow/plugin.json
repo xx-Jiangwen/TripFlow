@@ -1,6 +1,6 @@
 {
   "schemaVersion": "1.0.0",
-  "mount": ["main", "research"],
+  "mount": ["research"],
   "dataClass": "real",
   "inProcess": { "guides": "./server/server.py:mcp" },
   "servers": { "guides": { "timeoutS": 15 } },

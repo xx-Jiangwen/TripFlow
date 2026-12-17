@@ -27,7 +27,7 @@ def test_tianyi_travel_manifest_and_offline_tool_contracts():
     assert manifest.name == "tianyi-travel"
     assert manifest.display_name == "天翼出行"
     assert manifest.data_class == "real"
-    assert manifest.mounts == ("main", "transport")
+    assert manifest.mounts == ("transport",)
     assert manifest.auth_headers["tianyi-travel"]["X-API-Key"] == {
         "field": "API_KEY",
     }
@@ -231,14 +231,14 @@ async def test_tianyi_tool_calls_survive_as_visual_artifacts_from_fake_server(
         flight = await host.call(
             "tianyi_travel__check_flight",
             {"ori_cityname": "上海", "des_cityname": "东京", "date": "2026-12-19"},
-            mount="main",
+            mount="transport",
             user_id="offline-user",
             refresh=True,
         )
         hotel = await host.call(
             "tianyi_travel__check_hotel",
             {"cityname": "东京", "datein": "2026-12-19"},
-            mount="main",
+            mount="transport",
             user_id="offline-user",
             refresh=True,
         )
@@ -276,7 +276,7 @@ async def test_tianyi_travel_live_weather_through_plugin_host():
     outcome = await host.call(
         "tianyi_travel__check_weather",
         {"city": "上海", "date": "2026-12-10"},
-        mount="main",
+        mount="transport",
         user_id="live-test",
         refresh=True,
     )

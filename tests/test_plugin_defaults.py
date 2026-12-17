@@ -91,11 +91,11 @@ async def test_fresh_user_switch_defaults_and_explicit_override(trip_pool, monke
             name
             for name, _description, _body in await host.skills_for_async("transport", user)
         }
-        assert "tianyi_travel__check_flight" in main_tools
-        assert "tianyi_travel__check_hotel" in main_tools
+        assert "tianyi_travel__check_flight" not in main_tools
+        assert "tianyi_travel__check_hotel" not in main_tools
         assert "tianyi_travel__check_flight" in transport_tools
         assert "ctrip_wendao__search_info" not in transport_tools
-        assert "天翼出行" in main_skills and "天翼出行" in transport_skills
+        assert "天翼出行" not in main_skills and "天翼出行" in transport_skills
         assert "携程问道" not in main_skills
         assert "携程问道" not in transport_skills
 
@@ -118,7 +118,7 @@ async def test_fresh_user_switch_defaults_and_explicit_override(trip_pool, monke
 
         await auth.set_enabled(user, "tianyi-travel", False)
         assert "tianyi_travel__check_flight" not in {
-            tool.name for tool in await host.tools_for_async("main", user)
+            tool.name for tool in await host.tools_for_async("transport", user)
         }
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),

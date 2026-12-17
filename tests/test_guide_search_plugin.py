@@ -77,7 +77,7 @@ class _GuideHost:
         )
 
     async def tools_for_async(self, mount, user_id=None):
-        if not self.mounted or mount not in ("main", "research"):
+        if not self.mounted or mount != "research":
             return []
         return [self.entry_obj, *([self.other_entry] if self.extra_tool else [])]
 
@@ -148,7 +148,7 @@ class _ArtifactHost:
         )
 
     async def tools_for_async(self, mount, user_id=None):
-        return [self.entry_obj] if mount in ("main", "research") else []
+        return [self.entry_obj] if mount == "research" else []
 
     def entry(self, name):
         return self.entry_obj if name == POI_TOOL else None
@@ -196,11 +196,11 @@ async def _run_agent(
 
 
 @pytest.mark.asyncio
-async def test_registry_mounts_guide_search_for_main_and_research_only():
+async def test_registry_mounts_guide_search_for_research_only():
     registry = await PluginRegistry().load()
 
     assert registry.load_errors == {}
-    assert TOOL in {tool.name for tool in registry.tools_for("main")}
+    assert TOOL not in {tool.name for tool in registry.tools_for("main")}
     assert TOOL in {tool.name for tool in registry.tools_for("research")}
     assert TOOL not in {tool.name for tool in registry.tools_for("transport")}
 
@@ -210,7 +210,7 @@ async def test_registry_mounts_guide_search_for_main_and_research_only():
 async def test_host_returns_markdown_artifact_for_chengdu():
     host = PluginHost(await PluginRegistry().load())
 
-    outcome = await host.call(TOOL, {"city": "成都"}, mount="main")
+    outcome = await host.call(TOOL, {"city": "成都"}, mount="research")
 
     assert outcome.status is ToolStatus.OK
     assert outcome.artifact is not None
@@ -256,7 +256,7 @@ async def test_missing_snapshot_is_error_not_empty(monkeypatch, tmp_path):
     host = PluginHost(await PluginRegistry().load())
     monkeypatch.setenv("TRIPFLOW_XHS_DIR", str(tmp_path / "missing"))
 
-    outcome = await host.call(TOOL, {"city": "成都"}, mount="main")
+    outcome = await host.call(TOOL, {"city": "成都"}, mount="research")
 
     assert outcome.status is ToolStatus.ERROR
     assert outcome.status is not ToolStatus.EMPTY
@@ -264,18 +264,19 @@ async def test_missing_snapshot_is_error_not_empty(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 @requires_snapshot
-async def test_host_denies_guide_search_from_transport_mount():
+@pytest.mark.parametrize("mount", ["main", "transport"])
+async def test_host_denies_guide_search_from_unmounted_agents(mount):
     host = PluginHost(await PluginRegistry().load())
 
-    outcome = await host.call(TOOL, {"city": "成都"}, mount="transport")
+    outcome = await host.call(TOOL, {"city": "成都"}, mount=mount)
 
     assert outcome.status is ToolStatus.DENIED
 
 
 @pytest.mark.asyncio
-async def test_guide_prefetch_runs_before_a_tool_free_model_answer():
+async def test_main_intent_guide_queries_issue_no_host_guide_call():
     host = _GuideHost()
-    llm = ScriptedLLM(["根据成都攻略回答。"])
+    llm = ScriptedLLM(["直接回答。"])
 
     events, recorder = await _run_agent(
         host,
@@ -285,27 +286,16 @@ async def test_guide_prefetch_runs_before_a_tool_free_model_answer():
         include_user_text=False,
     )
 
-    assert host.calls == [(TOOL, {"city": "成都"})]
+    assert host.calls == []
     assert len(llm.calls) == 1
-    tool_call = next(data for name, data in events if name == ev.TOOL_CALL)
-    assert tool_call["tool"] == TOOL
-    assert tool_call["call_id"].startswith("host_guide_")
-    assert [data["id"] for name, data in events if name == ev.ARTIFACT]
+    tool_names = {
+        tool["function"]["name"] for tool in llm.calls[0]["tools"]
+    }
+    assert not any(name.startswith("guide_search__") for name in tool_names)
+    assert not any(name.startswith("tianyi_travel__") for name in tool_names)
+    assert not any(name in {ev.TOOL_CALL, ev.TOOL_RESULT, ev.ARTIFACT} for name, _ in events)
     assert events[-1] == (ev.DONE, {"reason": "completed"})
-    assert [row["role"] for row in recorder.rows] == ["assistant", "tool", "assistant"]
-
-    sent = llm.calls[0]["messages"]
-    assistant = next(
-        message for message in reversed(sent)
-        if message["role"] == "assistant" and message.get("tool_calls")
-    )
-    assert assistant["tool_calls"][0]["function"]["name"] == TOOL
-    tool_message = sent[-1]
-    assert tool_message["role"] == "tool"
-    assert tool_message["tool_call_id"] == tool_call["call_id"]
-    assert "成都攻略" in tool_message["content"]
-    assert "宿主已按本轮问题为每个城市各搜索过一次攻略" in tool_message["content"]
-    assert recorder.rows[1]["content"] == tool_message["content"]
+    assert [row["role"] for row in recorder.rows] == ["assistant"]
 
 
 @pytest.mark.asyncio
@@ -314,7 +304,7 @@ async def test_guide_prefetch_runs_before_a_tool_free_model_answer():
     "帮我订成都的酒店",
     "你好",
 ])
-async def test_non_guide_turn_does_not_prefetch(text):
+async def test_non_guide_turn_does_not_call_guide_host(text):
     host = _GuideHost()
     llm = ScriptedLLM(["普通回答"])
 
@@ -326,11 +316,13 @@ async def test_non_guide_turn_does_not_prefetch(text):
 
 
 @pytest.mark.asyncio
-async def test_unmounted_guide_plugin_completes_without_prefetch():
+async def test_unmounted_guide_plugin_completes_without_tool_calls():
     host = _GuideHost(mounted=False)
     llm = ScriptedLLM(["直接回答"])
 
-    events, _ = await _run_agent(host, llm, "成都怎么玩")
+    events, _ = await _run_agent(
+        host, llm, "成都怎么玩", mount="research", agent_name="research",
+    )
 
     assert host.calls == []
     assert not any(name == ev.TOOL_CALL for name, _ in events)
@@ -339,15 +331,13 @@ async def test_unmounted_guide_plugin_completes_without_prefetch():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("mount", "agent_name", "include_user_text", "include_plan"),
+    ("mount", "agent_name"),
     [
-        ("research", "research", True, True),
-        ("main", "main", True, False),
+        ("research", "research"),
+        ("main", "main"),
     ],
 )
-async def test_prefetch_requires_main_turn_and_intent_plan(
-    mount, agent_name, include_user_text, include_plan,
-):
+async def test_intent_guide_plan_never_triggers_host_prefetch(mount, agent_name):
     host = _GuideHost()
     llm = ScriptedLLM(["无需预取的回答"])
 
@@ -357,8 +347,7 @@ async def test_prefetch_requires_main_turn_and_intent_plan(
         "成都怎么玩",
         mount=mount,
         agent_name=agent_name,
-        include_user_text=include_user_text,
-        include_plan=include_plan,
+        include_plan=True,
     )
 
     assert host.calls == []
@@ -368,191 +357,195 @@ async def test_prefetch_requires_main_turn_and_intent_plan(
 
 
 @pytest.mark.asyncio
-async def test_error_prefetch_still_continues_to_model_answer():
+async def test_research_guide_error_still_continues_to_model_answer():
     host = _GuideHost(status=ToolStatus.ERROR)
-    llm = ScriptedLLM(["根据攻略结果回答。"])
+    llm = ScriptedLLM([
+        call(TOOL, {"city": "成都"}, "guide-error"),
+        "结果是成都值得逛逛。",
+    ])
 
-    events, _ = await _run_agent(host, llm, "成都怎么玩")
+    events, _ = await _run_agent(
+        host,
+        llm,
+        "成都怎么玩",
+        mount="research",
+        agent_name="research",
+        include_plan=False,
+        max_steps=2,
+    )
 
     assert len(host.calls) == 1
-    assert len(llm.calls) == 1
-    result = next(data for name, data in events if name == ev.TOOL_RESULT)
+    assert len(llm.calls) == 2
+    result = next(
+        data for name, data in events
+        if name == ev.TOOL_RESULT and data.get("call_id") == "guide-error"
+    )
     assert result["status"] == str(ToolStatus.ERROR)
+    text = "".join(
+        data["delta"] for name, data in events if name == ev.TEXT_DELTA
+    )
+    assert "系统提示" in text and "攻略搜索调用失败" in text
     assert events[-1] == (ev.DONE, {"reason": "completed"})
 
 
 @pytest.mark.asyncio
-async def test_two_city_plan_runs_in_parallel_and_emits_one_card_per_city():
+async def test_research_two_city_guide_calls_run_in_parallel():
     host = _GuideHost(delay=0.05)
-    llm = ScriptedLLM(["成都和杭州各有特点。"])
+    llm = ScriptedLLM([
+        LLMResponse(tool_calls=[
+            ToolCall(
+                id="guide-chengdu", name=TOOL,
+                arguments=json.dumps({"city": "成都"}, ensure_ascii=False),
+            ),
+            ToolCall(
+                id="guide-hangzhou", name=TOOL,
+                arguments=json.dumps({"city": "杭州"}, ensure_ascii=False),
+            ),
+        ]),
+        "成都和杭州各有特点。",
+    ])
 
-    events, _ = await _run_agent(host, llm, "介绍一下成都和杭州")
+    events, _ = await _run_agent(
+        host,
+        llm,
+        "介绍一下成都和杭州",
+        mount="research",
+        agent_name="research",
+        include_plan=False,
+        max_steps=2,
+    )
 
-    assert len(llm.calls) == 1
+    assert len(llm.calls) == 2
     assert len(host.calls) == 2
     assert host.max_active == 2
     assert {args["city"] for _, args in host.calls} == {"成都", "杭州"}
     artifacts = [data for name, data in events if name == ev.ARTIFACT]
     assert {artifact["title"] for artifact in artifacts} == {"成都攻略", "杭州攻略"}
-    sent = llm.calls[0]["messages"]
-    assistant = next(
-        message for message in reversed(sent)
-        if message["role"] == "assistant" and message.get("tool_calls")
-    )
-    assert [
-        json.loads(call["function"]["arguments"])["city"]
-        for call in assistant["tool_calls"]
-    ] == ["成都", "杭州"]
-    by_id = {
-        call["id"]: json.loads(call["function"]["arguments"])["city"]
-        for call in assistant["tool_calls"]
-    }
-    tool_messages = {
-        by_id[message["tool_call_id"]]: message["content"]
-        for message in sent
-        if message["role"] == "tool" and message["tool_call_id"] in by_id
-    }
-    for content in tool_messages.values():
-        assert "宿主已按本轮问题为每个城市各搜索过一次攻略" in content
-        assert "只根据这些攻略结果回答" in content
-        assert "城市气质、必去景点、美食、适合人群、节奏" in content
-        assert "不得用自身知识补全" in content
     assert events[-1] == (ev.DONE, {"reason": "completed"})
 
 
 @pytest.mark.asyncio
-async def test_one_empty_city_and_one_ok_city_continues_with_known_gap():
+async def test_research_mixed_guide_batch_stops_with_partial_report():
     host = _GuideHost(statuses={
         "成都": ToolStatus.OK,
         "东京": ToolStatus.EMPTY,
     })
-    llm = ScriptedLLM(["成都值得逛，东京暂无相关数据。"])
+    llm = ScriptedLLM([
+        LLMResponse(tool_calls=[
+            ToolCall(
+                id="guide-chengdu", name=TOOL,
+                arguments=json.dumps({"city": "成都"}, ensure_ascii=False),
+            ),
+            ToolCall(
+                id="guide-tokyo", name=TOOL,
+                arguments=json.dumps({"city": "东京"}, ensure_ascii=False),
+            ),
+        ]),
+        "模型不应被调用",
+    ])
 
-    events, _ = await _run_agent(host, llm, "成都和东京哪个好玩")
+    events, recorder = await _run_agent(
+        host,
+        llm,
+        "成都和东京哪个好玩",
+        mount="research",
+        agent_name="research",
+        include_plan=False,
+        max_steps=2,
+    )
 
     assert len(llm.calls) == 1
     assert len(host.calls) == 2
-    artifacts = [data for name, data in events if name == ev.ARTIFACT]
-    assert [artifact["title"] for artifact in artifacts] == ["成都攻略"]
-    sent = llm.calls[0]["messages"]
-    assistant = next(
-        message for message in reversed(sent)
-        if message["role"] == "assistant" and message.get("tool_calls")
+    tokyo_row = next(
+        row for row in recorder.rows
+        if row["role"] == "tool"
+        and row["tool_calls"]["args"].get("city") == "东京"
     )
-    by_id = {
-        call["id"]: json.loads(call["function"]["arguments"])["city"]
-        for call in assistant["tool_calls"]
+    assert "东京在攻略采集快照中暂无笔记" in tokyo_row["content"]
+    assert "更换主题或其他参数也不会有结果" in tokyo_row["content"]
+    assert json.loads(recorder.full_text) == {
+        "status": "PARTIAL",
+        "summary": "攻略搜索没有结果",
+        "artifacts": [],
+        "issues": [],
     }
-    tool_messages = {
-        by_id[message["tool_call_id"]]: message["content"]
-        for message in sent
-        if message["role"] == "tool" and message["tool_call_id"] in by_id
-    }
-    assert "成都攻略" in tool_messages["成都"]
-    assert "东京在攻略采集快照中暂无笔记" in tool_messages["东京"]
-    assert "回答时必须明确说明东京没有相关数据" in tool_messages["东京"]
-    assert "城市气质、必去景点、美食、适合人群、节奏" in tool_messages["东京"]
     assert events[-1] == (ev.DONE, {"reason": "completed"})
-    assert not any(
-        data.get("delta") == "暂无相关数据"
-        for name, data in events
-        if name == ev.TEXT_DELTA
-    )
 
 
 @pytest.mark.asyncio
-async def test_all_empty_city_plan_ends_without_model_call():
+async def test_research_all_empty_guide_batch_stops_without_second_llm():
     host = _GuideHost(statuses={
         "成都": ToolStatus.EMPTY,
         "东京": ToolStatus.EMPTY,
     })
-    llm = ScriptedLLM(["模型不应被调用"])
-
-    events, recorder = await _run_agent(host, llm, "成都和东京哪个好玩")
-
-    assert llm.calls == []
-    assert len(host.calls) == 2
-    assert not any(name == ev.ARTIFACT for name, _ in events)
-    assert [
-        data for name, data in events if name == ev.TEXT_DELTA
-    ] == [{"agent": "main", "delta": "暂无相关数据"}]
-    assert [
-        row["content"] for row in recorder.rows
-        if row["role"] == "assistant" and row["content"]
-    ] == ["暂无相关数据"]
-    assert events[-1] == (ev.DONE, {"reason": "completed"})
-
-
-@pytest.mark.asyncio
-async def test_later_batch_guide_call_is_refused_after_empty_in_plan():
-    host = _GuideHost(statuses={
-        "成都": ToolStatus.OK,
-        "大阪": ToolStatus.EMPTY,
-    })
     llm = ScriptedLLM([
-        call(TOOL, {"city": "杭州"}, "later-guide"),
-        "根据已有成都攻略回答。",
+        LLMResponse(tool_calls=[
+            ToolCall(
+                id="guide-chengdu", name=TOOL,
+                arguments=json.dumps({"city": "成都"}, ensure_ascii=False),
+            ),
+            ToolCall(
+                id="guide-tokyo", name=TOOL,
+                arguments=json.dumps({"city": "东京"}, ensure_ascii=False),
+            ),
+        ]),
+        "模型不应被调用",
     ])
 
-    events, _ = await _run_agent(
-        host, llm, "介绍一下成都和大阪", max_steps=2,
+    events, recorder = await _run_agent(
+        host,
+        llm,
+        "成都和东京哪个好玩",
+        mount="research",
+        agent_name="research",
+        include_plan=False,
+        max_steps=2,
     )
 
-    assert len(llm.calls) == 2
-    assert [args["city"] for _, args in host.calls] == ["成都", "大阪"]
-    refused = next(
-        data for name, data in events
-        if name == ev.TOOL_RESULT and data.get("call_id") == "later-guide"
-    )
-    assert refused["status"] == str(ToolStatus.EMPTY)
-    assert refused["error_code"] == "not_retried"
-    assert refused["summary"] == "本轮攻略搜索已确认没有结果，不要再试"
+    assert len(llm.calls) == 1
+    assert len(host.calls) == 2
+    assert not any(name == ev.ARTIFACT for name, _ in events)
+    assert json.loads(recorder.full_text) == {
+        "status": "PARTIAL",
+        "summary": "攻略搜索没有结果",
+        "artifacts": [],
+        "issues": [],
+    }
     assert events[-1] == (ev.DONE, {"reason": "completed"})
 
 
 @pytest.mark.asyncio
-async def test_empty_prefetch_ends_main_turn_without_calling_model():
-    host = _GuideHost(status=ToolStatus.EMPTY)
-    llm = ScriptedLLM(["模型不应被调用"])
-
-    events, recorder = await _run_agent(host, llm, "介绍一下大阪")
-
-    assert host.calls == [(TOOL, {"city": "大阪"})]
-    assert llm.calls == []
-    assert [
-        data for name, data in events if name == ev.TEXT_DELTA
-    ] == [{"agent": "main", "delta": "暂无相关数据"}]
-    assert [
-        row["content"] for row in recorder.rows
-        if row["role"] == "assistant" and row["content"]
-    ] == ["暂无相关数据"]
-    assert events[-1] == (ev.DONE, {"reason": "completed"})
-
-
-@pytest.mark.asyncio
-async def test_model_guide_empty_ends_turn_without_second_llm_call():
+async def test_research_model_guide_empty_ends_turn_without_second_llm_call():
     host = _GuideHost(status=ToolStatus.EMPTY)
     llm = ScriptedLLM([
         call(TOOL, {"city": "大阪"}, "model-guide-empty"),
         "模型不应被调用",
     ])
 
-    events, recorder = await _run_agent(host, llm, "帮我处理大阪")
+    events, recorder = await _run_agent(
+        host,
+        llm,
+        "帮我处理大阪",
+        mount="research",
+        agent_name="research",
+        include_plan=False,
+        max_steps=2,
+    )
 
     assert len(llm.calls) == 1
     assert host.calls == [(TOOL, {"city": "大阪"})]
-    assert [
-        data for name, data in events if name == ev.TEXT_DELTA
-    ] == [{"agent": "main", "delta": "暂无相关数据"}]
-    assert [
-        row["content"] for row in recorder.rows
-        if row["role"] == "assistant" and row["content"]
-    ] == ["暂无相关数据"]
+    assert json.loads(recorder.full_text) == {
+        "status": "PARTIAL",
+        "summary": "攻略搜索没有结果",
+        "artifacts": [],
+        "issues": [],
+    }
+    assert not any(name == ev.TEXT_DELTA for name, _ in events)
     assert events[-1] == (ev.DONE, {"reason": "completed"})
 
 
 @pytest.mark.asyncio
-async def test_other_tool_in_same_batch_finishes_before_guide_empty_answer():
+async def test_other_tool_in_same_batch_finishes_before_guide_empty_stop():
     host = _GuideHost(extra_tool=True, status=ToolStatus.EMPTY)
     llm = ScriptedLLM([
         LLMResponse(tool_calls=[
@@ -562,7 +555,15 @@ async def test_other_tool_in_same_batch_finishes_before_guide_empty_answer():
         "模型不应被调用",
     ])
 
-    events, recorder = await _run_agent(host, llm, "帮我处理大阪")
+    events, recorder = await _run_agent(
+        host,
+        llm,
+        "帮我处理大阪",
+        mount="research",
+        agent_name="research",
+        include_plan=False,
+        max_steps=2,
+    )
 
     assert len(llm.calls) == 1
     assert {name for name, _ in host.calls} == {TOOL, OTHER_TOOL}
@@ -619,11 +620,11 @@ async def test_subagent_guide_empty_returns_short_report_without_further_llm():
 
 
 @pytest.mark.asyncio
-async def test_parent_ends_with_no_data_after_subagent_guide_empty():
+async def test_parent_receives_partial_report_after_subagent_guide_empty():
     host = _GuideHost(status=ToolStatus.EMPTY)
     parent = ScriptedLLM([
         call("delegate_research", {"task": "大阪景点", "context": {}}, "delegate-empty"),
-        "主模型不应被调用",
+        "大阪这次没有查到可用的攻略。",
     ])
     child = ScriptedLLM([
         call(TOOL, {"city": "大阪", "topic": "景点"}, "child-guide-empty"),
@@ -644,7 +645,7 @@ async def test_parent_ends_with_no_data_after_subagent_guide_empty():
         )
     ]
 
-    assert len(parent.calls) == 1
+    assert len(parent.calls) == 2
     assert len(child.calls) == 1
     assert host.calls == [(TOOL, {"city": "大阪", "topic": "景点"})]
     delegate_result = next(
@@ -653,9 +654,9 @@ async def test_parent_ends_with_no_data_after_subagent_guide_empty():
     )
     assert delegate_result["status"] == str(ToolStatus.OK)
     assert delegate_result["summary"] == "攻略搜索没有结果"
-    assert [
-        data for name, data in events if name == ev.TEXT_DELTA
-    ] == [{"agent": "main", "delta": "暂无相关数据"}]
+    assert "大阪这次没有查到可用的攻略。" in "".join(
+        data["delta"] for name, data in events if name == ev.TEXT_DELTA
+    )
     assert events[-1] == (ev.DONE, {"reason": "completed"})
 
 
@@ -667,7 +668,7 @@ async def test_other_tool_empty_keeps_existing_retry_behavior():
         call(OTHER_TOOL, {"query": "b"}, "other-empty-two"),
         "换了参数后继续回答。",
     ])
-    runner = AgentRunner(llm, host, AgentConfig(max_steps=3))
+    runner = AgentRunner(llm, host, AgentConfig(max_steps=3), mount="research")
     recorder = TurnRecorder()
     events = [
         item async for item in runner.run(
@@ -690,22 +691,20 @@ async def test_other_tool_empty_keeps_existing_retry_behavior():
 
 
 @pytest.mark.asyncio
-async def test_repeated_model_guide_call_reuses_prefetch_without_second_card():
+async def test_repeated_research_guide_call_emits_one_card():
     host = _GuideHost()
     llm = ScriptedLLM([
-        call(TOOL, {"city": "成都"}, "model-guide-repeat"),
+        call(TOOL, {"city": "成都"}, "model-guide-first"),
+        call(TOOL, {"city": "成都"}, "model-guide-second"),
         "复用同一份攻略回答。",
     ])
-    runner = AgentRunner(llm, host, AgentConfig(max_steps=2))
+    runner = AgentRunner(llm, host, AgentConfig(max_steps=3), mount="research")
     recorder = TurnRecorder()
     events = [
         item async for item in runner.run(
             [{"role": "system", "content": "s"}, {"role": "user", "content": "成都怎么玩"}],
             recorder,
-            context={
-                "user_text": "成都怎么玩",
-                "intent": {"guide_queries": [{"city": "成都", "topic": None}]},
-            },
+            context={"user_text": "成都怎么玩"},
         )
     ]
 
@@ -851,7 +850,7 @@ async def test_other_tool_error_still_adds_failure_notice():
         call(OTHER_TOOL, {"query": "x"}, "other-error"),
         "换个方式回答。",
     ])
-    runner = AgentRunner(llm, host, AgentConfig(max_steps=2))
+    runner = AgentRunner(llm, host, AgentConfig(max_steps=2), mount="research")
     recorder = TurnRecorder()
     events = [
         item async for item in runner.run(

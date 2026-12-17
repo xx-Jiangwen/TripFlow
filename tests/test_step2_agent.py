@@ -155,6 +155,106 @@ async def test_planner_error_itinerary_is_error_not_success():
     assert not [d for e, d in events if e == "artifact" and d["renderer"] == "itinerary"]
 
 
+@pytest.mark.asyncio
+async def test_planner_result_includes_compact_itinerary_digest():
+    from src.models import DayPlan, Itinerary, PlanItem, TripState
+
+    class DigestPlanner:
+        async def run(self, query, **kwargs):
+            return TripState(
+                request_id=kwargs["request_id"],
+                raw_query=query,
+                itinerary=Itinerary(
+                    title="北京两日",
+                    total_cost_estimate=1888.5,
+                    days=[
+                        DayPlan(
+                            day_index=1,
+                            theme="皇城漫步",
+                            date="2026-12-18",
+                            items=[
+                                PlanItem(
+                                    type="poi",
+                                    name=f"景点 {index}",
+                                    time=f"{8 + index:02d}:00",
+                                    source="search:test",
+                                )
+                                for index in range(10)
+                            ],
+                        ),
+                        DayPlan(
+                            day_index=2,
+                            theme="胡同寻味",
+                            items=[
+                                PlanItem(
+                                    type="meal",
+                                    name="胡同早餐",
+                                    time="09:00",
+                                    source="search:test",
+                                ),
+                                PlanItem(
+                                    type="poi",
+                                    name="什刹海",
+                                    time=None,
+                                    source="search:test",
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            )
+
+    main = ScriptedLLM([
+        call("delegate_trip_planner", {"request": "北京两天"}, "plan-digest"),
+        "已根据行程摘要回答。",
+    ])
+    runner = AgentRunner(
+        main,
+        PluginHost(await PluginRegistry().load()),
+        AgentConfig(max_steps=3),
+        orchestrator_factory=lambda: DigestPlanner(),
+    )
+    recorder = TurnRecorder()
+    events = [
+        item async for item in runner.run(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "排北京两天"}],
+            recorder,
+        )
+    ]
+
+    tool_message = next(
+        message for message in main.calls[1]["messages"]
+        if message.get("role") == "tool" and message.get("tool_call_id") == "plan-digest"
+    )
+    content = tool_message["content"]
+    report_text, digest = content.split("\n\n", 1)
+    report = json.loads(report_text[len("[DELEGATE] "):])
+    assert report["summary"] == "已生成2天行程"
+    assert len(report["artifacts"]) == 1
+    assert "行程摘要：《北京两日》；总费用 ¥1888.5" in digest
+    assert "第1天 皇城漫步（2026-12-18）" in digest
+    assert "08:00 景点 0" in digest
+    assert "…等 10 项" in digest
+    assert "第2天 胡同寻味（日期未定）" in digest
+    assert "09:00 胡同早餐" in digest
+    assert "以上行程卡片已展示给用户" in digest
+    assert "无需再次读取卡片" in digest
+    day_lines = [line for line in digest.splitlines() if line.startswith("第")]
+    assert len(day_lines) == 2
+    assert all(len(line) <= 150 for line in day_lines)
+    assert any(
+        row["role"] == "tool" and "行程摘要" in row["content"]
+        for row in recorder.rows
+    )
+    result = next(
+        data for event, data in events
+        if event == "tool_result" and data.get("call_id") == "plan-digest"
+    )
+    assert result["summary"] == "已生成2天行程"
+    assert any(event == "artifact" and data["renderer"] == "itinerary"
+               for event, data in events)
+
+
 def _itinerary_artifact(artifact_id: str = "a_itinerary") -> Artifact:
     return Artifact(
         id=artifact_id, renderer="itinerary", title="东京两日",
@@ -308,6 +408,12 @@ async def test_lock_demo_artifact_bumps_version_and_foreign_artifact_is_404(api_
             "lock": {"artifact_id": artifact.id, "item_index": 0},
         })
         assert response.status_code == 200
+        lock_messages = "".join(
+            data["delta"] for event, data in parse_sse(response.text)
+            if event == "text_delta"
+        )
+        assert lock_messages == "已锁定「春秋航空」。"
+        assert "旅行状态版本" not in lock_messages
         foreign = await client.post("/api/agent/chat", headers={**HEADERS, "X-User-Id": outsider}, json={
             "session_id": other.conversation_id,
             "lock": {"artifact_id": artifact.id, "item_index": 0},
