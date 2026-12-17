@@ -264,6 +264,7 @@ async def test_guide_prefetch_runs_before_a_tool_free_model_answer():
     assert tool_message["tool_call_id"] == tool_call["call_id"]
     assert "成都攻略" in tool_message["content"]
     assert "宿主已按本轮问题为每个城市各搜索过一次攻略" in tool_message["content"]
+    assert recorder.rows[1]["content"] == tool_message["content"]
 
 
 @pytest.mark.asyncio
@@ -575,6 +576,9 @@ async def test_subagent_guide_empty_returns_short_report_without_further_llm():
     assert tool_message["role"] == "tool"
     assert "大阪在攻略采集快照中暂无笔记" in tool_message["content"]
     assert "更换主题或其他参数也不会有结果" in tool_message["content"]
+    assert next(
+        row["content"] for row in recorder.rows if row["role"] == "tool"
+    ) == tool_message["content"]
 
 
 @pytest.mark.asyncio

@@ -915,6 +915,7 @@ class AgentRunner:
                     if not isinstance(parsed, str) else parsed,
                 })
             recorder.assistant(assistant_text, recorded_calls)
+            batch_row_start = len(recorder.rows)
             messages.append({"role": "assistant", "content": assistant_text or "", "tool_calls": [
                 {"id": c["id"], "type": "function", "function": {
                     "name": c["name"], "arguments": c["arguments"],
@@ -968,13 +969,18 @@ class AgentRunner:
                     return c, *result
 
             tasks = [asyncio.create_task(run_one(c)) for c in normalized]
-            results: dict[str, tuple[ToolOutcome, Any, list[ev.AgentEvent]]] = {}
+            results: dict[str, tuple[ToolOutcome, Any, str]] = {}
+            recorded_groups: dict[int, list[dict[str, Any]]] = {}
+            call_indices = {
+                c["id"]: index for index, c in enumerate(normalized)
+            }
             try:
                 for future in asyncio.as_completed(tasks):
                     c, outcome, args, _, nested = await future
-                    results[c["id"]] = (outcome, args, nested)
+                    group_start = len(recorder.rows)
                     if outcome.artifact is not None:
                         self._remember_artifact(outcome.artifact)
+                    prepared_nested: list[tuple[str, dict[str, Any]]] = []
                     for nested_event, nested_data in nested:
                         if nested_event == ev.ARTIFACT:
                             self._remember_artifact(nested_data)
@@ -1005,6 +1011,34 @@ class AgentRunner:
                                     if nested_data.get("error_code") else None
                                 ),
                             )
+                        prepared_nested.append((nested_event, nested_data))
+                    content = outcome.content
+                    note = (guide_notes or {}).get(c["id"])
+                    if note and c["name"] == _GUIDE_TOOL:
+                        content = f"{content}\n{note}"
+                    if c["name"] == _GUIDE_TOOL and outcome.status is ToolStatus.EMPTY:
+                        city = args.get("city") if isinstance(args, dict) else None
+                        content = f"{content}\n{_guide_empty_note(city)}"
+                    results[c["id"]] = (outcome, args, content)
+                    recorder.tool(
+                        call_id=c["id"], name=c["name"], args=self._redacted(args),
+                        status=str(outcome.status), content=content,
+                        summary=outcome.summary,
+                        artifact_id=outcome.artifact.id if outcome.artifact else None,
+                        duration_ms=outcome.duration_ms, error_code=outcome.error_code,
+                    )
+                    group_rows = recorder.rows[group_start:]
+                    if group_rows:
+                        del recorder.rows[group_start:]
+                        call_index = call_indices[c["id"]]
+                        recorded_groups[call_index] = group_rows
+                        insert_at = batch_row_start + sum(
+                            len(rows)
+                            for index, rows in recorded_groups.items()
+                            if index < call_index
+                        )
+                        recorder.rows[insert_at:insert_at] = group_rows
+                    for nested_event, nested_data in prepared_nested:
                         yield nested_event, nested_data
                     yield ev.TOOL_RESULT, {
                         "call_id": c["id"], "status": str(outcome.status),
@@ -1039,24 +1073,10 @@ class AgentRunner:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
             for c in normalized:  # model-facing replies in call order
-                outcome, args, _ = results[c["id"]]
-                content = outcome.content
-                note = (guide_notes or {}).get(c["id"])
-                if note and c["name"] == _GUIDE_TOOL:
-                    content = f"{content}\n{note}"
-                if c["name"] == _GUIDE_TOOL and outcome.status is ToolStatus.EMPTY:
-                    city = args.get("city") if isinstance(args, dict) else None
-                    content = f"{content}\n{_guide_empty_note(city)}"
+                _, _, content = results[c["id"]]
                 messages.append({
                     "role": "tool", "tool_call_id": c["id"], "content": content,
                 })
-                recorder.tool(
-                    call_id=c["id"], name=c["name"], args=self._redacted(args),
-                    status=str(outcome.status), content=outcome.content,
-                    summary=outcome.summary,
-                    artifact_id=outcome.artifact.id if outcome.artifact else None,
-                    duration_ms=outcome.duration_ms, error_code=outcome.error_code,
-                )
             for c in normalized:
                 outcome, _, _ = results[c["id"]]
                 need = outcome.extra.get("need_input")

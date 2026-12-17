@@ -413,12 +413,35 @@ def _step(call_id: str, name: str, args: Any, *, status_value: str,
     }
 
 
+def _artifact_step_display(artifact: dict[str, Any], *, fallback: str) -> str:
+    renderer = str(artifact.get("renderer") or "")
+    provenance = artifact.get("provenance")
+    plugin = (
+        str(provenance.get("plugin") or "")
+        if isinstance(provenance, dict) else ""
+    )
+    return {
+        "flight-list": "演示机酒 · 航班" if plugin == "flight-hotel-mock" else "航班",
+        "hotel-list": "演示机酒 · 酒店" if plugin == "flight-hotel-mock" else "酒店",
+        "poi-list": "景点搜索",
+        "itinerary": "行程规划",
+    }.get(renderer, fallback)
+
+
 def _conversation_payload(data: dict[str, Any]) -> dict[str, Any]:
     artifacts = list(data.get("artifacts") or [])
+    source_messages = list(data.get("messages") or [])
+    result_call_ids: set[str] = set()
+    for row in source_messages:
+        if row.get("role") != "tool":
+            continue
+        meta = row.get("tool_calls")
+        if isinstance(meta, dict) and meta.get("call_id"):
+            result_call_ids.add(str(meta["call_id"]))
     by_call = {row.get("tool_call_id"): row for row in artifacts if row.get("tool_call_id")}
     attached: set[str] = set()
     messages: list[dict[str, Any]] = []
-    for row in data.get("messages") or []:
+    for row in source_messages:
         meta = row.get("tool_calls")
         steps: list[dict[str, Any]] = []
         if row.get("role") == "tool" and isinstance(meta, dict):
@@ -445,18 +468,13 @@ def _conversation_payload(data: dict[str, Any]) -> dict[str, Any]:
                 nested_call = str(nested.get("tool_call_id") or "")
                 if (
                     not nested_call.startswith(f"{call_id}:")
+                    or nested_call in result_call_ids
                     or str(nested.get("id")) in attached
                 ):
                     continue
                 artifact_with_call = {**nested, "call_id": nested_call}
                 attached.add(str(nested.get("id")))
-                plugin = str((nested.get("provenance") or {}).get("plugin") or "")
-                nested_name = {
-                    "flight-list": "演示机酒 · 航班" if plugin == "flight-hotel-mock" else "航班",
-                    "hotel-list": "演示机酒 · 酒店" if plugin == "flight-hotel-mock" else "酒店",
-                    "poi-list": "景点搜索",
-                    "itinerary": "行程规划",
-                }.get(str(nested.get("renderer") or ""), "结果卡片")
+                nested_name = _artifact_step_display(nested, fallback="结果卡片")
                 steps.append(_step(
                     nested_call,
                     nested_name,
@@ -469,6 +487,8 @@ def _conversation_payload(data: dict[str, Any]) -> dict[str, Any]:
         elif row.get("role") == "assistant" and isinstance(meta, list):
             for call in meta:
                 if not isinstance(call, dict) or not call.get("id"):
+                    continue
+                if str(call["id"]) in result_call_ids:
                     continue
                 try:
                     args = json.loads(call.get("arguments") or "{}")
@@ -500,13 +520,31 @@ def _conversation_payload(data: dict[str, Any]) -> dict[str, Any]:
         artifact = dict(artifact)
         call_id = str(artifact.get("tool_call_id") or f"artifact-{artifact.get('id')}")
         artifact["call_id"] = call_id
+        provenance = artifact.get("provenance")
+        if not isinstance(provenance, dict):
+            provenance = {}
+        plugin = str(provenance.get("plugin") or "")
+        tool = str(provenance.get("tool") or "")
+        producer = f"{plugin}__{tool}" if plugin and tool else (tool or plugin)
+        if not producer:
+            producer = str(artifact.get("renderer") or "unknown")
+            if producer == "artifact":
+                producer = "unknown"
+        display_name = _artifact_step_display(
+            artifact,
+            fallback=str(artifact.get("title") or artifact.get("renderer") or "结果卡片"),
+        )
         messages.append({
             "id": f"artifact-{artifact.get('id')}",
             "role": "artifact",
             "text": "",
             "summary": None,
             "tool_steps": [_step(
-                call_id, "artifact", None, status_value="OK",
+                call_id,
+                producer,
+                None,
+                status_value="OK",
+                display_name=display_name,
                 artifact=artifact,
             )],
             "artifacts": [artifact],
