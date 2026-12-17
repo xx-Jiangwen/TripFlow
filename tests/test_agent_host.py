@@ -649,6 +649,273 @@ async def test_idempotent_card_is_shared_by_main_and_subagent_and_emitted_once(t
     assert "卡片已经展示" in child_tool_reply
 
 
+class ContentDedupeHost(FakeHost):
+    def __init__(self, factory):
+        super().__init__()
+        self.factory = factory
+
+    def entry(self, name):
+        return SimpleNamespace(
+            display_name=f"显示{name}",
+            plugin="p",
+            spec=SimpleNamespace(idempotent=True),
+        )
+
+    async def call(self, name, args, *, mount, artifact_id=None):
+        self.calls.append((name, args))
+        return self.factory(args, artifact_id)
+
+
+@pytest.mark.asyncio
+async def test_idempotent_different_args_with_same_artifact_content_emit_one_card():
+    def outcome(args, artifact_id):
+        return ToolOutcome(
+            ToolStatus.OK,
+            f"[OK] 结果 {args['variant']}",
+            artifact=Artifact(
+                id=artifact_id,
+                renderer="markdown",
+                title=f"标题 {args['variant']}",
+                data={"rows": [{"name": "相同内容"}]},
+                provenance={"plugin": "p", "tool": "t0", "demo": False},
+            ),
+            duration_ms=1,
+            extra={"summary": "结果"},
+        )
+
+    host = ContentDedupeHost(outcome)
+    llm = ScriptedLLM([
+        call("p__t0", {"variant": 1}, "c1"),
+        call("p__t0", {"variant": 2}, "c2"),
+        "完成",
+    ])
+    events, recorder = await _run(llm, host)
+
+    assert len(host.calls) == 2
+    artifacts = [data for event, data in events if event == ev.ARTIFACT]
+    assert len(artifacts) == 1
+    assert artifacts[0]["title"] == "标题 1"
+    assert len([data for event, data in events if event == ev.TOOL_RESULT]) == 2
+    assert "相同内容的只读结果卡片已经展示" in llm.calls[-1]["messages"][-1]["content"]
+    assert [row["role"] for row in recorder.rows].count("tool") == 2
+
+
+@pytest.mark.asyncio
+async def test_idempotent_different_artifact_content_keeps_two_cards():
+    def outcome(args, artifact_id):
+        return ToolOutcome(
+            ToolStatus.OK,
+            f"[OK] 结果 {args['variant']}",
+            artifact=Artifact(
+                id=artifact_id,
+                renderer="markdown",
+                title=f"标题 {args['variant']}",
+                data={"rows": [{"name": args["variant"]}]},
+                provenance={"plugin": "p", "tool": "t0", "demo": False},
+            ),
+            duration_ms=1,
+            extra={"summary": "结果"},
+        )
+
+    host = ContentDedupeHost(outcome)
+    llm = ScriptedLLM([
+        call("p__t0", {"variant": "A"}, "c1"),
+        call("p__t0", {"variant": "B"}, "c2"),
+        "完成",
+    ])
+    events, _ = await _run(llm, host)
+
+    artifacts = [data for event, data in events if event == ev.ARTIFACT]
+    assert [artifact["title"] for artifact in artifacts] == ["标题 A", "标题 B"]
+
+
+@pytest.mark.asyncio
+async def test_parallel_same_content_calls_still_emit_one_card_in_call_order():
+    class DelayedHost(ContentDedupeHost):
+        async def call(self, name, args, *, mount, artifact_id=None):
+            self.calls.append((name, args))
+            await asyncio.sleep(0.01)
+            return self.factory(args, artifact_id)
+
+    def outcome(args, artifact_id):
+        return ToolOutcome(
+            ToolStatus.OK,
+            f"[OK] {args['variant']}",
+            artifact=Artifact(
+                id=artifact_id,
+                renderer="markdown",
+                title=f"标题 {args['variant']}",
+                data={"rows": [{"name": "同一份内容"}]},
+                provenance={"plugin": "p", "tool": "t0"},
+            ),
+            duration_ms=1,
+            extra={"summary": "结果"},
+        )
+
+    host = DelayedHost(outcome)
+    llm = ScriptedLLM([
+        LLMResponse(tool_calls=[
+            ToolCall(id="c1", name="p__t0", arguments=json.dumps({"variant": 1})),
+            ToolCall(id="c2", name="p__t0", arguments=json.dumps({"variant": 2})),
+        ]),
+        "完成",
+    ])
+    events, recorder = await _run(llm, host)
+
+    assert len([data for event, data in events if event == ev.ARTIFACT]) == 1
+    tool_rows = [row for row in recorder.rows if row["role"] == "tool"]
+    assert [row["tool_calls"]["call_id"] for row in tool_rows] == ["c1", "c2"]
+
+
+@pytest.mark.asyncio
+async def test_guide_content_key_dedupes_same_notes_across_topics():
+    def outcome(args, artifact_id):
+        return ToolOutcome(
+            ToolStatus.OK,
+            f"[OK] {args['topic']}",
+            artifact=Artifact(
+                id=artifact_id,
+                renderer="markdown",
+                title=args["topic"],
+                data={
+                    "content_key": "same-note-ids-in-order",
+                    "markdown": f"topic label: {args['topic']}",
+                },
+                provenance={"plugin": "guide-search", "tool": "search_guides"},
+            ),
+            duration_ms=1,
+            extra={"summary": args["topic"]},
+        )
+
+    host = ContentDedupeHost(outcome)
+    llm = ScriptedLLM([
+        call("p__t0", {"topic": "路线"}, "c1"),
+        call("p__t0", {"topic": "避雷"}, "c2"),
+        "完成",
+    ])
+    events, _ = await _run(llm, host)
+
+    artifacts = [data for event, data in events if event == ev.ARTIFACT]
+    assert len(artifacts) == 1
+    assert artifacts[0]["title"] == "路线"
+
+
+def _tianyi_flight_outcome(artifact_id: str, *, price: int = 520, page: int = 1) -> ToolOutcome:
+    return ToolOutcome(
+        ToolStatus.OK,
+        "[OK] 天翼出行航班结果",
+        artifact=Artifact(
+            id=artifact_id,
+            renderer="markdown",
+            title="天翼出行 · 查机票",
+            data={
+                "page": page,
+                "data": {
+                    "ai_flightDate": "2026-12-11",
+                    "carrierInfos": [{
+                        "carrierCode": "HO",
+                        "carrierShortName": "吉祥航空",
+                    }],
+                    "tripList": [{
+                        "flightItineraryList": [{
+                            "detailUrl": f"https://example.test/flight/{page}",
+                            "flightSegments": [{
+                                "duration": 130,
+                                "flightList": [{
+                                    "carrierCode": "HO",
+                                    "flightNo": "1854",
+                                    "takeoffTime": "2026-12-11 06:55",
+                                    "arriveTime": "2026-12-11 09:05:00",
+                                    "depAirportName": "白云",
+                                    "depTerminal": "T3",
+                                    "arrAirportName": "虹桥",
+                                    "arrTerminal": "T2",
+                                }],
+                            }],
+                            "priceList": [{
+                                "cabinName": "经济舱",
+                                "totalSalePrice": price,
+                            }],
+                        }],
+                    }],
+                },
+            },
+            provenance={"plugin": "tianyi-travel", "tool": "check_flight"},
+        ),
+        duration_ms=1,
+        extra={"summary": "航班"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_tianyi_different_args_with_same_normalized_rows_emit_one_card():
+    def outcome(args, artifact_id):
+        return _tianyi_flight_outcome(artifact_id, page=int(args["page"]))
+
+    host = ContentDedupeHost(outcome)
+    llm = ScriptedLLM([
+        call("p__t0", {"page": 1}, "c1"),
+        call("p__t0", {"page": 2}, "c2"),
+        "完成",
+    ])
+    events, _ = await _run(llm, host)
+
+    artifacts = [data for event, data in events if event == ev.ARTIFACT]
+    assert len(artifacts) == 1
+    assert artifacts[0]["data"]["page"] == 1
+
+
+@pytest.mark.asyncio
+async def test_tianyi_model_content_is_compact_while_artifact_keeps_raw_data():
+    host = ContentDedupeHost(lambda _args, artifact_id: _tianyi_flight_outcome(artifact_id))
+    llm = ScriptedLLM([call("p__t0", {}, "c1"), "完成"])
+    events, _ = await _run(llm, host)
+
+    tool_message = llm.calls[1]["messages"][-1]["content"]
+    assert "HO1854" in tool_message
+    assert "吉祥航空" in tool_message
+    assert "06:55" in tool_message and "09:05" in tool_message
+    assert "白云T3" in tool_message and "虹桥T2" in tool_message
+    assert "2小时10分" in tool_message and "¥520" in tool_message
+    assert "原始数据已保存在结果卡片中" in tool_message
+    assert "tripList" not in tool_message
+    artifact = next(data for event, data in events if event == ev.ARTIFACT)
+    assert (
+        f"[artifact:{artifact['id']} 已展示给用户；"
+        "无需复述全文，不要改写其中的价格与链接]"
+    ) in tool_message
+    assert artifact["data"]["data"]["tripList"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delegate_name", ["delegate_research", "delegate_transport"])
+async def test_subagents_are_told_to_search_each_subject_once(delegate_name):
+    child_llm = ScriptedLLM([json.dumps({
+        "status": "OK",
+        "summary": "完成",
+        "artifacts": [],
+        "issues": [],
+    }, ensure_ascii=False)])
+    main_llm = ScriptedLLM([
+        call(delegate_name, {"task": "查一下", "context": {}}, "delegate-1"),
+        "完成",
+    ])
+    runner = AgentRunner(
+        main_llm,
+        FakeHost(),
+        AgentConfig(),
+        subagent_llms={"research": child_llm, "transport": child_llm},
+    )
+    _ = [event async for event in runner.run(
+        [{"role": "system", "content": "s"}, {"role": "user", "content": "查一下"}],
+        TurnRecorder(),
+    )]
+
+    system_prompt = child_llm.calls[0]["messages"][0]["content"]
+    assert "每个对象（城市，或航线与日期）只搜索一次" in system_prompt
+    assert "不要改用其他筛选条件、主题或页码重复查询" in system_prompt
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("delegate_name", "target"),

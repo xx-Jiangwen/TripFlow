@@ -38,6 +38,7 @@ from src.agent.travel_state import (
 )
 
 from .provenance import artifact_is_stale, constraints_fingerprint
+from .tianyi_artifact import tianyi_flight_rows, tianyi_hotel_rows
 from .turns import TaskAlreadySuspended, TaskConflict
 
 logger = logging.getLogger("tripflow")
@@ -1295,6 +1296,19 @@ class MySQLConversationStore:
                 "poi-list": ("pois", "poi"),
             }.get(renderer, (None, None))
             rows = data.get(rows_key) if rows_key else None
+            if (
+                rows is None
+                and renderer == "markdown"
+                and provenance.get("plugin") == "tianyi-travel"
+            ):
+                artifact_view = {"data": data, "provenance": provenance}
+                flights = tianyi_flight_rows(artifact_view)
+                if flights:
+                    rows, kind = flights, "flight"
+                else:
+                    hotels = tianyi_hotel_rows(artifact_view)
+                    if hotels:
+                        rows, kind = hotels, "hotel"
             if not isinstance(rows, list) or not (0 <= item_index < len(rows)):
                 raise Conflict("结果卡片中没有这个候选项目")
             item = rows[item_index]

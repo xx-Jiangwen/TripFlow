@@ -112,6 +112,27 @@ class AuthStore:
             return plugin not in plugin_settings().disabled_by_default
         return bool(row["enabled"] if isinstance(row, dict) else row[0])
 
+    async def has_user_installation(self, user_id: str | None, plugin: str) -> bool:
+        """Whether the user explicitly installed or connected this plugin."""
+        if not user_id or self.pool is None:
+            return False
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT 1 FROM plugin_user_state "
+                        "WHERE user_id=%s AND plugin_id=%s "
+                        "UNION ALL "
+                        "SELECT 1 FROM plugin_credentials "
+                        "WHERE user_id=%s AND plugin_id=%s LIMIT 1",
+                        (user_id, plugin, user_id, plugin),
+                    )
+                    row = await cur.fetchone()
+                await conn.commit()
+            finally:
+                await conn.rollback()
+        return row is not None
+
     async def set_enabled(self, user_id: str, plugin: str, enabled: bool) -> None:
         if self.pool is None:
             raise CredentialStoreUnavailable("插件状态存储不可用")

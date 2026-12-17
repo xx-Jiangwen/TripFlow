@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -217,6 +218,25 @@ async def test_host_returns_markdown_artifact_for_chengdu():
     assert outcome.artifact.data["markdown"]
     assert len(outcome.artifact.data["guides"]) == 5
     assert outcome.artifact.provenance["demo"] is False
+
+
+@pytest.mark.asyncio
+@requires_snapshot
+async def test_host_adds_order_sensitive_content_key_over_returned_notes():
+    host = PluginHost(await PluginRegistry().load())
+
+    outcome = await host.call(TOOL, {"city": "成都"}, mount="research")
+
+    assert outcome.artifact is not None
+    rows = outcome.artifact.data["guides"]
+    expected = hashlib.sha256(
+        json.dumps(
+            [str(row.get("doc_id") or row.get("url") or "") for row in rows],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    assert outcome.artifact.data["content_key"] == expected
 
 
 @pytest.mark.asyncio

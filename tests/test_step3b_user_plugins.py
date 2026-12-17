@@ -166,6 +166,7 @@ async def test_custom_plugin_crud_test_export_and_credential_delete(
             listing = await client.get("/api/plugins", headers=headers)
             item = next(p for p in listing.json()["plugins"] if p["id"] == "my-remote")
             assert item["source"] == "user"
+            assert item["installed"] is True
             assert item["tools"][0]["name"] == "search_places"
             assert item["connected"] is True
 

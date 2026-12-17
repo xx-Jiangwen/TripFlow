@@ -76,7 +76,9 @@ async def test_fresh_user_switch_defaults_and_explicit_override(trip_pool, monke
         assert listing.status_code == 200
         by_id = {item["id"]: item for item in listing.json()["plugins"]}
         assert by_id["tianyi-travel"]["enabled"] is True
+        assert by_id["tianyi-travel"]["installed"] is False
         assert by_id["ctrip-wendao"]["enabled"] is False
+        assert by_id["ctrip-wendao"]["installed"] is False
 
         main_tools = {tool.name for tool in await host.tools_for_async("main", user)}
         transport_tools = {
@@ -125,7 +127,63 @@ async def test_fresh_user_switch_defaults_and_explicit_override(trip_pool, monke
             after = await client.get("/api/plugins", headers=HEADERS)
         after_by_id = {item["id"]: item for item in after.json()["plugins"]}
         assert after_by_id["tianyi-travel"]["enabled"] is False
+        assert after_by_id["tianyi-travel"]["installed"] is True
         assert after_by_id["ctrip-wendao"]["enabled"] is True
+        assert after_by_id["ctrip-wendao"]["installed"] is True
+    finally:
+        app.dependency_overrides.clear()
+        app.state.trip_pool = previous_pool
+
+
+@pytest.mark.asyncio
+async def test_installed_tracks_explicit_state_or_stored_credentials(
+    trip_pool, monkeypatch,
+):
+    registry = await PluginRegistry().load()
+    auth = AuthStore(trip_pool)
+    user = "plugin-installation-user"
+    monkeypatch.setenv("TRIPFLOW_SECRET_KEY", "plugin-installation-secret")
+
+    async def fake_registry(_user_id):
+        return registry
+
+    import src.plugin_host.router as plugin_router
+
+    monkeypatch.setattr(plugin_router, "get_registry_for_user", fake_registry)
+    previous_pool = getattr(app.state, "trip_pool", None)
+    app.state.trip_pool = trip_pool
+    app.dependency_overrides[get_principal] = lambda: user
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            before = await client.get("/api/plugins", headers=HEADERS)
+            assert next(
+                item for item in before.json()["plugins"]
+                if item["id"] == "tianyi-travel"
+            )["installed"] is False
+
+            await auth.save_credentials(
+                user, "tianyi-travel", {"API_KEY": "credential-value"},
+            )
+            with_credentials = await client.get("/api/plugins", headers=HEADERS)
+            tianyi = next(
+                item for item in with_credentials.json()["plugins"]
+                if item["id"] == "tianyi-travel"
+            )
+            assert tianyi["installed"] is True
+            assert tianyi["enabled"] is True
+
+            await auth.set_enabled(user, "ctrip-wendao", True)
+            await auth.set_enabled(user, "ctrip-wendao", False)
+            explicit = await client.get("/api/plugins", headers=HEADERS)
+            ctrip = next(
+                item for item in explicit.json()["plugins"]
+                if item["id"] == "ctrip-wendao"
+            )
+            assert ctrip["enabled"] is False
+            assert ctrip["installed"] is True
     finally:
         app.dependency_overrides.clear()
         app.state.trip_pool = previous_pool

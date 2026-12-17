@@ -241,6 +241,7 @@ async def list_plugins(
     items = []
     for manifest in sorted(registry.manifests.values(), key=lambda m: m.name):
         requires_auth = _requires_auth(manifest)
+        source = "builtin" if manifest.builtin else "user"
         connected = not requires_auth
         if requires_auth:
             try:
@@ -253,13 +254,18 @@ async def list_plugins(
             for entry in registry.entries.values()
             if entry.plugin == manifest.name
         ]
+        installed = (
+            source == "user"
+            or await auth_store.has_user_installation(user_id, manifest.name)
+        )
         items.append({
             "id": manifest.name,
             "name": manifest.display_name,
             "description": manifest.description,
-            "source": "builtin" if manifest.builtin else "user",
+            "source": source,
             "builtin": manifest.builtin,
             "enabled": await auth_store.is_enabled(user_id, manifest.name),
+            "installed": installed,
             "connected": connected,
             "requires_auth": requires_auth,
             "token_schema": manifest.token_fields if requires_auth else None,
@@ -272,6 +278,7 @@ async def list_plugins(
             items.append({
                 "id": plugin_id, "name": plugin_id, "description": "",
                 "source": "user", "builtin": False, "enabled": False,
+                "installed": True,
                 "connected": False, "requires_auth": False,
                 "token_schema": None, "tools": [], "load_error": error,
             })
