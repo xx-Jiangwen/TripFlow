@@ -12,9 +12,14 @@ from types import SimpleNamespace
 import pytest
 
 from src.agent import events as ev
-from src.agent.loop import AgentConfig, AgentRunner, build_system_prompt
+from src.agent.loop import (
+    AgentConfig,
+    AgentRunner,
+    build_system_prompt,
+    fold_oldest_tool_results,
+)
 from src.agent.transcript import (TurnRecorder, assemble_context, estimate_tokens, group_turns,
-                                  rows_to_messages)
+                                  estimate_prompt_tokens, rows_to_messages)
 from src.llm import LLMResponse, ToolCall
 from src.plugin_host.manifest import ManifestError, load_manifest, tool_name
 from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus, failure
@@ -509,6 +514,93 @@ async def test_loop_max_steps_forces_final_answer_without_tools():
     events, _ = await _run(llm, FakeHost(), AgentConfig(max_steps=2))
     assert [c["tools"] is None for c in llm.calls] == [False, False, True]
     assert events[-1] == ("done", {"reason": "max_steps"})
+
+
+def test_fold_oldest_tool_results_skips_already_folded_messages():
+    messages = [
+        {"role": "system", "content": "系" * 13000},
+        {"role": "user", "content": "查两个来源"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "p__t0", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "p__t1", "arguments": "{}"}},
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "甲" * 7200 + " [artifact:a1 已展示给用户]",
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": "乙" * 13600 + " [artifact:a2 已展示给用户]",
+        },
+    ]
+
+    assert estimate_prompt_tokens(messages, []) > 12000
+    assert fold_oldest_tool_results(
+        messages, [], prompt_budget_tokens=12000, current_start=1,
+    ) is True
+    assert messages[3]["content"].startswith("[历史工具结果已折叠")
+    assert "[artifact:a1 已展示给用户]" in messages[3]["content"]
+    assert messages[4]["content"].startswith("乙")
+    folded_first = messages[3]["content"]
+
+    assert estimate_prompt_tokens(messages, []) > 12000
+    assert fold_oldest_tool_results(
+        messages, [], prompt_budget_tokens=12000, current_start=1,
+    ) is True
+    assert messages[3]["content"] == folded_first
+    assert messages[4]["content"].startswith("[历史工具结果已折叠")
+    assert "[artifact:a2 已展示给用户]" in messages[4]["content"]
+    folded_second = messages[4]["content"]
+
+    assert estimate_prompt_tokens(messages, []) > 12000
+    assert fold_oldest_tool_results(
+        messages, [], prompt_budget_tokens=12000, current_start=1,
+    ) is False
+    assert messages[3]["content"] == folded_first
+    assert messages[4]["content"] == folded_second
+    assert messages[3]["content"].count("[历史工具结果已折叠") == 1
+    assert messages[4]["content"].count("[历史工具结果已折叠") == 1
+
+
+@pytest.mark.asyncio
+async def test_run_folds_two_large_tool_results_without_spinning():
+    long_result = "长" * 600
+    host = FakeHost({
+        "p__t0": ToolOutcome(ToolStatus.OK, long_result, extra={"summary": "长结果 1"}),
+        "p__t1": ToolOutcome(ToolStatus.OK, long_result, extra={"summary": "长结果 2"}),
+    }, n_tools=2)
+    llm = ScriptedLLM([
+        LLMResponse(tool_calls=[
+            ToolCall(id="c1", name="p__t0", arguments="{}"),
+            ToolCall(id="c2", name="p__t1", arguments="{}"),
+        ]),
+        "完成",
+    ])
+    config = AgentConfig(
+        max_steps=3,
+        prompt_budget_tokens=200,
+        context_budget_tokens=200,
+    )
+
+    events, _ = await asyncio.wait_for(_run(llm, host, config), timeout=5)
+
+    assert events[-1] == ("done", {"reason": "completed"})
+    assert len(llm.calls) == 2
+    tool_messages = [
+        message for message in llm.calls[1]["messages"]
+        if message.get("role") == "tool"
+    ]
+    assert len(tool_messages) == 2
+    assert all(
+        message["content"].startswith("[历史工具结果已折叠")
+        for message in tool_messages
+    )
 
 
 @pytest.mark.asyncio

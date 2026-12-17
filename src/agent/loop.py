@@ -357,6 +357,7 @@ def fit_prompt_to_budget(
 
 
 _ARTIFACT_REF = re.compile(r"\[artifact:[^\]]+\]")
+_FOLDED_TOOL_PREFIX = "[历史工具结果已折叠"
 
 
 def fold_oldest_tool_results(
@@ -374,6 +375,8 @@ def fold_oldest_tool_results(
         if message.get("role") != "tool":
             continue
         content = str(message.get("content") or "")
+        if content.startswith(_FOLDED_TOOL_PREFIX):
+            continue
         refs = _ARTIFACT_REF.findall(content)
         suffix = " " + " ".join(dict.fromkeys(refs)) if refs else ""
         messages[index] = {
@@ -1545,13 +1548,18 @@ class AgentRunner:
                 if time.monotonic() >= deadline:
                     raise asyncio.TimeoutError
                 if step or prefetched:
-                    while fold_oldest_tool_results(
-                        messages,
-                        schemas or [],
-                        prompt_budget_tokens=cfg.prompt_budget_tokens,
-                        current_start=current_message_start,
-                    ):
-                        pass
+                    fold_slots = sum(
+                        1 for message in messages[max(0, current_message_start):]
+                        if message.get("role") == "tool"
+                    )
+                    for _ in range(fold_slots):
+                        if not fold_oldest_tool_results(
+                            messages,
+                            schemas or [],
+                            prompt_budget_tokens=cfg.prompt_budget_tokens,
+                            current_start=current_message_start,
+                        ):
+                            break
                     if estimate_prompt_tokens(messages, schemas or []) > cfg.prompt_budget_tokens:
                         refit = fit_prompt_to_budget(
                             messages,
