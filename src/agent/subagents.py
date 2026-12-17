@@ -77,7 +77,7 @@ class DelegateSpec:
 
 DELEGATE_SPECS = {
     "transport": DelegateSpec("delegate_transport", "transport",
-                              "查询航班、火车、酒店等交通住宿信息，返回摘要和结果卡片",
+                              "查询航班、火车、酒店、天气等交通出行信息，返回摘要和结果卡片",
                               "task", "context"),
     "research": DelegateSpec("delegate_research", "research",
                              "查目的地攻略、景点 POI、当地玩法，返回摘要和结果卡片",

@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +17,9 @@ from src.agent.loop import (
     AgentConfig,
     AgentRunner,
     build_system_prompt,
+    extract_dates,
     fold_oldest_tool_results,
+    transport_missing_input,
 )
 from src.agent.transcript import (TurnRecorder, assemble_context, estimate_tokens, group_turns,
                                   estimate_prompt_tokens, rows_to_messages)
@@ -1010,8 +1013,233 @@ async def test_subagents_are_told_to_search_each_subject_once(delegate_name):
     )
     if delegate_name == "delegate_transport":
         assert guidance in system_prompt
+        assert "航班/火车：出发地、目的地、出发日期" in system_prompt
+        assert "酒店：城市、入住和退房日期" in system_prompt
+        assert "天气：城市和日期" in system_prompt
+        assert "不要调用任何查询工具" in system_prompt
+        assert "不要假设日期或使用默认日期" in system_prompt
+        assert "status=NEED_INPUT" in system_prompt
     else:
         assert "appKey" not in system_prompt
+        assert "如果任务缺少必需字段（城市）" in system_prompt
+        assert "不要猜测城市" in system_prompt
+        assert "status=NEED_INPUT" in system_prompt
+
+
+def test_main_prompt_requires_parameters_before_delegation():
+    prompt = build_system_prompt([])
+
+    assert "委派事实查询前必须先具备必需信息" in prompt
+    assert "航班和火车需要出发地、目的地、出发日期" in prompt
+    assert "酒店需要城市、入住和退房日期" in prompt
+    assert "天气需要城市和日期" in prompt
+    assert "得到回答前不要委派" in prompt
+    assert "「近期」「明后天」或任何默认日期" in prompt
+
+
+def test_transport_guard_requires_user_supplied_date_and_route():
+    ref = date(2026, 12, 17)
+    missing_date = transport_missing_input(
+        "查询 2026-12-17（今天）从成都到北京的航班",
+        {"出发地": "成都", "目的地": "北京", "出发日期": "2026-12-17"},
+        user_text="帮我看看成都到北京的航班",
+        state=None,
+        reference=ref,
+    )
+    assert missing_date == {
+        "question": "请问您计划哪天出发？", "options": [], "field": "start_date",
+    }
+    assert transport_missing_input(
+        "查询 2026-12-18 从成都到北京的航班",
+        {"出发地": "成都", "目的地": "北京", "出发日期": "2026-12-18"},
+        user_text="明天成都到北京的航班",
+        state=None,
+        reference=ref,
+    ) is None
+    # A date the user did say must not be replaced by another date.
+    assert transport_missing_input(
+        "查询 2026-12-17 从成都到北京的航班",
+        {"出发地": "成都", "目的地": "北京", "出发日期": "2026-12-17"},
+        user_text="明天成都到北京的航班",
+        state=None,
+        reference=ref,
+    ) is not None
+    # Dates confirmed in travel_state from an earlier turn count as user-supplied.
+    assert transport_missing_input(
+        "查询 2026-12-19 从成都到北京的航班",
+        {"出发地": "成都", "目的地": "北京", "出发日期": "2026-12-19"},
+        user_text="帮我看看航班",
+        state={"origin": {"value": "成都"}, "dest": {"value": "北京"},
+               "start_date": {"value": "2026-12-19"}},
+        reference=ref,
+    ) is None
+    assert transport_missing_input(
+        "查询去北京的航班，日期 2026-12-18",
+        {"目的地": "北京", "出发日期": "2026-12-18"},
+        user_text="明天去北京的航班",
+        state=None,
+        reference=ref,
+    ) == {"question": "请问您从哪个城市出发？", "options": [], "field": "origin"}
+    assert extract_dates("3-5天", ref) == set()
+    assert extract_dates("预算3-5千的航班", ref) == set()
+    assert extract_dates("10-12点出发", ref) == set()
+    assert transport_missing_input(
+        "查询成都到北京航班，玩3-5天",
+        {"出发地": "成都", "目的地": "北京"},
+        user_text="成都到北京玩3-5天，看看航班",
+        state=None,
+        reference=ref,
+    ) == {"question": "请问您计划哪天出发？", "options": [], "field": "start_date"}
+    assert "2026-12-20" in extract_dates("大后天", ref)
+    assert transport_missing_input(
+        "查询 2026-12-20 成都到北京的航班",
+        {"出发地": "成都", "目的地": "北京", "出发日期": "2026-12-20"},
+        user_text="大后天成都到北京的航班",
+        state=None,
+        reference=ref,
+    ) is None
+    assert transport_missing_input(
+        "查询 2026-12-19 成都到北京的航班",
+        {"出发地": "成都", "目的地": "北京", "出发日期": "2026-12-19"},
+        user_text="12/19 成都到北京航班",
+        state=None,
+        reference=ref,
+    ) is None
+
+
+def test_transport_guard_requires_hotel_dates_and_weather_city_date():
+    ref = date(2026, 12, 17)
+    assert transport_missing_input(
+        "查询北京酒店，2026-12-18 入住",
+        {"城市": "北京", "入住日期": "2026-12-18"},
+        user_text="12月18日去北京，帮我看看酒店",
+        state=None,
+        reference=ref,
+    ) == {"question": "请问入住和退房分别是哪天？", "options": [], "field": "start_date"}
+    assert transport_missing_input(
+        "查询北京酒店",
+        {"城市": "北京", "入住日期": "2026-12-18", "退房日期": "2026-12-20"},
+        user_text="12月18日到20日去北京，帮我看看酒店",
+        state=None,
+        reference=ref,
+    ) is None
+    assert transport_missing_input(
+        "查询北京酒店，2026-12-18 入住，2026-12-20 退房",
+        {"城市": "北京", "入住日期": "2026-12-18", "退房日期": "2026-12-20"},
+        user_text="12月18日去北京住2晚，帮我看看酒店",
+        state=None,
+        reference=ref,
+    ) is None
+    assert transport_missing_input(
+        "查询北京酒店，2026-12-18 入住，2026-12-20 退房",
+        {"城市": "北京", "入住日期": "2026-12-18", "退房日期": "2026-12-20"},
+        user_text="12月18日去北京住两晚，帮我看看酒店",
+        state=None,
+        reference=ref,
+    ) is None
+    assert transport_missing_input(
+        "查询北京酒店，2026-12-18 入住，2026-12-21 退房",
+        {"城市": "北京", "入住日期": "2026-12-18", "退房日期": "2026-12-21"},
+        user_text="12月18日去北京住2晚，帮我看看酒店",
+        state=None,
+        reference=ref,
+    ) is not None
+    assert transport_missing_input(
+        "查询天气",
+        {"城市": "北京"},
+        user_text="北京天气怎么样",
+        state=None,
+        reference=ref,
+    ) is not None
+    assert transport_missing_input(
+        "查询北京天气",
+        {"城市": "北京", "日期": "2026-12-18"},
+        user_text="明天北京天气怎么样",
+        state=None,
+        reference=ref,
+    ) is None
+    assert transport_missing_input(
+        "查询北京 2026-12-18 的天气情况",
+        {
+            "city": "北京",
+            "date": "2026-12-18",
+            "note": "用户问“明天北京天气怎么样”，今天是 2026-12-17，故明天为 2026-12-18",
+        },
+        user_text="明天北京天气怎么样",
+        state=None,
+        reference=ref,
+    ) is None
+    assert transport_missing_input(
+        "查询北京 2026-12-17 的天气情况",
+        {"city": "北京", "date": "2026-12-17"},
+        user_text="明天北京天气怎么样",
+        state=None,
+        reference=ref,
+    ) is not None
+
+
+@pytest.mark.asyncio
+async def test_host_asks_before_transport_subagent_queries_without_date():
+    child = ScriptedLLM([json.dumps({
+        "status": "OK", "summary": "不应运行", "artifacts": [], "issues": [],
+    }, ensure_ascii=False)])
+    main = ScriptedLLM([call("delegate_transport", {
+        "task": "查询 2026-12-17 从成都到北京的航班",
+        "context": {"出发地": "成都", "目的地": "北京", "出发日期": "2026-12-17"},
+    }, "delegate-1")])
+    runner = AgentRunner(
+        main, FakeHost(), AgentConfig(),
+        subagent_llms={"research": child, "transport": child},
+    )
+    rec = TurnRecorder()
+    events = [
+        event async for event in runner.run(
+            [{"role": "system", "content": "s"},
+             {"role": "user", "content": "帮我看看成都到北京的航班"}],
+            rec,
+        )
+    ]
+
+    assert child.calls == []
+    assert len(main.calls) == 1
+    assert (ev.NEED_INPUT, {
+        "question": "请问您计划哪天出发？", "options": [], "field": "start_date",
+    }) in events
+    assert events[-1] == (ev.DONE, {"reason": "need_input"})
+    tool_row = next(row for row in rec.rows if row["role"] == "tool")
+    assert tool_row["tool_calls"]["status"] == "DENIED"
+    assert "NEED_INPUT" in tool_row["content"]
+
+
+@pytest.mark.asyncio
+async def test_host_guard_does_not_trust_resolver_rewrite_as_user_date():
+    child = ScriptedLLM([json.dumps({
+        "status": "OK", "summary": "不应运行", "artifacts": [], "issues": [],
+    }, ensure_ascii=False)])
+    main = ScriptedLLM([call("delegate_transport", {
+        "task": "查询 2026-12-18 从成都到北京的航班",
+        "context": {"出发地": "成都", "目的地": "北京", "出发日期": "2026-12-18"},
+    }, "delegate-1")])
+    runner = AgentRunner(
+        main, FakeHost(), AgentConfig(),
+        subagent_llms={"research": child, "transport": child},
+    )
+    rec = TurnRecorder()
+    events = [
+        event async for event in runner.run(
+            [{"role": "system", "content": "s"},
+             {"role": "user", "content": "帮我看看成都到北京的航班"},
+             {"role": "user", "content": "自洽改写：12月18日从成都到北京的航班"}],
+            rec,
+            context={"user_text": "帮我看看成都到北京的航班"},
+        )
+    ]
+
+    assert child.calls == []
+    assert (ev.NEED_INPUT, {
+        "question": "请问您计划哪天出发？", "options": [], "field": "start_date",
+    }) in events
+    assert events[-1] == (ev.DONE, {"reason": "need_input"})
 
 
 @pytest.mark.asyncio

@@ -36,6 +36,12 @@ def test_sanitizer_removes_deepseek_tool_markup():
     assert sanitize_model_text("<|tool_call>{}</|tool_call>") == ""
     assert sanitize_model_text("<|begin_of_sentence|>") == ""
     assert sanitize_model_text("普通 < 文本") == "普通 < 文本"
+    assert sanitize_model_text(
+        "需要先确认出发日期。\n\n<system_warning>提示：不得使用默认日期。</system_warning>"
+    ) == "需要先确认出发日期。"
+    assert sanitize_model_text(
+        "前文<SYSTEM_WARNING>提示<system_warning>后续"
+    ) == "前文"
 
 
 @pytest.mark.asyncio

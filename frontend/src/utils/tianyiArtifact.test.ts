@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import type { Artifact } from '../types/chat'
-import { tianyiFlightRows, tianyiHotelRows } from './tianyiArtifact'
+import {
+  tianyiFlightRows,
+  tianyiHotelRows,
+  tianyiWeather,
+  weatherTextZh,
+  windDirectionZh,
+} from './tianyiArtifact'
 
 describe('Tianyi flight artifact adapter', () => {
   it('turns the nested provider payload into displayable flight rows', () => {
@@ -98,5 +104,141 @@ describe('Tianyi flight artifact adapter', () => {
       summary: '近会展中心',
       tags: ['免费停车', '含早餐'],
     }])
+  })
+})
+
+describe('Tianyi weather artifact adapter', () => {
+  it('maps the wttr payload into current and forecast weather', () => {
+    const artifact: Artifact = {
+      id: 'w1',
+      renderer: 'markdown',
+      title: '天翼出行 · 查天气',
+      provenance: { plugin: 'tianyi-travel', tool: 'check_weather' },
+      data: {
+        ai_date: '2026-12-18',
+        ai_city: '北京',
+        ai_source: 'wttr.in',
+        status: 0,
+        result: {
+          location: { name: '北京' },
+          now: {
+            temp: -2,
+            feels_like: -7,
+            rh: 40,
+            vis: '10',
+            wind_dir: 'NW',
+            wind_class: '19km/h',
+            text: 'Partly Cloudy ',
+          },
+          forecasts: [{
+            date: '2026-12-17',
+            text: 'Sunny',
+            humidity: '43',
+            low_temp: -8,
+            high_temp: 1,
+            wind_class: '13km/h',
+          }],
+        },
+      },
+    }
+
+    expect(tianyiWeather(artifact)).toEqual({
+      city: '北京',
+      date: '2026-12-18',
+      source: 'wttr.in',
+      now: {
+        temp: -2,
+        feelsLike: -7,
+        humidity: 40,
+        visibility: '10',
+        windDir: 'NW',
+        windClass: '19km/h',
+        text: 'Partly Cloudy',
+      },
+      forecasts: [{
+        date: '2026-12-17',
+        text: 'Sunny',
+        low: -8,
+        high: 1,
+        humidity: 43,
+        windClass: '13km/h',
+      }],
+    })
+  })
+
+  it('returns null for wrong tools or payloads without weather sections', () => {
+    const base: Artifact = {
+      id: 'w1',
+      renderer: 'markdown',
+      title: '天气',
+      provenance: { plugin: 'tianyi-travel', tool: 'check_weather' },
+      data: { result: {} },
+    }
+    expect(tianyiWeather(base)).toBeNull()
+    expect(tianyiWeather({
+      ...base,
+      provenance: { plugin: 'tianyi-travel', tool: 'check_flight' },
+      data: { result: { now: { temp: 1 } } },
+    })).toBeNull()
+  })
+
+  it('tolerates missing weather fields and translates known text', () => {
+    const artifact: Artifact = {
+      id: 'w2',
+      renderer: 'markdown',
+      title: '天气',
+      provenance: { plugin: 'tianyi-travel', tool: 'check_weather' },
+      data: { result: { forecasts: [{ date: '2026-12-18' }] } },
+    }
+
+    expect(tianyiWeather(artifact)).toEqual({
+      city: '',
+      date: '',
+      source: '',
+      now: {
+        temp: undefined,
+        feelsLike: undefined,
+        humidity: undefined,
+        visibility: '',
+        windDir: '',
+        windClass: '',
+        text: '',
+      },
+      forecasts: [{
+        date: '2026-12-18',
+        text: '',
+        low: undefined,
+        high: undefined,
+        humidity: undefined,
+        windClass: '',
+      }],
+    })
+    expect(weatherTextZh('Patchy rain nearby')).toBe('附近有零星小雨')
+    expect(weatherTextZh('Dust storm')).toBe('沙尘暴')
+    expect(weatherTextZh('Alien drizzle')).toBe('Alien drizzle')
+    expect(windDirectionZh('NE')).toBe('东北风')
+    expect(windDirectionZh('NNW')).toBe('西北偏北风')
+    expect(windDirectionZh('SSW')).toBe('西南偏南风')
+  })
+
+  it('keeps only the first three forecast days', () => {
+    const artifact: Artifact = {
+      id: 'w3',
+      renderer: 'markdown',
+      title: '天气',
+      provenance: { plugin: 'tianyi-travel', tool: 'check_weather' },
+      data: {
+        result: {
+          forecasts: [
+            { date: '2026-12-17', text: 'Sunny' },
+            { date: '2026-12-18', text: 'Cloudy' },
+            { date: '2026-12-19', text: 'Light rain' },
+            { date: '2026-12-20', text: 'Fog' },
+          ],
+        },
+      },
+    }
+    expect(tianyiWeather(artifact)?.forecasts.map((day) => day.date))
+      .toEqual(['2026-12-17', '2026-12-18', '2026-12-19'])
   })
 })

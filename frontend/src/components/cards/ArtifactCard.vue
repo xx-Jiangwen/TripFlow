@@ -3,7 +3,14 @@ import { computed, ref } from 'vue'
 import { ChevronDown, ExternalLink, PanelRightOpen, RefreshCw } from '@lucide/vue'
 import type { Artifact } from '../../types/chat'
 import { cardKindForRenderer } from '../../types/chat'
-import { tianyiFlightRows, tianyiHotelRows } from '../../utils/tianyiArtifact'
+import {
+  tianyiFlightRows,
+  tianyiHotelRows,
+  tianyiWeather,
+  weatherTextZh,
+  windDirectionZh,
+  type TianyiWeatherForecast,
+} from '../../utils/tianyiArtifact'
 import FlightListCard from './FlightListCard.vue'
 import HotelListCard from './HotelListCard.vue'
 import ItineraryCard from './ItineraryCard.vue'
@@ -26,6 +33,7 @@ const kind = computed(() => cardKindForRenderer(props.artifact.renderer))
 const collapsed = ref(false)
 const tianyiFlights = computed(() => tianyiFlightRows(props.artifact))
 const tianyiHotels = computed(() => tianyiHotelRows(props.artifact))
+const weather = computed(() => tianyiWeather(props.artifact))
 const markdown = computed(() => {
   const value = props.artifact.data?.markdown
   return typeof value === 'string' ? value : ''
@@ -53,6 +61,17 @@ const cacheAge = computed(() => {
   const time = Date.parse(fetched)
   return Number.isFinite(time) ? Math.max(0, Math.floor((Date.now() - time) / 60000)) : 0
 })
+
+function windText(direction?: string, windClass?: string): string {
+  return [windDirectionZh(direction), (windClass || '').trim()].filter(Boolean).join(' ')
+}
+
+function temperatureRange(day: TianyiWeatherForecast): string {
+  if (day.low != null && day.high != null) return `${day.low}–${day.high}°C`
+  if (day.low != null) return `最低 ${day.low}°C`
+  if (day.high != null) return `最高 ${day.high}°C`
+  return ''
+}
 </script>
 
 <template>
@@ -110,6 +129,44 @@ const cacheAge = computed(() => {
         :locked-index="lockedIndex"
         @lock="(item_index) => emit('lock', { artifact_id: artifact.id, item_index })"
       />
+      <div v-else-if="weather" class="weather-card">
+        <div class="weather-heading">
+          <strong>{{ weather.city || '天气' }}</strong>
+          <span v-if="weather.date">{{ weather.date }}</span>
+        </div>
+        <div
+          v-if="weather.now.temp != null || weather.now.text || weather.now.feelsLike != null || weather.now.humidity != null || weather.now.windDir || weather.now.windClass || weather.now.visibility"
+          class="weather-now"
+        >
+          <div v-if="weather.now.temp != null" class="weather-temp">{{ weather.now.temp }}°C</div>
+          <div class="weather-now-copy">
+            <strong>{{ weatherTextZh(weather.now.text) || '当前天气' }}</strong>
+            <p class="weather-facts">
+              <span v-if="weather.now.feelsLike != null">体感 {{ weather.now.feelsLike }}°C</span>
+              <span v-if="weather.now.humidity != null">湿度 {{ weather.now.humidity }}%</span>
+              <span v-if="windText(weather.now.windDir, weather.now.windClass)">
+                风 {{ windText(weather.now.windDir, weather.now.windClass) }}
+              </span>
+              <span v-if="weather.now.visibility">能见度 {{ weather.now.visibility }}</span>
+            </p>
+          </div>
+        </div>
+        <div v-if="weather.forecasts.length" class="weather-forecasts">
+          <div
+            v-for="(day, index) in weather.forecasts"
+            :key="`${day.date || 'day'}-${index}`"
+            class="weather-day"
+          >
+            <time>{{ day.date || '—' }}</time>
+            <span class="weather-day-text">{{ weatherTextZh(day.text) || '—' }}</span>
+            <span class="weather-range">{{ temperatureRange(day) || '—' }}</span>
+            <small>
+              <span v-if="day.humidity != null">湿度 {{ day.humidity }}%</span>
+              <span v-if="windText('', day.windClass)">风 {{ windText('', day.windClass) }}</span>
+            </small>
+          </div>
+        </div>
+      </div>
       <PoiListCard
         v-else-if="kind === 'poi'"
         :pois="Array.isArray(artifact.data?.pois) ? artifact.data.pois : []"
@@ -146,4 +203,18 @@ h3 { min-width: 0; margin: 0; overflow: hidden; font-size: 13px; font-weight: 60
 .artifact-content { min-width: 0; }
 .artifact-json { max-height: 260px; margin: 0; padding: 10px 12px 12px; overflow: auto; color: var(--app-text-secondary); font: 10.5px/1.55 var(--app-font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .artifact-card :deep(.markdown-card) { padding: 0 12px 12px; }
+.weather-card { padding: 0 12px 12px; }
+.weather-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 10px 0 8px; border-bottom: 1px solid var(--app-border-subtle); }
+.weather-heading strong { font-size: 14px; font-weight: 600; }
+.weather-heading span { color: var(--app-text-tertiary); font-size: 10px; }
+.weather-now { display: flex; align-items: center; gap: 14px; padding: 12px 0; }
+.weather-temp { min-width: 82px; font-size: 30px; font-weight: 600; line-height: 1; }
+.weather-now-copy strong { font-size: 13px; font-weight: 600; }
+.weather-facts { display: flex; gap: 8px; margin: 5px 0 0; flex-wrap: wrap; color: var(--app-text-tertiary); font-size: 10.5px; }
+.weather-forecasts { display: grid; }
+.weather-day { display: grid; grid-template-columns: 86px minmax(0, 1fr) auto; gap: 4px 10px; align-items: center; padding: 8px 0; border-top: 1px solid var(--app-border-subtle); font-size: 11px; }
+.weather-day time { color: var(--app-text-tertiary); font: 10px var(--app-font-mono); }
+.weather-day-text { font-size: 11.5px; }
+.weather-range { font-weight: 600; white-space: nowrap; }
+.weather-day small { grid-column: 2 / -1; display: flex; gap: 8px; flex-wrap: wrap; color: var(--app-text-tertiary); font-size: 10px; }
 </style>

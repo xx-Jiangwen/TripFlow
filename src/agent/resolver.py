@@ -125,6 +125,8 @@ def parse_date_value(text: str, reference: date) -> date | None:
                 target += timedelta(weeks=1)
         return target
 
+    if "大后天" in raw:
+        return reference + timedelta(days=3)
     if "后天" in raw:
         return reference + timedelta(days=2)
     if "明天" in raw:
@@ -352,6 +354,16 @@ def _parse_slot(slot: str, text: str, reference: date) -> dict[str, Any]:
     if slot in ("dest", "destination", "city", "目的地"):
         parsed = find_destination(text) or find_mentioned_city(text)
         return {"dest": parsed} if parsed else {}
+    if slot in ("origin", "出发地", "出发城市", "起点", "from"):
+        parsed_params = _heuristic_params(text, reference)
+        route_values = {
+            key: parsed_params[key]
+            for key in ("origin", "dest") if key in parsed_params
+        }
+        if route_values:
+            return route_values
+        parsed = find_destination(text) or find_mentioned_city(text)
+        return {"origin": parsed} if parsed else {}
     if slot in ("days", "天数"):
         day_range = parse_day_range_from_text(text)
         if not day_range:

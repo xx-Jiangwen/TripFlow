@@ -8,6 +8,7 @@ Two layers:
 from __future__ import annotations
 
 import json
+from datetime import date, timedelta
 
 import httpx
 import pytest
@@ -103,13 +104,17 @@ async def harness():
 
 @pytest.mark.asyncio
 async def test_flights_turn_emits_full_event_sequence_with_demo_artifact(harness):
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    task = "查询明天上海到东京的航班"
     harness.script_agents(
-        main=[call("delegate_transport", {"task": "东京有什么航班", "context": {}}),
-              "东京有 3 个演示航班，最低 1200 元。"],
+        main=[call("delegate_transport", {
+            "task": task,
+            "context": {"出发地": "上海", "目的地": "东京", "出发日期": tomorrow},
+        }), "东京有 3 个演示航班，最低 1200 元。"],
         transport=[call("flight_hotel_mock__search_flights", {"dest": "东京"}, "flight-1"),
                    json.dumps({"status": "OK", "summary": "找到 3 个演示航班", "artifacts": [], "issues": []})],
     )
-    resp = await harness.post({"message": "东京有什么航班"})
+    resp = await harness.post({"message": "明天上海飞东京有什么航班"})
     assert resp.status_code == 200 and resp.headers["content-type"].startswith("text/event-stream")
     events = parse_sse(resp.text)
     names = [e for e, _ in events]
@@ -141,7 +146,7 @@ async def test_flights_turn_emits_full_event_sequence_with_demo_artifact(harness
     assert child["tool_calls"]["call_id"].startswith(parent["tool_calls"]["call_id"] + ":")
     assert child["tool_calls"]["status"] == "OK"
     assert child["tool_calls"]["args_preview"]
-    assert parent["tool_calls"]["args"]["task"] == "东京有什么航班"
+    assert parent["tool_calls"]["args"]["task"] == task
     assert parent["tool_calls"]["status"] == "OK"
     assert parent["tool_calls"]["artifact_id"] is None and art["id"] in parent["content"]
     assert rows[4]["content"] == "东京有 3 个演示航班，最低 1200 元。"
@@ -185,7 +190,8 @@ async def test_acceptance_parallel_transport_and_planner_delegation_sse(harness)
     harness.script_agents(
         main=[LLMResponse(tool_calls=[
             ToolCall(id="delegate-transport", name="delegate_transport",
-                     arguments=json.dumps({"task": "上海去东京机票", "context": {}})),
+                     arguments=json.dumps({"task": "上海去东京机票",
+                                           "context": {"出发地": "上海", "目的地": "东京"}})),
             ToolCall(id="delegate-planner", name="delegate_trip_planner",
                      arguments=json.dumps({"request": "排 4 天", "constraints": {"dest": "东京", "days": 4}})),
         ]), "机票和四日行程都已准备好。"],
@@ -368,27 +374,36 @@ async def test_llm_failure_becomes_error_event_and_user_turn_is_kept(harness):
 @pytest.mark.asyncio
 async def test_store_failure_mid_turn_is_error_not_done(harness):
     harness.store.fail_on = "artifact"
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
     harness.script_agents(
-        main=[call("delegate_transport", {"task": "东京航班", "context": {}}), "好"],
+        main=[call("delegate_transport", {
+            "task": "查询明天上海到东京的航班",
+            "context": {"出发地": "上海", "目的地": "东京", "出发日期": tomorrow},
+        }), "好"],
         transport=[call("flight_hotel_mock__search_flights", {"dest": "东京"}, "f1"),
                    json.dumps({"status": "OK", "summary": "找到航班", "artifacts": [], "issues": []})],
     )
-    names = [e for e, _ in parse_sse((await harness.post({"message": "东京航班"})).text)]
+    names = [e for e, _ in parse_sse((await harness.post({"message": "明天上海飞东京航班"})).text)]
     assert names[-1] == "error" and "done" not in names and "artifact" not in names
 
 
 @pytest.mark.asyncio
 async def test_second_turn_context_is_assembled_from_stored_history(harness):
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    first_message = "明天上海飞东京有什么航班"
     harness.script_agents(
-        main=[call("delegate_transport", {"task": "东京航班", "context": {}}), "有 3 个航班。"],
+        main=[call("delegate_transport", {
+            "task": "查询明天上海到东京的航班",
+            "context": {"出发地": "上海", "目的地": "东京", "出发日期": tomorrow},
+        }), "有 3 个航班。"],
         transport=[call("flight_hotel_mock__search_flights", {"dest": "东京"}, "f1"),
                    json.dumps({"status": "OK", "summary": "找到 3 个演示数据航班", "artifacts": [], "issues": []})],
     ).script(["大阪也有。"])
-    sid = dict(parse_sse((await harness.post({"message": "东京有什么航班"})).text))["session"]["session_id"]
+    sid = dict(parse_sse((await harness.post({"message": first_message})).text))["session"]["session_id"]
     await harness.post({"session_id": sid, "message": "还有什么推荐"})
     sent = harness.llms[1].calls[0]["messages"]
     assert [m["role"] for m in sent][:2] == ["system", "system"]
-    assert any(m["content"] == "东京有什么航班" for m in sent)
+    assert any(m["content"] == first_message for m in sent)
     assert sent[-2]["content"] == "还有什么推荐" and sent[-1]["role"] == "system"
     tool_message = next(m for m in sent if m["role"] == "tool")
     assert "演示数据" in tool_message["content"]
@@ -483,8 +498,13 @@ async def test_db_turn_persistence_ownership_and_dev_db_untouched(db_client, tri
     assert trip_db_name(_DEV_DSN) != trip_db_name(test_dsn())
     before = await _dev_db_count("conversation_messages")
     registry = await PluginRegistry().load()
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    task = "查询明天上海到东京的航班"
     scripts = [
-        ([call("delegate_transport", {"task": "东京航班", "context": {}}), "有 3 个演示航班。"],
+        ([call("delegate_transport", {
+            "task": task,
+            "context": {"出发地": "上海", "目的地": "东京", "出发日期": tomorrow},
+        }), "有 3 个演示航班。"],
          [call("flight_hotel_mock__search_flights", {"dest": "东京"}, "f1"),
           json.dumps({"status": "OK", "summary": "找到航班", "artifacts": [], "issues": []})]),
         (["大阪也可以查。"], None),
@@ -499,7 +519,7 @@ async def test_db_turn_persistence_ownership_and_dev_db_untouched(db_client, tri
 
     app.dependency_overrides[get_agent_runner] = runner
     a = {**HEADERS, "X-User-Id": "db-owner-a"}
-    r1 = db_client.post("/api/agent/chat", json={"message": "东京有什么航班"}, headers=a)
+    r1 = db_client.post("/api/agent/chat", json={"message": "明天上海飞东京有什么航班"}, headers=a)
     assert r1.status_code == 200, r1.text
     ev1 = parse_sse(r1.text)
     assert [e for e, _ in ev1][:6] == ["session", "intent", "tool_call", "tool_call",
@@ -538,7 +558,7 @@ async def test_db_turn_persistence_ownership_and_dev_db_untouched(db_client, tri
     assert child_meta["call_id"].startswith(parent_meta["call_id"] + ":")
     assert child_meta["status"] == "OK" and child_meta["args_preview"]
     assert parent_meta["name"] == "delegate_transport"
-    assert parent_meta["args"]["task"] == "东京航班" and parent_meta["artifact_id"] is None
+    assert parent_meta["args"]["task"] == task and parent_meta["artifact_id"] is None
     assert rows[4]["content"] == "有 3 个演示航班。"
     assert "duration_min" not in json.dumps([dict(r) for r in rows], ensure_ascii=False, default=str)
     assert len(arts) == 1 and arts[0]["id"] == art["id"] and arts[0]["renderer"] == "flight-list"

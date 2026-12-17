@@ -24,6 +24,124 @@ export interface TianyiHotelRow {
   tags: string[]
 }
 
+export interface TianyiWeatherNow {
+  temp?: number
+  feelsLike?: number
+  humidity?: number
+  visibility?: string
+  windDir?: string
+  windClass?: string
+  text?: string
+}
+
+export interface TianyiWeatherForecast {
+  date?: string
+  text?: string
+  low?: number
+  high?: number
+  humidity?: number
+  windClass?: string
+}
+
+export interface TianyiWeather {
+  city: string
+  date: string
+  source: string
+  now: TianyiWeatherNow
+  forecasts: TianyiWeatherForecast[]
+}
+
+const WEATHER_TEXT_ZH: Record<string, string> = {
+  sunny: '晴',
+  clear: '晴朗',
+  'partly cloudy': '局部多云',
+  cloudy: '多云',
+  overcast: '阴',
+  'smoky haze': '烟霾',
+  haze: '霾',
+  smoke: '烟雾',
+  'dust storm': '沙尘暴',
+  sandstorm: '沙尘暴',
+  mist: '薄雾',
+  fog: '雾',
+  'freezing fog': '冻雾',
+  'patchy rain possible': '可能有零星小雨',
+  'patchy rain nearby': '附近有零星小雨',
+  'patchy sleet possible': '可能有零星雨夹雪',
+  'patchy snow possible': '可能有零星小雪',
+  'patchy freezing drizzle possible': '可能有零星冻毛毛雨',
+  'thundery outbreaks possible': '可能有雷阵雨',
+  'patchy light drizzle': '零星毛毛雨',
+  'light drizzle': '毛毛雨',
+  'freezing drizzle': '冻毛毛雨',
+  'heavy freezing drizzle': '强冻毛毛雨',
+  'patchy light rain': '零星小雨',
+  'light rain': '小雨',
+  'moderate rain at times': '间歇性中雨',
+  'moderate rain': '中雨',
+  'heavy rain at times': '间歇性大雨',
+  'heavy rain': '大雨',
+  'light freezing rain': '小冻雨',
+  'moderate or heavy freezing rain': '中到大冻雨',
+  'light sleet': '小雨夹雪',
+  'moderate or heavy sleet': '中到大雨夹雪',
+  'patchy light snow': '零星小雪',
+  'light snow': '小雪',
+  'patchy moderate snow': '零星中雪',
+  'moderate snow': '中雪',
+  'patchy heavy snow': '零星大雪',
+  'heavy snow': '大雪',
+  'patchy snow nearby': '附近有零星小雪',
+  'blowing snow': '吹雪',
+  blizzard: '暴风雪',
+  'ice pellets': '冰粒',
+  'light rain shower': '小阵雨',
+  'moderate or heavy rain shower': '中到大阵雨',
+  'torrential rain shower': '暴雨',
+  'light sleet showers': '小阵雨夹雪',
+  'moderate or heavy sleet showers': '中到大阵雨夹雪',
+  'light snow showers': '小阵雪',
+  'moderate or heavy snow showers': '中到大阵雪',
+  'light showers of ice pellets': '小冰粒阵雨',
+  'moderate or heavy showers of ice pellets': '中到大冰粒阵雨',
+  'patchy light rain with thunder': '局部雷阵雨',
+  'moderate or heavy rain with thunder': '中到大雷阵雨',
+  'patchy light snow with thunder': '局部雷阵雪',
+  'moderate or heavy snow with thunder': '中到大雷阵雪',
+  thunderstorm: '雷暴',
+}
+
+const WIND_DIRECTION_ZH: Record<string, string> = {
+  n: '北风',
+  nne: '东北偏北风',
+  ne: '东北风',
+  ene: '东北偏东风',
+  e: '东风',
+  ese: '东南偏东风',
+  se: '东南风',
+  sse: '东南偏南风',
+  s: '南风',
+  ssw: '西南偏南风',
+  sw: '西南风',
+  wsw: '西南偏西风',
+  w: '西风',
+  wnw: '西北偏西风',
+  nw: '西北风',
+  nnw: '西北偏北风',
+}
+
+export function weatherTextZh(value?: string): string {
+  const text = (value || '').trim()
+  if (!text) return ''
+  return WEATHER_TEXT_ZH[text.toLowerCase()] || text
+}
+
+export function windDirectionZh(value?: string): string {
+  const text = (value || '').trim()
+  if (!text) return ''
+  return WIND_DIRECTION_ZH[text.toLowerCase()] || text
+}
+
 function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -39,6 +157,12 @@ function string(value: unknown): string {
 }
 
 function number(value: unknown): number | undefined {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  if (value == null || value === '') return undefined
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : undefined
 }
@@ -137,4 +261,39 @@ export function tianyiHotelRows(artifact: Artifact): TianyiHotelRow[] {
       tags,
     }]
   })
+}
+
+export function tianyiWeather(artifact: Artifact): TianyiWeather | null {
+  if (
+    artifact.provenance?.plugin !== 'tianyi-travel'
+    || artifact.provenance?.tool !== 'check_weather'
+  ) return null
+  const root = object(artifact.data)
+  const result = object(root.result)
+  const now = object(result.now)
+  const forecasts = array(result.forecasts).map(object)
+  if (!Object.keys(now).length && !forecasts.length) return null
+  const location = object(result.location)
+  return {
+    city: string(root.ai_city) || string(location.name),
+    date: string(root.ai_date),
+    source: string(root.ai_source),
+    now: {
+      temp: finiteNumber(now.temp),
+      feelsLike: finiteNumber(now.feels_like),
+      humidity: finiteNumber(now.rh),
+      visibility: string(now.vis),
+      windDir: string(now.wind_dir),
+      windClass: string(now.wind_class),
+      text: string(now.text).trim(),
+    },
+    forecasts: forecasts.slice(0, 3).map((forecast) => ({
+      date: string(forecast.date),
+      text: string(forecast.text).trim(),
+      low: finiteNumber(forecast.low_temp),
+      high: finiteNumber(forecast.high_temp),
+      humidity: finiteNumber(forecast.humidity),
+      windClass: string(forecast.wind_class),
+    })),
+  }
 }

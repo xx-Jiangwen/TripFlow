@@ -31,7 +31,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -52,8 +52,10 @@ from .builtin_tools import (
     history_search,
     memory_propose,
 )
+from .resolver import parse_date_value, parse_route
 from .subagents import DELEGATE_SPECS, DelegateSpec, SubAgentReport, parse_report
 from .tianyi_artifact import compact_tianyi_content, tianyi_content_key
+from .travel_state import parse_day_number
 from .trace import get_current_trace, use_model_purpose
 from .transcript import (
     TurnRecorder,
@@ -81,11 +83,13 @@ def _guide_empty_note(city: str | None = None) -> str:
 HISTORY_FLOOR_TOKENS = 1500
 
 BASE_PROMPT = """你是 TripFlow 旅行助手，负责识别用户意图、分派任务并给出最终答复。
-今天是 {today}。
+今天是 {today}（仅作日期换算参考，不代表用户的出行日期）。
 
 工作方式：
-- 你不直接查询事实数据。航班、火车、酒店等交通住宿信息交给 delegate_transport；攻略、景点、当地玩法交给 delegate_research；逐日行程交给 delegate_trip_planner。可以在一次回复里同时委派多个。
+- 你不直接查询事实数据。航班、火车、酒店、天气等交通出行信息交给 delegate_transport；攻略、景点、当地玩法交给 delegate_research；逐日行程交给 delegate_trip_planner。可以在一次回复里同时委派多个。
 - 委派时把用户的目标、已知条件（出发地、目的地、日期、人数、偏好）和约束写清楚；不要编造价格、时刻或地点。
+- 委派事实查询前必须先具备必需信息：航班和火车需要出发地、目的地、出发日期；酒店需要城市、入住和退房日期；天气需要城市和日期。用户没有在本对话中说明且无法从已知信息推导时，先用一句简短的话向用户询问（有用时给出具体选项），得到回答前不要委派；绝不能让子 Agent 使用「近期」「明后天」或任何默认日期查询。
+- 今天的日期不是用户的出发日期。用户没有说哪天出发时，不能把今天、明天或任何默认日期当作出发日期，必须先问清；只有用户在本对话中明确说过日期（含「明天」「下周一」等相对说法）或行程状态中已有日期时才可查询。
 - 子代理返回的摘要和结果卡片就是依据：带 [artifact:…] 的内容已作为卡片展示给用户，用一两句话概括要点即可，不要逐条复述，不要改写价格与链接。
 - 子代理报告缺工具或来源失败时，如实告诉用户该来源本次没有结果，并提示可以到插件面板检查；不要编造工具名或伪造调用。
 - artifact_get 只用于当前对话中已经出现的真实 artifact id（回答关于已展示卡片的追问）。没有 artifact 时不要调用或猜测 id。
@@ -351,6 +355,7 @@ def fit_prompt_to_budget(
 _ARTIFACT_REF = re.compile(r"\[artifact:[^\]]+\]")
 _FOLDED_TOOL_PREFIX = "[历史工具结果已折叠"
 _MARKUP_STARTS = ("<｜DSML｜", "<|DSML|", "<｜")
+_SYSTEM_WARNING_RE = re.compile(r"<system_warning>.*?(?:</system_warning>|$)", re.IGNORECASE | re.DOTALL)
 _ASCII_MARKUP_TOKEN = re.compile(r"<\|[A-Za-z_][A-Za-z0-9_▁|]{0,40}>")
 _ASCII_MARKUP_PREFIX = re.compile(r"<\|(?:[A-Za-z_][A-Za-z0-9_▁|]{0,40})?\Z")
 _FORCED_FINAL_SYSTEM = (
@@ -408,6 +413,13 @@ def _markup_start(text: str) -> tuple[int, str] | None:
         or (token.start() == found[0] and len("<|") > len(found[1]))
     ):
         found = (token.start(), "<|")
+    warning = re.search(r"<system_warning>", text, re.IGNORECASE)
+    if warning is not None and (
+        found is None
+        or warning.start() < found[0]
+        or (warning.start() == found[0] and len(warning.group(0)) > len(found[1]))
+    ):
+        found = (warning.start(), warning.group(0))
     return found
 
 
@@ -418,14 +430,19 @@ def _pending_markup_start(text: str) -> int | None:
     start = text.rfind("<|")
     if start >= 0 and _ASCII_MARKUP_PREFIX.fullmatch(text[start:]):
         return start
+    tag = "<system_warning>"
+    for index in range(max(0, len(text) - len(tag) + 1), len(text)):
+        suffix = text[index:].lower()
+        if suffix and tag.startswith(suffix):
+            return index
     return None
 
 
 def sanitize_model_text(text: str) -> str:
     """Remove DeepSeek tool-call markup while preserving surrounding prose."""
     original = text or ""
-    remaining = original
-    removed = False
+    remaining = _SYSTEM_WARNING_RE.sub("", original)
+    removed = remaining != original
     while True:
         found = _markup_start(remaining)
         if found is None:
@@ -521,6 +538,7 @@ class _TurnCallState:
     locks: dict[tuple[str, str, str], asyncio.Lock] = dataclasses.field(default_factory=dict)
     artifacts: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
     artifact_reads: dict[str, int] = dataclasses.field(default_factory=dict)
+    guard_texts: list[str] = dataclasses.field(default_factory=list)
 
 
 def _already_shown(outcome: ToolOutcome) -> ToolOutcome:
@@ -608,6 +626,271 @@ def _canonical(args: Any) -> str:
 
 def _elapsed_ms(started: float) -> int:
     return max(1, int((time.monotonic() - started) * 1000))
+
+
+_RANGE_UNIT = r"(?:天|晚|夜|人|个|岁|千|万|百|元|块|折|米|公里|km|点|分|小时|间)"
+_DATE_TOKEN_RE = re.compile(
+    r"(?<!\d)20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}(?!\d)"
+    r"|(?:(?:下下|下|这|本)?周|星期|礼拜)[一二三四五六日天]"
+    r"|大后天|后天|明天|今天"
+    r"|(?<!\d)(?:\d{1,2}\s*月\s*)?\d{1,2}\s*(?:日|号)"
+    r"|(?<!\d)\d{1,2}/\d{1,2}(?!\d|\s*" + _RANGE_UNIT + r")"
+    r"|(?<!\d)\d{1,2}-\d{1,2}(?!\d|\s*" + _RANGE_UNIT + r")"
+)
+_ORIGIN_KEYS = {
+    "出发地", "出发城市", "起点", "出发", "origin", "from", "departure",
+    "departure_city", "dep", "ori_cityname", "ori_city",
+}
+_DEST_KEYS = {
+    "目的地", "目的地城市", "到达地", "到达城市", "终点", "dest",
+    "destination", "to", "arrival", "des_cityname", "des_city",
+}
+_CITY_KEYS = _DEST_KEYS | {"城市", "城市名", "city", "cityname", "地点", "location"}
+_FLIGHT_INFO_RE = re.compile(
+    r"航班号|航班动态|延误|取消|起降|flight_no|flightno|flight_info|check_flight_info",
+    re.IGNORECASE,
+)
+_NOTE_KEY_RE = re.compile(
+    r"note|remark|reason|explain|today|question|original|说明|备注|原因|解释|今天|原文|用户",
+    re.IGNORECASE,
+)
+
+
+def extract_dates(text: str, reference: date) -> set[str]:
+    """Return every date expression in ``text`` as ISO strings."""
+    found: set[str] = set()
+    for match in _DATE_TOKEN_RE.finditer(text or ""):
+        parsed = parse_date_value(match.group(0), reference)
+        if parsed is not None:
+            found.add(parsed.isoformat())
+    return found
+
+
+def _first_string(value: Any) -> str | None:
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, dict):
+        for item in value.values():
+            found = _first_string(item)
+            if found:
+                return found
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found = _first_string(item)
+            if found:
+                return found
+    return None
+
+
+def _context_lookup(value: Any, aliases: set[str]) -> str | None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if str(key).strip().lower() in aliases:
+                found = _first_string(item)
+                if found:
+                    return found
+        for item in value.values():
+            found = _context_lookup(item, aliases)
+            if found:
+                return found
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found = _context_lookup(item, aliases)
+            if found:
+                return found
+    return None
+
+
+def _state_fact(state: Any, name: str) -> str | None:
+    if state is None:
+        return None
+    if hasattr(state, "model_dump"):
+        try:
+            state = state.model_dump(mode="json")
+        except (TypeError, ValueError):
+            pass
+    if isinstance(state, dict):
+        raw = state.get(name)
+        if isinstance(raw, dict):
+            raw = raw.get("value")
+        return _clean_state_value(raw)
+    raw = getattr(state, name, None)
+    if hasattr(raw, "value"):
+        raw = raw.value
+    return _clean_state_value(raw)
+
+
+def _clean_state_value(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    return text or None
+
+
+def _transport_query_kinds(task: str, given_context: Any) -> set[str]:
+    blob = f"{task}\n{json.dumps(given_context or {}, ensure_ascii=False, default=str)}"
+    kinds: set[str] = set()
+    if (
+        re.search(r"航班|机票|飞机|飞往|航班号|flight|airfare", blob, re.IGNORECASE)
+        or re.search(r"[\u4e00-\u9fff]{2,}\s*飞\s*(?:往)?\s*[\u4e00-\u9fff]{2,}", blob)
+    ):
+        kinds.add("flight")
+    if re.search(r"火车|高铁|动车|列车|车票|卧铺|train", blob, re.IGNORECASE):
+        kinds.add("train")
+    if re.search(r"酒店|住宿|宾馆|民宿|旅馆|hotel|入住|退房", blob, re.IGNORECASE):
+        kinds.add("hotel")
+    if re.search(r"天气|气温|温度|下雨|降雨|weather", blob, re.IGNORECASE):
+        kinds.add("weather")
+    return kinds
+
+
+def _payload_dates(task: str, given_context: Any, reference: date) -> set[str]:
+    """Extract date parameters while ignoring explanatory context notes."""
+    found = extract_dates(task, reference)
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if _NOTE_KEY_RE.search(str(key)):
+                    continue
+                walk(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+        elif isinstance(value, str):
+            found.update(extract_dates(value, reference))
+
+    walk(given_context)
+    return found
+
+
+def _derive_stay_dates(grounded_text: str, base_dates: set[str]) -> set[str]:
+    """Allow a hotel check-out derived from user-stated nights."""
+    if not base_dates:
+        return set()
+    bases: list[date] = []
+    for raw in base_dates:
+        try:
+            bases.append(date.fromisoformat(raw))
+        except ValueError:
+            continue
+    nights: list[int] = []
+    for match in re.finditer(r"(\d+|[一二两三四五六七八九十]+)\s*(?:晚|夜)", grounded_text):
+        count = parse_day_number(match.group(1))
+        if count:
+            nights.append(count)
+    derived: set[str] = set()
+    for base in bases:
+        for count in nights:
+            derived.add((base + timedelta(days=count)).isoformat())
+    return derived
+
+
+def transport_missing_input(
+    task: str,
+    given_context: Any,
+    *,
+    user_text: str,
+    state: Any,
+    reference: date,
+) -> dict[str, Any] | None:
+    """Host-side check that a transport delegation has user-provided parameters.
+
+    The model can otherwise fill an unstated departure date with today's date
+    or an unstated city with a default.  Missing information becomes a
+    NEED_INPUT question before any sub-agent query tool is reached.
+    """
+    kinds = _transport_query_kinds(task, given_context)
+    if not kinds:
+        return None
+
+    state_facts = {
+        name: _state_fact(state, name)
+        for name in ("origin", "dest", "start_date")
+    }
+    texts = [user_text] if user_text else []
+    for name, value in state_facts.items():
+        if value:
+            texts.append(value)
+    grounded_text = "\n".join(texts)
+    grounded_dates: set[str] = set()
+    for text in texts:
+        grounded_dates.update(extract_dates(text, reference))
+    payload_dates = _payload_dates(task, given_context, reference)
+
+    def grounded_city(value: str | None) -> bool:
+        if not value:
+            return False
+        candidate = value.strip()
+        if not candidate:
+            return False
+        variants = {candidate}
+        if candidate.endswith("市") and len(candidate) > 1:
+            variants.add(candidate[:-1])
+        if candidate in {state_facts.get("origin"), state_facts.get("dest")}:
+            return True
+        return any(variant in grounded_text for variant in variants)
+
+    route = parse_route(task)
+    def city_from_context(aliases: set[str]) -> str | None:
+        return _context_lookup(given_context, aliases)
+
+    if "flight" in kinds or "train" in kinds:
+        if not ("flight" in kinds and len(kinds) == 1 and _FLIGHT_INFO_RE.search(task)):
+            origin = (
+                city_from_context(_ORIGIN_KEYS)
+                or route.origin
+                or state_facts.get("origin")
+            )
+            destination = (
+                city_from_context(_DEST_KEYS)
+                or route.destination
+                or state_facts.get("dest")
+            )
+            missing_origin = not grounded_city(origin)
+            missing_dest = not grounded_city(destination)
+            if missing_origin or missing_dest:
+                if missing_origin and missing_dest:
+                    question = "请问您从哪个城市出发、要去哪个城市？"
+                    field = "origin"
+                elif missing_origin:
+                    question = "请问您从哪个城市出发？"
+                    field = "origin"
+                else:
+                    question = "请问您要去哪个城市？"
+                    field = "dest"
+                return {"question": question, "options": [], "field": field}
+        if not grounded_dates or (payload_dates and not payload_dates <= grounded_dates):
+            return {"question": "请问您计划哪天出发？", "options": [], "field": "start_date"}
+
+    if "hotel" in kinds:
+        city = (
+            city_from_context(_CITY_KEYS)
+            or route.destination
+            or state_facts.get("dest")
+        )
+        if not grounded_city(city):
+            return {"question": "请问您想查哪个城市的酒店？", "options": [], "field": "city"}
+        stay_dates = grounded_dates | _derive_stay_dates(grounded_text, grounded_dates)
+        if len(stay_dates) < 2 or (payload_dates and not payload_dates <= stay_dates):
+            return {
+                "question": "请问入住和退房分别是哪天？",
+                "options": [],
+                "field": "start_date",
+            }
+
+    if "weather" in kinds:
+        city = city_from_context(_CITY_KEYS) or route.destination
+        if not city and route.mentioned:
+            city = route.mentioned[-1]
+        if not city:
+            city = state_facts.get("dest")
+        if not grounded_city(city):
+            return {"question": "请问您想查哪个城市的天气？", "options": [], "field": "city"}
+        if not grounded_dates or (payload_dates and not payload_dates <= grounded_dates):
+            return {"question": "请问您想查询哪天的天气？", "options": [], "field": "start_date"}
+
+    return None
 
 
 class AgentRunner:
@@ -821,8 +1104,21 @@ class AgentRunner:
             )
         if spec.target == "transport":
             system += (
+                "\n如果任务缺少必需字段（航班/火车：出发地、目的地、出发日期；"
+                "酒店：城市、入住和退房日期；天气：城市和日期），不要调用任何查询工具，"
+                "也不要假设日期或使用默认日期；直接返回 status=NEED_INPUT，"
+                "在 need_input 中写清 question、options（给出具体候选日期等）"
+                "和 field（缺失字段名）。用户没有说出发日期时，不能用今天或明天代替。"
+            )
+            system += (
                 "\n不要为了补齐缺失的字段（如详情链接、公务舱价格）"
                 "改用其他数据源（如 appKey）或重复查询；拿不到就在 issues 里如实说明。"
+            )
+        if spec.target == "research":
+            system += (
+                "\n如果任务缺少必需字段（城市），不要调用任何查询工具，也不要猜测城市；"
+                "直接返回 status=NEED_INPUT，在 need_input 中写清 question、"
+                "options（给出具体城市候选等）和 field（例如 city）。"
             )
         if spec.target == "transport":
             system += (
@@ -831,6 +1127,39 @@ class AgentRunner:
             )
         task = args.get(spec.arg_name) or args.get("task") or args.get("request") or ""
         given_context = args.get(spec.context_name) or {}
+        guard_grounded_dates: set[str] = set()
+        if spec.target == "transport":
+            guard_user_text = "\n".join(self._call_state.guard_texts)
+            guard_user_text = "\n".join(
+                part for part in (
+                    guard_user_text,
+                    str(context.get("user_text") or ""),
+                ) if part
+            )
+            missing = transport_missing_input(
+                str(task),
+                given_context,
+                user_text=guard_user_text,
+                state=context.get("travel_state"),
+                reference=date.today(),
+            )
+            if missing is not None:
+                report = SubAgentReport(
+                    status="NEED_INPUT",
+                    summary=str(missing["question"]),
+                    need_input=missing,
+                )
+                outcome = self._delegate_outcome(report)
+                outcome.duration_ms = _elapsed_ms(started)
+                return outcome, []
+            for part in (guard_user_text, str(context.get("user_text") or "")):
+                guard_grounded_dates.update(extract_dates(part, date.today()))
+            if guard_grounded_dates:
+                system += (
+                    "\n用户在本对话中已提供以下日期："
+                    + "、".join(sorted(guard_grounded_dates))
+                    + "；查询必须使用这些日期，不得换成今天或其他日期。"
+                )
         messages = [
             {"role": "system", "content": system},
             {"role": "user", "content": json.dumps(
@@ -1337,6 +1666,24 @@ class AgentRunner:
             self._call_state.artifacts.clear()
             self._call_state.artifact_content.clear()
             self._call_state.artifact_reads.clear()
+            guard_texts = [
+                str(message.get("content") or "")
+                for message in messages
+                if message.get("role") == "user"
+                and isinstance(message.get("content"), str)
+                and not str(message.get("content")).startswith("自洽改写：")
+            ]
+            value = context.get("user_text")
+            if isinstance(value, str) and value.strip():
+                guard_texts.append(value)
+            resume = context.get("resume_task")
+            if isinstance(resume, dict) and resume.get("origin_text"):
+                guard_texts.append(str(resume["origin_text"]))
+            for key in ("origin", "dest", "start_date"):
+                fact = _state_fact(context.get("travel_state"), key)
+                if fact:
+                    guard_texts.append(fact)
+            self._call_state.guard_texts = guard_texts
         deadline = time.monotonic() + cfg.turn_deadline_s
         tool_entries = await self._tools_for(
             self.mount,

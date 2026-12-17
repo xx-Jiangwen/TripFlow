@@ -74,7 +74,8 @@ async def test_parallel_delegates_emit_nested_tools_and_planner_progress():
     main_llm = ScriptedLLM([
         LLMResponse(tool_calls=[
             ToolCall(id="delegate-flight", name="delegate_transport",
-                     arguments=json.dumps({"task": "上海去东京机票", "context": {}})),
+                     arguments=json.dumps({"task": "上海去东京机票",
+                                           "context": {"出发地": "上海", "目的地": "东京"}})),
             ToolCall(id="delegate-plan", name="delegate_trip_planner",
                      arguments=json.dumps({"request": "排 4 天", "constraints": {"dest": "东京", "days": 4}})),
         ]),
@@ -92,7 +93,7 @@ async def test_parallel_delegates_emit_nested_tools_and_planner_progress():
     )
     recorder = TurnRecorder()
     events = [item async for item in runner.run(
-        [{"role": "system", "content": "s"}, {"role": "user", "content": "上海去东京，看机票再排 4 天"}],
+        [{"role": "system", "content": "s"}, {"role": "user", "content": "下周六上海去东京，看机票再排 4 天"}],
         recorder, context={"user_id": "u1", "conversation_id": "c1"},
     )]
     names = [name for name, _ in events]

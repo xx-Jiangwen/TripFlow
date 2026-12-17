@@ -33,8 +33,24 @@ const draggingThumb = ref(false)
 let dragStartY = 0
 let dragStartScroll = 0
 let resizeObserver: ResizeObserver | null = null
+let pinnedToBottom = true
+const scrollKeys = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ', 'Spacebar'])
 const userInitial = computed(() => (props.userEmail?.trim()[0] || 'U').toUpperCase())
 const displayItems = computed(() => buildMessageDisplayItems(props.state.feed))
+const showThinkingBlock = computed(() => {
+  if (!props.state.busy) return false
+  const items = displayItems.value
+  let lastUser = -1
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index]
+    if (item.kind === 'item' && item.item.kind === 'user') {
+      lastUser = index
+      break
+    }
+  }
+  if (lastUser < 0) return false
+  return !items.slice(lastUser + 1).some((item) => item.kind === 'assistant')
+})
 
 watch(
   () => [props.state.feed.length, props.state.busy],
@@ -78,14 +94,24 @@ function updateScrollMetrics() {
   thumbOffset.value = travel * (element.scrollTop / maxScroll)
 }
 
+function releaseScrollPin() {
+  pinnedToBottom = false
+}
+
+function onScrollerKeydown(event: KeyboardEvent) {
+  if (scrollKeys.has(event.key)) releaseScrollPin()
+}
+
 function scrollByPage(direction: -1 | 1) {
   const element = scroller.value
   if (!element) return
+  releaseScrollPin()
   element.scrollBy({ top: direction * Math.max(120, element.clientHeight * 0.8), behavior: 'smooth' })
 }
 
 function beginThumbDrag(event: PointerEvent) {
   if (!scroller.value) return
+  releaseScrollPin()
   draggingThumb.value = true
   dragStartY = event.clientY
   dragStartScroll = scroller.value.scrollTop
@@ -96,6 +122,7 @@ function beginThumbDrag(event: PointerEvent) {
 function dragThumb(event: PointerEvent) {
   const element = scroller.value
   if (!draggingThumb.value || !element) return
+  releaseScrollPin()
   const travel = Math.max(1, trackHeight() - thumbHeight.value)
   const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
   element.scrollTop = dragStartScroll + ((event.clientY - dragStartY) / travel) * maxScroll
@@ -113,10 +140,32 @@ function showExpiry(item: ChatItem): boolean {
   return !item.options.length
 }
 
-onMounted(() => {
+function fieldLabel(field?: string): string {
+  const labels: Record<string, string> = {
+    start_date: '日期',
+    date: '日期',
+    origin: '出发地',
+    dest: '目的地',
+    destination: '目的地',
+    city: '城市',
+    members: '人数',
+    people: '人数',
+    days: '天数',
+  }
+  return (field && labels[field]) || field || '补充信息'
+}
+
+onMounted(async () => {
+  await nextTick()
+  if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight
   updateScrollMetrics()
   if ('ResizeObserver' in window) {
-    resizeObserver = new ResizeObserver(updateScrollMetrics)
+    resizeObserver = new ResizeObserver(() => {
+      if (pinnedToBottom && scroller.value) {
+        scroller.value.scrollTop = scroller.value.scrollHeight
+      }
+      updateScrollMetrics()
+    })
     if (scroller.value) resizeObserver.observe(scroller.value)
     const inner = scroller.value?.firstElementChild
     if (inner instanceof HTMLElement) resizeObserver.observe(inner)
@@ -136,6 +185,10 @@ onUnmounted(() => resizeObserver?.disconnect())
       aria-live="polite"
       tabindex="0"
       @scroll="updateScrollMetrics"
+      @wheel.passive="releaseScrollPin"
+      @touchstart.passive="releaseScrollPin"
+      @touchmove.passive="releaseScrollPin"
+      @keydown="onScrollerKeydown"
     >
       <div class="messages-inner">
         <template v-for="display in displayItems" :key="display.kind === 'assistant' ? display.id : display.item.id">
@@ -185,7 +238,7 @@ onUnmounted(() => resizeObserver?.disconnect())
             </div>
             <form v-if="showExpiry(display.item)" class="free-answer" @submit.prevent>
               <input
-                :placeholder="`请输入${display.item.field || '补充信息'}…`"
+                :placeholder="`请输入${fieldLabel(display.item.field)}…`"
                 @keydown.enter.prevent="emit('needInput', ($event.target as HTMLInputElement).value)"
               />
               <button type="button" @click="emit('needInput', (($event.currentTarget as HTMLElement).closest('form')?.querySelector('input')?.value) || '')">发送</button>
@@ -211,7 +264,10 @@ onUnmounted(() => resizeObserver?.disconnect())
             <button type="button" @click="emit('undo', display.item.memoryId)">撤销</button>
           </section>
         </template>
-        <div v-if="state.busy" class="thinking"><span /><span /><span /></div>
+        <AssistantMessage v-if="showThinkingBlock" text="">
+          <div class="thinking"><span /><span /><span /></div>
+        </AssistantMessage>
+        <div v-else-if="state.busy" class="thinking"><span /><span /><span /></div>
       </div>
     </div>
     <div class="scroll-rail" aria-label="对话滚动控制">

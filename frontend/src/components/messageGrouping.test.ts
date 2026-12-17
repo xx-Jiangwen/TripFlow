@@ -166,4 +166,38 @@ describe('assistant tool grouping', () => {
     expect(root.querySelector('.tool-steps-toggle')?.textContent)
       .toContain('已调用 3 个工具 · 48 毫秒')
   })
+
+  it('shows an empty assistant block with thinking dots while waiting for the first event', () => {
+    const root = mount(MessageList, {
+      state: {
+        ...emptyChatState(),
+        busy: true,
+        feed: [{ id: 'u1', kind: 'user', text: '帮我看看航班' }],
+      },
+      locked: {},
+    })
+
+    expect(root.querySelectorAll('.assistant-message')).toHaveLength(1)
+    expect(root.querySelector('.assistant-message .thinking')).toBeTruthy()
+    expect(root.querySelector('.assistant-message .markdown-card')).toBeNull()
+    expect(root.querySelector('.messages-inner > .thinking')).toBeNull()
+  })
+
+  it('keeps the assistant block while an intent line follows the user message', () => {
+    const root = mount(MessageList, {
+      state: {
+        ...emptyChatState(),
+        busy: true,
+        feed: [
+          { id: 'u1', kind: 'user', text: '帮我看看航班' },
+          { id: 'i1', kind: 'intent', text: '已切到：北京旅行' },
+        ],
+      },
+      locked: {},
+    })
+
+    expect(root.querySelectorAll('.assistant-message')).toHaveLength(1)
+    expect(root.querySelector('.assistant-message .thinking')).toBeTruthy()
+    expect(root.querySelector('.messages-inner > .thinking')).toBeNull()
+  })
 })

@@ -92,4 +92,67 @@ describe('Tianyi visual artifacts', () => {
     expect(root.querySelector<HTMLAnchorElement>('a[href="https://example.test/hotel"]'))
       .toBeTruthy()
   })
+
+  it('renders weather now and forecast rows with translated text and no lock or map actions', () => {
+    const artifact: Artifact = {
+      id: 'weather-card',
+      renderer: 'markdown',
+      title: '天翼出行 · 查天气',
+      provenance: { plugin: 'tianyi-travel', tool: 'check_weather' },
+      data: {
+        ai_date: '2026-12-18',
+        ai_city: '北京',
+        ai_source: 'wttr.in',
+        result: {
+          location: { name: '北京' },
+          now: {
+            temp: -2,
+            feels_like: -7,
+            rh: 40,
+            vis: '10',
+            wind_dir: 'NW',
+            wind_class: '19km/h',
+            text: 'Partly Cloudy',
+          },
+          forecasts: [
+            {
+              date: '2026-12-17',
+              text: 'Sunny',
+              humidity: '43',
+              low_temp: -8,
+              high_temp: 1,
+              wind_class: '13km/h',
+            },
+            {
+              date: '2026-12-18',
+              text: 'Dust storm',
+              humidity: '30',
+              low_temp: 0,
+              high_temp: 7,
+              wind_class: '20km/h',
+            },
+          ],
+        },
+      },
+    }
+
+    const root = mount(artifact)
+
+    expect(root.querySelector('.weather-card')).toBeTruthy()
+    expect(root.textContent).toContain('北京')
+    expect(root.textContent).toContain('2026-12-18')
+    expect(root.textContent).toContain('-2°C')
+    expect(root.textContent).toContain('局部多云')
+    expect(root.textContent).toContain('体感 -7°C')
+    expect(root.textContent).toContain('湿度 40%')
+    expect(root.textContent).toContain('西北风 19km/h')
+    expect(root.textContent).toContain('2026-12-17')
+    expect(root.textContent).toContain('晴')
+    expect(root.textContent).toContain('-8–1°C')
+    expect(root.textContent).toContain('湿度 43%')
+    expect(root.textContent).toContain('13km/h')
+    expect(root.textContent).toContain('沙尘暴')
+    expect(root.querySelector('.use-button')).toBeNull()
+    expect(root.querySelector('.map-action')).toBeNull()
+  })
 })
