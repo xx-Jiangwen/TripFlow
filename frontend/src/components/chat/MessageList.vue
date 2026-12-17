@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ChevronDown, ChevronUp, PlugZap, RotateCcw } from '@lucide/vue'
-import type { Artifact, ChatItem, ChatState, ToolStep } from '../../types/chat'
+import type { Artifact, ChatItem, ChatState } from '../../types/chat'
+import { buildMessageDisplayItems } from '../../utils/messageDisplay'
 import ArtifactCard from '../cards/ArtifactCard.vue'
 import AssistantMessage from './AssistantMessage.vue'
 import ToolSteps from './ToolSteps.vue'
@@ -33,38 +34,7 @@ let dragStartY = 0
 let dragStartScroll = 0
 let resizeObserver: ResizeObserver | null = null
 const userInitial = computed(() => (props.userEmail?.trim()[0] || 'U').toUpperCase())
-const retryTextByAssistant = computed(() => {
-  const out = new Map<string, string>()
-  let latestUser = ''
-  for (const item of props.state.feed) {
-    if (item.kind === 'user') latestUser = item.text
-    else if (item.kind === 'assistant' && latestUser) out.set(item.id, latestUser)
-  }
-  return out
-})
-
-type DisplayItem =
-  | { kind: 'item'; item: Exclude<ChatItem, { kind: 'tool' }> }
-  | { kind: 'tools'; items: ToolStep[]; key: string }
-
-const displayItems = computed<DisplayItem[]>(() => {
-  const out: DisplayItem[] = []
-  let tools: ToolStep[] = []
-  const flush = () => {
-    if (tools.length) out.push({ kind: 'tools', items: tools, key: `tools-${tools[0].callId}` })
-    tools = []
-  }
-  for (const item of props.state.feed) {
-    if (item.kind === 'tool') {
-      tools.push(item.step)
-    } else {
-      flush()
-      out.push({ kind: 'item', item })
-    }
-  }
-  flush()
-  return out
-})
+const displayItems = computed(() => buildMessageDisplayItems(props.state.feed))
 
 watch(
   () => [props.state.feed.length, props.state.busy],
@@ -168,28 +138,29 @@ onUnmounted(() => resizeObserver?.disconnect())
       @scroll="updateScrollMetrics"
     >
       <div class="messages-inner">
-        <template v-for="display in displayItems" :key="display.kind === 'tools' ? display.key : display.item.id">
-          <ToolSteps
-            v-if="display.kind === 'tools'"
-            :steps="display.items"
-            :locked="locked"
-            @lock="emit('lock', $event)"
-            @map="emit('map', $event)"
-            @open="emit('open', $event)"
-            @refresh="emit('refresh', $event)"
-          />
+        <template v-for="display in displayItems" :key="display.kind === 'assistant' ? display.id : display.item.id">
+          <AssistantMessage
+            v-if="display.kind === 'assistant'"
+            :text="display.text"
+            :created-at="display.createdAt"
+            :retry-text="display.retryText"
+            @retry="emit('retry', $event)"
+          >
+            <ToolSteps
+              v-if="display.tools.length"
+              :steps="display.tools"
+              :locked="locked"
+              @lock="emit('lock', $event)"
+              @map="emit('map', $event)"
+              @open="emit('open', $event)"
+              @refresh="emit('refresh', $event)"
+            />
+          </AssistantMessage>
           <UserBubble
             v-else-if="display.item.kind === 'user'"
             :text="display.item.text"
             :initial="userInitial"
             :created-at="display.item.createdAt"
-          />
-          <AssistantMessage
-            v-else-if="display.item.kind === 'assistant'"
-            :text="display.item.text"
-            :created-at="display.item.createdAt"
-            :retry-text="retryTextByAssistant.get(display.item.id)"
-            @retry="emit('retry', $event)"
           />
           <div v-else-if="display.item.kind === 'intent'" class="intent-line">{{ display.item.text }}</div>
           <ArtifactCard

@@ -9,6 +9,7 @@ const emit = defineEmits<{ retry: [text: string] }>()
 const copied = ref(false)
 
 async function copy() {
+  if (!props.text) return
   try {
     await navigator.clipboard.writeText(props.text)
     copied.value = true
@@ -24,16 +25,17 @@ async function copy() {
     <div class="assistant-avatar" aria-hidden="true"><Sparkles :size="13" /></div>
     <div class="assistant-body">
       <header><strong>TripFlow</strong><span>旅行助手</span></header>
-      <MarkdownCard :markdown="text" />
-      <div class="assistant-meta">
+      <slot />
+      <MarkdownCard v-if="text" :markdown="text" />
+      <div v-if="text || createdAt" class="assistant-meta">
         <time v-if="createdAt">{{ formatMessageTime(createdAt) }}</time>
-        <button type="button" :aria-label="copied ? '已复制' : '复制回答'" @click="copy">
+        <button v-if="text" type="button" :aria-label="copied ? '已复制' : '复制回答'" @click="copy">
           <Check v-if="copied" :size="12" />
           <Copy v-else :size="12" />
           <span>{{ copied ? '已复制' : '复制' }}</span>
         </button>
         <button
-          v-if="retryText"
+          v-if="text && retryText"
           type="button"
           aria-label="重新生成回答"
           @click="emit('retry', retryText)"

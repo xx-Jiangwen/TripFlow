@@ -32,6 +32,7 @@ interface Plugin {
   source: 'builtin' | 'user'
   builtin: boolean
   enabled: boolean
+  installed: boolean
   connected: boolean
   requires_auth: boolean
   token_schema: Record<string, TokenField> | null
@@ -51,7 +52,7 @@ const tab = ref<'market' | 'mine'>('market')
 
 const builtinPlugins = computed(() => plugins.value.filter((plugin) => plugin.source === 'builtin'))
 const minePlugins = computed(() => plugins.value.filter(
-  (plugin) => plugin.source === 'user' || plugin.enabled || plugin.connected,
+  (plugin) => plugin.source === 'user' || plugin.installed,
 ))
 const visiblePlugins = computed(() => tab.value === 'market' ? builtinPlugins.value : minePlugins.value)
 
@@ -69,7 +70,7 @@ async function load() {
       expandedId.value = props.focusPlugin
       const focused = plugins.value.find((plugin) => plugin.id === props.focusPlugin)
       tab.value = focused && (
-        focused.source === 'user' || focused.enabled || focused.connected
+        focused.source === 'user' || focused.installed
       ) ? 'mine' : 'market'
     }
   } catch (exc) {
@@ -96,6 +97,25 @@ async function toggleEnabled(plugin: Plugin) {
   }
 }
 
+async function installPlugin(plugin: Plugin) {
+  busyId.value = plugin.id
+  error.value = ''
+  try {
+    const result = await apiRequest<{ enabled: boolean }>(`/api/plugins/${encodeURIComponent(plugin.id)}/enabled`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true }),
+    })
+    plugin.enabled = result.enabled
+    plugin.installed = true
+    emit('changed')
+  } catch (exc) {
+    error.value = customPluginError(exc)
+  } finally {
+    busyId.value = null
+  }
+}
+
 function fields(plugin: Plugin): TokenField[] {
   return Object.values(plugin.token_schema || {})
 }
@@ -111,6 +131,7 @@ async function connect(plugin: Plugin) {
       body: JSON.stringify(values),
     })
     plugin.connected = true
+    plugin.installed = true
     credentials[plugin.id] = {}
     emit('changed')
     await test(plugin)
@@ -127,11 +148,21 @@ async function disconnect(plugin: Plugin) {
     await apiRequest(`/api/plugins/${encodeURIComponent(plugin.id)}/auth`, { method: 'DELETE' })
     plugin.connected = false
     testResult[plugin.id] = ''
+    await refreshInstallState()
     emit('changed')
   } catch (exc) {
     error.value = customPluginError(exc)
   } finally {
     busyId.value = null
+  }
+}
+
+async function refreshInstallState() {
+  const data = await apiRequest<{ plugins: Plugin[] }>('/api/plugins').catch(() => null)
+  if (!data) return
+  for (const fresh of data.plugins) {
+    const current = plugins.value.find((plugin) => plugin.id === fresh.id)
+    if (current) current.installed = fresh.installed
   }
 }
 
@@ -208,11 +239,12 @@ watch(
       expandedId.value = focus ? String(focus) : expandedId.value
       if (focus) {
         const focused = plugins.value.find((plugin) => plugin.id === focus)
-        tab.value = focused?.source === 'user' || focused?.enabled ? 'mine' : 'market'
+        tab.value = focused?.source === 'user' || focused?.installed ? 'mine' : 'market'
       }
       load()
     }
   },
+  { immediate: true },
 )
 </script>
 
@@ -255,7 +287,7 @@ watch(
       <div class="plugin-list">
         <div v-if="!loading && !visiblePlugins.length" class="plugin-empty">
           <Plug :size="18" />
-          <p>{{ tab === 'market' ? '公共市场暂时没有可用插件。' : '还没有启用或自建的插件。' }}</p>
+          <p>{{ tab === 'market' ? '公共市场暂时没有可用插件。' : '还没有安装或自建的插件。' }}</p>
           <button v-if="tab === 'market'" type="button" @click="tab = 'mine'">去“我的”创建插件</button>
         </div>
         <article v-for="plugin in visiblePlugins" :key="plugin.id" class="plugin-card">
@@ -270,7 +302,17 @@ watch(
               <p>{{ plugin.description || '没有描述' }}</p>
               <small :class="{ connected: plugin.connected }">{{ plugin.connected ? '已连接' : plugin.requires_auth ? '未连接' : '本地可用' }}</small>
             </div>
-            <label class="switch" :title="plugin.enabled ? '停用插件' : '启用插件'">
+            <button
+              v-if="tab === 'market' && !plugin.installed"
+              type="button"
+              class="install-button"
+              :disabled="busyId === plugin.id"
+              @click="installPlugin(plugin)"
+            >
+              安装
+            </button>
+            <span v-else-if="tab === 'market'" class="installed-label">已安装</span>
+            <label v-else class="switch" :title="plugin.enabled ? '停用插件' : '启用插件'">
               <input type="checkbox" :checked="plugin.enabled" :disabled="busyId === plugin.id" @change="toggleEnabled(plugin)" />
               <span />
             </label>
@@ -372,6 +414,10 @@ header p { margin: 0; color: var(--app-text-tertiary); font-size: 11px; }
 .switch span::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.2); transition: transform var(--app-dur-fast) var(--app-ease); }
 .switch input:checked + span { background: var(--app-brand); }
 .switch input:checked + span::after { transform: translateX(12px); }
+.install-button { min-height: 26px; flex: none; padding: 0 9px; border: 1px solid var(--app-brand); border-radius: var(--app-radius-lg); background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 10px; }
+.install-button:hover:not(:disabled) { background: var(--app-brand); color: #fff; }
+.install-button:disabled { opacity: .45; }
+.installed-label { flex: none; color: var(--app-text-tertiary); font-size: 10px; white-space: nowrap; }
 .expand-button { display: grid; width: 24px; height: 24px; flex: none; place-items: center; border-radius: var(--app-radius-md); background: transparent; color: var(--app-text-tertiary); }
 .expand-button:hover { background: var(--app-bg-selected); }
 .expand-button svg { transition: transform var(--app-dur-fast) var(--app-ease); }

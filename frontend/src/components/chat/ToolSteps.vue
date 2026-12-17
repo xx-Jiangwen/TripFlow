@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { ChevronDown } from '@lucide/vue'
 import type { Artifact, ToolStep } from '../../types/chat'
 import ToolNode from './ToolNode.vue'
 
@@ -22,24 +23,64 @@ const roots = computed(() => {
   const ids = new Set(props.steps.map((step) => step.callId))
   return props.steps.filter((step) => !step.parentCallId || !ids.has(step.parentCallId))
 })
+const hasRunning = computed(() => props.steps.some((step) => step.status === 'RUNNING'))
+const expanded = ref(false)
+watch(hasRunning, (running) => {
+  expanded.value = running
+}, { immediate: true })
+
+const summary = computed(() => {
+  const totalMs = (roots.value.length ? roots.value : props.steps)
+    .reduce((total, step) => total + (step.durationMs || 0), 0)
+  const base = `已调用 ${props.steps.length} 个工具`
+  if (totalMs <= 0) return base
+  if (totalMs < 1000) return `${base} · ${Math.round(totalMs)} 毫秒`
+  return `${base} · ${(totalMs / 1000).toFixed(1)} 秒`
+})
 </script>
 
 <template>
   <div class="tool-steps">
-    <ToolNode
-      v-for="step in roots"
-      :key="step.callId"
-      :step="step"
-      :children-by-parent="childrenByParent"
-      :locked="locked"
-      @lock="emit('lock', $event)"
-      @map="emit('map', $event)"
-      @open="emit('open', $event)"
-      @refresh="emit('refresh', $event)"
-    />
+    <button
+      type="button"
+      class="tool-steps-toggle"
+      :aria-expanded="expanded"
+      @click="expanded = !expanded"
+    >
+      <ChevronDown :size="13" :class="{ open: expanded }" />
+      <span>{{ summary }}</span>
+    </button>
+    <div v-show="expanded" class="tool-steps-body">
+      <ToolNode
+        v-for="step in roots"
+        :key="step.callId"
+        :step="step"
+        :children-by-parent="childrenByParent"
+        :locked="locked"
+        @lock="emit('lock', $event)"
+        @map="emit('map', $event)"
+        @open="emit('open', $event)"
+        @refresh="emit('refresh', $event)"
+      />
+    </div>
   </div>
 </template>
 
 <style scoped>
-.tool-steps { margin: -2px 0 11px 34px; }
+.tool-steps { margin: 0 0 8px; }
+.tool-steps-toggle {
+  display: inline-flex;
+  min-height: 28px;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+  background: transparent;
+  color: var(--app-text-tertiary);
+  font-size: 11px;
+  text-align: left;
+}
+.tool-steps-toggle:hover { color: var(--app-text-secondary); }
+.tool-steps-toggle svg { transition: transform var(--app-dur-fast) var(--app-ease); }
+.tool-steps-toggle svg.open { transform: rotate(180deg); }
+.tool-steps-body { margin-top: 2px; }
 </style>

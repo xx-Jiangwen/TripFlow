@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,13 @@ def search_guides(city: str, topic: str | None = None, top_k: int = 5) -> dict[s
     result = _search_guides(city, topic, top_k=top_k)
     if not result.rows:
         return {"markdown": "", "guides": []}
+    note_keys = [
+        str(row.get("doc_id") or row.get("url") or "")
+        for row in result.rows
+    ]
+    content_key = hashlib.sha256(
+        json.dumps(note_keys, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
     return {
         "markdown": result.markdown,
         "guides": result.rows,
@@ -31,6 +40,7 @@ def search_guides(city: str, topic: str | None = None, top_k: int = 5) -> dict[s
         "topic_matched": result.topic_matched,
         "snapshot_date": result.snapshot_date,
         "source": "小红书采集快照",
+        "content_key": content_key,
     }
 
 

@@ -1,0 +1,142 @@
+// @vitest-environment happy-dom
+
+import { createApp } from 'vue'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import PluginPanel from './panels/PluginPanel.vue'
+
+const mounted: Array<ReturnType<typeof createApp>> = []
+
+function mount(component: unknown, props: Record<string, unknown>) {
+  const target = document.createElement('div')
+  document.body.appendChild(target)
+  const app = createApp(component as never, props)
+  app.mount(target)
+  mounted.push(app)
+  return target
+}
+
+async function flush() {
+  for (let index = 0; index < 6; index += 1) await Promise.resolve()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  for (let index = 0; index < 4; index += 1) await Promise.resolve()
+}
+
+function response(body: unknown, status = 200): Promise<Response> {
+  return Promise.resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  } as Response)
+}
+
+function plugin(
+  id: string,
+  name: string,
+  source: 'builtin' | 'user',
+  installed: boolean,
+  enabled: boolean,
+) {
+  return {
+    id,
+    name,
+    description: `${name} 描述`,
+    source,
+    builtin: source === 'builtin',
+    enabled,
+    installed,
+    connected: true,
+    requires_auth: false,
+    token_schema: null,
+    tools: [{ name: `${id}__tool`, description: '工具' }],
+  }
+}
+
+function card(root: HTMLElement, name: string): HTMLElement | undefined {
+  return Array.from(root.querySelectorAll<HTMLElement>('.plugin-card'))
+    .find((element) => element.querySelector('strong')?.textContent === name)
+}
+
+function button(root: HTMLElement, label: string): HTMLButtonElement | undefined {
+  return Array.from(root.querySelectorAll<HTMLButtonElement>('button'))
+    .find((element) => element.textContent?.trim() === label)
+}
+
+afterEach(() => {
+  while (mounted.length) mounted.pop()!.unmount()
+  document.body.innerHTML = ''
+  vi.restoreAllMocks()
+})
+
+describe('plugin market tabs', () => {
+  it('shows all builtins in market, installs explicitly, and filters 我的 by installed state', async () => {
+    const plugins = [
+      plugin('tianyi-travel', '天翼出行', 'builtin', false, true),
+      plugin('ctrip-wendao', '携程问道', 'builtin', true, false),
+      plugin('my-remote', '我的远程', 'user', true, true),
+    ]
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/plugins' && (!init?.method || init.method === 'GET')) {
+        return response({ plugins: plugins.map((item) => ({ ...item })) })
+      }
+      if (url === '/api/plugins/tianyi-travel/enabled' && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body))
+        const item = plugins.find((entry) => entry.id === 'tianyi-travel')!
+        item.enabled = Boolean(body.enabled)
+        item.installed = true
+        return response({ enabled: item.enabled })
+      }
+      if (url === '/api/plugins/ctrip-wendao/enabled' && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body))
+        const item = plugins.find((entry) => entry.id === 'ctrip-wendao')!
+        item.enabled = Boolean(body.enabled)
+        return response({ enabled: item.enabled })
+      }
+      if (url === '/api/plugins/my-remote/enabled' && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body))
+        const item = plugins.find((entry) => entry.id === 'my-remote')!
+        item.enabled = Boolean(body.enabled)
+        return response({ enabled: item.enabled })
+      }
+      throw new Error(`unexpected request ${init?.method || 'GET'} ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const root = mount(PluginPanel, { open: true, focusPlugin: null })
+    await flush()
+
+    expect(card(root, '天翼出行')).toBeTruthy()
+    expect(card(root, '携程问道')).toBeTruthy()
+    expect(card(root, '我的远程')).toBeUndefined()
+    expect(button(card(root, '天翼出行')!, '安装')).toBeTruthy()
+    expect(card(root, '携程问道')?.textContent).toContain('已安装')
+
+    button(card(root, '天翼出行')!, '安装')!.click()
+    await flush()
+    const installCall = fetchMock.mock.calls.find(([url]) => String(url) === '/api/plugins/tianyi-travel/enabled')
+    expect(installCall?.[1]?.method).toBe('PUT')
+    expect(JSON.parse(String(installCall?.[1]?.body))).toEqual({ enabled: true })
+    expect(card(root, '天翼出行')?.textContent).toContain('已安装')
+
+    button(root, '我的')!.click()
+    await flush()
+    expect(card(root, '天翼出行')).toBeTruthy()
+    expect(card(root, '携程问道')).toBeTruthy()
+    expect(card(root, '我的远程')).toBeTruthy()
+    expect(card(root, '天翼出行')?.querySelector('.switch')).toBeTruthy()
+
+    const ctripSwitch = card(root, '携程问道')!.querySelector<HTMLInputElement>('input[type="checkbox"]')!
+    ctripSwitch.checked = true
+    ctripSwitch.dispatchEvent(new Event('change'))
+    await flush()
+    const toggleCall = fetchMock.mock.calls.find(([url]) => String(url) === '/api/plugins/ctrip-wendao/enabled')
+    expect(toggleCall?.[1]?.method).toBe('PUT')
+    expect(JSON.parse(String(toggleCall?.[1]?.body))).toEqual({ enabled: true })
+
+    button(root, '公共市场')!.click()
+    await flush()
+    expect(card(root, '天翼出行')).toBeTruthy()
+    expect(card(root, '携程问道')).toBeTruthy()
+    expect(card(root, '我的远程')).toBeUndefined()
+  })
+})
