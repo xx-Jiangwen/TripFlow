@@ -9,20 +9,34 @@ import pytest
 
 from src.agent.provenance import constraints_fingerprint
 from src.agent.store import MySQLConversationStore
+from src.agent.builtin_tools import artifact_get
 from src.agent.tianyi_artifact import (
     compact_tianyi_content,
     tianyi_content_key,
     tianyi_flight_rows,
     tianyi_hotel_rows,
 )
-from src.plugin_host.outcome import Artifact
+from src.plugin_host.outcome import Artifact, ToolStatus
 
 
 def _flight_artifact(*, artifact_id: str = "flight-a", price: int = 520,
                      page: int = 1, url: str = "https://example.test/flight",
-                     itinerary_count: int = 1) -> Artifact:
+                     itinerary_count: int = 1,
+                     business_price: int | None = None,
+                     business_ticket_price: int | None = None) -> Artifact:
     itineraries = []
     for index in range(itinerary_count):
+        prices = [{
+            "cabinName": "经济舱",
+            "totalSalePrice": price + index * 10,
+        }]
+        if business_price is not None or business_ticket_price is not None:
+            business: dict[str, object] = {"cabinName": "公务舱"}
+            if business_price is not None:
+                business["totalSalePrice"] = business_price + index * 10
+            if business_ticket_price is not None:
+                business["totalTicketPrice"] = business_ticket_price + index * 10
+            prices.append(business)
         itineraries.append({
             "minPrice": price + index * 10,
             "detailUrl": f"{url}/{index}",
@@ -39,7 +53,7 @@ def _flight_artifact(*, artifact_id: str = "flight-a", price: int = 520,
                     "arrTerminal": "T2",
                 }],
             }],
-            "priceList": [{"cabinName": "经济舱", "totalSalePrice": price + index * 10}],
+            "priceList": prices,
         })
     return Artifact(
         id=artifact_id,
@@ -113,6 +127,21 @@ def test_tianyi_normalizer_matches_frontend_row_shape_and_order():
     }]
 
 
+def test_tianyi_flight_rows_read_business_price_from_sale_then_ticket_price():
+    sale = tianyi_flight_rows(_flight_artifact(
+        business_price=2400, business_ticket_price=2600,
+    ))
+    assert sale[0]["price_cny"] == 520
+    assert sale[0]["business_price_cny"] == 2400
+
+    ticket = tianyi_flight_rows(_flight_artifact(business_ticket_price=2600))
+    assert ticket[0]["price_cny"] == 520
+    assert ticket[0]["business_price_cny"] == 2600
+
+    economy_only = tianyi_flight_rows(_flight_artifact())
+    assert "business_price_cny" not in economy_only[0]
+
+
 def test_content_key_ignores_provider_labels_but_changes_with_content():
     first = _flight_artifact(page=1, url="https://example.test/one")
     same_rows = _flight_artifact(
@@ -127,6 +156,12 @@ def test_content_key_ignores_provider_labels_but_changes_with_content():
     )
     assert tianyi_content_key(_hotel_artifact()) != tianyi_content_key(
         _hotel_artifact(price=720),
+    )
+    assert tianyi_content_key(first) == tianyi_content_key(
+        _flight_artifact(business_price=2400),
+    )
+    assert tianyi_content_key(first) == tianyi_content_key(
+        _flight_artifact(business_price=3000),
     )
 
 
@@ -143,7 +178,9 @@ def test_compact_tianyi_content_lists_rows_and_keeps_raw_artifact():
     assert "06:55" in content and "09:05" in content
     assert "白云T3" in content and "虹桥T2" in content
     assert "2小时10分" in content
-    assert "¥520" in content and "¥530" in content
+    assert "经济舱 ¥520" in content and "经济舱 ¥530" in content
+    assert content.count("本次结果未提供公务舱价格") == 1
+    assert "公务舱 ¥" not in content
     assert "tripList" not in content
     assert artifact.data == raw_before
 
@@ -154,6 +191,97 @@ def test_compact_tianyi_content_lists_rows_and_keeps_raw_artifact():
     assert "评分 4.8" in hotel_content
     assert "¥520/晚" in hotel_content
     assert "原始数据已保存在结果卡片中" in hotel_content
+
+
+def test_compact_tianyi_content_prints_business_price_when_present():
+    artifact = _flight_artifact(
+        itinerary_count=2, business_price=2400,
+    )
+
+    content = compact_tianyi_content(artifact)
+
+    assert content is not None
+    assert "经济舱 ¥520 | 公务舱 ¥2400" in content
+    assert "经济舱 ¥530 | 公务舱 ¥2410" in content
+    assert "本次结果未提供公务舱价格" not in content
+
+
+def _artifact_getter(artifact: Artifact, *, stale: bool = False):
+    async def get(_user_id: str, _conversation_id: str, artifact_id: str):
+        if artifact_id != artifact.id:
+            raise KeyError(artifact_id)
+        return {
+            "id": artifact.id,
+            "renderer": artifact.renderer,
+            "title": artifact.title,
+            "data": artifact.data,
+            "provenance": artifact.provenance,
+            "stale": stale,
+        }
+
+    return get
+
+
+@pytest.mark.asyncio
+async def test_artifact_get_returns_complete_normalized_tianyi_rows():
+    artifact = _flight_artifact(
+        itinerary_count=6, business_price=2400,
+    )
+
+    outcome = await artifact_get(
+        artifact.id,
+        user_id="u",
+        conversation_id="c",
+        getter=_artifact_getter(artifact, stale=True),
+        max_chars=100,
+    )
+
+    assert outcome.status is ToolStatus.OK
+    assert outcome.content.startswith("警告：该结果卡片基于旧需求")
+    assert f"artifact_id={artifact.id} renderer=markdown" in outcome.content
+    assert "完整航班列表（共 6 条，列表完整未截断）" in outcome.content
+    assert "tripList" not in outcome.content
+    assert "摘录已截断" not in outcome.content
+    rows = json.loads(outcome.content.splitlines()[-1])
+    assert len(rows) == 6
+    assert [row["airline"] for row in rows] == [
+        f"吉祥航空 HO{1854 + index}" for index in range(6)
+    ]
+    assert rows[0]["business_price_cny"] == 2400
+
+    hotel = _hotel_artifact()
+    hotel_outcome = await artifact_get(
+        hotel.id,
+        user_id="u",
+        conversation_id="c",
+        getter=_artifact_getter(hotel),
+        max_chars=20,
+    )
+    assert "完整酒店列表（共 1 条，列表完整未截断）" in hotel_outcome.content
+    assert json.loads(hotel_outcome.content.splitlines()[-1])[0]["name"] == "测试酒店"
+
+
+@pytest.mark.asyncio
+async def test_artifact_get_non_tianyi_still_returns_truncated_excerpt():
+    artifact = Artifact(
+        id="poi-card",
+        renderer="poi-list",
+        title="东京地点",
+        data={"pois": [{"name": "浅草寺", "payload": "x" * 2000}]},
+        provenance={"plugin": "poi-search", "tool": "search_pois"},
+    )
+
+    outcome = await artifact_get(
+        artifact.id,
+        user_id="u",
+        conversation_id="c",
+        getter=_artifact_getter(artifact),
+        max_chars=200,
+    )
+
+    assert "数据摘录（上限 200 字符）" in outcome.content
+    assert "摘录已截断" in outcome.content
+    assert "完整航班列表" not in outcome.content
 
 
 @pytest.mark.asyncio

@@ -673,6 +673,11 @@ class AgentRunner:
             )
         if spec.target == "transport":
             system += (
+                "\n不要为了补齐缺失的字段（如详情链接、公务舱价格）"
+                "改用其他数据源（如 appKey）或重复查询；拿不到就在 issues 里如实说明。"
+            )
+        if spec.target == "transport":
+            system += (
                 "\n若 session_context.travel_state 中已有 origin，航班查询的 origin 必须使用该值；"
                 "origin 是出发地，不能当作目的地。目的地使用 dest。"
             )

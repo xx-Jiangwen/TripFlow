@@ -165,6 +165,7 @@ defineExpose({ focus })
           <div class="right-tools">
             <span class="hint">Enter 发送 · Shift+Enter 换行</span>
             <button
+              v-if="!busy"
               type="button"
               class="send"
               :disabled="!modelValue.trim()"
@@ -174,7 +175,7 @@ defineExpose({ focus })
               <ArrowUp :size="17" />
             </button>
             <button
-              v-if="busy"
+              v-else
               type="button"
               class="send stop"
               aria-label="停止生成"

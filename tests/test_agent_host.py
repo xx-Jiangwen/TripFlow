@@ -1006,6 +1006,14 @@ async def test_subagents_are_told_to_search_each_subject_once(delegate_name):
     system_prompt = child_llm.calls[0]["messages"][0]["content"]
     assert "每个对象（城市，或航线与日期）只搜索一次" in system_prompt
     assert "不要改用其他筛选条件、主题或页码重复查询" in system_prompt
+    guidance = (
+        "不要为了补齐缺失的字段（如详情链接、公务舱价格）"
+        "改用其他数据源（如 appKey）或重复查询；拿不到就在 issues 里如实说明。"
+    )
+    if delegate_name == "delegate_transport":
+        assert guidance in system_prompt
+    else:
+        assert "appKey" not in system_prompt
 
 
 @pytest.mark.asyncio
