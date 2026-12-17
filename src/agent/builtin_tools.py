@@ -6,6 +6,7 @@ import json
 import logging
 from typing import Any
 
+from src.agent.tianyi_artifact import tianyi_flight_rows, tianyi_hotel_rows
 from src.plugin_host.outcome import ToolOutcome, ToolStatus, failure
 
 logger = logging.getLogger("tripflow")
@@ -76,6 +77,31 @@ def _summary(artifact: dict[str, Any]) -> str:
     return f"{artifact.get('title')}：{artifact.get('renderer')} 数据"
 
 
+def _artifact_excerpt(artifact: dict[str, Any], max_chars: int) -> str:
+    provenance = artifact.get("provenance")
+    if (
+        artifact.get("renderer") == "markdown"
+        and isinstance(provenance, dict)
+        and provenance.get("plugin") == "tianyi-travel"
+    ):
+        flights = tianyi_flight_rows(artifact)
+        if flights:
+            return (
+                f"完整航班列表（共 {len(flights)} 条，列表完整未截断）：\n"
+                f"{json.dumps(flights, ensure_ascii=False)}"
+            )
+        hotels = tianyi_hotel_rows(artifact)
+        if hotels:
+            return (
+                f"完整酒店列表（共 {len(hotels)} 条，列表完整未截断）：\n"
+                f"{json.dumps(hotels, ensure_ascii=False)}"
+            )
+    excerpt = json.dumps(artifact.get("data") or {}, ensure_ascii=False)
+    if len(excerpt) > max_chars:
+        excerpt = excerpt[:max_chars] + "…（摘录已截断）"
+    return f"数据摘录（上限 {max_chars} 字符）：{excerpt}"
+
+
 async def artifact_get(artifact_id: str, *, user_id: str | None,
                        conversation_id: str | None, getter: Any,
                        max_chars: int = 4000,
@@ -117,13 +143,10 @@ async def artifact_get(artifact_id: str, *, user_id: str | None,
         return miss(await available_ids())
     if not isinstance(artifact, dict):
         return miss(await available_ids())
-    excerpt = json.dumps(artifact.get("data") or {}, ensure_ascii=False)
-    if len(excerpt) > max_chars:
-        excerpt = excerpt[:max_chars] + "…（摘录已截断）"
     content = (
         f"[OK] {_summary(artifact)}\n"
         f"artifact_id={artifact.get('id')} renderer={artifact.get('renderer')}\n"
-        f"数据摘录（上限 {max_chars} 字符）：{excerpt}"
+        f"{_artifact_excerpt(artifact, max_chars)}"
     )
     if artifact.get("stale"):
         content = f"警告：该结果卡片基于旧需求，已失效，请重新查询。\n{content}"

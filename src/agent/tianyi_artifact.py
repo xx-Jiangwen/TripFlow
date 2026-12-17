@@ -133,6 +133,10 @@ def tianyi_flight_rows(artifact: Any) -> list[dict[str, Any]]:
                 (price for price in prices if "经济" in _string(price.get("cabinName"))),
                 None,
             )
+            business = next(
+                (price for price in prices if "公务" in _string(price.get("cabinName"))),
+                None,
+            )
             sale_price = None
             if economy is not None:
                 sale_price = _number(economy.get("totalSalePrice"))
@@ -140,6 +144,11 @@ def tianyi_flight_rows(artifact: Any) -> list[dict[str, Any]]:
                     sale_price = _number(economy.get("totalTicketPrice"))
             if sale_price is None:
                 sale_price = _number(itinerary.get("minPrice"))
+            business_price = None
+            if business is not None:
+                business_price = _number(business.get("totalSalePrice"))
+                if business_price is None:
+                    business_price = _number(business.get("totalTicketPrice"))
             link = (
                 _safe_link(itinerary.get("detailUrl"))
                 or _safe_link(first_segment.get("detailUrl"))
@@ -167,6 +176,8 @@ def tianyi_flight_rows(artifact: Any) -> list[dict[str, Any]]:
                 row["duration_min"] = duration
             if sale_price is not None:
                 row["price_cny"] = sale_price
+            if business_price is not None:
+                row["business_price_cny"] = business_price
             if link:
                 row["link"] = link
             rows.append(row)
@@ -303,15 +314,23 @@ def compact_tianyi_content(artifact: Any) -> str | None:
                 f"{_string(row.get('dest'))} {row.get('arrive') or '--:--'}"
             ).strip()
             duration = _format_duration(row.get("duration_min"))
-            price = (
-                f"¥{_display_number(row['price_cny'])}"
-                if row.get("price_cny") is not None else "价格未提供"
-            )
+            prices = [
+                (
+                    f"经济舱 ¥{_display_number(row['price_cny'])}"
+                    if row.get("price_cny") is not None else "经济舱 价格未提供"
+                ),
+            ]
+            if row.get("business_price_cny") is not None:
+                prices.append(
+                    f"公务舱 ¥{_display_number(row['business_price_cny'])}",
+                )
             parts = [f"航班 {carrier_part}", f"{date_part}{route}".strip()]
             if duration:
                 parts.append(f"时长 {duration}")
-            parts.append(price)
+            parts.append(" | ".join(prices))
             lines.append("- " + " | ".join(parts))
+        if not any(row.get("business_price_cny") is not None for row in flights):
+            lines.append("[舱位提示：本次结果未提供公务舱价格。]")
         if not any(row.get("link") for row in flights):
             lines.append(
                 "[链接提示：本次结果未提供 http(s) detailUrl，"
