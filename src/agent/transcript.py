@@ -30,6 +30,10 @@ from .intent import TurnIntent
 
 DEFAULT_BUDGET_TOKENS = 6000
 _MESSAGE_OVERHEAD = 4
+SKILLS_MARKER = "\n\n已安装的能力说明："
+BREAKDOWN_KEYS = (
+    "system", "skills", "tools", "memory", "history", "tool_results", "current",
+)
 
 
 def estimate_tokens(text: str) -> int:
@@ -50,6 +54,60 @@ def message_tokens(msg: dict[str, Any]) -> int:
         fn = call.get("function", {})
         total += estimate_tokens(fn.get("name", "")) + estimate_tokens(fn.get("arguments", ""))
     return total
+
+
+def estimate_prompt_breakdown(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, int]:
+    """Estimate the model prompt by component without retaining message text."""
+    breakdown = {key: 0 for key in BREAKDOWN_KEYS}
+    user_indexes = [
+        index for index, message in enumerate(messages)
+        if message.get("role") == "user"
+    ]
+    current_start = user_indexes[-1] if user_indexes else len(messages)
+    for index, message in enumerate(messages):
+        role = message.get("role")
+        content = str(message.get("content") or "")
+        if role == "system" and index == 0 and SKILLS_MARKER in content:
+            system, skills = content.split(SKILLS_MARKER, 1)
+            breakdown["system"] += message_tokens({"role": "system", "content": system})
+            breakdown["skills"] += message_tokens({
+                "role": "system", "content": SKILLS_MARKER + skills,
+            })
+        elif role == "system":
+            category = "memory" if _is_memory_context(content) else "system"
+            breakdown[category] += message_tokens(message)
+        elif role == "tool":
+            breakdown["tool_results"] += message_tokens(message)
+        elif index >= current_start:
+            breakdown["current"] += message_tokens(message)
+        else:
+            breakdown["history"] += message_tokens(message)
+    if tools:
+        breakdown["tools"] = sum(
+            estimate_tokens(json.dumps(tool, ensure_ascii=False, separators=(",", ":")))
+            + _MESSAGE_OVERHEAD
+            for tool in tools
+        )
+    return breakdown
+
+
+def estimate_prompt_tokens(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> int:
+    return sum(estimate_prompt_breakdown(messages, tools).values())
+
+
+def _is_memory_context(content: str) -> bool:
+    return (
+        content.startswith("用户长期记忆")
+        or content.startswith("当前话题完整块：")
+        or content.startswith("相关话题完整块：")
+        or content.startswith("其他话题（仅索引）：")
+    )
 
 
 def _json(value: Any) -> Any:
@@ -106,6 +164,7 @@ class ContextAssembly:
     messages: list[dict[str, Any]]
     evicted_current_rows: list[dict[str, Any]] = field(default_factory=list)
     included_turns: list[int] = field(default_factory=list)
+    history_message_count: int = 0
 
 
 def _summary_state(raw: Any) -> str:
@@ -264,17 +323,20 @@ def assemble_topic_context(
     messages = list(prefix)
     for turn in selected:
         messages.extend(rows_to_messages(turn))
+    history_message_count = len(messages)
     if retrieved_snippets:
         messages.append({
             "role": "system",
             "content": "检索片段（来自已被挤出窗口的历史原文，均标注轮次）：\n"
                        + retrieved_snippets,
         })
+        history_message_count += 1
     messages.extend(current_round)
     return ContextAssembly(
         messages=messages,
         evicted_current_rows=evicted,
         included_turns=[int(turn[0]["turn_index"]) for turn in selected],
+        history_message_count=history_message_count,
     )
 
 

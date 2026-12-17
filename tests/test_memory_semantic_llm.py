@@ -1,0 +1,1021 @@
+"""Stage 2B model-assisted parsing, relation classification, gates and traces."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+import pytest_asyncio
+
+from src.agent.loop import AgentConfig, AgentRunner
+from src.agent.intent import Ambiguity, TurnIntent
+from src.agent.resolver import TurnResolution
+from src.agent.router import get_agent_runner
+from src.agent.trace import TurnTraceStore, get_current_model_purpose, get_current_trace
+from src.api import app
+from src.llm import LLMResponse
+from src.memory.rules import (
+    parse_prefilter,
+    parse_trigger_clauses,
+    split_clauses,
+)
+from src.memory.semantic_llm import (
+    parse_memories_with_llm,
+    temperature_zero_client,
+    validate_parse_response,
+    validate_relation_response,
+)
+from src.memory.store import MemoryStore
+from src.plugin_host.registry import PluginRegistry
+from src.plugin_host.runtime import PluginHost
+from tests.agent_fakes import ScriptedLLM, parse_sse
+from evals.run_memory_llm_evals import (
+    DEFAULT_PARSE,
+    DEFAULT_RELATIONS,
+    EvalDataError,
+    evaluate_parse,
+    evaluate_relations,
+    main as llm_eval_main,
+)
+from src.memory.rules import MULTI_VALUED_CATEGORIES
+
+HEADERS = {"X-Requested-With": "XMLHttpRequest"}
+
+
+class FakeSearch:
+    def __init__(self, by_user: dict[str, list[tuple[str, float]]]):
+        self.by_user = by_user
+        self.embedding_provider = None
+        self.calls: list[dict[str, Any]] = []
+
+    async def find_similar_memory(
+        self, user_id: str, text: str, *, category: str, scope: str,
+        trip_id: str | None, k: int = 3,
+    ) -> list[tuple[str, float]]:
+        self.calls.append({
+            "user_id": user_id, "text": text, "category": category,
+            "scope": scope, "trip_id": trip_id, "k": k,
+        })
+        return list(self.by_user.get(user_id, []))[:k]
+
+
+class MemoryPurposeLLM:
+    """Returns one parse/relation JSON response and records a trace span."""
+
+    def __init__(self, responses: list[Any]):
+        self.responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+        self.model = "fake-memory-llm"
+
+    async def chat_messages(self, messages, **kwargs):
+        payload = json.loads(messages[1]["content"])
+        self.calls.append({
+            "messages": messages,
+            "payload": payload,
+            "kwargs": kwargs,
+            "purpose": get_current_model_purpose(),
+        })
+        response = self.responses.pop(0) if self.responses else {"memories": []}
+        if isinstance(response, Exception):
+            raise response
+        content = response if isinstance(response, str) else json.dumps(
+            response, ensure_ascii=False,
+        )
+        trace = get_current_trace()
+        if trace is not None:
+            trace.record_llm(
+                self.model, 5,
+                SimpleNamespace(prompt_tokens=4, completion_tokens=2, total_tokens=6),
+                purpose=get_current_model_purpose(),
+            )
+        return LLMResponse(content=content)
+
+
+def _parse_response(*entries: Any) -> dict[str, Any]:
+    return {"memories": list(entries)}
+
+
+def _entry(category: str, value: Any, polarity: str, evidence: str) -> dict[str, Any]:
+    return {
+        "category": category,
+        "value": value,
+        "polarity": polarity,
+        "evidence": evidence,
+    }
+
+
+def _relation_response(memory_id: str, relation: str) -> dict[str, Any]:
+    return {"relations": [{
+        "id": memory_id, "relation": relation, "reason": "按语义和极性判断。",
+    }]}
+
+
+# ---------------------------------------------------------------------------
+# 2B.1 prefilter and parse validation
+# ---------------------------------------------------------------------------
+
+
+def test_prefilter_passes_all_b_paraphrases_and_reports_c_d_rates():
+    statements = json.loads(
+        __import__("evals.run_memory_statement_evals", fromlist=["DEFAULT_STATEMENTS"])
+        .DEFAULT_STATEMENTS.read_text(encoding="utf-8")
+    )
+    groups = {
+        group: [row for row in statements if row["group"] == group]
+        for group in ("paraphrase", "non_personal", "d")
+    }
+    b_pass = sum(parse_prefilter(row["text"]) for row in groups["paraphrase"])
+    c_pass = sum(parse_prefilter(row["text"]) for row in groups["non_personal"])
+    d_pass = sum(parse_prefilter(row["text"]) for row in groups["d"])
+    assert b_pass == 20
+    assert c_pass == 1
+    assert d_pass == 20
+
+    # Pre-filter only covers clauses the rules did not already recognise.
+    assert parse_trigger_clauses("我不吃海鲜") == []
+    assert parse_trigger_clauses("海鲜我一概不碰") == ["海鲜我一概不碰"]
+    assert parse_prefilter("我朋友不吃辣") is False
+    assert parse_prefilter("这个团不想太累") is False
+    assert parse_prefilter("我提重物没问题") is False
+    assert parse_prefilter("我对海鲜不过敏") is False
+
+
+def test_prefilter_does_not_trigger_on_any_of_the_42_eval_fixture_turns():
+    import glob
+    from pathlib import Path
+
+    import yaml
+
+    messages: list[str] = []
+    for pattern in ("evals/scenarios/*.yaml", "evals/scenarios_multiagent/*.yaml"):
+        for path in glob.glob(str(Path(__file__).resolve().parents[1] / pattern)):
+            data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+            for turn in data.get("turns") or []:
+                messages.append(
+                    turn if isinstance(turn, str) else str(turn.get("message") or ""),
+                )
+    for rel in (
+        "evals/fixtures_step3b/intent_memory.json",
+        "evals/fixtures_step3b/routing.json",
+    ):
+        data = json.loads(
+            (Path(__file__).resolve().parents[1] / rel).read_text(encoding="utf-8"),
+        )
+        for script in data.get("scripts") or []:
+            messages.extend(turn["message"] for turn in script.get("turns") or [])
+        messages.extend(case["message"] for case in data.get("cases") or [])
+    for path in glob.glob(str(
+        Path(__file__).resolve().parents[1] / "evals/fixtures_multiagent/*.llm.json"
+    )):
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if isinstance(data.get("query_rewrite"), str):
+            messages.append(data["query_rewrite"])
+
+    assert len(messages) == 42
+    triggered = [
+        message for message in messages if parse_trigger_clauses(message)
+    ]
+    assert triggered == []
+    # The rule-miss benchmark rows are unaffected by the tighter cue list.
+    assert parse_trigger_clauses("海鲜我一概不碰") == ["海鲜我一概不碰"]
+    assert parse_trigger_clauses("这次别太赶") == []
+    assert parse_trigger_clauses("这次想去日本没去过的地方") == []
+
+
+@pytest.mark.parametrize(
+    ("text", "category", "scalar", "polarity", "stored"),
+    [
+        ("我对海鲜过敏", "diet", "海鲜", "negative", {"restriction": "海鲜"}),
+        (
+            "我走一小段路就喘", "mobility", "走太久", "negative",
+            {"limitation": "走太久"},
+        ),
+        ("我老家在西安", "home", "西安", "positive", {"description": "西安"}),
+        (
+            "这次要和爸妈同行", "companion", "爸妈", "positive",
+            {"description": "老人"},
+        ),
+        ("行程别排太满", "pace", "慢", "positive", {"preference": "慢"}),
+        (
+            "我对逛街毫无兴趣", "interest", "逛街", "negative",
+            {"description": "逛街", "polarity": "negative"},
+        ),
+        (
+            "我吃素", "diet", "吃素", "negative",
+            {"religious": "素食", "restriction": "宗教饮食"},
+        ),
+        (
+            "我行动不便", "mobility", "行动不便", "negative",
+            {"limitation": "行动不便"},
+        ),
+        (
+            "我走路比较慢", "mobility", "走路比较慢", "negative",
+            {"limitation": "走路比较慢"},
+        ),
+    ],
+)
+def test_parse_validation_accepts_each_canonical_schema(
+    text, category, scalar, polarity, stored,
+):
+    clauses = split_clauses(text)
+    parsed = validate_parse_response(
+        _parse_response(_entry(category, scalar, polarity, text)),
+        text, clauses,
+    )
+    assert len(parsed) == 1
+    assert parsed[0].category == category
+    assert parsed[0].value == stored
+    assert parsed[0].evidence == text
+
+
+@pytest.mark.parametrize(
+    ("text", "entry"),
+    [
+        ("我对海鲜过敏", _entry("travel", "海鲜", "negative", "我对海鲜过敏")),
+        ("我对海鲜过敏", _entry("diet", "海鲜", "negative", "改写后的证据")),
+        ("我行动不便", _entry("mobility", "行动不便", "negative", "")),
+        (
+            "我吃素",
+            _entry("diet", "素食", "negative", ""),
+        ),
+        ("行程别排太满", _entry("pace", "很快", "positive", "行程别排太满")),
+        (
+            "这次带宠物", "companion",
+        ),
+    ],
+)
+def test_parse_validation_drops_bad_category_quote_or_schema(text, entry):
+    if isinstance(entry, str):
+        entry = _entry("companion", "宠物", "positive", "这次带宠物")
+    parsed = validate_parse_response(
+        _parse_response(entry), text, split_clauses(text),
+    )
+    assert parsed == []
+
+
+@pytest.mark.parametrize(
+    ("text", "entry"),
+    [
+        (
+            "我喜欢这家酒店",
+            _entry("interest", "酒店", "positive", "我喜欢这家酒店"),
+        ),
+        (
+            "我喜欢这个安排",
+            _entry("interest", "安排", "positive", "我喜欢这个安排"),
+        ),
+        (
+            "我对海鲜不过敏",
+            _entry("diet", "海鲜", "negative", "我对海鲜不过敏"),
+        ),
+        (
+            "我提重物没问题",
+            _entry("mobility", "提重物", "negative", "我提重物没问题"),
+        ),
+        (
+            "我朋友不吃辣",
+            _entry("diet", "辣", "negative", "我朋友不吃辣"),
+        ),
+        (
+            "我不是不吃辣",
+            _entry("diet", "辣", "negative", "我不是不吃辣"),
+        ),
+        (
+            "这个团不想太累",
+            _entry("pace", "慢", "positive", "这个团不想太累"),
+        ),
+        (
+            "我和朋友聊天",
+            _entry("companion", "朋友", "positive", "我和朋友聊天"),
+        ),
+        (
+            "帮我查一下明天去上海的航班",
+            _entry("home", "上海", "positive", "明天去上海"),
+        ),
+        (
+            "我走路比较慢",
+            _entry("mobility", "走路比较慢", "positive", "我走路比较慢"),
+        ),
+    ],
+)
+def test_parse_host_guards_drop_adversarial_false_positives(text, entry):
+    parsed = validate_parse_response(
+        _parse_response(entry), text, split_clauses(text),
+    )
+    assert parsed == []
+
+
+def test_parse_validation_requires_exact_array_length_and_dedupes():
+    text = "我对海鲜过敏"
+    clauses = split_clauses(text)
+    assert validate_parse_response({"memories": []}, text, clauses) == []
+    assert validate_parse_response(
+        {"memories": [None, _entry("diet", "海鲜", "negative", text)]},
+        text, clauses,
+    ) == []
+    parsed = validate_parse_response(
+        {"memories": [
+            _entry("diet", "海鲜", "negative", text),
+            _entry("diet", "海鲜", "negative", text),
+        ]},
+        text, ["我对海鲜过敏", "我对海鲜过敏"],
+    )
+    assert len(parsed) == 1
+
+
+@pytest.mark.asyncio
+async def test_temperature_zero_client_clones_config_without_mutating_shared_llm():
+    shared = SimpleNamespace(cfg=SimpleNamespace(temperature=None))
+    clone = temperature_zero_client(shared)
+    assert clone is not shared
+    assert clone.cfg.temperature == 0.0
+    assert shared.cfg.temperature is None
+    fake = object()
+    assert temperature_zero_client(fake) is fake
+
+
+@pytest.mark.asyncio
+async def test_parse_memories_with_llm_only_calls_for_prefiltered_unparsed_clauses():
+    fake = MemoryPurposeLLM([
+        _parse_response(_entry("diet", "海鲜", "negative", "海鲜我一概不碰")),
+    ])
+    parsed = await parse_memories_with_llm(fake, "海鲜我一概不碰")
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["purpose"] == "memory_parse"
+    assert fake.calls[0]["kwargs"]["response_format"] == {"type": "json_object"}
+    assert fake.calls[0]["kwargs"]["stream"] is False
+    assert len(parsed) == 1 and parsed[0].category == "diet"
+
+    # Rules already produced a memory: no parse fallback call.
+    assert await parse_memories_with_llm(fake, "我不吃海鲜") == []
+    assert len(fake.calls) == 1
+
+    # Failure becomes an empty result, never an exception.
+    failing = MemoryPurposeLLM([RuntimeError("down")])
+    assert await parse_memories_with_llm(failing, "海鲜我一概不碰") == []
+
+
+# ---------------------------------------------------------------------------
+# 2B.2 relation classification
+# ---------------------------------------------------------------------------
+
+
+def _semantic_relation(**overrides: Any) -> dict[str, Any]:
+    semantic: dict[str, Any] = {
+        "near": 0.40, "same": 0.86,
+        "llm_parse": False, "llm_relation": True,
+    }
+    semantic.update(overrides)
+    return semantic
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("relation", "expected_question", "expected_applied_count"),
+    [
+        ("same", "same", 1),
+        ("conflict", "conflict", 1),
+        ("compatible", None, 1),
+    ],
+)
+async def test_relation_mapping_asks_or_creates_without_silent_merge_or_replace(
+    trip_pool, relation, expected_question, expected_applied_count,
+):
+    user = f"relation-map-{relation}"
+    base = MemoryStore(trip_pool)
+    old = (await base.apply_explicit(user, "我喜欢参观博物馆"))[0]
+    fake = MemoryPurposeLLM([
+        _relation_response(old.id, relation),
+    ])
+    store = MemoryStore(
+        trip_pool, search=FakeSearch({user: [(old.id, 0.70)]}),
+        semantic=_semantic_relation(),
+    )
+    outcome = await store.apply_explicit_detailed(
+        user, "我喜欢逛博物馆", llm=fake,
+    )
+    assert len(fake.calls) == 1
+    call = fake.calls[0]
+    assert call["purpose"] == "memory_relation"
+    assert call["kwargs"]["response_format"] == {"type": "json_object"}
+    new_payload = call["payload"]["new_statement"]
+    assert new_payload["category"] == "interest"
+    assert new_payload["value"] == "逛博物馆"
+    assert new_payload["polarity"] == "positive"
+    assert new_payload["canonical"] == "兴趣 喜欢 逛博物馆"
+    assert new_payload["quote"] == "我喜欢逛博物馆"
+    existing_payload = call["payload"]["existing"][0]
+    assert existing_payload["id"] == old.id
+    assert existing_payload["value"] == "参观博物馆"
+    assert existing_payload["polarity"] == "positive"
+    assert existing_payload["quote"] == "我喜欢参观博物馆"
+
+    assert len(outcome.applied) == expected_applied_count
+    new_id = outcome.applied[0].id
+    assert new_id != old.id
+    assert outcome.archived == []
+    if expected_question is None:
+        assert outcome.questions == []
+        assert outcome.trace[0]["relation"] == "compatible"
+        assert outcome.trace[0]["classifier"] == "llm_relation"
+    else:
+        assert len(outcome.questions) == 1
+        assert outcome.questions[0].kind == expected_question
+        assert outcome.questions[0].existing_id == old.id
+        assert outcome.questions[0].new_id == new_id
+        assert outcome.trace[0]["classifier"] == "llm_relation"
+    active = await store.list_items(user, status="active")
+    assert {item.id for item in active} == {old.id, new_id}
+    old_after = await store.get(user, old.id)
+    assert old_after.evidence["quotes"] == ["我喜欢参观博物馆"]
+
+
+@pytest.mark.asyncio
+async def test_relation_band_accepts_opposite_polarity_only_when_keys_differ(trip_pool):
+    user = "relation-polarity"
+    base = MemoryStore(trip_pool)
+    old = (await base.apply_explicit(user, "我讨厌人多的地方"))[0]
+    fake = MemoryPurposeLLM([_relation_response(old.id, "conflict")])
+    store = MemoryStore(
+        trip_pool, search=FakeSearch({user: [(old.id, 0.70)]}),
+        semantic=_semantic_relation(),
+    )
+    outcome = await store.apply_explicit_detailed(
+        user, "我喜欢热闹的地方", llm=fake,
+    )
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["payload"]["existing"][0]["polarity"] == "negative"
+    assert fake.calls[0]["payload"]["new_statement"]["polarity"] == "positive"
+    assert outcome.questions[0].kind == "conflict"
+    assert outcome.archived == []
+
+
+@pytest.mark.asyncio
+async def test_relation_not_called_for_2a_rows_and_flags_off_equals_2a(trip_pool):
+    # Same canonical key -> row 2 append, no call.
+    base = MemoryStore(trip_pool)
+    old = (await base.apply_explicit("relation-skip-key", "我喜欢参观博物馆"))[0]
+    fake = MemoryPurposeLLM([])
+    store = MemoryStore(
+        trip_pool, search=FakeSearch({"relation-skip-key": [(old.id, 0.95)]}),
+        semantic=_semantic_relation(),
+    )
+    outcome = await store.apply_explicit_detailed(
+        "relation-skip-key", "我喜欢参观博物馆", llm=fake,
+    )
+    assert fake.calls == [] and outcome.questions == []
+    assert outcome.applied[0].id == old.id
+
+    # Below the near band -> 2A compatible, no call.
+    old = (await base.apply_explicit("relation-below-near", "我喜欢参观博物馆"))[0]
+    fake = MemoryPurposeLLM([])
+    store = MemoryStore(
+        trip_pool, search=FakeSearch({"relation-below-near": [(old.id, 0.39)]}),
+        semantic=_semantic_relation(),
+    )
+    outcome = await store.apply_explicit_detailed(
+        "relation-below-near", "我喜欢逛博物馆", llm=fake,
+    )
+    assert fake.calls == [] and outcome.questions == []
+    assert outcome.trace[0]["relation"] == "compatible"
+
+    # Single-valued category -> row 5 conflict, no call.
+    old_home = (await base.apply_explicit("relation-single", "我住在上海"))[0]
+    fake = MemoryPurposeLLM([])
+    store = MemoryStore(
+        trip_pool, search=FakeSearch({"relation-single": [(old_home.id, 0.95)]}),
+        semantic=_semantic_relation(),
+    )
+    outcome = await store.apply_explicit_detailed(
+        "relation-single", "我住在杭州", llm=fake,
+    )
+    assert fake.calls == [] and outcome.questions[0].kind == "conflict"
+
+    # Same canonical value opposite polarity -> row 3 conflict, no call.
+    old_diet = (await base.apply_explicit("relation-row3", "我不吃海鲜"))[0]
+    fake = MemoryPurposeLLM([])
+    store = MemoryStore(
+        trip_pool, search=FakeSearch({"relation-row3": [(old_diet.id, 0.95)]}),
+        semantic=_semantic_relation(),
+    )
+    outcome = await store.apply_explicit_detailed(
+        "relation-row3", "我能吃海鲜", llm=fake,
+    )
+    assert fake.calls == [] and outcome.questions[0].kind == "conflict"
+
+    # Correction cue -> row 4 archive/create, no call.
+    old_beef = (await base.apply_explicit("relation-row4", "我不吃牛肉"))[0]
+    fake = MemoryPurposeLLM([])
+    store = MemoryStore(
+        trip_pool, search=FakeSearch({"relation-row4": [(old_beef.id, 0.95)]}),
+        semantic=_semantic_relation(),
+    )
+    outcome = await store.apply_explicit_detailed(
+        "relation-row4", "我其实能吃牛肉了", llm=fake,
+    )
+    assert fake.calls == [] and outcome.archived == [old_beef.id]
+
+    # llm_relation off restores the 2A row-6 same? question and makes no call.
+    old = (await base.apply_explicit("relation-off", "我喜欢参观博物馆"))[0]
+    fake = MemoryPurposeLLM([])
+    store = MemoryStore(
+        trip_pool, search=FakeSearch({"relation-off": [(old.id, 0.95)]}),
+        semantic=_semantic_relation(llm_relation=False),
+    )
+    outcome = await store.apply_explicit_detailed(
+        "relation-off", "我喜欢逛博物馆", llm=fake,
+    )
+    assert fake.calls == []
+    assert outcome.questions[0].kind == "same"
+    assert outcome.trace[0]["reason"] == "row6_multi_valued_high_similarity"
+
+
+@pytest.mark.asyncio
+async def test_relation_lists_at_most_three_nearest_candidates(trip_pool):
+    user = "relation-three"
+    base = MemoryStore(trip_pool)
+    items = [
+        (await base.apply_explicit(user, statement))[0]
+        for statement in (
+            "我喜欢参观博物馆", "我喜欢登山", "我喜欢摄影", "我喜欢潜水",
+        )
+    ]
+    fake = MemoryPurposeLLM([{
+        "relations": [
+            {"id": item.id, "relation": "compatible", "reason": "不同兴趣。"}
+            for item in items[:3]
+        ],
+    }])
+    store = MemoryStore(
+        trip_pool,
+        search=FakeSearch({user: [
+            (items[0].id, 0.80), (items[1].id, 0.70),
+            (items[2].id, 0.60), (items[3].id, 0.50),
+        ]}),
+        semantic=_semantic_relation(),
+    )
+    outcome = await store.apply_explicit_detailed(
+        user, "我喜欢逛博物馆", llm=fake,
+    )
+    assert len(fake.calls) == 1
+    existing = fake.calls[0]["payload"]["existing"]
+    assert len(existing) == 3
+    assert [entry["id"] for entry in existing] == [
+        items[0].id, items[1].id, items[2].id,
+    ]
+    assert outcome.questions == []
+    assert outcome.trace[0]["relation"] == "compatible"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_response",
+    [
+        RuntimeError("provider down"),
+        "not json at all",
+        {"relations": []},
+        {"relations": [{"id": "wrong-id", "relation": "same", "reason": "同义"}]},
+        {"relations": [{"id": "existing", "relation": "maybe", "reason": "不确定"}]},
+        {"relations": [{"id": "existing", "relation": "same", "reason": ""}]},
+    ],
+)
+async def test_relation_failure_or_invalid_output_falls_back_to_row7(
+    trip_pool, bad_response,
+):
+    user = "relation-bad-" + str(abs(hash(str(bad_response))) % 100000)
+    base = MemoryStore(trip_pool)
+    old = (await base.apply_explicit(user, "我喜欢参观博物馆"))[0]
+    if isinstance(bad_response, dict):
+        # Use the real id so only the intended field is invalid.
+        response = json.loads(json.dumps(bad_response).replace('"existing"', json.dumps(old.id)))
+    else:
+        response = bad_response
+    fake = MemoryPurposeLLM([response])
+    store = MemoryStore(
+        trip_pool, search=FakeSearch({user: [(old.id, 0.95)]}),
+        semantic=_semantic_relation(),
+    )
+    outcome = await store.apply_explicit_detailed(
+        user, "我喜欢逛博物馆", llm=fake,
+    )
+    assert outcome.questions == []
+    assert outcome.trace[0]["relation"] == "compatible"
+    assert outcome.trace[0]["reason"] == "row7_llm_relation_fallback"
+    assert outcome.archived == []
+    active = await store.list_items(user, status="active")
+    assert len(active) == 2
+
+
+def test_relation_response_validation_requires_all_ids_and_reasons():
+    assert validate_relation_response(
+        {"relations": [{"id": "a", "relation": "same", "reason": "ok"}]},
+        ["a"],
+    ) == {"a": "same"}
+    assert validate_relation_response(
+        {"relations": [
+            {"id": "a", "relation": "same", "reason": "ok"},
+            {"id": "a", "relation": "conflict", "reason": "dup"},
+        ]},
+        ["a", "b"],
+    ) is None
+    assert validate_relation_response(
+        {"relations": [{"id": "b", "relation": "same", "reason": "ok"}]},
+        ["a"],
+    ) is None
+    assert validate_relation_response(
+        {"relations": [{"id": "a", "relation": "same", "reason": "ok"}]},
+        ["a", "b"],
+    ) is None
+
+
+# ---------------------------------------------------------------------------
+# API integration: parse concurrency, flags off and trace purposes
+# ---------------------------------------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def api_pool(trip_pool):
+    previous = getattr(app.state, "trip_pool", None)
+    previous_index = getattr(app.state, "search_index", None)
+    app.state.trip_pool = trip_pool
+    app.state.search_index = None
+    app.dependency_overrides.clear()
+    try:
+        yield trip_pool
+    finally:
+        app.dependency_overrides.clear()
+        app.state.trip_pool = previous
+        app.state.search_index = previous_index
+
+
+async def _install_runner(*, main_script, resolver_script, memory_llm):
+    registry = await PluginRegistry().load()
+    resolver = ScriptedLLM(list(resolver_script))
+    main = ScriptedLLM(list(main_script))
+    runner = AgentRunner(
+        main, PluginHost(registry), AgentConfig(),
+        resolver_llm=resolver, memory_llm=memory_llm,
+    )
+    app.dependency_overrides[get_agent_runner] = lambda: runner
+    return runner, resolver, main
+
+
+def _intent(message: str) -> str:
+    return json.dumps({
+        "kind": "continue", "topic_id": None, "rewritten": message,
+        "related": [], "needs_history": False, "confidence": 0.95,
+    }, ensure_ascii=False)
+
+
+async def _post(message: str, user: str, session_id: str | None = None):
+    payload: dict[str, Any] = {"message": message}
+    if session_id:
+        payload["session_id"] = session_id
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        response = await client.post(
+            "/api/agent/chat", headers={**HEADERS, "X-User-Id": user},
+            json=payload,
+        )
+    assert response.status_code == 200, response.text
+    return parse_sse(response.text)
+
+
+def _event(events, name):
+    return [data for name_, data in events if name_ == name]
+
+
+@pytest.mark.asyncio
+async def test_runtime_parse_flag_on_writes_validated_memory_and_traces_purpose(
+    api_pool, monkeypatch,
+):
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_PARSE", "true")
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_RELATION", "false")
+    memory_llm = MemoryPurposeLLM([
+        _parse_response(_entry("diet", "海鲜", "negative", "海鲜我一概不碰")),
+    ])
+    runner, resolver, main = await _install_runner(
+        main_script=["好的。"],
+        resolver_script=[_intent("海鲜我一概不碰")],
+        memory_llm=memory_llm,
+    )
+    events = await _post("海鲜我一概不碰", "parse-api-owner")
+    assert _event(events, "done") == [{"reason": "completed"}]
+    assert len(memory_llm.calls) == 1
+    assert memory_llm.calls[0]["purpose"] == "memory_parse"
+    assert memory_llm.calls[0]["kwargs"]["response_format"] == {"type": "json_object"}
+    store = MemoryStore(api_pool)
+    active = await store.list_items("parse-api-owner", status="active")
+    assert len(active) == 1
+    assert active[0].category == "diet"
+    assert active[0].value == {"restriction": "海鲜"}
+    assert active[0].source == "user_explicit"
+    assert active[0].scope == "global"
+    assert active[0].evidence["quote"] == "海鲜我一概不碰"
+    traces = await TurnTraceStore(api_pool).rows(user_id="parse-api-owner", days=1)
+    spans = [span for row in traces for span in row["spans"]]
+    assert any(
+        span.get("purpose") == "memory_parse"
+        and span.get("name") == "fake-memory-llm"
+        and span.get("status") == "OK"
+        and span.get("total_tokens") == 6
+        and isinstance(span.get("duration_ms"), int)
+        for span in spans
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolver_paused_cancels_parse_task_before_any_model_call(
+    api_pool, monkeypatch,
+):
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_PARSE", "true")
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_RELATION", "false")
+    memory_llm = MemoryPurposeLLM([])
+    runner, resolver, main = await _install_runner(
+        main_script=["不该被调用"],
+        resolver_script=[_intent("海鲜我一概不碰")],
+        memory_llm=memory_llm,
+    )
+
+    async def paused_resolve(self, user_id, conversation_id, **kwargs):
+        # No await: the parse task is cancelled before it gets a loop turn.
+        return TurnResolution(
+            intent=TurnIntent(
+                kind="new_topic",
+                rewritten=kwargs.get("message", ""),
+                ambiguity=Ambiguity(
+                    question="换成杭州，还是另开一趟？", options=["替换", "另开"],
+                ),
+            ),
+            topic=None,
+            topics=[],
+            paused=True,
+        )
+
+    monkeypatch.setattr("src.agent.router.TurnResolver.resolve", paused_resolve)
+    events = await _post("海鲜我一概不碰", "paused-parse-owner")
+    assert _event(events, "done") == [{"reason": "need_input"}]
+    assert memory_llm.calls == []
+    assert await MemoryStore(api_pool).list_items(
+        "paused-parse-owner", status="active",
+    ) == []
+
+
+@pytest.mark.asyncio
+async def test_resolver_error_cancels_in_flight_parse_task(api_pool, monkeypatch):
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_PARSE", "true")
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_RELATION", "false")
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class BlockingParser:
+        async def chat_messages(self, messages, **kwargs):
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return LLMResponse(content='{"memories":[null]}')
+
+    runner, resolver, main = await _install_runner(
+        main_script=["不该被调用"],
+        resolver_script=[],
+        memory_llm=BlockingParser(),
+    )
+
+    async def raising_resolve(self, user_id, conversation_id, **kwargs):
+        await asyncio.sleep(0)
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        raise RuntimeError("resolver boom")
+
+    monkeypatch.setattr("src.agent.router.TurnResolver.resolve", raising_resolve)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://test",
+    ) as client:
+        response = await client.post(
+            "/api/agent/chat", headers={**HEADERS, "X-User-Id": "raise-parse-owner"},
+            json={"message": "海鲜我一概不碰"},
+        )
+    assert response.status_code == 500
+    assert started.is_set()
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_parse_flag_off_equals_2a_behaviour_and_makes_no_model_call(
+    api_pool, monkeypatch,
+):
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_PARSE", "false")
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_RELATION", "false")
+    memory_llm = MemoryPurposeLLM([])
+    runner, resolver, main = await _install_runner(
+        main_script=["好的。", "好的。"],
+        resolver_script=[_intent("海鲜我一概不碰"), _intent("牛肉我可以吃")],
+        memory_llm=memory_llm,
+    )
+    events = await _post("海鲜我一概不碰", "parse-off-owner")
+    assert _event(events, "done") == [{"reason": "completed"}]
+    assert [
+        call for call in memory_llm.calls if call["purpose"] == "memory_parse"
+    ] == []
+    store = MemoryStore(api_pool)
+    assert await store.list_items("parse-off-owner", status="active") == []
+
+
+@pytest.mark.asyncio
+async def test_parse_fallback_runs_concurrently_with_resolver(api_pool, monkeypatch):
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_PARSE", "true")
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_RELATION", "false")
+    resolver_started = asyncio.Event()
+    parse_started = asyncio.Event()
+    failures: list[str] = []
+
+    class CoordinatedResolver:
+        async def chat_messages(self, messages, **kwargs):
+            resolver_started.set()
+            try:
+                await asyncio.wait_for(parse_started.wait(), timeout=1.5)
+            except Exception:
+                failures.append("resolver_did_not_overlap_parse")
+            return LLMResponse(content=_intent("海鲜我一概不碰"))
+
+    class CoordinatedParser:
+        async def chat_messages(self, messages, **kwargs):
+            parse_started.set()
+            try:
+                await asyncio.wait_for(resolver_started.wait(), timeout=1.5)
+            except Exception:
+                failures.append("parse_did_not_overlap_resolver")
+            return LLMResponse(content=json.dumps(_parse_response(
+                _entry("diet", "海鲜", "negative", "海鲜我一概不碰"),
+            ), ensure_ascii=False))
+
+    registry = await PluginRegistry().load()
+    runner = AgentRunner(
+        ScriptedLLM(["好的。"]), PluginHost(registry), AgentConfig(),
+        resolver_llm=CoordinatedResolver(), memory_llm=CoordinatedParser(),
+    )
+    app.dependency_overrides[get_agent_runner] = lambda: runner
+    started = time.perf_counter()
+    events = await _post("海鲜我一概不碰", "parse-race-owner")
+    elapsed = time.perf_counter() - started
+    assert _event(events, "done") == [{"reason": "completed"}]
+    assert failures == []
+    assert elapsed < 1.2
+    active = await MemoryStore(api_pool).list_items("parse-race-owner", status="active")
+    assert len(active) == 1 and active[0].value == {"restriction": "海鲜"}
+
+
+@pytest.mark.asyncio
+async def test_runtime_relation_trace_records_purpose_and_question(
+    api_pool, monkeypatch,
+):
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_PARSE", "false")
+    monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_RELATION", "true")
+    base = MemoryStore(api_pool)
+    old = (await base.apply_explicit("relation-api-owner", "我喜欢参观博物馆"))[0]
+    app.state.search_index = FakeSearch({"relation-api-owner": [(old.id, 0.70)]})
+    memory_llm = MemoryPurposeLLM([_relation_response(old.id, "conflict")])
+    runner, resolver, main = await _install_runner(
+        main_script=["好的，收到你的新说法。"],
+        resolver_script=[_intent("我喜欢逛博物馆")],
+        memory_llm=memory_llm,
+    )
+    events = await _post("我喜欢逛博物馆", "relation-api-owner")
+    assert _event(events, "done") == [{"reason": "completed"}]
+    assert _event(events, "need_input") == [{
+        "question": "你之前记的是『参观博物馆』，这次说的是『逛博物馆』。要改成新的，还是两条都留？",
+        "options": ["改成新的", "两条都留"],
+        "field": "memory",
+    }]
+    assert len(memory_llm.calls) == 1
+    assert memory_llm.calls[0]["purpose"] == "memory_relation"
+    traces = await TurnTraceStore(api_pool).rows(user_id="relation-api-owner", days=1)
+    spans = [span for row in traces for span in row["spans"]]
+    assert any(
+        span.get("purpose") == "memory_relation"
+        and span.get("name") == "fake-memory-llm"
+        and span.get("status") == "OK"
+        and span.get("total_tokens") == 6
+        for span in spans
+    )
+    active = await base.list_items("relation-api-owner", status="active")
+    assert len(active) == 2
+
+
+# ---------------------------------------------------------------------------
+# 2B.3 recorded eval gates and disagreement report
+# ---------------------------------------------------------------------------
+
+
+def test_recorded_offline_eval_prints_both_gates_and_disagreement_report(capsys):
+    code = llm_eval_main([])
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    output = captured.out
+    assert "accuracy=97.2% (35/36)" in output
+    assert "same=100.0%, compatible=100.0%, conflict=94.1%" in output
+    assert "conflict -> compatible errors: 1" in output
+    assert "accuracy=94.4% (17/18)" in output
+    assert "same=100.0%, compatible=100.0%, conflict=83.3%" in output
+    assert "Relation gate: PASS" in output
+    assert "b paraphrase exact-match: 19/20 = 95.0%" in output
+    assert "c non-personal false positives: 0 / 12" in output
+    assert "d adversarial false positives: 0 / 14" in output
+    assert "pre-filter pass rate: b=20/20, c=1/12, d=20/28" in output
+    assert "Parse gate: PASS" in output
+    assert "All-statement disagreement report" in output
+    assert "Disagreements: 24" in output
+    assert "Suggested default llm_relation=true" in output
+    assert "Suggested default llm_parse=true" in output
+
+
+def test_relation_eval_scores_overall_and_multivalued_confusion_matrix():
+    pairs = __import__("evals.run_memory_semantic_evals", fromlist=["load_pairs"]).load_pairs(
+        __import__("evals.run_memory_semantic_evals", fromlist=["DEFAULT_PAIRS"]).DEFAULT_PAIRS
+    )
+    records = json.loads(DEFAULT_RELATIONS.read_text(encoding="utf-8"))["results"]
+    report = evaluate_relations(pairs, records)
+    overall = report["overall"]
+    assert overall["total"] == 36
+    assert overall["correct"] == 35
+    assert overall["accuracy"] == pytest.approx(35 / 36)
+    assert overall["per_class"]["same"] == 1.0
+    assert overall["per_class"]["compatible"] == 1.0
+    assert overall["per_class"]["conflict"] == pytest.approx(16 / 17)
+    assert overall["confusion"]["conflict"]["compatible"] == 1
+    assert overall["conflict_to_compatible"] == 1
+    multi = report["multi_valued"]
+    assert multi["total"] == 18
+    assert multi["correct"] == 17
+    assert multi["per_class"]["conflict"] == pytest.approx(5 / 6)
+    assert multi["conflict_to_compatible"] == 1
+    assert report["gate_passed"] is True
+    assert sum(row["category"] in MULTI_VALUED_CATEGORIES for row in report["rows"]) == 18
+
+    # A failed call is reported as invalid, not silently counted as a class.
+    broken = json.loads(json.dumps(records))
+    first = sorted(broken)[0]
+    broken[first] = {"raw": None, "error": "RuntimeError"}
+    broken_report = evaluate_relations(pairs, broken)
+    assert broken_report["overall"]["correct"] == 34
+    assert broken_report["overall"]["confusion"][
+        next(row["label"] for row in broken_report["rows"] if row["id"] == first)
+    ]["invalid"] == 1
+
+
+def test_parse_eval_scores_b_c_d_prefilter_and_disagreements():
+    statements = json.loads(
+        __import__("evals.run_memory_statement_evals", fromlist=["DEFAULT_STATEMENTS"])
+        .DEFAULT_STATEMENTS.read_text(encoding="utf-8")
+    )
+    records = json.loads(DEFAULT_PARSE.read_text(encoding="utf-8"))["results"]
+    report = evaluate_parse(statements, records)
+    assert report["b_correct"] == 19
+    assert report["b_total"] == 20
+    assert report["b_accuracy"] == 0.95
+    assert report["c_false_positives"] == 0
+    assert report["c_total"] == 12
+    assert report["d_false_positives"] == 0
+    assert report["d_total"] == 28
+    assert report["d_negative_total"] == 14
+    assert report["d_positive_correct"] == 12
+    assert report["prefilter"] == {
+        "b": (20, 20), "c": (1, 12), "d": (20, 28),
+    }
+    assert report["trigger"] == {
+        "b": (20, 20), "c": (1, 12), "d": (6, 28),
+    }
+    assert report["gate_passed"] is True
+    assert len(report["rows"]) == 76
+    disagreements = report["disagreements"]
+    assert len(disagreements) == 24
+    verdicts = {row["id"]: row["verdict"] for row in disagreements}
+    assert verdicts["b01"] == "rule_gap (model_correct)"
+    assert verdicts["b11"] == "rule_gap (model_error)"
+    assert verdicts["a05"] == "model_error"
+    assert verdicts["a08"] == "model_error"
+    assert verdicts["d17"] == "model_error"
+    assert verdicts["d21"] == "model_error"
+    assert sum(1 for row in disagreements if row["verdict"].startswith("rule_gap")) == 20
+
+
+def test_offline_eval_missing_recorded_outputs_exits_with_clear_message(
+    tmp_path, capsys,
+):
+    code = llm_eval_main([
+        "--relations", str(tmp_path / "missing-relations.json"),
+        "--parse-file", str(tmp_path / "missing-parse.json"),
+    ])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "is missing" in captured.err
+    assert "--live --record" in captured.err

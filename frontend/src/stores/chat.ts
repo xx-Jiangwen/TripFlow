@@ -290,6 +290,28 @@ export function reduceChatEvent(
         ],
       }
       break
+    case 'memory_applied': {
+      const entries = Array.isArray(payload) ? payload : []
+      const feed = [...state.feed]
+      for (const entry of entries) {
+        if (!entry || typeof entry !== 'object') continue
+        const memoryId = String((entry as Record<string, unknown>).id || '')
+        if (!memoryId) continue
+        if (feed.some((item) => item.kind === 'undo' && item.memoryId === memoryId)) continue
+        const rawText = (entry as Record<string, unknown>).text
+        const text = typeof rawText === 'string' && rawText.trim()
+          ? `已记住：${rawText.trim()}`
+          : '已记住这条偏好'
+        feed.push({
+          id: itemId('undo'),
+          kind: 'undo',
+          memoryId,
+          text,
+        })
+      }
+      next = { ...next, feed }
+      break
+    }
     case 'confirm_required':
       next = {
         ...next,
@@ -335,10 +357,11 @@ export function reduceChatEvent(
           ? [...feed.slice(0, boundary), notice, ...feed.slice(boundary)]
           : [...feed, notice]
       } else if (
-        reason === 'max_steps' ||
-        reason === 'deadline' ||
-        reason === 'interrupted' ||
-        reason === 'stopped'
+        reason === 'max_steps'
+        || reason === 'token_budget'
+        || reason === 'deadline'
+        || reason === 'interrupted'
+        || reason === 'stopped'
       ) {
         if (reason === 'stopped' || reason === 'interrupted') {
           feed = skipRunningToolsAfterLastUser(feed)
@@ -351,6 +374,8 @@ export function reduceChatEvent(
             text:
               reason === 'max_steps'
                 ? '本轮已达到步骤上限，结果可能不完整。'
+                : reason === 'token_budget'
+                  ? '本轮已达到 token 上限，结果可能不完整。'
                 : reason === 'deadline'
                   ? '本轮处理超过时间上限，已停止，结果可能不完整。'
                   : reason === 'interrupted'
@@ -424,6 +449,15 @@ export function stopChat(
     feed: hasStopped
       ? feed
       : [...feed, { id: itemId('stopped'), kind: 'notice', text: '已停止', tone: 'neutral' }],
+  }
+}
+
+export function removeMemoryCard(state: ChatState, memoryId: string): ChatState {
+  return {
+    ...state,
+    feed: state.feed.filter(
+      (item) => !(item.kind === 'undo' && item.memoryId === memoryId),
+    ),
   }
 }
 

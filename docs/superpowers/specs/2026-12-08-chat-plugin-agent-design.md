@@ -11,8 +11,8 @@
 | # | 决策 | 结论 |
 |---|---|---|
 | D1 | 插件体系与 WorkBuddy 的关系 | **TripFlow 自建宿主，包格式兼容 WB 桌面端（A 类）规范**；TripFlow 专属扩展放独立文件，不污染 `plugin.json` |
-| D2 | 编排方式 | 主 Agent 负责意图识别、任务拆解、能力选择与分发；子 Agent 执行后向主 Agent 上报。采纳以下四条修正（用户已同意）：①主 Agent 只看能力菜单，不看全部插件工具；②子 Agent 也是一种工具（`delegate_*`），单次查询可直达，不强制绕子 Agent；③上报走「摘要 + artifact」双通道；④多城市规划保留为确定性 LangGraph 子 Agent，不交给主 Agent 动态拆解 |
-| D3 | 机酒 | 做一个 **Mock 机酒插件**（快速验证，宿主强制标「演示数据」）+ 接入**携程问道真实 MCP**（用户已在 WorkBuddy 安装） |
+| D2 | 编排方式 | 主 Agent 负责意图识别、任务拆解、能力选择与分发；子 Agent 执行后向主 Agent 上报。采纳以下四条修正（用户已同意）：①主 Agent 只看能力菜单，不看全部插件工具；②子 Agent 也是一种工具（`delegate_*`），单次查询可直达，不强制绕子 Agent；③上报走「摘要 + artifact」双通道；④多城市规划保留为确定性 LangGraph 子 Agent，不交给主 Agent 动态拆解；当前一次规划一个目的地，多城市尚未实现 |
+| D3 | 机酒 | **Mock 机酒插件**保留为插件机制的演示（宿主强制标「演示数据」）；默认真实机酒插件为**天翼出行**（`tianyi-travel`）；**携程问道**保留在仓库中，默认关闭 |
 | D4 | 用户自定义插件 | **仅方案 A**：表单创建**远程 MCP 连接器**（URL + token 字段 + 技能说明），宿主生成 WB 格式包。不支持导入任意包、不支持用户本地代码（stdio） |
 | D5 | 本轮交付 | 设计文档 + MVP 实现，按 §14 第 0–3 步推进（登录拆为第 0 步，2026-12-09） |
 | D6 | 会话边界 | 会话由用户控制，系统不切换、不拆分会话；一个会话可包含多个话题、多趟行程，靠每轮意图判定区分（§8.3） |
@@ -21,6 +21,7 @@
 | D9 | 记忆写入 | 以纠错代替确认，按风险分级（§8.6）——已确认（2026-12-09） |
 | D10 | 用户身份 | **本期做正式登录**（用户 2026-12-09 决定），取代设备 ID 方案（§8.11）；邮箱 + 密码，不做游客模式（2026-12-09 确认） |
 | D11 | 指代消解与相关性 | 用户提出：做 query 改写 + 与历史的相关性判断，二者合并进 Turn Resolver 一次输出（§8.3） |
+| D12 | 写入时语义匹配（Stage 2A/2B，2026-12-16） | 规范值 + 确定性决策表，`same/compatible/conflict/unrelated` 四类；模型可解析显式陈述，激活仍规则门控并要求用户逐字原话引文；破坏性动作只由用户明确回答触发（§8.6） |
 
 > **2026-12-11 默认插件更新**：默认真实机酒插件改为天翼出行（`tianyi-travel`）；携程问道（`ctrip-wendao`）保留在仓库中，但默认关闭，用户可在插件面板按账户重新启用。
 
@@ -329,7 +330,7 @@ for step in 1..max_steps:
   "summary": "给主 Agent 的 ≤500 字结论",
   "artifacts": ["A12", "A13"],
   "need_input": { "question": "...", "options": ["...", "..."], "field": "dates" },
-  "issues": ["携程问道未授权，未查询真实航班"]
+  "issues": ["天翼出行未授权，未查询真实航班"]
 }
 ```
 
@@ -498,7 +499,29 @@ memory_items
 | 模型推断 | 总选寺庙 | 只作排序用的软信号，不进档案、不作硬约束，会随时间衰减 | 无 |
 | 敏感类别 | 行动能力、宗教饮食 | 只接受用户明确陈述，绝不推断 | — |
 
-- 只有确定性规则能把一条记忆写成 `active`，模型只能提出 `proposed`。
+- 只有宿主规则能把一条记忆写成 `active`；模型抽取只能提出 `proposed`。Stage 2B 中模型可以解析规则漏掉的显式陈述，但激活仍规则门控在用户逐字原话引文上。
+
+**写入时匹配（Stage 2A）**：显式陈述按分句和优先级（饮食 > 行动能力 > 节奏 > 同行 > 常住地 > 兴趣）提取，每句最多一条，并写成可比较的规范值（如饮食 `不吃 海鲜`、节奏 `慢`、同行 `老人`、兴趣 `喜欢 参观博物馆`）。同一类别与作用域内按决策表处理：
+
+1. 没有旧条目 → 新建（`unrelated`/首次）。
+2. 规范值相同 → `same`：不新建，把新原话追加到旧条目证据（最多 5 条），仍回复「已记住」。
+3. 同一规范值极性相反且没有纠错提示 → `conflict`：先新建，再问「改成新的 / 两条都留」。
+4. 有明确纠错提示且找到相反极性的目标 → 只归档匹配的那条旧记忆，再新建，不提问；没有目标时不归档。
+5. 单值类别（常住地、同行、节奏）出现不同规范值 → `conflict`：先新建再问。
+6. 多值类别（饮食、行动能力、兴趣）规范值不同、极性相同且余弦相似度 ≥ `same` → 问「同一个意思吗？」。
+7. 其余多值情况 → `compatible`：直接新建，不提问。
+8. 旧行的规范值无法推导（unknown）→ 当作不同值套用第 5–7 行，绝不静默合并。
+
+问题由宿主生成并通过现有 `need_input` 卡片展示，不暂停本轮回复；回答完全由宿主处理，不调用模型。新条目总在提问前创建，默认两条都留。「改成新的」归档旧条目；「同一个意思」归档新条目并把新原话追加到旧条目证据；「两条都留」、其他回复或不回复都保留两条，问题只问一次。会话的 `pending_need_input` 槽位同时承载 Turn Resolver 问题与记忆问题（记忆问题带 `kind: "memory"`）：Resolver 问题在等待时不发记忆问题、保留两条，并在追踪记录 `skipped_resolver_pending`；记忆问题也不会被 Resolver 问题覆盖。阈值在 `config/config.yaml` 的 `memory.semantic`（`near` / `same`）下，环境变量可覆盖；2A 只用规则与相似度，不调用聊天模型。
+
+**模型辅助解析与关系分类（Stage 2B）**：规则漏掉的显式陈述先过分句级确定性预过滤（第一人称/行程主语 + 个人事实线索，且该分句规则没有产出），命中时与 Turn Resolver 并发调用快模型（JSON、temperature 0、purpose=`memory_parse`），不增加首字等待。模型输出 `{category, value, polarity, evidence}` 或 `null`；宿主强制校验类别白名单、各类别规范值与极性 schema、`evidence` 是用户原话逐字连续子串（`evidence_quotes_user`），敏感类别（行动能力、宗教饮食）必须带引文，scope 永远取 `default_scope(category)`，无效或失败输出全部丢弃。**模型可以解析显式陈述；激活仍规则门控在用户逐字原话引文上。**
+
+关系分类只用于多值类别（饮食、行动能力、兴趣）、规范值不同、向量相似度 ≥ `near` 的窄带（任意极性）：一次调用列出新陈述与最多 3 条最近旧记忆（purpose=`memory_relation`，JSON、temperature 0），逐条返回 `same | compatible | conflict` 加一句理由。映射：`same` → 问「同一个意思吗？」、`conflict` → 问「改成新的 / 两条都留」、`compatible` → 直接新建；任何映射都不静默合并或替换，失败或无效输出退回第 7 行（直接新建、不提问）。两个开关是 `memory.semantic.llm_parse` 与 `llm_relation`（按 Stage 2B.3 门控设为默认 `true`；环境变量可覆盖），关闭时保持 2A 行为。模型调用由现有 LLM 追踪记录 model、duration、status 与 token purpose。2B 门控与录制结果见 `evals/run_memory_llm_evals.py`：关系 35/36（97.2%，conflict→compatible 1 次，门控通过），解析 b 行 19/20（95.0%）、c 行误报 0/12、d 行负例误报 0/14（门控通过）；首字延迟测试见 `evals/run_memory_latency.py`（测试后端 flag off 中位数 19.7 ms，on 2166.9 ms）。
+
+**压缩与遗忘（切片 1–4）**：行程生命周期由 `trip_lifecycle` 纯函数判定（`planning | ongoing | ended`，依据归档、手动结束、结束日期、出发后窗口、180 天无更新）；标记为已结束可经 `POST /api/trips/{id}/activate` 撤回并刷新过期（`user_marked` 归档随之恢复，`trip_deleted` 永不恢复）；天数范围用 `days_min` / `days_max`（`days = days_max`），结束日期用上界，`X号或Y号` 取较晚日期、`X号到Y号` 仅在相邻两天时取较晚日期否则保留首日。`memory_items.expires_at` 按规则计算并在读路径过滤过期 active/proposed（不写库），编辑 active 行的 scope/trip_id/status 会重算过期；维护任务归档并写 `evidence.forgotten`、恢复行程已不再结束的已归档项、清理 90 天前归档、按规范 key 精确合并重复项（保留 explicit/最早，其他 `merged_into`，引用最多 5 条）、把 60 天未更新的引用缩减到最后 2 条；未知 key 不合并。`render_memory_context` 对超过 5 条的同类别活跃记忆输出规范值摘要，预算按渲染文本估算。维护 CLI 与后端 24 小时去重锁循环都不调用模型；`TRIPFLOW_MAINTENANCE=0|off` 关闭（测试与临时后端关闭）。彻底删除走 `/api/memory/{id}/purge` 与 `/api/memory/archived/purge`，同事务写 outbox delete；`reconcile_memory_index` 清理 ES 中 MySQL 已不存在的 memory 文档。
+
+**语义合并与忘记（切片 5–6）**：维护任务在切片 4 之后对多值类别活跃记忆按 `(scope, trip_id)` 桶找规范 key 不同、相似度 ≥ `near` 的候选对，每用户每次最多 `memory.semantic.merge_pairs_per_run`（默认 5）；`--dry-run` 只打印候选对，不调用模型也不写问题。真实运行用关系分类器，`same`/`conflict` 写 `memory_merge_questions`，`compatible` 或失败不建问题；一次聊天最多问一个（open 或超过 30 天的 asked 行），回答由宿主执行「同一个意思 / 保留旧的 / 保留新的 / 两条都留」，条目失效标 stale。聊天规则识别 `forget`/`never` 命令（疑问句与第三方忽略），归档对应类别 active/proposed 并写 `user_requested`；`never` 写入 `memory_suppressions` 阻断规则、解析兜底与 propose，同轮受影响类别不写入；「可以记我的饮食了 / 恢复记录」或偏好页恢复记录解除抑制。切片 5–6 仅使用 fake 模型/索引测试，dry-run 不发任何模型请求。
+
 - **用到即确认**：回复里用到某条记忆时说一句（「按你不吃海鲜安排了……」），用户不反对则提高置信度，纠正则当场更新。
 - 行程状态按日期由代码推出（规划中 / 出行中 / 已结束），不靠模型猜测行程是否结束。进入「已结束」时，触发 `visited` 的晋升候选。
 - 「我的偏好」页面支持查看、修改、删除、导出；撤销是软删除（`archived`）。
@@ -518,7 +541,7 @@ MySQL 业务写入 ── 同一事务写 outbox ──> 索引 worker（在 lif
 |---|---|---|
 | `conv_messages` | 消息（带 topic_id / trip_id） | `history_search(query, topic_id?)` |
 | `conv_topics` | 话题块 | 同上 |
-| `memory_items` | 用户记忆 | 记忆超出注入预算时按相关性召回 |
+| `memory_items` | 用户记忆（`content` 为规范短语，如 `饮食 不吃 海鲜`） | 记忆超出注入预算时按相关性召回；向量不可用时退回 BM25 |
 
 - 索引延迟不会造成问题：还没进入 ES 的一定是最近几轮，它们本来就以原文形式在上下文里。
 - 攻略知识（现在用 Chroma）是否合并进 ES 是可选项，不在本期范围内。
@@ -531,6 +554,8 @@ MySQL 业务写入 ── 同一事务写 outbox ──> 索引 worker（在 lif
 | Redis 不可用 | 直接读 MySQL（Redis 只是缓存，真相源完好），记 warning |
 | ES 不可用 | `history_search` 返回 `ERROR`（不用空结果冒充「没找到」）；其余功能正常 |
 | 摘要或记忆抽取失败 | 见 §8.5；记忆抽取失败只记错误，不影响本轮回复 |
+| 写入时向量不可用 | `find_similar` 返回 `None`；仍按确定性决策表第 1–5、7 行写入，不按相似度合并；相关写入记录在轮次追踪的 `memory` span 中 |
+| 记忆解析/关系模型失败或输出无效 | 解析兜底结果全部丢弃（后台抽取仍可提出 `proposed`）；关系分类退回第 7 行（新建、不提问）；不影响本轮回复，追踪记录 ERROR/回退状态 |
 
 ### 8.9 机酒结果 → 规划约束
 
@@ -542,7 +567,7 @@ MySQL 业务写入 ── 同一事务写 outbox ──> 索引 worker（在 lif
 
 建议：
 - **保留**：MySQL 连接与 `users` 表。
-- **删除**：ES 记忆写入与检索路径、Redis Streams MQ、正则分类器、`memory_node`（evals runner 已经把它替换成空实现）。
+- **删除**：ES 记忆写入与检索路径、Redis Streams MQ、正则分类器、`memory_node`（evals runner 已经把它替换成空实现）。*2026-12-16 更新（Stage 2A）*：确定性规则分类器保留并扩展为唯一的显式记忆激活路径（分句、优先级、规范值、纠错），ES 不再是真相源，只作为派生检索/相似度索引。
 - **迁移**：`user_profiles` → `memory_items`，丢弃 `budget_pref_cny`。
 - **用户身份**：改为正式登录，见 §8.11（原「设备 ID → `X-User-Id`」方案作废）。
 

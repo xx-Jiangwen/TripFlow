@@ -183,7 +183,7 @@ async def test_write_tiers_scope_sensitive_proposal_and_correction(trip_pool):
     assert inferred.id not in active_ids and accepted_sensitive.id not in active_ids
 
     corrected = await store.apply_explicit(
-        "memory-owner", "我其实吃海鲜",
+        "memory-owner", "我其实能吃海鲜了",
         conversation_id=turn.conversation_id, turn_index=turn.turn_index + 1,
         trip_id=topic["trip_id"],
     )

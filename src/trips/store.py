@@ -285,6 +285,13 @@ class TripStore:
         )
         return n > 0
 
+    async def last_planned_day(self, trip_id: str):
+        row = await self._fetchone(
+            "SELECT MAX(day_date) AS last_day FROM itinerary_days WHERE trip_id=%s",
+            (trip_id,),
+        )
+        return (row or {}).get("last_day")
+
     async def trip_exists(self, trip_id: str, user_id: str) -> bool:
         return await self.get_trip(trip_id, user_id) is not None
 

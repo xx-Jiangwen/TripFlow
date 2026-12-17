@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { Download, Heart, Pencil, ShieldCheck, Trash2, X } from '@lucide/vue'
+import { Download, Heart, Pencil, RotateCcw, ShieldCheck, Trash2, X } from '@lucide/vue'
 import { apiBlob, apiRequest } from '../../api/client'
 import { humanValue } from '../../utils/links'
+import { archiveReason, archiveTime, archivedItems, categoryLabel } from '../../utils/memory'
 
 interface MemoryItem {
   id: string
@@ -14,6 +15,7 @@ interface MemoryItem {
   status: 'proposed' | 'active' | 'archived'
   evidence: Record<string, unknown>
   updated_at?: string | null
+  expires_at?: string | null
   version: number
 }
 
@@ -28,6 +30,7 @@ interface MemoryCandidate {
 
 const items = ref<MemoryItem[]>([])
 const candidates = ref<MemoryCandidate[]>([])
+const suppressions = ref<Array<{ category: string; created_at?: string | null }>>([])
 const loading = ref(true), error = ref('')
 const selectedCandidates = ref<string[]>([])
 const editingId = ref<string | null>(null)
@@ -40,17 +43,22 @@ const grouped = computed(() => {
   }
   return [...map.entries()].sort(([a], [b]) => a.localeCompare(b, 'zh-CN'))
 })
+const archived = computed(() =>
+  archivedItems(items.value).sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || ''))),
+)
 
 async function load() {
   loading.value = true
   error.value = ''
   try {
-    const [memory, pending] = await Promise.all([
+    const [memory, pending, suppressed] = await Promise.all([
       apiRequest<{ items: MemoryItem[] }>('/api/memory'),
       apiRequest<{ candidates: MemoryCandidate[] }>('/api/memory/candidates'),
+      apiRequest<{ suppressions: Array<{ category: string; created_at?: string | null }> }>('/api/memory/suppressions'),
     ])
     items.value = memory.items
     candidates.value = pending.candidates
+    suppressions.value = suppressed.suppressions
   } catch (exc) {
     error.value = exc instanceof Error ? exc.message : '偏好加载失败'
   } finally {
@@ -86,10 +94,55 @@ async function saveEdit(item: MemoryItem) {
 
 async function archive(item: MemoryItem) {
   try {
-    await apiRequest(`/api/memory/${encodeURIComponent(item.id)}`, { method: 'DELETE' })
-    items.value = items.value.filter((row) => row.id !== item.id)
+    const result = await apiRequest<{ archived: boolean; item: MemoryItem }>(
+      `/api/memory/${encodeURIComponent(item.id)}`, { method: 'DELETE' },
+    )
+    items.value = items.value.map((row) => (row.id === item.id ? result.item : row))
   } catch (exc) {
     error.value = exc instanceof Error ? exc.message : '删除失败'
+  }
+}
+
+async function restore(item: MemoryItem) {
+  try {
+    const updated = await apiRequest<MemoryItem>(`/api/memory/${encodeURIComponent(item.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'active', expected_version: item.version }),
+    })
+    items.value = items.value.map((row) => (row.id === item.id ? updated : row))
+  } catch (exc) {
+    error.value = exc instanceof Error ? exc.message : '恢复失败'
+  }
+}
+
+async function purge(item: MemoryItem) {
+  if (!window.confirm(`彻底删除「${humanValue(item.value)}」后无法恢复，确定继续？`)) return
+  try {
+    await apiRequest(`/api/memory/${encodeURIComponent(item.id)}/purge`, { method: 'DELETE' })
+    items.value = items.value.filter((row) => row.id !== item.id)
+  } catch (exc) {
+    error.value = exc instanceof Error ? exc.message : '彻底删除失败'
+  }
+}
+
+async function purgeArchived() {
+  if (!archived.value.length) return
+  if (!window.confirm(`彻底删除全部 ${archived.value.length} 条已归档记忆后无法恢复，确定继续？`)) return
+  try {
+    await apiRequest('/api/memory/archived/purge', { method: 'DELETE' })
+    items.value = items.value.filter((row) => row.status !== 'archived')
+  } catch (exc) {
+    error.value = exc instanceof Error ? exc.message : '清理失败'
+  }
+}
+
+async function restoreRecording(category: string) {
+  try {
+    await apiRequest(`/api/memory/suppressions/${encodeURIComponent(category)}`, { method: 'DELETE' })
+    suppressions.value = suppressions.value.filter((row) => row.category !== category)
+  } catch (exc) {
+    error.value = exc instanceof Error ? exc.message : '恢复记录失败'
   }
 }
 
@@ -143,6 +196,14 @@ onMounted(load)
       </label>
       <button type="button" class="primary-button" :disabled="!selectedCandidates.length" @click="confirmCandidates">确认选中项</button>
     </section>
+    <section v-if="suppressions.length" class="suppression-section">
+      <h3>不再记录</h3>
+      <p>你要求过这些类别不要再记录；恢复后新的明确陈述会重新被记住。</p>
+      <div v-for="row in suppressions" :key="row.category" class="suppression-row">
+        <span>{{ categoryLabel(row.category) }}</span>
+        <button type="button" class="quiet-button" @click="restoreRecording(row.category)">恢复记录</button>
+      </div>
+    </section>
 
     <div v-if="loading" class="empty-state">正在读取偏好…</div>
     <div v-else-if="!grouped.length" class="empty-state">
@@ -176,6 +237,27 @@ onMounted(load)
         </article>
       </section>
     </div>
+    <section v-if="archived.length" class="archived-section">
+      <header class="archived-header">
+        <div><h3>已归档</h3><span>{{ archived.length }} 条</span></div>
+        <button type="button" class="quiet-button danger" @click="purgeArchived">
+          <Trash2 :size="13" />清空已归档
+        </button>
+      </header>
+      <article v-for="item in archived" :key="item.id" class="memory-item archived-item">
+        <div class="item-copy">
+          <p>{{ humanValue(item.value) }}</p>
+          <div>
+            <span>{{ archiveReason(item) }}</span>
+            <small v-if="archiveTime(item)">{{ archiveTime(item) }}</small>
+          </div>
+        </div>
+        <div class="item-actions">
+          <button type="button" class="quiet-button" @click="restore(item)"><RotateCcw :size="13" />恢复</button>
+          <button type="button" class="quiet-button danger" @click="purge(item)"><Trash2 :size="13" />彻底删除</button>
+        </div>
+      </article>
+    </section>
     <footer class="privacy-note"><ShieldCheck :size="14" />敏感字段与第三方插件调用分开保存；授权凭证不会出现在偏好列表中。</footer>
   </section>
 </template>
@@ -213,6 +295,16 @@ h2 { margin: 7px 0 5px; font-size: 22px; font-weight: 500; }
 .edit-grid .wide { grid-column: 1 / -1; }
 .edit-grid input, .edit-grid select, .edit-grid textarea { padding: 7px 8px; border: 1px solid var(--app-border); border-radius: var(--app-radius-lg); background: var(--app-bg-card); font-size: 12px; }
 .privacy-note { display: flex; align-items: center; gap: 6px; color: var(--app-text-tertiary); font-size: 10px; }
+.archived-section { margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--app-border); }
+.archived-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.archived-header > div { display: flex; align-items: center; gap: 7px; }
+.archived-header h3 { margin: 0; font-size: 12px; font-weight: 600; }
+.archived-header span { color: var(--app-text-tertiary); font-size: 10px; }
+.archived-item { opacity: .86; }
+.suppression-section { margin-bottom: 24px; padding: 14px; border: 1px solid var(--app-border); border-radius: var(--app-radius-xl); background: var(--app-bg-card); }
+.suppression-section h3 { margin: 0 0 4px; font-size: 13px; }
+.suppression-section p { margin: 0 0 8px; color: var(--app-text-tertiary); font-size: 11px; line-height: 1.6; }
+.suppression-row { display: flex; align-items: center; justify-content: space-between; padding: 7px 0; border-top: 1px solid var(--app-border-subtle); font-size: 12px; }
 @media (max-width: 680px) {
   .preferences-page { padding: 24px 16px; }
   .page-header { flex-direction: column; }

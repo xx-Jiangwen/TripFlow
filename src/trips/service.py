@@ -21,6 +21,7 @@ from typing import Any
 from src.trips import schemas
 from src.trips.errors import Conflict, NotFound, ValidationFailed
 from src.trips.store import TripStore
+from src.trips.lifecycle import trip_lifecycle
 
 logger = logging.getLogger("tripflow")
 
@@ -88,13 +89,21 @@ class TripService:
         )
 
     async def list_trips(self, user_id: str) -> list[dict]:
-        return await self.store.list_trips(user_id)
+        rows = await self.store.list_trips(user_id)
+        return [await self._decorate_lifecycle(row) for row in rows]
+
+    async def _decorate_lifecycle(self, row: dict) -> dict:
+        out = dict(row)
+        last_day = await self.store.last_planned_day(out["trip_id"])
+        lifecycle = trip_lifecycle(out, date.today(), last_planned_day=last_day)
+        out["lifecycle_state"] = lifecycle.state
+        return out
 
     async def get_trip(self, trip_id: str, user_id: str) -> dict:
         row = await self.store.get_trip(trip_id, user_id)
         if row is None:
             raise NotFound("旅行不存在或无权访问", details={"trip_id": trip_id})
-        return row
+        return await self._decorate_lifecycle(row)
 
     async def get_trip_detail(self, trip_id: str, user_id: str) -> dict:
         """详情 = Trip + days + items + 资料计数。
@@ -147,6 +156,41 @@ class TripService:
         if not ok:
             raise Conflict("该旅行已被更新，请刷新后重试",
                            details={"expected_version": expected_version})
+
+    async def _set_trip_status(self, trip_id: str, user_id: str,
+                               expected_version: int, status: str) -> dict:
+        row = await self.store.update_trip(
+            trip_id=trip_id, user_id=user_id, fields={"status": status},
+            expected_version=expected_version,
+        )
+        if row is None:
+            raise Conflict("该旅行已被更新，请刷新后重试",
+                           details={"expected_version": expected_version})
+        from src.memory.expiry import refresh_trip_item_expiries
+
+        pool = getattr(self.store, "pool", None)
+        if pool is not None:
+            async with pool.acquire() as conn:
+                try:
+                    async with conn.cursor() as cur:
+                        await refresh_trip_item_expiries(cur, user_id, trip_id)
+                    await conn.commit()
+                except BaseException:
+                    await conn.rollback()
+                    raise
+        return await self.get_trip(trip_id, user_id)
+
+    async def mark_trip_ended(self, trip_id: str, user_id: str,
+                              expected_version: int) -> dict:
+        return await self._set_trip_status(
+            trip_id, user_id, expected_version, "ended",
+        )
+
+    async def mark_trip_active(self, trip_id: str, user_id: str,
+                               expected_version: int) -> dict:
+        return await self._set_trip_status(
+            trip_id, user_id, expected_version, "active",
+        )
 
     # ------------------------------------------------------------------
     # Day

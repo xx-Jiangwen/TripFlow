@@ -31,9 +31,17 @@ from src.plugin_host.outcome import Artifact, ToolStatus, failure
 from src.plugin_host.manifest import tool_name
 from src.plugin_host.runtime import PluginHost
 from src.memory.extraction import schedule_memory_extraction
-from src.memory.rules import human_value
+from src.memory.context import render_memory_context
+from src.memory.rules import forget_requests, human_value, parse_trigger_clauses
 from src.memory.search import ElasticSearchIndex
-from src.memory.store import MemoryStore
+from src.memory.semantic import semantic_config
+from src.memory.semantic_llm import parse_memories_with_llm
+from src.memory.store import (
+    ExplicitWriteOutcome,
+    ForgetOutcome,
+    MemoryChoiceResult,
+    MemoryStore,
+)
 from src.trips.errors import TripError
 from src.trips.router import get_principal
 
@@ -52,7 +60,13 @@ from .store import (
     turn_index_context,
 )
 from .topics import schedule_topic_summary
-from .trace import TurnTrace, TurnTraceStore, aggregate_traces, use_trace
+from .trace import (
+    TurnTrace,
+    TurnTraceStore,
+    aggregate_traces,
+    use_model_purpose,
+    use_trace,
+)
 from .transcript import TurnRecorder, assemble_context, assemble_topic_context
 from .turns import (
     ActiveTurn,
@@ -96,6 +110,26 @@ class _NoopMemoryStore:
 
     async def apply_explicit(self, *_args: Any, **_kwargs: Any) -> list[Any]:
         return []
+
+    async def apply_explicit_detailed(self, *_args: Any,
+                                      **_kwargs: Any) -> ExplicitWriteOutcome:
+        return ExplicitWriteOutcome()
+
+    async def resolve_memory_choice(self, *_args: Any,
+                                    **_kwargs: Any) -> MemoryChoiceResult:
+        return MemoryChoiceResult(answered=False)
+
+    async def find_similar(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def apply_forget_requests(self, *_args: Any, **_kwargs: Any) -> ForgetOutcome:
+        return ForgetOutcome()
+
+    async def suppressed_categories(self, *_args: Any, **_kwargs: Any) -> set[str]:
+        return set()
+
+    async def claim_open_merge_question(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
 
     async def active_for_context(self, *_args: Any, **_kwargs: Any) -> list[Any]:
         return []
@@ -206,13 +240,27 @@ def get_memory_store(request: Request) -> MemoryStore | _NoopMemoryStore:
     pool = getattr(request.app.state, "trip_pool", None)
     if pool is None:
         return _NoopMemoryStore()
-    return MemoryStore(pool)
+    searcher = getattr(request.app.state, "search_index", None)
+    if searcher is None:
+        try:
+            searcher = get_history_searcher(request)
+        except Exception:  # noqa: BLE001 - memory still works without vectors
+            searcher = None
+    return MemoryStore(
+        pool,
+        search=searcher,
+        embedding_provider=getattr(searcher, "embedding_provider", None),
+    )
 
 
 def get_history_searcher(request: Request) -> Any:
     searcher = getattr(request.app.state, "search_index", None)
     if searcher is None:
-        searcher = ElasticSearchIndex()
+        from src.memory.embedding import get_embedding_provider
+
+        searcher = ElasticSearchIndex(
+            embedding_provider=get_embedding_provider(),
+        )
         request.app.state.search_index = searcher
     return searcher
 
@@ -666,14 +714,12 @@ def _llm_error(exc: BaseException) -> dict[str, Any]:
 def _memory_context(items: list[Any]) -> str:
     if not items:
         return ""
+    body, _ = render_memory_context(items)
     lines = [
         "用户长期记忆（仅含已生效项；这些是已确认的用户事实）：",
         "若本轮回复确实使用了其中一条，请在回复中自然说明依据。",
     ]
-    for item in items:
-        lines.append(
-            f"- [{item.category}] {human_value(item.category, item.value)}"
-        )
+    lines.append(body)
     return "\n".join(lines)
 
 
@@ -964,6 +1010,11 @@ async def agent_chat(
 
         confirm_resume: tuple[str, dict[str, Any]] | None = None
         resolution: TurnResolution | None = None
+        parsed_statements: list[Any] = []
+        had_pending_memory_question = False
+        forget_outcome = ForgetOutcome()
+        forget_preview: list[Any] = []
+
         if req.confirm is not None:
             cid, pending = await store.take_pending_confirm(
                 principal, req.confirm.call_id, req.session_id,
@@ -999,52 +1050,253 @@ async def agent_chat(
             confirm_resume is not None
             or (resume_task is not None and not req.message)
         )
-        if not skip_resolver and hasattr(store, "resolver_context"):
-            resolver = TurnResolver(
-                store,
-                getattr(runner, "resolver_llm", None),
-                ResolverConfig(
-                    confidence_threshold=runner.config.resolver_confidence_threshold,
-                    timeout_s=runner.config.resolver_timeout_s,
-                ),
-                history_index=getattr(runner, "history_searcher", None),
-            )
-
-            async def resolve() -> TurnResolution:
-                with turn_index_context(tix), use_trace(trace):
-                    return await resolver.resolve(
-                        principal, cid, message=message, turn_index=tix,
-                        history=turn.history,
+        resolver_error: BaseException | None = None
+        parse_task: asyncio.Task | None = None
+        if not skip_resolver:
+            memory_pending = None
+            choice = None
+            if hasattr(store, "take_pending_memory_question"):
+                try:
+                    memory_pending = await store.take_pending_memory_question(
+                        principal, cid,
                     )
+                except Exception as exc:  # noqa: BLE001 - never block the turn
+                    logger.warning(
+                        "[memory] pending question load failed: %s",
+                        type(exc).__name__,
+                    )
+                    memory_pending = None
+            if memory_pending is not None:
+                had_pending_memory_question = True
+                choice = await memory_store.resolve_memory_choice(
+                    principal, memory_pending, message,
+                )
+                if choice.answered:
+                    trace.record_memory(
+                        "question", f"answer_{choice.choice}", "OK",
+                    )
+                    current = await store.current_context(principal, cid)
+                    answer_topic_id = current.get("current_topic_id")
+                    answer_trip_id = current.get("current_trip_id")
+                    confirmation = choice.confirmation
 
-            resolver_task = asyncio.create_task(resolve())
-            TURN_REGISTRY.attach(active, resolver_task)
-            try:
-                resolution = await resolver_task
-            except asyncio.CancelledError:
-                reason = active.reason
-                await finalize_resume_task(_canceled_task_status(reason))
-                TURN_REGISTRY.close(active)
-                if reason is not None:
-                    terminal = _cancel_done_reason(reason) or "interrupted"
-                    trace.set_outcome(_cancel_trace_outcome(reason))
-                    await _persist_turn_trace(trace, trace_store)
+                    async def memory_answer_stream():
+                        trace_saved = False
+                        persisted = False
+                        persist_attempted = False
+                        recorder = TurnRecorder()
+                        recorder.assistant(confirmation)
+
+                        async def persist_answer() -> None:
+                            nonlocal persisted, persist_attempted
+                            persist_attempted = True
+                            task = asyncio.create_task(finish(
+                                principal, cid, tix, recorder.rows,
+                                answer_topic_id, answer_trip_id,
+                            ))
+                            _background.add(task)
+                            task.add_done_callback(_background.discard)
+                            try:
+                                await asyncio.wait_for(
+                                    asyncio.shield(task), _PERSIST_WAIT_S,
+                                )
+                                persisted = True
+                            except (TimeoutError, asyncio.CancelledError):
+                                logger.warning(
+                                    "[agent] turn persistence did not finish in time",
+                                )
+
+                        try:
+                            yield ev.sse(ev.SESSION, {"session_id": cid})
+                            trace.mark_first_token()
+                            yield ev.sse(
+                                ev.TEXT_DELTA,
+                                {"agent": "host", "delta": confirmation},
+                            )
+                            await persist_answer()
+                            trace.set_outcome("completed")
+                            await _persist_turn_trace(trace, trace_store)
+                            trace_saved = True
+                            await finalize_resume_task(completed_task_status())
+                            done_data = {"reason": "completed"}
+                            if paused_task is not None:
+                                done_data["paused_task"] = task_payload(paused_task)
+                            yield ev.sse(ev.DONE, done_data)
+                        except asyncio.CancelledError:
+                            reason = active.reason or "disconnected"
+                            await finalize_resume_task(
+                                _canceled_task_status(reason),
+                            )
+                            if not persisted and not persist_attempted:
+                                await persist_answer()
+                            trace.set_outcome(_cancel_trace_outcome(reason))
+                            if not trace_saved:
+                                await _persist_turn_trace(trace, trace_store)
+                                trace_saved = True
+                            raise
+                        except SessionStoreUnavailable as exc:
+                            trace.set_outcome("error", exc.code)
+                            if not trace_saved:
+                                await _persist_turn_trace(trace, trace_store)
+                                trace_saved = True
+                            yield ev.sse(
+                                ev.ERROR, {"code": exc.code, "message": exc.message},
+                            )
+                        finally:
+                            if not task_finalized and active.reason is not None:
+                                await finalize_resume_task(
+                                    _canceled_task_status(active.reason),
+                                )
+                            if not persisted and not persist_attempted:
+                                await persist_answer()
+                            if not trace_saved:
+                                if trace.outcome is None:
+                                    trace.set_outcome(
+                                        _cancel_trace_outcome(active.reason),
+                                    )
+                                await _persist_turn_trace(trace, trace_store)
+
                     return StreamingResponse(
-                        _traced_stream(_terminal_stream(cid, terminal), trace),
+                        _pumped_stream(
+                            memory_answer_stream(), active, trace, trace_store,
+                        ),
                         media_type="text/event-stream",
-                        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                        headers={
+                            "Cache-Control": "no-cache",
+                            "X-Accel-Buffering": "no",
+                        },
                     )
+                # Not an answer: ask once, keep both, and continue this turn.
+                trace.record_memory("question", "closed_unanswered", "SKIPPED")
+
+            forget_preview = forget_requests(message)
+            try:
+                suppressed_now = await memory_store.suppressed_categories(principal)
+            except Exception:  # noqa: BLE001
+                suppressed_now = set()
+            preview_categories = {
+                category
+                for request in forget_preview
+                for category in request.categories
+            }
+            excluded_parse_categories = set(suppressed_now) | preview_categories
+            parse_clauses: list[Any] = []
+            parse_llm = None
+            parse_task: asyncio.Task | None = None
+
+            async def _parse_fallback() -> list[Any]:
+                with use_trace(trace):
+                    return await parse_memories_with_llm(
+                        parse_llm, message, clauses=parse_clauses,
+                        excluded_categories=excluded_parse_categories,
+                    )
+
+            try:
+                semantic_cfg = semantic_config(
+                    getattr(memory_store, "semantic", None),
+                )
+                parse_llm = getattr(runner, "memory_llm", None)
+                if semantic_cfg.get("llm_parse") and parse_llm is not None:
+                    parse_clauses = parse_trigger_clauses(message)
+            except Exception as exc:  # noqa: BLE001 - parse setup never blocks a turn
+                logger.warning(
+                    "[memory] parse task setup failed: %s", type(exc).__name__,
+                )
+            try:
+                if hasattr(store, "resolver_context"):
+                    resolver = TurnResolver(
+                        store,
+                        getattr(runner, "resolver_llm", None),
+                        ResolverConfig(
+                            confidence_threshold=runner.config.resolver_confidence_threshold,
+                            timeout_s=runner.config.resolver_timeout_s,
+                        ),
+                        history_index=getattr(runner, "history_searcher", None),
+                    )
+
+                    async def resolve() -> TurnResolution:
+                        with (
+                            turn_index_context(tix),
+                            use_trace(trace),
+                            use_model_purpose("resolver"),
+                        ):
+                            return await resolver.resolve(
+                                principal, cid, message=message, turn_index=tix,
+                                history=turn.history,
+                            )
+
+                    resolver_task = asyncio.create_task(resolve())
+                    TURN_REGISTRY.attach(active, resolver_task)
+                    try:
+                        # Give a resolver that can answer without I/O one turn
+                        # before starting the optional memory parse model call.
+                        await asyncio.sleep(0)
+                        if not resolver_task.done() and parse_clauses:
+                            parse_task = asyncio.create_task(_parse_fallback())
+                        resolution = await resolver_task
+                    except asyncio.CancelledError as exc:
+                        resolver_error = exc
+                        if parse_task is not None:
+                            if not parse_task.done():
+                                parse_task.cancel()
+                            await asyncio.gather(parse_task, return_exceptions=True)
+                        reason = active.reason
+                        await finalize_resume_task(_canceled_task_status(reason))
+                        TURN_REGISTRY.close(active)
+                        if reason is not None:
+                            terminal = _cancel_done_reason(reason) or "interrupted"
+                            trace.set_outcome(_cancel_trace_outcome(reason))
+                            await _persist_turn_trace(trace, trace_store)
+                            return StreamingResponse(
+                                _traced_stream(
+                                    _terminal_stream(cid, terminal), trace,
+                                ),
+                                media_type="text/event-stream",
+                                headers={
+                                    "Cache-Control": "no-cache",
+                                    "X-Accel-Buffering": "no",
+                                },
+                            )
+                        raise
+                else:
+                    resolution = TurnResolution(
+                        intent=TurnIntent(
+                            kind="continue", rewritten=message,
+                            source="fallback", confidence=0.0,
+                            trace={"model_used": False},
+                        ),
+                        topic=None,
+                        topics=[],
+                    )
+            except BaseException as exc:
+                resolver_error = exc
                 raise
-        elif not skip_resolver:
-            resolution = TurnResolution(
-                intent=TurnIntent(
-                    kind="continue", rewritten=message,
-                    source="fallback", confidence=0.0,
-                    trace={"model_used": False},
-                ),
-                topic=None,
-                topics=[],
-            )
+            finally:
+                if (
+                    parse_task is None
+                    and resolver_error is None
+                    and parse_clauses
+                    and resolution is not None
+                    and not resolution.paused
+                ):
+                    parse_task = asyncio.create_task(_parse_fallback())
+                if parse_task is not None:
+                    if (
+                        resolver_error is not None
+                        or (resolution is not None and resolution.paused)
+                    ):
+                        if not parse_task.done():
+                            parse_task.cancel()
+                        await asyncio.gather(parse_task, return_exceptions=True)
+                    else:
+                        try:
+                            parsed_statements = await parse_task
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "[memory] parse fallback failed: %s",
+                                type(exc).__name__,
+                            )
+                            parsed_statements = []
 
         if active.reason is not None:
             await finalize_resume_task(_canceled_task_status(active.reason))
@@ -1067,163 +1319,216 @@ async def agent_chat(
         canonical_trip_id = current.get("current_trip_id")
         state_version = int(current.get("state_version") or 0)
 
-        explicit_memories: list[Any] = []
-        if confirm_resume is None:
+        memory_outcome = ExplicitWriteOutcome()
+        resolver_paused = bool(resolution is not None and resolution.paused)
+        if resolver_paused:
+            # The paused stream only shows the resolver question. Do not write
+            # explicit memories silently on a turn whose reply never runs.
+            trace.record_memory("explicit", "skipped_resolver_paused", "SKIPPED")
+            if forget_preview:
+                trace.record_memory("forget", "skipped_resolver_paused", "SKIPPED")
+        elif confirm_resume is None:
             try:
-                explicit_memories = await memory_store.apply_explicit(
+                forget_outcome = await memory_store.apply_forget_requests(
                     principal, message,
-                    conversation_id=cid, turn_index=tix, trip_id=trip_id,
                 )
-            except Exception as exc:  # noqa: BLE001 - memory failures never block the turn
-                logger.warning("[memory] explicit write failed: %s", type(exc).__name__)
-        memory_ack = _memory_ack(explicit_memories)
-        try:
-            active_memories = await memory_store.active_for_context(
-                principal, trip_id=trip_id,
-                query=(resolution.intent.rewritten if resolution else message) or message,
-                search=getattr(runner, "history_searcher", None),
-                budget_tokens=runner.config.memory_context_tokens,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[memory] context load failed: %s", type(exc).__name__)
-            active_memories = []
-        memory_context = _memory_context(active_memories)
-
-        retrieved_snippets = ""
-        if confirm_resume is None and resolution is not None and resolution.intent.needs_history:
-            query = resolution.intent.rewritten or message
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[memory] forget request failed: %s", type(exc).__name__)
+                forget_outcome = ForgetOutcome()
             try:
-                retrieved_snippets = await runner.history_searcher.history_text(
-                    principal, query, topic_id=topic_id,
-                )
-                resolution.intent.trace["history_pre_retrieval"] = "ok"
-            except Exception as exc:  # noqa: BLE001 - expose ERROR in context
-                logger.warning("[search] history pre-retrieval failed: %s", type(exc).__name__)
-                retrieved_snippets = (
-                    "ERROR：历史检索暂不可用，不能据此断言没有相关旧对话。"
-                )
-                resolution.intent.trace["history_pre_retrieval"] = "error"
-
-        skills = await runner.skills_for(runner.mount, principal)
-        delegated = []
-        for spec in await runner.available_delegates(principal):
-            desc = AgentConfig.load(spec.target).description or spec.description
-            if hasattr(runner.host, "registry"):
-                skill_descriptions = [
-                    skill_desc for _, skill_desc, _ in runner.host.registry.skills_for(spec.target)
-                ]
-                if skill_descriptions:
-                    desc += "；可用能力：" + "；".join(skill_descriptions)
-            delegated.append((spec.name, desc))
-        system_prompt = build_system_prompt(skills, delegated)
-        if superseded:
-            system_prompt += (
-                "\n\n上一轮在执行中被用户的新消息打断；其结果基于旧约束，"
-                "除非仍然适用，不要直接沿用。"
+                with use_trace(trace):
+                    memory_outcome = await memory_store.apply_explicit_detailed(
+                        principal, message,
+                        conversation_id=cid, turn_index=tix, trip_id=trip_id,
+                        allow_questions=True,
+                        blocked_categories=set(forget_outcome.categories),
+                        parsed_statements=parsed_statements,
+                        llm=getattr(runner, "memory_llm", None),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[memory] explicit write failed: %s", type(exc).__name__)
+        for note in memory_outcome.trace:
+            trace.record_memory(
+                str(note.get("relation") or ""),
+                str(note.get("action") or ""),
+                str(note.get("status") or "OK"),
             )
-        if resume_task is not None:
-            system_prompt += (
-                f"\n\n继续已暂停的任务“{resume_task['origin_text']}”；"
-                "先前的工具调用与结果已在上文；请考虑插入的对话；"
-                "不要重复已完成的搜索。"
-            )
-
-        if active.reason is not None:
-            await finalize_resume_task(_canceled_task_status(active.reason))
-            TURN_REGISTRY.close(active)
-            terminal = _cancel_done_reason(active.reason) or "interrupted"
-            trace.set_outcome(_cancel_trace_outcome(active.reason))
-            await _persist_turn_trace(trace, trace_store)
-            return StreamingResponse(
-                _traced_stream(_terminal_stream(cid, terminal), trace),
-                media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            )
-
-        if confirm_resume is None and resolution is not None:
-            topics = list(resolution.topics)
-            if resolution.topic:
-                existing = next(
-                    (i for i, topic in enumerate(topics)
-                     if topic.get("topic_id") == resolution.topic.get("topic_id")),
-                    None,
+        memory_question = None
+        if memory_outcome.questions:
+            memory_question = memory_outcome.questions[0]
+            for _extra in memory_outcome.questions[1:]:
+                trace.record_memory(
+                    _extra.kind, "skipped_multiple_questions", "SKIPPED",
                 )
-                enriched_topic = {
-                    **resolution.topic,
-                    "travel_state": current.get("travel_state"),
-                    "start_date": current.get("trip_start_date"),
-                    "end_date": current.get("trip_end_date"),
-                }
-                if existing is None:
-                    topics.insert(0, enriched_topic)
+        explicit_memories: list[Any] = list(memory_outcome.applied)
+        memory_ack = _memory_ack(explicit_memories)
+        suppressed_labels: list[str] = []
+        category_labels = {
+            "diet": "饮食", "mobility": "行动能力", "home": "常住地",
+            "companion": "同行", "pace": "节奏", "interest": "兴趣",
+        }
+        skipped_suppressed = list(dict.fromkeys([
+            *memory_outcome.suppressed_categories,
+            *memory_outcome.blocked_categories,
+        ]))
+        if skipped_suppressed:
+            suppressed_labels = [
+                category_labels.get(cat, cat) for cat in skipped_suppressed
+            ]
+            memory_ack = (
+                memory_ack + (" " if memory_ack else "")
+                + f"按你的要求未记录：{'、'.join(suppressed_labels)}。"
+            )
+        host_note = memory_ack + "".join(forget_outcome.notes)
+
+        if not resolver_paused:
+            try:
+                active_memories = await memory_store.active_for_context(
+                    principal, trip_id=trip_id,
+                    query=(resolution.intent.rewritten if resolution else message) or message,
+                    search=getattr(runner, "history_searcher", None),
+                    budget_tokens=runner.config.memory_context_tokens,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[memory] context load failed: %s", type(exc).__name__)
+                active_memories = []
+            memory_context = _memory_context(active_memories)
+
+            retrieved_snippets = ""
+            if (
+                confirm_resume is None
+                and resolution is not None
+                and resolution.intent.needs_history
+            ):
+                query = resolution.intent.rewritten or message
+                try:
+                    retrieved_snippets = await runner.history_searcher.history_text(
+                        principal, query, topic_id=topic_id,
+                    )
+                    resolution.intent.trace["history_pre_retrieval"] = "ok"
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[search] history pre-retrieval failed: %s", type(exc).__name__)
+                    retrieved_snippets = (
+                        "ERROR：历史检索暂不可用，不能据此断言没有相关旧对话。"
+                    )
+                    resolution.intent.trace["history_pre_retrieval"] = "error"
+
+            skills = await runner.skills_for(runner.mount, principal)
+            delegated = []
+            for spec in await runner.available_delegates(principal):
+                desc = AgentConfig.load(spec.target).description or spec.description
+                if hasattr(runner.host, "registry"):
+                    skill_descriptions = [
+                        skill_desc for _, skill_desc, _ in
+                        runner.host.registry.skills_for(spec.target)
+                    ]
+                    if skill_descriptions:
+                        desc += "；可用能力：" + "；".join(skill_descriptions)
+                delegated.append((spec.name, desc))
+            system_prompt = build_system_prompt(skills, delegated)
+            if superseded:
+                system_prompt += (
+                    "\n\n上一轮在执行中被用户的新消息打断；其结果基于旧约束，"
+                    "除非仍然适用，不要直接沿用。"
+                )
+            if resume_task is not None:
+                system_prompt += (
+                    f"\n\n继续已暂停的任务“{resume_task['origin_text']}”；"
+                    "先前的工具调用与结果已在上文；请考虑插入的对话；"
+                    "不要重复已完成的搜索。"
+                )
+
+            assembly = None
+            if confirm_resume is None and resolution is not None:
+                topics = list(resolution.topics)
+                if resolution.topic:
+                    existing = next(
+                        (
+                            i for i, topic in enumerate(topics)
+                            if topic.get("topic_id") == resolution.topic.get("topic_id")
+                        ),
+                        None,
+                    )
+                    enriched_topic = {
+                        **resolution.topic,
+                        "travel_state": current.get("travel_state"),
+                        "start_date": current.get("trip_start_date"),
+                        "end_date": current.get("trip_end_date"),
+                    }
+                    if existing is None:
+                        topics.insert(0, enriched_topic)
+                    else:
+                        topics[existing] = enriched_topic
                 else:
-                    topics[existing] = enriched_topic
+                    enriched_topic = None
+                artifact_cards = (
+                    await store.artifact_cards(principal, cid)
+                    if hasattr(store, "artifact_cards") else []
+                )
+                with turn_index_context(tix):
+                    assembly = assemble_topic_context(
+                        turn.history,
+                        system_prompt=system_prompt,
+                        user_message=message,
+                        intent=resolution.intent,
+                        current_topic=enriched_topic,
+                        topics=topics,
+                        travel_state=current.get("travel_state"),
+                        artifact_cards=artifact_cards,
+                        memory_context=memory_context,
+                        retrieved_snippets=retrieved_snippets,
+                        budget_tokens=runner.config.context_budget_tokens,
+                    )
+                    if enriched_topic and assembly.evicted_current_rows:
+                        with use_trace(trace), use_model_purpose("memory_topic"):
+                            schedule_topic_summary(
+                                store,
+                                getattr(runner, "resolver_llm", None),
+                                user_id=principal,
+                                conversation_id=cid,
+                                topic=enriched_topic,
+                                evicted_rows=assembly.evicted_current_rows,
+                                travel_state=current.get("travel_state"),
+                                char_cap=runner.config.topic_summary_char_cap,
+                            )
+                messages = assembly.messages
             else:
-                enriched_topic = None
-            artifact_cards = (
-                await store.artifact_cards(principal, cid)
-                if hasattr(store, "artifact_cards") else []
-            )
-            with turn_index_context(tix):
-                assembly = assemble_topic_context(
+                messages = assemble_context(
                     turn.history,
                     system_prompt=system_prompt,
                     user_message=message,
-                    intent=resolution.intent,
-                    current_topic=enriched_topic,
-                    topics=topics,
-                    travel_state=current.get("travel_state"),
-                    artifact_cards=artifact_cards,
                     memory_context=memory_context,
                     retrieved_snippets=retrieved_snippets,
                     budget_tokens=runner.config.context_budget_tokens,
                 )
-                if enriched_topic and assembly.evicted_current_rows:
-                    schedule_topic_summary(
-                        store,
-                        getattr(runner, "resolver_llm", None),
-                        user_id=principal,
-                        conversation_id=cid,
-                        topic=enriched_topic,
-                        evicted_rows=assembly.evicted_current_rows,
-                        travel_state=current.get("travel_state"),
-                        char_cap=runner.config.topic_summary_char_cap,
-                    )
-            messages = assembly.messages
-        else:
-            messages = assemble_context(
-                turn.history,
-                system_prompt=system_prompt,
-                user_message=message,
-                memory_context=memory_context,
-                retrieved_snippets=retrieved_snippets,
-                budget_tokens=runner.config.context_budget_tokens,
-            )
-        run_context = {
-            "user_id": principal,
-            "conversation_id": cid,
-            "turn_index": tix,
-            "travel_state": current.get("travel_state"),
-            "state_version": state_version,
-            "previous_itinerary": current.get("previous_itinerary"),
-            "current_trip_id": canonical_trip_id,
-            "topic_id": topic_id,
-            "trip_id": trip_id,
-            "user_text": message,
-            "intent": resolution.intent.model_dump(mode="json") if resolution else None,
-            "rewritten": resolution.intent.rewritten if resolution else message,
-            "refresh": req.refresh,
-            "resume_task": (
-                {
-                    "task_id": resume_task["task_id"],
-                    "origin_text": resume_task["origin_text"],
-                    "note": req.message.strip() if req.message else None,
-                    "planner": resume_task.get("planner"),
-                }
-                if resume_task is not None else None
-            ),
-            "planner_checkpoint": active.planner_checkpoint,
-        }
+            run_context = {
+                "user_id": principal,
+                "conversation_id": cid,
+                "turn_index": tix,
+                "travel_state": current.get("travel_state"),
+                "state_version": state_version,
+                "previous_itinerary": current.get("previous_itinerary"),
+                "current_trip_id": canonical_trip_id,
+                "topic_id": topic_id,
+                "trip_id": trip_id,
+                "user_text": message,
+                "intent": resolution.intent.model_dump(mode="json") if resolution else None,
+                "rewritten": resolution.intent.rewritten if resolution else message,
+                "refresh": req.refresh,
+                "history_message_count": (
+                    assembly.history_message_count if assembly is not None else None
+                ),
+                "resume_task": (
+                    {
+                        "task_id": resume_task["task_id"],
+                        "origin_text": resume_task["origin_text"],
+                        "note": req.message.strip() if req.message else None,
+                        "planner": resume_task.get("planner"),
+                    }
+                    if resume_task is not None else None
+                ),
+                "planner_checkpoint": active.planner_checkpoint,
+            }
 
         async def _persist_shielded(recorder_rows: list[dict[str, Any]]) -> bool:
             task = asyncio.create_task(
@@ -1417,13 +1722,144 @@ async def agent_chat(
                             yield ev.sse(ev.ARTIFACT, {**data, "provenance": provenance})
                             continue
                         if event == ev.DONE:
-                            ack_appended = _append_assistant_note(recorder, memory_ack)
+                            ack_appended = _append_assistant_note(recorder, host_note)
                             if ack_appended:
                                 trace.mark_first_token()
                                 yield ev.sse(
                                     ev.TEXT_DELTA,
-                                    {"agent": "host", "delta": "\n\n" + memory_ack},
+                                    {"agent": "host", "delta": "\n\n" + host_note},
                                 )
+                            if explicit_memories:
+                                yield ev.sse(ev.MEMORY_APPLIED, [
+                                    {
+                                        "id": item.id,
+                                        "category": item.category,
+                                        "value": item.value,
+                                        "text": human_value(item.category, item.value),
+                                    }
+                                    for item in explicit_memories
+                                ])
+                            pending_busy = False
+                            getter = getattr(store, "get_pending_need_input", None)
+                            setter = getattr(
+                                store, "set_pending_memory_question", None,
+                            )
+                            if callable(getter):
+                                try:
+                                    pending_busy = (
+                                        await getter(principal, cid)
+                                    ) is not None
+                                except Exception:  # noqa: BLE001
+                                    pending_busy = False
+                            merge_question_emitted = False
+                            if (
+                                not had_pending_memory_question
+                                and not resolver_paused
+                                and not pending_busy
+                                and callable(setter)
+                                and hasattr(memory_store, "claim_open_merge_question")
+                            ):
+                                merge_payload = None
+                                try:
+                                    merge_payload = (
+                                        await memory_store.claim_open_merge_question(
+                                            principal,
+                                        )
+                                    )
+                                except Exception as exc:  # noqa: BLE001
+                                    logger.warning(
+                                        "[memory] merge question claim failed: %s",
+                                        type(exc).__name__,
+                                    )
+                                if merge_payload is not None:
+                                    try:
+                                        stored = bool(await setter(
+                                            principal, cid, merge_payload,
+                                        ))
+                                    except Exception as exc:  # noqa: BLE001
+                                        logger.warning(
+                                            "[memory] merge question store failed: %s",
+                                            type(exc).__name__,
+                                        )
+                                        stored = False
+                                    if stored:
+                                        yield ev.sse(ev.NEED_INPUT, {
+                                            "question": merge_payload.get("question") or "",
+                                            "options": merge_payload.get("options") or [],
+                                            "field": "memory",
+                                        })
+                                        trace.record_memory(
+                                            str(
+                                                merge_payload.get("relation")
+                                                or "merge"
+                                            ),
+                                            "asked",
+                                            "OK",
+                                        )
+                                        merge_question_emitted = True
+                                    else:
+                                        release = getattr(
+                                            memory_store,
+                                            "release_merge_question",
+                                            None,
+                                        )
+                                        if (
+                                            callable(release)
+                                            and merge_payload.get("question_id")
+                                        ):
+                                            try:
+                                                await release(
+                                                    principal,
+                                                    merge_payload["question_id"],
+                                                )
+                                            except Exception:  # noqa: BLE001
+                                                pass
+                            if memory_question is not None and not merge_question_emitted:
+                                if pending_busy or not callable(setter):
+                                    trace.record_memory(
+                                        memory_question.kind,
+                                        "skipped_resolver_pending"
+                                        if pending_busy else "skipped_unavailable",
+                                        "SKIPPED",
+                                    )
+                                else:
+                                    stored = False
+                                    try:
+                                        question_category = next(
+                                            (
+                                                item.category
+                                                for item in explicit_memories
+                                                if item.id == memory_question.new_id
+                                            ),
+                                            "",
+                                        )
+                                        stored = bool(await setter(
+                                            principal, cid,
+                                            memory_question.pending_payload(
+                                                conversation_id=cid,
+                                                turn_index=tix,
+                                                category=question_category,
+                                            ),
+                                        ))
+                                    except Exception as exc:  # noqa: BLE001
+                                        logger.warning(
+                                            "[memory] pending question store failed: %s",
+                                            type(exc).__name__,
+                                        )
+                                    if stored:
+                                        yield ev.sse(
+                                            ev.NEED_INPUT,
+                                            memory_question.event_payload(),
+                                        )
+                                        trace.record_memory(
+                                            memory_question.kind, "asked", "OK",
+                                        )
+                                    else:
+                                        trace.record_memory(
+                                            memory_question.kind,
+                                            "skipped_resolver_pending",
+                                            "SKIPPED",
+                                        )
                             await persist()
                             trace.set_outcome_from_reason(
                                 str(data.get("reason") or "completed")
@@ -1434,15 +1870,22 @@ async def agent_chat(
                             if paused_task is not None:
                                 done_data["paused_task"] = task_payload(paused_task)
                             yield ev.sse(event, done_data)
-                            if not extraction_scheduled and not explicit_memories:
+                            if (
+                                not extraction_scheduled
+                                and not explicit_memories
+                                and not forget_outcome.categories
+                                and not memory_outcome.suppressed_categories
+                            ):
                                 extraction_scheduled = True
-                                schedule_memory_extraction(
-                                    memory_store, getattr(runner, "memory_llm", None),
-                                    user_id=principal, user_text=message,
-                                    assistant_text=recorder.full_text,
-                                    conversation_id=cid, turn_index=tix,
-                                    trip_id=trip_id,
-                                )
+                                with use_model_purpose("memory_extract"):
+                                    schedule_memory_extraction(
+                                        memory_store,
+                                        getattr(runner, "memory_llm", None),
+                                        user_id=principal, user_text=message,
+                                        assistant_text=recorder.full_text,
+                                        conversation_id=cid, turn_index=tix,
+                                        trip_id=trip_id,
+                                    )
                             return
                         yield ev.sse(event, data)
             except TurnFenced:

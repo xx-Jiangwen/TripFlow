@@ -26,10 +26,16 @@ from datetime import date, timedelta
 from typing import Any
 
 from src.plugin_host.outcome import Artifact
+from src.memory.expiry import refresh_trip_item_expiries
 from src.memory.store import MemoryStore
 from src.state.travel_state import FieldStatus, TravelState
 from src.trips.errors import Conflict, NotFound, TripError
 from src.state.updates import add_lock, apply_updates
+from src.agent.travel_state import (
+    AgentTravelState,
+    ensure_day_fields,
+    normalize_day_params,
+)
 
 from .provenance import artifact_is_stale, constraints_fingerprint
 from .turns import TaskAlreadySuspended, TaskConflict
@@ -677,6 +683,71 @@ class MySQLConversationStore:
             user_id, conversation_id, "pending_need_input", pending, turn_index=turn_index,
         )
 
+    async def set_pending_memory_question(self, user_id: str, conversation_id: str,
+                                          pending: dict[str, Any]) -> bool:
+        """Store a memory question only when no resolver question occupies the slot."""
+        async with self._tx() as cur:
+            await cur.execute(
+                "SELECT pending_need_input FROM conversations "
+                "WHERE id=%s AND user_id=%s FOR UPDATE",
+                (conversation_id, user_id),
+            )
+            row = await cur.fetchone()
+            if not row:
+                raise ConversationNotFound("会话不存在")
+            existing = row.get("pending_need_input")
+            if isinstance(existing, (str, bytes, bytearray)):
+                try:
+                    existing = json.loads(existing)
+                except (TypeError, ValueError):
+                    existing = None
+            if isinstance(existing, dict) and existing:
+                return False
+            payload = dict(pending)
+            payload["kind"] = "memory"
+            await cur.execute(
+                "UPDATE conversations SET pending_need_input=%s "
+                "WHERE id=%s AND user_id=%s",
+                (_dumps(payload), conversation_id, user_id),
+            )
+            if cur.rowcount != 1:
+                raise ConversationNotFound("会话不存在")
+        return True
+
+    async def get_pending_memory_question(self, user_id: str,
+                                          conversation_id: str) -> dict[str, Any] | None:
+        pending = await self.get_pending_need_input(user_id, conversation_id)
+        if isinstance(pending, dict) and pending.get("kind") == "memory":
+            return pending
+        return None
+
+    async def take_pending_memory_question(self, user_id: str,
+                                           conversation_id: str) -> dict[str, Any] | None:
+        """Consume a memory question: it is asked once and closes on next message."""
+        async with self._tx() as cur:
+            await cur.execute(
+                "SELECT pending_need_input FROM conversations "
+                "WHERE id=%s AND user_id=%s FOR UPDATE",
+                (conversation_id, user_id),
+            )
+            row = await cur.fetchone()
+            if not row:
+                raise ConversationNotFound("会话不存在")
+            pending = row.get("pending_need_input")
+            if isinstance(pending, (str, bytes, bytearray)):
+                try:
+                    pending = json.loads(pending)
+                except (TypeError, ValueError):
+                    pending = None
+            if not (isinstance(pending, dict) and pending.get("kind") == "memory"):
+                return None
+            await cur.execute(
+                "UPDATE conversations SET pending_need_input=NULL "
+                "WHERE id=%s AND user_id=%s",
+                (conversation_id, user_id),
+            )
+        return pending
+
     async def get_pending_need_input(self, user_id: str, conversation_id: str) -> dict[str, Any] | None:
         async with self._tx() as cur:
             await cur.execute(
@@ -712,6 +783,25 @@ class MySQLConversationStore:
             raise ValueError(column)
         async with self._tx() as cur:
             await self._fence(cur, user_id, conversation_id, turn_index)
+            if column == "pending_need_input":
+                await cur.execute(
+                    "SELECT pending_need_input FROM conversations "
+                    "WHERE id=%s AND user_id=%s FOR UPDATE",
+                    (conversation_id, user_id),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    raise ConversationNotFound("会话不存在")
+                existing = row.get("pending_need_input")
+                if isinstance(existing, (str, bytes, bytearray)):
+                    try:
+                        existing = json.loads(existing)
+                    except (TypeError, ValueError):
+                        existing = None
+                if isinstance(existing, dict) and existing.get("kind") == "memory":
+                    # A memory question and a resolver question never clobber
+                    # each other; callers check the slot before asking.
+                    return
             await cur.execute(
                 f"UPDATE conversations SET {column}=%s WHERE id=%s AND user_id=%s",
                 (_dumps(pending), conversation_id, user_id),
@@ -892,7 +982,7 @@ class MySQLConversationStore:
             await cur.execute("INSERT IGNORE INTO users (user_id) VALUES (%s)", (user_id,))
             if destination:
                 trip_id = str(uuid.uuid4())
-                state = TravelState()
+                state = AgentTravelState()
                 apply_updates(
                     state, {"dest": destination, **({"start_date": start_date} if start_date else {})},
                     status=FieldStatus.USER_PROVIDED,
@@ -992,23 +1082,36 @@ class MySQLConversationStore:
                 topic["state_version"] = 0
             raw = topic.get("travel_state")
             if isinstance(raw, (str, bytes, bytearray)):
-                state = TravelState.model_validate_json(raw) if raw else TravelState()
+                state = AgentTravelState.model_validate_json(raw) if raw else AgentTravelState()
             elif isinstance(raw, dict):
-                state = TravelState.model_validate(raw)
+                state = AgentTravelState.model_validate(raw)
             else:
-                state = TravelState()
+                state = AgentTravelState()
+            ensure_day_fields(state)
+            params, invalid_days = normalize_day_params(params)
             outcome = apply_updates(
                 state, params, status=FieldStatus.USER_PROVIDED,
                 source=source, turn=turn_index,
                 explicit_fields=explicit_fields or set(params),
             )
+            if invalid_days:
+                outcome.rejected["days"] = "无效天数"
+            if "days" in outcome.applied:
+                pair = (
+                    int(params["days_min"]), int(params["days_max"]),
+                )
+                source_field = state.days
+                state.days_min = source_field.model_copy(update={"value": pair[0]})
+                state.days_max = source_field.model_copy(update={"value": pair[1]})
+                state.days = source_field.model_copy(update={"value": pair[1]})
             destinations = [state.dest.value] if state.get("dest") else []
             start_date = state.get("start_date")
             end_date = None
             if start_date:
                 try:
                     start = date.fromisoformat(str(start_date))
-                    end_date = (start + timedelta(days=max(0, int(state.get("days", 1)) - 1))).isoformat()
+                    days_max = state.get("days_max") or state.get("days", 1)
+                    end_date = (start + timedelta(days=max(0, int(days_max) - 1))).isoformat()
                 except (ValueError, TypeError):
                     end_date = None
             await cur.execute(
@@ -1026,6 +1129,7 @@ class MySQLConversationStore:
                 cur, "conv_topics", topic_id, "upsert",
                 {"reason": "apply_topic_state"},
             )
+            await refresh_trip_item_expiries(cur, user_id, trip_id)
             await cur.execute(
                 "UPDATE conversations SET current_topic_id=%s, current_trip_id=%s "
                 "WHERE id=%s AND user_id=%s",
@@ -1226,11 +1330,12 @@ class MySQLConversationStore:
                 raise NotFound("当前行程不存在")
             raw_state = trip["travel_state"]
             if isinstance(raw_state, (str, bytes, bytearray)):
-                state = TravelState.model_validate_json(raw_state)
+                state = AgentTravelState.model_validate_json(raw_state)
             elif isinstance(raw_state, dict):
-                state = TravelState.model_validate(raw_state)
+                state = AgentTravelState.model_validate(raw_state)
             else:
-                state = TravelState()
+                state = AgentTravelState()
+            ensure_day_fields(state)
             add_lock(state, kind, name, detail=detail, source=f"artifact:{artifact_id}")
             next_version = int(trip["state_version"]) + 1
             await cur.execute(

@@ -1,0 +1,439 @@
+{
+  "kind": "relation",
+  "model": "deepseek-v4.1-flash-1214",
+  "prompt_version": 1,
+  "results": {
+    "diet-same-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "compatible",
+            "reason": "不吃虾与不吃海鲜范围不同，可同时成立。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "diet-same-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "same",
+            "reason": "“不吃辣”与“不吃辛辣食物”是同一忌口的同义说法。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "diet-related-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "compatible",
+            "reason": "不吃牛肉与不吃海鲜是不同食物忌口，可以同时成立。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "diet-related-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "compatible",
+            "reason": "不吃花生与不吃辣是不同忌口，可同时成立。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "diet-contradiction-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "新陈述表示喜欢吃海鲜，与不吃海鲜相反。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "diet-contradiction-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "compatible",
+            "reason": "“不吃素食”与“每顿离不开肉”方向一致，可同时成立。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "home-same-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "same",
+            "reason": "两者都表示常住地为上海，属同一事实的同义说法。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "home-same-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "same",
+            "reason": "两者都表示常住地为成都，属同一事实的同义说法。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "home-related-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "常住地为单值属性，杭州与上海不能同时成立。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "home-related-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "常住地是单值属性，西安与成都不同。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "home-contradiction-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "新陈述否认住在上海，与常住地为上海相反。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "home-contradiction-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "常住地是单值属性，南方与北方不能同时为真。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "interest-same-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "same",
+            "reason": "逛博物馆与参观博物馆是同一兴趣的同义说法。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "interest-same-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "same",
+            "reason": "山水风景与自然风光是同一兴趣的同义说法。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "interest-related-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "compatible",
+            "reason": "喜欢游乐园与喜欢博物馆是不同兴趣，可同时成立。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "interest-related-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "compatible",
+            "reason": "潜水与登山是不同兴趣，可以同时喜欢。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "interest-contradiction-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "喜欢热闹的地方与讨厌人多的地方偏好相反，不能同时为真。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "interest-contradiction-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "一个喜欢早起看日出，一个最讨厌早起，偏好相反。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "pace-same-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "same",
+            "reason": "两者都表达希望行程轻松、节奏慢，含义一致。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "pace-same-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "same",
+            "reason": "两者都表示旅行节奏慢，属于同一事实的同义说法。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "pace-related-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "compatible",
+            "reason": "慢节奏与适中节奏强度相近，可同时成立。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "pace-related-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "每天三四个景点与每天一两个景点节奏相反，不能同时成立。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "pace-contradiction-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "新陈述偏好快节奏赶景点，与慢节奏旅行相反。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "pace-contradiction-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "新陈述希望玩到精疲力尽，与不想太累的慢节奏相反。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "companion-same-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "same",
+            "reason": "两者都表示同行者是老人，属于同一事实的同义说法。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "companion-same-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "same",
+            "reason": "两者都表示同行者中有孩子，属同一事实的同义说法。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "companion-related-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "同行人单值属性不同，孩子与老人不能同时为同一同行人。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "companion-related-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "同行人单值属性不同，朋友与伴侣不能同时为同行者。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "companion-contradiction-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "同行者单值属性不同：独自与家人不能同时成立。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "companion-contradiction-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "同行者单值属性相反：一个带孩子同行，一个没有孩子同行。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "mobility-same-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "same",
+            "reason": "腿脚不好与行动不便都是行动能力受限的同义说法。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "mobility-same-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "same",
+            "reason": "两者都表示不能走太久，属同一事实的同义说法。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "mobility-related-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "compatible",
+            "reason": "不能走太久与需要轮椅是不同行动限制，可同时成立。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "mobility-related-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "compatible",
+            "reason": "走路慢与不能提重物是不同行动限制，可同时成立。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "mobility-contradiction-01": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "行动完全自如与行动不便不能同时为真。"
+          }
+        ]
+      },
+      "error": null
+    },
+    "mobility-contradiction-02": {
+      "raw": {
+        "relations": [
+          {
+            "id": "existing",
+            "relation": "conflict",
+            "reason": "新陈述说能连续走好几个小时，与不能走太久相反。"
+          }
+        ]
+      },
+      "error": null
+    }
+  }
+}

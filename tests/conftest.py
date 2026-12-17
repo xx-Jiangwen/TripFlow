@@ -32,6 +32,10 @@ import pytest_asyncio
 # Legacy trip API/eval contracts intentionally exercise explicit principals.
 # Dedicated auth tests override this to verify production mode has no header bypass.
 os.environ["TRIPFLOW_ENV"] = "dev"
+# The embedding provider loads the developer's .env at import. Tests must
+# never construct the real network provider or spend real embedding requests.
+os.environ["TRIPFLOW_EMBEDDING_PROVIDER"] = "none"
+os.environ["TRIPFLOW_MAINTENANCE"] = "0"
 
 from src.trips import db as trip_db
 from src.trips.migrate import apply_migrations
@@ -148,7 +152,7 @@ async def _truncate(pool) -> None:
             async with conn.cursor() as cur:
                 await cur.execute("SET SESSION lock_wait_timeout=10")
                 await cur.execute("SET FOREIGN_KEY_CHECKS=0")
-                for t in ("outbox", "memory_items", "agent_turn_traces", "agent_tasks", "plugin_credentials", "plugin_user_state", "artifacts", "conversation_messages", "conversation_topics", "conversations", "auth_sessions", "travel_documents", "itinerary_items", "itinerary_days",
+                for t in ("outbox", "memory_merge_questions", "memory_suppressions", "memory_items", "agent_turn_traces", "agent_tasks", "plugin_credentials", "plugin_user_state", "artifacts", "conversation_messages", "conversation_topics", "conversations", "auth_sessions", "travel_documents", "itinerary_items", "itinerary_days",
                           "trips", "users"):
                     await cur.execute(f"TRUNCATE TABLE {t}")
                 await cur.execute("SET FOREIGN_KEY_CHECKS=1")

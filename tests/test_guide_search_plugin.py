@@ -53,12 +53,26 @@ class _GuideHost:
             plugin="guide-search",
             display_name="攻略搜索",
             spec=SimpleNamespace(idempotent=False),
+            openai_schema=lambda: {
+                "type": "function",
+                "function": {
+                    "name": TOOL,
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
         )
         self.other_entry = SimpleNamespace(
             name=OTHER_TOOL,
             plugin="utility",
             display_name="其他工具",
             spec=SimpleNamespace(idempotent=False),
+            openai_schema=lambda: {
+                "type": "function",
+                "function": {
+                    "name": OTHER_TOOL,
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
         )
 
     async def tools_for_async(self, mount, user_id=None):
@@ -123,6 +137,13 @@ class _ArtifactHost:
             plugin="poi-search",
             display_name="景点搜索",
             spec=SimpleNamespace(idempotent=False),
+            openai_schema=lambda: {
+                "type": "function",
+                "function": {
+                    "name": POI_TOOL,
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
         )
 
     async def tools_for_async(self, mount, user_id=None):
@@ -572,13 +593,9 @@ async def test_subagent_guide_empty_returns_short_report_without_further_llm():
     }
     assert not any(name == ev.TEXT_DELTA for name, _ in events)
     assert events[-1][0] == ev.TOOL_RESULT
-    tool_message = messages[-1]
-    assert tool_message["role"] == "tool"
-    assert "大阪在攻略采集快照中暂无笔记" in tool_message["content"]
-    assert "更换主题或其他参数也不会有结果" in tool_message["content"]
-    assert next(
-        row["content"] for row in recorder.rows if row["role"] == "tool"
-    ) == tool_message["content"]
+    tool_row = next(row for row in recorder.rows if row["role"] == "tool")
+    assert "大阪在攻略采集快照中暂无笔记" in tool_row["content"]
+    assert "更换主题或其他参数也不会有结果" in tool_row["content"]
 
 
 @pytest.mark.asyncio

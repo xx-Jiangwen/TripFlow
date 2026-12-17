@@ -1,4 +1,6 @@
 """Authentication API contracts."""
+import uuid
+
 import pytest
 from fastapi.testclient import TestClient
 from types import SimpleNamespace
@@ -120,7 +122,10 @@ async def test_register_login_me_logout_and_hash(trip_pool, trip_dsn, monkeypatc
     monkeypatch.setenv("TRIPFLOW_COOKIE_SECURE", "0")
     with _client_on_test_db(app, monkeypatch, trip_dsn) as client:
         headers = {"X-Requested-With": "XMLHttpRequest"}
-        payload = {"email": "auth-contract@example.com", "password": "correct horse battery"}
+        payload = {
+            "email": f"auth-contract-{uuid.uuid4()}@example.invalid",
+            "password": "correct horse battery",
+        }
         registered = client.post("/api/auth/register", json=payload, headers=headers)
         assert registered.status_code == 201, registered.text
         user_id = registered.json()["user_id"]

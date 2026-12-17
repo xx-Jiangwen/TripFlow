@@ -51,7 +51,7 @@ HTTP-level refusals stay as they are: login, CSRF, body shape, unknown conversat
 
 ## 2. Fence: late writes of a cancelled turn are refused by the database
 
-New migration `scripts/migrations/011_conversation_fence.sql`: `conversations.fence_turn INT NOT NULL DEFAULT 0`, with a comment saying what it is.
+New migration `scripts/migrations/014_conversation_fence.sql`: `conversations.fence_turn INT NOT NULL DEFAULT 0`, with a comment saying what it is.
 
 - `begin_turn` sets `fence_turn` to the new turn index in the transaction that inserts the user row (it already holds `FOR UPDATE` on that row).
 - A helper in `MySQLConversationStore` takes the conversation row `FOR SHARE` and compares `fence_turn` with the caller's turn index. Every turn-scoped write calls it first, in the same transaction, and raises `TurnFenced` on mismatch:

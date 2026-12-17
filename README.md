@@ -13,7 +13,7 @@
 | 景点 | OSM Nominatim + Overpass，多镜像容错；全部失败时降级并标注"降级数据" | 真实或降级 |
 | 攻略 | 规划器内部的本地攻略库 RAG | 真实 |
 | 行程规划 | LangGraph 编排：解析 → 检索 → 规划 → 校验 → 修订 | — |
-| 记忆 | 显式说出的偏好立即生效并可撤销；模型抽取的只进待确认列表；全局与行程两种作用域 | — |
+| 记忆 | 显式说出的偏好立即生效并可撤销；模型抽取的只进待确认列表；全局与行程两种作用域；过期自动归档、可恢复或彻底删除 | — |
 | 我的行程 | 在对话里确认后保存；行程卡片可锁机酒 | — |
 | 插件 | 内置 5 个；用户自定义只支持远程 MCP（表单创建、SSRF 校验、导出） | — |
 | 运行指标 | 每轮记录耗时、token、工具结果；`GET /api/agent/metrics` 与 `scripts/metrics_report.py` | — |
@@ -54,6 +54,62 @@
 6. **第三方工具输出是不可信数据。** 它只作为工具消息进入上下文，其中的指令不执行；记忆内容不发给第三方插件（评测为 0 次）。
 7. **行程规划保留原有的 LangGraph 编排**，作为子 Agent 被主 Agent 调用；交通检索在对话链路里改由交通子 Agent 走插件。
 
+## 记忆
+
+长期记忆由宿主代码写入：只有规则识别出的用户明确陈述能成为 `active`，模型只能提出 `proposed`，不会自动生效。`memory_items` 分全局（饮食、行动能力、常住地）和行程（同行、节奏、兴趣等）两种作用域。
+
+写入时按规范值（canonical key）比较，不比较原句。同一件事分四类处理：
+
+| 关系 | 含义 | 处理 |
+|---|---|---|
+| `same` | 同一个事实的不同说法（规范值相同） | 不新建，把新原话追加到原记忆的证据（最多 5 条） |
+| `compatible` | 同一主题但可以同时成立（如不吃海鲜与不吃牛肉） | 直接新建，不追问 |
+| `conflict` | 同一规范值但正反相反，或常住地/同行/节奏等单值属性出现不同值 | 先新建（默认两条都留），再用卡片问「改成新的 / 两条都留」 |
+| `unrelated` | 不同主题 | 新建 |
+
+用户明确纠错（「其实…了」「不再…了」「记错了」「纠正一下」「改成/改为」）时，宿主只归档同类别、同规范值且极性相反的那条旧记忆，再新建；没有匹配目标时不会误删。多值类别（饮食、行动能力、兴趣）中，规范值不同但极性相同且向量相似度达到 `same` 阈值时，会问「同一个意思吗？」（选项：同一个意思 / 两条都留）；低于阈值按兼容处理。向量不可用时只走确定性规则，不因相似度合并。
+
+记忆问题复用 `need_input` 卡片，但不暂停本轮回复；一次只保留一个问题，若 Turn Resolver 已在等用户回答，就不发记忆问题并保留两条，在追踪里记录 `skipped_resolver_pending`。回答是宿主处理，不调用模型：改成新的 → 归档旧条目；同一个意思 → 归档新条目并把新原话并入旧条目证据；两条都留、其他回复或不回复 → 两条都保留，问题只问一次。
+
+每轮实际生效的记忆随 SSE `memory_applied` 事件返回 `[{id, category, value, text}]`（`text` 是 `human_value`，如「不吃海鲜」），只要本轮应用了记忆就发送、不依赖「已记住」提示是否由宿主追加；前端按 id 渲染撤销卡片（如「已记住：不吃海鲜」）；撤销调用 `DELETE /api/memory/{id}`（软删除为 `archived`），只移除被撤销的那张卡片。
+
+匹配阈值在 `config/config.yaml` 的 `memory.semantic` 下（`near=0.40`、`same=0.86`），可用环境变量 `TRIPFLOW_SEMANTIC_NEAR`、`TRIPFLOW_SEMANTIC_SAME` 覆盖；`same=0.86` 来自 `--canonical` 的 row-6 子集网格（0.01 步长）。离线复现：
+
+```bash
+.venv/bin/python evals/run_memory_semantic_evals.py             # 原句向量
+.venv/bin/python evals/run_memory_semantic_evals.py --canonical # 规范短语向量
+.venv/bin/python evals/run_memory_statement_evals.py            # 76 条语句规则覆盖（48 基础 + 28 对抗）
+```
+
+### 模型辅助（Stage 2B）
+
+规则漏掉的显式陈述可以由模型解析：先经过确定性预过滤（第一人称/行程主语 + 个人事实线索），在规则没有产出时与 Turn Resolver **并发**调用快模型（JSON、temperature 0、purpose=`memory_parse`），不额外占用首字等待。模型只能给出 `{category, value, polarity, evidence}`；宿主强制校验类别白名单、规范值 schema、极性，并要求 `evidence` 是用户原话的逐字子串。**模型可以解析，但激活仍由规则门控在逐字用户引文上**；行动能力与宗教饮食等敏感类别尤其必须带原话引文，scope 永远由宿主按类别决定。无效输出或调用失败一律丢弃（后台抽取仍可提出 `proposed`）。
+
+写入时关系分类在窄带内运行：多值类别（饮食、行动能力、兴趣）、规范值不同、向量相似度 ≥ `near` 时，一次把新陈述与最多 3 条最近旧记忆交给快模型（purpose=`memory_relation`），逐条得到 `same | compatible | conflict` 与一句理由。映射与 2A 一致：`same` 问「同一个意思吗？」、`conflict` 问「改成新的 / 两条都留」、`compatible` 直接新建；任何结果都不静默合并或替换，失败/无效输出退回第 7 行（直接新建、不提问）。`memory.semantic.llm_parse` 与 `llm_relation` 控制两个开关（默认均为 `true`，环境变量 `TRIPFLOW_SEMANTIC_LLM_PARSE` / `TRIPFLOW_SEMANTIC_LLM_RELATION` 可覆盖），模型调用在轮次追踪中以 `memory_parse` / `memory_relation` purpose 记录 model、duration、status 与 token。
+
+离线复现 2B 门控（默认读录制输出，`--live --record` 才调用模型）：
+
+```bash
+.venv/bin/python evals/run_memory_llm_evals.py
+.venv/bin/python evals/run_memory_latency.py   # 测试后端 8781/8782，flag off/on 各 3 次
+```
+
+当前录制结果（`deepseek-v4.1-flash-1214`）：关系分类 35/36 = 97.2%（same 11/11、compatible 8/8、conflict 16/17；多值 17/18 = 94.4%；conflict→compatible 1 次，门控通过）；解析 b 行 19/20 = 95.0%、c 行误报 0/12、d 行负例误报 0/14（门控通过），预过滤 b 20/20、c 1/12、d 20/28。首字延迟（测试后端，主/Resolver 为瞬时 fake，仅解析调用真实模型）：flag off 中位数 19.7 ms，flag on 2166.9 ms（3 次：1981.1 / 2166.9 / 2252.4 ms）。
+
+### 压缩与遗忘（切片 1–4）
+
+- **行程生命周期**：`src/trips/lifecycle.py` 用规则把行程分成规划中 / 进行中 / 已结束，依据归档时间、手动结束、结束日期、出发后 14 天窗口（有排期时取最后排期日）和 180 天无更新。行程详情/列表带 `lifecycle_state`，可在行程页「标记为已结束」，也可以「恢复为进行中」（`POST /api/trips/{id}/activate`）；手动结束随后撤回时，按 `user_marked` 归档的记忆会由维护任务恢复（`trip_deleted` 不可恢复）。
+- **过期与归档**：`memory_items.expires_at`（迁移 `011_memory_expiry.sql`）按规则计算：行程结束的记忆 +30 天（删行程为 0 天）、无行程的 trip 记忆 +180 天、待确认 proposal +14 天，全局记忆不过期。读路径（`list_items(status=active|proposed)`、上下文召回）过滤已过期行，但不写入数据库；后台维护任务负责归档并写入 `evidence.forgotten`。
+- **恢复与彻底删除**：归档项在偏好页「已归档」区显示原因和时间，可恢复（`PATCH status: active`）；彻底删除调用 `DELETE /api/memory/{id}/purge`（`DELETE /api/memory/archived/purge` 清空已归档），MySQL 删除与 outbox `delete` 同一事务，ES worker 随后删除文档；归档超过 90 天的项由维护任务清理。`python -m src.memory.maintenance --reconcile-index --dry-run` 可打印 ES 中 MySQL 已不存在的文档数。
+- **上下文压缩**：`render_memory_context` 把同一类别超过 5 条的活跃记忆压成一行规范值摘要（如 `- [diet] 不吃 海鲜；不吃 辣`），未知规范值保留各自一行；`active_for_context` 的预算按渲染后的文本估算。
+- **精确合并与证据缩减**：维护任务按 `(category, canonical_key)` 合并重复的活跃记忆（全局跨行程、trip 限同一 `trip_id`），保留 `user_explicit` 且最早的，其他归档并记录 `merged_into`，引用合并到最多 5 条；超过 60 天未更新的记忆只保留最后 2 条证据引用。未知 key 永不合并。
+- **维护运行**：CLI `python -m src.memory.maintenance [--dry-run] [--user-id ID]`，幂等；后端 lifespan 启动后台任务，立即跑一次后每 24 小时一次，用 Redis 锁 `tripflow:memory:maintenance`（TTL 1 小时）去重。环境变量 `TRIPFLOW_MAINTENANCE` 默认开启，设为 `0` 或 `off` 关闭；测试套件与临时后端必须设置 `TRIPFLOW_MAINTENANCE=0`。切片 1–4 不改配置模型文件，也不调用聊天模型或 embedding。
+
+### 语义合并与忘记命令（切片 5–6）
+
+- **语义合并问题**：维护任务在过期/恢复/清理/精确合并之后，对多值类别（饮食、行动能力、兴趣）的活跃记忆用相似度找规范值不同的候选对（全局跨行程、trip 仅同 `trip_id`；每用户每次最多 `memory.semantic.merge_pairs_per_run` 对，默认 5，环境变量 `TRIPFLOW_SEMANTIC_MERGE_PAIRS_PER_RUN` 可覆盖；未知 key 不参与）。`--dry-run` 只打印候选对，不调用分类模型也不写问题；真实运行在 `llm_relation` 开启且配置了 LLM 时调用现有关系分类器，`same` / `conflict` 写入 `memory_merge_questions`（迁移 `012_memory_merge_questions.sql`），`compatible` 或失败/无效输出不建问题。一次聊天最多问一个问题：有 open 或超过 30 天的 asked 问题时在下一轮通过 `need_input` 卡片询问，标记 asked；下一轮不是回答则关闭卡片且 30 天内不再问。回答由宿主处理、无模型调用：「同一个意思」归档新条目并把它合并进旧条目；「保留旧的 / 保留新的」归档另一条；「两条都留」关闭问题且不删除。任一条目不再活跃时问题标 stale。
+- **忘记命令**：聊天规则只把精确类别词 `饮食 / 忌口 / 过敏`、`行动能力 / 腿脚`、`常住地 / 住址`、`同行 / 同伴`、`节奏 / 快慢`、`兴趣 / 爱好` 当作类别；只有在分句含有对应的遗忘或停止记录动词，且这些词直接跟在动词（可带一个「的」）之后，或直接跟在 `我的 / 关于 / 有关` 之后时才命中，`所有 / 全部` 也只在上述位置生效。命中遗忘动词（`忘掉 / 忘记 / 删掉 / 删除 / 清除 / 清空`）时为 `forget`，命中停止记录动词（`别再记 / 不要再记 / 以后别记 …`）时为 `never`；普通句子「帮我删掉不喜欢的景点」不会产生请求，疑问句与第三方请求也忽略。命中后先归档该类别所有 active/proposed 记忆（`evidence.forgotten.reason=user_requested`），`never` 还写入 `memory_suppressions`（迁移 `013_memory_suppressions.sql`），阻断规则写入、模型解析兜底和 `propose`；同轮该类别陈述也不写入。回复在 DONE 追加归档/不再记录条数与“我的偏好”提示。「可以记我的饮食了 / 恢复记录我的饮食」或偏好页「不再记录」区的「恢复记录」（`DELETE /api/memory/suppressions/{category}`）解除限制。切片 5–6 的测试全部使用 fake 模型/索引，维护 dry-run 不调用任何模型，不修改 `config/models.yaml`。
+
 ## 快速开始
 
 前置：Docker Desktop、Python 3.12、Node。
@@ -72,13 +128,16 @@ cp .env.example .env        # 填 DASHSCOPE_API_KEY
 ## 测试与评测
 
 ```bash
-.venv/bin/python -m pytest tests -q            # 后端：812 通过，3 跳过
-cd frontend && npm test && npm run build       # 前端：45 个测试
+.venv/bin/python -m pytest tests -q            # 后端：1127 通过，23 跳过（无 Key 时跳过真实模型测试）
+cd frontend && npm test && npm run build       # 前端：48 个测试
 
 .venv/bin/python -m evals.run_step3b_evals     # 离线评测（录制的模型响应，不花钱）
 .venv/bin/python -m evals.run_evals_multiagent # 多 Agent 场景
 .venv/bin/python -m evals.run_evals            # 旧机酒比价链路基线
 ```
+
+真实 token 基准（会消耗模型额度，禁止放进 CI）：`.venv/bin/python scripts/bench_turns.py --base-url http://127.0.0.1:8010 --cleanup`
+离线提示词预算对照（不调用模型）：`.venv/bin/python scripts/prompt_budget_report.py`
 
 `run_step3b_evals` 的结果：路由 15/15、话题归属 100%、出发地与目的地 15/15、歧义处理 6/6、已确认字段被误改 0 次、记忆外泄到第三方插件 0 次。
 

@@ -307,6 +307,22 @@ plan → validate ─┬─ passed ───────────────
 `/api/agent/chat` 的长期记忆注入混为一谈。当前新链路会在稳定前缀注入 active
 `memory_items`，并禁止第三方插件参数携带这些值。
 
+长期记忆写入契约（Stage 2A/2B）：
+
+- 只有宿主规则能把一条记忆写成 `active`；模型 `memory_propose` 只能写 `proposed`。Stage 2B 中快模型可对规则漏掉的显式陈述做解析兜底，但必须通过宿主 schema 校验、且 `evidence` 是用户原话的逐字连续子串；激活仍规则门控在这段逐字引文上，敏感类别（行动能力、宗教饮食）无引文即丢弃，scope 由 `default_scope(category)` 决定。
+- 写入按 `canonical_key(category, value)` 比较；旧整句行尽量从原值推导 key，推导不出视为 unknown，按不同值处理，不静默合并。
+- 决策表：规范值相同 → `same`（追加证据）；同一规范值极性相反且无纠错提示 → `conflict`；明确纠错且找到相反极性目标 → 仅归档目标后新建；单值类别不同值 → `conflict`；多值类别同极性、不同值且相似度 ≥ `memory.semantic.same` → 问「同一个意思吗？」；其余 → `compatible` 新建。新条目总在提问前创建。
+- Stage 2B 关系分类带：多值类别、规范值不同、相似度 ≥ `memory.semantic.near`（任意极性），一次最多列 3 条最近旧记忆；模型逐条给出 `same|compatible|conflict`+一句理由。`same` → 同一个意思问题，`conflict` → 改成新的问题，`compatible` → 静默新建；失败/无效输出退回 row 7（新建、不提问）。任何情况都不静默合并或替换。
+- 解析兜底先经过确定性预过滤（第一人称/行程主语 + 个人事实线索且规则无产出），与 Turn Resolver 并发；JSON、temperature 0。模型调用以 purpose `memory_parse` / `memory_relation` 写入轮次追踪的 LLM span（model、duration、status、tokens）。开关是 `memory.semantic.llm_parse` 与 `llm_relation`（默认 true，环境变量 `TRIPFLOW_SEMANTIC_LLM_PARSE` / `TRIPFLOW_SEMANTIC_LLM_RELATION` 可覆盖）；关闭时回到 2A 行为。
+- 过期规则（slice 1）：`memory_items.expires_at` 由 `src/memory/expiry.py` 计算；active global 不过期，trip 记忆随 `trip_lifecycle`（归档 0 天、其他结束原因 +30 天；无 trip_id +180 天），proposed +14 天。读 `status=active|proposed` 时过滤 `expires_at <= NOW()` 但不回写；维护任务负责写入 `status=archived` 与 `evidence.forgotten={reason,at,trip_id}`；编辑 active 行的 scope/trip_id/status 会重算 expires_at（改到 global 清除过期）。
+- 恢复/彻底删除（slice 2）：`PATCH /api/memory/{id}` `{status:"active"}` 恢复并清除 `forgotten`；`DELETE /api/memory/{id}/purge` 与 `DELETE /api/memory/archived/purge` 在同一事务删除 MySQL 行并写 outbox `op=delete`；归档超过 90 天由维护清理；`reconcile_memory_index` 删除 ES 中 MySQL 已不存在的 memory 文档。`POST /api/trips/{id}/end` 标记结束，`POST /api/trips/{id}/activate` 恢复 active 并刷新该行程记忆过期；`user_marked` 归档可随状态恢复还原，`trip_deleted` 永不还原。
+- 压缩与合并（slice 3–4）：`render_memory_context` 对 >5 条同类别活跃记忆输出规范值摘要，预算按渲染文本估算；维护任务合并 `(category, canonical_key)` 相同的活跃重复项（保留 explicit 且最早，其他归档 `merged_into`，引用最多 5 条），并在 60 天未更新后只留最后 2 条引用；key 为 unknown 永不合并。
+- 维护开关：`TRIPFLOW_MAINTENANCE` 默认开，`0`/`off` 关闭（测试与临时后端强制关闭）；维护 CLI 与进程内 24h 循环不调用模型。
+- 语义合并（slice 5）：维护任务按 `memory.semantic.merge_pairs_per_run`（默认 5）查找多值类别中同类别/同作用域桶、不同规范 key、相似度 ≥ `near` 的候选对；`--dry-run` 只输出候选对、不调用模型不写问题。真实运行用现有关系分类器，`same`/`conflict` 写 `memory_merge_questions`（`open`→`asked`→`resolved|dismissed|stale`），`compatible`/失败/无效输出不建问题；已存在行永不新建重复问题。每轮最多一个记忆问题，open 或超过 30 天的 asked 通过 `need_input` 询问；回答为宿主动作无模型调用，条目失效标 stale。
+- 忘记与抑制（slice 6）：`forget_requests` 识别 forget/never 命令，归档对应类别 active/proposed 记忆并写 `evidence.forgotten={reason:"user_requested",...}`；never 写 `memory_suppressions` 并在 `apply_explicit_detailed`、`propose`、解析兜底三条写路径阻断；同轮被请求类别的显式/解析陈述不写。`unsuppress_categories` 与 `DELETE /api/memory/suppressions/{category}` 解除抑制；偏好页列出被抑制类别。
+- 记忆问题复用 `pending_need_input`（`kind: "memory"`），不暂停本轮，且不与 Turn Resolver 问题互相覆盖。回答由宿主处理、无模型调用；「改成新的」归档旧条目，「同一个意思」归档新条目并把新原话追加到旧条目证据（最多 5 条），其余保留两条。
+- 记忆召回/写入的向量文本来自规范短语 `canonical_phrase(category, value)`（如 `饮食 不吃 海鲜`、`节奏 慢`）；向量不可用时退回确定性规则。
+
 ### 4.1 Phase 1 新增字段（已接入）
 
 | 字段 | 类型 | 说明 |
@@ -594,6 +610,7 @@ ToolOutcome {
 | `artifact` | `{id, renderer, title, data, provenance}` |
 | `progress` | `{call_id, steps}` |
 | `need_input` | `{question, options[], field?}` |
+| `memory_applied` | `[{id, category, value, text}]` — 本轮生效（新建或追加证据）的记忆，`text` 为 `human_value(category, value)`（如「不吃海鲜」）；只要应用了记忆就发送，不依赖已记住提示是否追加；前端每条渲染一张撤销卡片，显示「已记住：`text`」；回答记忆问题的宿主轮次不产生新卡片 |
 | `confirm_required` | `{call_id, plugin, tool, args, description}` |
 | `auth_required` | `{plugin, display_name}` |
 | `done` | `{reason: completed\|need_input\|confirm\|max_steps\|deadline\|interrupted\|stopped}` |

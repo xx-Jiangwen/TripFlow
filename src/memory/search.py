@@ -6,9 +6,19 @@ import asyncio
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Literal
+
+from src.memory.embedding import (
+    EmbeddingEnricher,
+    EmbeddingProvider,
+    EmbeddingUnavailable,
+    embed_with_trace,
+    embedding_config,
+)
+from src.memory.rules import embedding_text
 
 logger = logging.getLogger("tripflow")
 
@@ -19,6 +29,42 @@ FALLBACK_ANALYZER = "cjk"
 
 class SearchUnavailable(RuntimeError):
     """Elasticsearch cannot answer a history/memory query right now."""
+
+
+OutboxFailureKind = Literal["unavailable", "rejected"]
+
+
+def classify_outbox_failure(exc: BaseException) -> OutboxFailureKind:
+    """Classify an outbox failure by exception type, never by message text.
+
+    Unavailable failures are safe to retry without consuming an attempt.
+    Anything ambiguous is treated as unavailable: losing a row is worse than
+    retrying a bad one.
+    """
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return "rejected" if 400 <= status < 500 else "unavailable"
+
+    try:
+        from elasticsearch import exceptions as es_errors
+    except ImportError:  # pragma: no cover - dependency is declared
+        es_errors = None
+
+    if es_errors is not None:
+        # SerializationError inherits TransportError, so check it first.
+        if isinstance(exc, es_errors.SerializationError):
+            return "rejected"
+        if isinstance(exc, es_errors.ApiError):
+            # An ApiError without a status code is ambiguous.
+            return "unavailable"
+        if isinstance(exc, es_errors.TransportError):
+            return "unavailable"
+
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return "unavailable"
+    if isinstance(exc, (ValueError, TypeError, KeyError, UnicodeError, OverflowError)):
+        return "rejected"
+    return "unavailable"
 
 
 def _json(value: Any) -> Any:
@@ -72,7 +118,21 @@ def index_config() -> dict[str, float | int]:
     }
 
 
-def mapping_for(aggregate: str, tokenizer: str = IK_ANALYZER) -> dict[str, Any]:
+def _embedding_field(dimensions: int) -> dict[str, Any]:
+    return {
+        "type": "dense_vector",
+        "dims": int(dimensions),
+        "index": True,
+        "similarity": "cosine",
+    }
+
+
+def mapping_for(
+    aggregate: str,
+    tokenizer: str = IK_ANALYZER,
+    *,
+    embedding_dimensions: int | None = None,
+) -> dict[str, Any]:
     settings = {
         "number_of_shards": 1,
         "number_of_replicas": 0,
@@ -107,6 +167,11 @@ def mapping_for(aggregate: str, tokenizer: str = IK_ANALYZER) -> dict[str, Any]:
             "updated_at": {"type": "date"},
         }
     elif aggregate == "memory_items":
+        dims = (
+            int(embedding_dimensions)
+            if embedding_dimensions is not None
+            else int(embedding_config()["dimensions"])
+        )
         properties = {
             "user_id": {"type": "keyword"},
             "memory_id": {"type": "keyword"},
@@ -117,6 +182,7 @@ def mapping_for(aggregate: str, tokenizer: str = IK_ANALYZER) -> dict[str, Any]:
             "status": {"type": "keyword"},
             "source": {"type": "keyword"},
             "updated_at": {"type": "date"},
+            "embedding": _embedding_field(dims),
         }
     else:
         raise ValueError(aggregate)
@@ -166,13 +232,15 @@ def document_for(aggregate: str, row: dict[str, Any]) -> dict[str, Any]:
             "updated_at": row.get("updated_at"),
         }
     if aggregate == "memory_items":
+        value = _json(row.get("value"))
         return {
             "user_id": row["user_id"],
             "memory_id": row["id"],
             "scope": row["scope"],
             "trip_id": row.get("trip_id"),
             "category": row["category"],
-            "content": f"{row['category']} {json.dumps(_json(row.get('value')), ensure_ascii=False)}",
+            # Canonical phrase (2A.2): 饮食 不吃 海鲜, 节奏 慢, 同行 老人...
+            "content": embedding_text(row["category"], value),
             "status": row["status"],
             "source": row["source"],
             "updated_at": row.get("updated_at"),
@@ -182,10 +250,22 @@ def document_for(aggregate: str, row: dict[str, Any]) -> dict[str, Any]:
 
 class ElasticSearchIndex:
     def __init__(self, client: Any = None, *, names: dict[str, str] | None = None,
-                 tokenizer: str = IK_ANALYZER):
+                 tokenizer: str = IK_ANALYZER,
+                 embedding_dimensions: int | None = None,
+                 embedding_provider: EmbeddingProvider | None = None,
+                 rrf_supported: bool | None = None):
         self.client = client
         self.names = names or index_names()
         self.tokenizer = tokenizer
+        self.embedding_dimensions = int(
+            embedding_dimensions
+            if embedding_dimensions is not None
+            else embedding_config()["dimensions"]
+        )
+        self.embedding_provider = embedding_provider
+        self.rrf_supported = rrf_supported
+        self.last_recall_mode: str | None = None
+        self._embedding_unavailable = False
         self._initialized = False
 
     @property
@@ -206,7 +286,12 @@ class ElasticSearchIndex:
             if not await self.es.indices.exists(index=name):
                 try:
                     await self.es.indices.create(
-                        index=name, **mapping_for(aggregate, self.tokenizer),
+                        index=name,
+                        **mapping_for(
+                            aggregate,
+                            self.tokenizer,
+                            embedding_dimensions=self.embedding_dimensions,
+                        ),
                     )
                 except Exception:
                     if self.tokenizer != FALLBACK_ANALYZER:
@@ -215,12 +300,49 @@ class ElasticSearchIndex:
                         )
                         await self.es.indices.create(
                             index=name,
-                            **mapping_for(aggregate, FALLBACK_ANALYZER),
+                            **mapping_for(
+                                aggregate,
+                                FALLBACK_ANALYZER,
+                                embedding_dimensions=self.embedding_dimensions,
+                            ),
                         )
                         self.tokenizer = FALLBACK_ANALYZER
                     else:
                         raise
+            elif aggregate == "memory_items":
+                await self._ensure_embedding_mapping(name)
         self._initialized = True
+
+    async def _ensure_embedding_mapping(self, index: str) -> None:
+        """Add embedding to an existing memory index; never recreate it."""
+        get_mapping = getattr(self.es.indices, "get_mapping", None)
+        if get_mapping is None:
+            return
+        response = await get_mapping(index=index)
+        node = (response or {}).get(index)
+        if node is None and isinstance(response, dict) and response:
+            node = next(iter(response.values()))
+        properties = (((node or {}).get("mappings") or {}).get("properties") or {})
+        existing = properties.get("embedding")
+        if existing:
+            if not isinstance(existing, dict) or existing.get("type") != "dense_vector":
+                raise RuntimeError(
+                    "memory_items.embedding has an incompatible mapping; reindex"
+                )
+            existing_dims = existing.get("dims")
+            if existing_dims is not None and int(existing_dims) != self.embedding_dimensions:
+                raise RuntimeError(
+                    "memory_items.embedding dimensions mismatch "
+                    f"(existing {existing_dims}, configured {self.embedding_dimensions}); "
+                    "reindex the memory_items index"
+                )
+            return
+        await self.es.indices.put_mapping(
+            index=index,
+            properties={
+                "embedding": _embedding_field(self.embedding_dimensions),
+            },
+        )
 
     async def upsert(self, aggregate: str, aggregate_id: str,
                      document: dict[str, Any]) -> None:
@@ -303,42 +425,345 @@ class ElasticSearchIndex:
             raise SearchUnavailable("topic index unavailable") from exc
         return [dict(hit.get("_source") or {}) for hit in response["hits"]["hits"]]
 
+    def _memory_filters(self, user_id: str) -> list[dict[str, Any]]:
+        return [
+            {"term": {"user_id": user_id}},
+            {"term": {"status": "active"}},
+        ]
+
+    @staticmethod
+    def _memory_ids(response: dict[str, Any]) -> list[str]:
+        return [
+            str((hit.get("_source") or {}).get("memory_id"))
+            for hit in ((response or {}).get("hits") or {}).get("hits") or []
+            if (hit.get("_source") or {}).get("memory_id")
+        ]
+
+    @staticmethod
+    def _fuse_rankings(rankings: list[list[str]], limit: int) -> list[str]:
+        scores: dict[str, float] = {}
+        first_seen: dict[str, int] = {}
+        order = 0
+        for ranking in rankings:
+            for rank, memory_id in enumerate(dict.fromkeys(ranking), start=1):
+                scores[memory_id] = scores.get(memory_id, 0.0) + 1.0 / (60 + rank)
+                if memory_id not in first_seen:
+                    first_seen[memory_id] = order
+                    order += 1
+        return sorted(
+            scores,
+            key=lambda memory_id: (-scores[memory_id], first_seen[memory_id]),
+        )[:limit]
+
+    async def _embed_memory_query(self, query: str) -> list[float] | None:
+        provider = self.embedding_provider
+        if provider is None or not query.strip():
+            return None
+        try:
+            if int(provider.dimensions) != self.embedding_dimensions:
+                raise EmbeddingUnavailable("embedding dimensions differ from the index")
+            vectors = await embed_with_trace(provider, [query])
+            if (
+                len(vectors) != 1
+                or len(vectors[0]) != self.embedding_dimensions
+            ):
+                raise EmbeddingUnavailable("embedding query returned the wrong shape")
+            self._embedding_unavailable = False
+            return vectors[0]
+        except EmbeddingUnavailable as exc:
+            if not self._embedding_unavailable:
+                logger.warning(
+                    "[search] embedding recall unavailable; using BM25: %s",
+                    type(exc).__name__,
+                )
+                self._embedding_unavailable = True
+            return None
+
+    async def _bm25_memory_response(
+        self,
+        index: str,
+        user_id: str,
+        query_text: str,
+        size: int,
+    ) -> dict[str, Any]:
+        return await self.es.search(
+            index=index,
+            query={
+                "bool": {
+                    "filter": self._memory_filters(user_id),
+                    "must": [{"match": {"content": {"query": query_text}}}],
+                },
+            },
+            size=size,
+        )
+
+    async def _knn_memory_response(
+        self,
+        index: str,
+        user_id: str,
+        vector: list[float],
+        size: int,
+    ) -> dict[str, Any]:
+        return await self.es.search(
+            index=index,
+            knn={
+                "field": "embedding",
+                "query_vector": vector,
+                "k": size,
+                "num_candidates": max(size * 2, 50),
+                "filter": {
+                    "bool": {"filter": self._memory_filters(user_id)},
+                },
+            },
+            size=size,
+        )
+
     async def relevant_memory_ids(self, user_id: str, query: str,
                                   limit: int = 12) -> list[str]:
         try:
             await self.ensure_indices()
+        except Exception as exc:  # noqa: BLE001
+            raise SearchUnavailable("memory index unavailable") from exc
+        vector = await self._embed_memory_query(query)
+        index = self.names["memory_items"]
+        filters = self._memory_filters(user_id)
+        try:
+            if vector is not None and self.rrf_supported is not False:
+                window = max(limit * 4, 50)
+                try:
+                    response = await self.es.search(
+                        index=index,
+                        retriever={
+                            "rrf": {
+                                "retrievers": [
+                                    {
+                                        "standard": {
+                                            "query": {
+                                                "bool": {
+                                                    "filter": filters,
+                                                    "must": [
+                                                        {"match": {"content": {"query": query}}},
+                                                    ],
+                                                },
+                                            },
+                                        },
+                                    },
+                                    {
+                                        "knn": {
+                                            "field": "embedding",
+                                            "query_vector": vector,
+                                            "k": window,
+                                            "num_candidates": max(window * 2, 50),
+                                            "filter": {
+                                                "bool": {"filter": filters},
+                                            },
+                                        },
+                                    },
+                                ],
+                                "rank_constant": 60,
+                                "rank_window_size": window,
+                            },
+                        },
+                        size=limit,
+                    )
+                    self.rrf_supported = True
+                    self.last_recall_mode = "rrf"
+                    return self._memory_ids(response)
+                except Exception:
+                    if self.rrf_supported is None:
+                        self.rrf_supported = False
+                    else:
+                        raise
+
+            if vector is not None:
+                window = max(limit * 4, 50)
+                bm25_response = await self._bm25_memory_response(
+                    index, user_id, query, window,
+                )
+                knn_response = await self._knn_memory_response(
+                    index, user_id, vector, window,
+                )
+                self.last_recall_mode = "client_side_rrf"
+                return self._fuse_rankings(
+                    [self._memory_ids(bm25_response), self._memory_ids(knn_response)],
+                    limit,
+                )
+
+            response = await self._bm25_memory_response(index, user_id, query, limit)
+            self.last_recall_mode = "bm25"
+            return self._memory_ids(response)
+        except Exception as exc:  # noqa: BLE001
+            raise SearchUnavailable("memory index unavailable") from exc
+
+    async def find_similar_memory(
+        self,
+        user_id: str,
+        text: str,
+        *,
+        category: str,
+        scope: str,
+        trip_id: str | None,
+        k: int = 3,
+    ) -> list[tuple[str, float]] | None:
+        """Active memories of one category/scope nearest to a canonical phrase.
+
+        Returns ``None`` when vectors are unavailable.  Elasticsearch cosine
+        kNN exposes ``_score = (1 + cosine) / 2``; convert back so thresholds
+        are expressed in cosine similarity, matching the offline eval.
+        """
+        if self.embedding_provider is None or int(k) <= 0:
+            return None
+        try:
+            await self.ensure_indices()
+        except Exception as exc:  # noqa: BLE001
+            raise SearchUnavailable("memory index unavailable") from exc
+        vector = await self._embed_memory_query(text)
+        if vector is None:
+            return None
+        return await self._knn_memory_hits(
+            user_id, vector, category=category, scope=scope,
+            trip_id=trip_id, k=k,
+        )
+
+    async def _knn_memory_hits(
+        self,
+        user_id: str,
+        vector: list[float],
+        *,
+        category: str,
+        scope: str,
+        trip_id: str | None,
+        k: int,
+    ) -> list[tuple[str, float]]:
+        filters: list[dict[str, Any]] = [
+            {"term": {"user_id": user_id}},
+            {"term": {"status": "active"}},
+            {"term": {"category": category}},
+            {"term": {"scope": scope}},
+        ]
+        if scope == "trip":
+            filters.append({"term": {"trip_id": trip_id}})
+        index = self.names["memory_items"]
+        try:
             response = await self.es.search(
-                index=self.names["memory_items"],
-                query={
-                    "bool": {
-                        "filter": [
-                            {"term": {"user_id": user_id}},
-                            {"term": {"status": "active"}},
-                        ],
-                        "must": [{"match": {"content": {"query": query}}}],
-                    },
+                index=index,
+                knn={
+                    "field": "embedding",
+                    "query_vector": vector,
+                    "k": int(k),
+                    "num_candidates": max(int(k) * 10, 50),
+                    "filter": {"bool": {"filter": filters}},
                 },
-                size=limit,
+                _source=["memory_id"],
+                size=int(k),
             )
         except Exception as exc:  # noqa: BLE001
             raise SearchUnavailable("memory index unavailable") from exc
-        return [
-            str((hit.get("_source") or {}).get("memory_id"))
-            for hit in response["hits"]["hits"]
-            if (hit.get("_source") or {}).get("memory_id")
-        ]
+        results: list[tuple[str, float]] = []
+        for hit in ((response or {}).get("hits") or {}).get("hits") or []:
+            memory_id = str((hit.get("_source") or {}).get("memory_id") or "")
+            if not memory_id:
+                continue
+            raw_score = hit.get("_score")
+            if raw_score is None:
+                similarity = 0.0
+            else:
+                similarity = max(-1.0, min(1.0, 2.0 * float(raw_score) - 1.0))
+            results.append((memory_id, similarity))
+        results.sort(key=lambda item: -item[1])
+        return results[:int(k)]
+
+    async def find_similar_memory_batch(
+        self,
+        user_id: str,
+        texts: list[str],
+        *,
+        category: str,
+        scope: str,
+        trip_id: str | None,
+        k: int = 3,
+    ) -> dict[str, list[tuple[str, float]]] | None:
+        """Embed phrases in chunks of 10 and run one kNN per vector.
+
+        Returns a phrase->hits mapping; ``None`` when vectors are unavailable.
+        """
+        if self.embedding_provider is None or int(k) <= 0:
+            return None
+        unique = list(dict.fromkeys(
+            phrase for phrase in texts if isinstance(phrase, str) and phrase.strip()
+        ))
+        if not unique:
+            return {}
+        try:
+            await self.ensure_indices()
+        except Exception as exc:  # noqa: BLE001
+            raise SearchUnavailable("memory index unavailable") from exc
+        provider = self.embedding_provider
+        if int(provider.dimensions) != self.embedding_dimensions:
+            logger.warning("[search] embedding dimensions differ from the index")
+            return None
+        vectors: list[list[float]] = []
+        for start in range(0, len(unique), 10):
+            chunk = unique[start:start + 10]
+            try:
+                batch = await embed_with_trace(provider, chunk)
+            except EmbeddingUnavailable as exc:
+                logger.warning(
+                    "[search] embedding batch unavailable: %s", type(exc).__name__,
+                )
+                return None
+            if (
+                len(batch) != len(chunk)
+                or any(len(vector) != self.embedding_dimensions for vector in batch)
+            ):
+                logger.warning("[search] embedding batch returned the wrong shape")
+                return None
+            vectors.extend(batch)
+        result: dict[str, list[tuple[str, float]]] = {}
+        for phrase, vector in zip(unique, vectors):
+            result[phrase] = await self._knn_memory_hits(
+                user_id, vector, category=category, scope=scope,
+                trip_id=trip_id, k=k,
+            )
+        return result
 
     async def close(self) -> None:
         if self.client is not None and hasattr(self.client, "close"):
             await self.client.close()
 
+    async def ping(self) -> bool:
+        return bool(await self.es.ping())
+
+    async def list_memory_ids(self) -> list[str]:
+        """Return every memory document id currently present in ES."""
+        await self.ensure_indices()
+        index = self.names["memory_items"]
+        try:
+            response = await self.es.search(
+                index=index,
+                query={"match_all": {}},
+                _source=["memory_id"],
+                size=10000,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise SearchUnavailable("memory index unavailable") from exc
+        ids: list[str] = []
+        for hit in ((response or {}).get("hits") or {}).get("hits") or []:
+            source = hit.get("_source") or {}
+            memory_id = source.get("memory_id") or hit.get("_id")
+            if memory_id:
+                ids.append(str(memory_id))
+        return ids
+
 
 class OutboxWorker:
-    """Polling worker with bounded retries and an observable health flag."""
+    """Polling worker with rejection retries and an outage circuit breaker."""
 
     def __init__(self, pool: Any, search: ElasticSearchIndex, *,
                  interval_s: float = 0.4, max_attempts: int = 8,
-                 batch_size: int = 50):
+                 batch_size: int = 50,
+                 clock: Callable[[], float] | None = None,
+                 embedding_provider: EmbeddingProvider | None = None):
         self.pool = pool
         self.search = search
         self.interval_s = interval_s
@@ -346,10 +771,23 @@ class OutboxWorker:
         self.batch_size = batch_size
         self.healthy = True
         self.last_error: str | None = None
+        self._clock = clock
+        self._health_check_delay = 1.0
+        self._next_health_check: float | None = None
+        self._last_dead_count: int | None = None
+        provider = (
+            embedding_provider
+            if embedding_provider is not None
+            else getattr(search, "embedding_provider", None)
+        )
+        self._embedding_enricher = EmbeddingEnricher(provider)
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
         self._processing = 0
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
 
     async def start(self) -> None:
         if self._task is None:
@@ -388,7 +826,6 @@ class OutboxWorker:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                self.healthy = False
                 self.last_error = f"{type(exc).__name__}: {exc}"[:2000]
                 logger.warning("[search] outbox worker tick failed: %s", type(exc).__name__)
             try:
@@ -397,21 +834,90 @@ class OutboxWorker:
                 pass
             self._wake.clear()
 
-    async def process_once(self) -> int:
+    def _observe_dead_count(self, count: int) -> None:
+        if self._last_dead_count == 0 and count > 0:
+            logger.error("[search] outbox dead rows detected: count=%s", count)
+        self._last_dead_count = count
+
+    async def _dead_count(self) -> int:
         async with self.pool.acquire() as conn:
             try:
                 async with conn.cursor() as cur:
                     await cur.execute(
-                        "SELECT id, aggregate, aggregate_id, op FROM outbox "
+                        "SELECT COUNT(*) AS n FROM outbox "
+                        "WHERE processed_at IS NULL AND attempts >= %s",
+                        (self.max_attempts,),
+                    )
+                    row = await cur.fetchone()
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
+        return int((row or {}).get("n") or 0)
+
+    def _open_breaker(self, exc: BaseException) -> None:
+        self.last_error = f"{type(exc).__name__}: {exc}"[:2000]
+        if self.healthy:
+            self.healthy = False
+            self._health_check_delay = 1.0
+            self._next_health_check = self._now() + self._health_check_delay
+            logger.warning(
+                "[search] outbox index unavailable; circuit opened: %s",
+                type(exc).__name__,
+            )
+        else:
+            self._health_check_delay = min(30.0, self._health_check_delay * 2)
+            self._next_health_check = self._now() + self._health_check_delay
+
+    async def _health_check(self) -> bool:
+        try:
+            healthy = await self.search.ping()
+        except Exception as exc:  # noqa: BLE001 - keep the circuit open
+            self._open_breaker(exc)
+            return False
+        if not healthy:
+            self._open_breaker(ConnectionError("elasticsearch ping returned false"))
+            return False
+        if not self.healthy:
+            self.healthy = True
+            self.last_error = None
+            logger.warning("[search] outbox index recovered; circuit closed")
+        self._health_check_delay = 1.0
+        self._next_health_check = None
+        return True
+
+    async def process_once(self) -> int:
+        if not self.healthy:
+            now = self._now()
+            if self._next_health_check is not None and now < self._next_health_check:
+                return 0
+            if not await self._health_check():
+                return 0
+
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT id, aggregate, aggregate_id, op, attempts FROM outbox "
                         "WHERE processed_at IS NULL AND attempts < %s "
                         "ORDER BY id LIMIT %s FOR UPDATE SKIP LOCKED",
                         (self.max_attempts, self.batch_size),
                     )
                     rows = list(await cur.fetchall())
+                    await cur.execute(
+                        "SELECT COUNT(*) AS n FROM outbox "
+                        "WHERE processed_at IS NULL AND attempts >= %s",
+                        (self.max_attempts,),
+                    )
+                    dead = await cur.fetchone()
                 await conn.commit()
             except BaseException:
                 await conn.rollback()
                 raise
+
+        self._observe_dead_count(int((dead or {}).get("n") or 0))
+        if not rows:
+            return 0
 
         for row in rows:
             self._processing += 1
@@ -431,25 +937,44 @@ class OutboxWorker:
                         raise
                 self.healthy = True
                 self.last_error = None
-            except Exception as exc:  # noqa: BLE001 - retry later, bounded by attempts
+            except Exception as exc:  # noqa: BLE001 - classified below
                 message = f"{type(exc).__name__}: {exc}"[:2000]
-                async with self.pool.acquire() as conn:
-                    try:
-                        async with conn.cursor() as cur:
-                            await cur.execute(
-                                "UPDATE outbox SET attempts=attempts+1, last_error=%s "
-                                "WHERE id=%s",
-                                (message, row["id"]),
-                            )
-                        await conn.commit()
-                    except BaseException:
-                        await conn.rollback()
-                        raise
-                self.healthy = False
                 self.last_error = message
-                logger.warning(
-                    "[search] outbox %s failed: %s", row["id"], type(exc).__name__,
-                )
+                failure = classify_outbox_failure(exc)
+                if failure == "rejected":
+                    becomes_dead = int(row.get("attempts") or 0) + 1 >= self.max_attempts
+                    async with self.pool.acquire() as conn:
+                        try:
+                            async with conn.cursor() as cur:
+                                await cur.execute(
+                                    "UPDATE outbox SET attempts=attempts+1, last_error=%s "
+                                    "WHERE id=%s",
+                                    (message, row["id"]),
+                                )
+                            await conn.commit()
+                        except BaseException:
+                            await conn.rollback()
+                            raise
+                    if becomes_dead:
+                        self._observe_dead_count(await self._dead_count())
+                    logger.warning(
+                        "[search] outbox %s rejected: %s",
+                        row["id"], type(exc).__name__,
+                    )
+                else:
+                    async with self.pool.acquire() as conn:
+                        try:
+                            async with conn.cursor() as cur:
+                                await cur.execute(
+                                    "UPDATE outbox SET last_error=%s WHERE id=%s",
+                                    (message, row["id"]),
+                                )
+                            await conn.commit()
+                        except BaseException:
+                            await conn.rollback()
+                            raise
+                    self._open_breaker(exc)
+                    break
             finally:
                 self._processing -= 1
         return len(rows)
@@ -464,6 +989,8 @@ class OutboxWorker:
         if document is None:
             await self.search.delete(aggregate, aggregate_id)
             return
+        if aggregate == "memory_items":
+            document = await self._embedding_enricher.enrich(document)
         await self.search.upsert(aggregate, aggregate_id, document)
 
     async def _load_document(self, aggregate: str, aggregate_id: str) -> dict[str, Any] | None:

@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { ArrowLeft, CalendarDays, Luggage, MapPin } from '@lucide/vue'
 import { apiRequest } from '../../api/client'
-import { groupTrips, type TripOrigin } from '../../utils/trips'
+import { groupTrips, lifecycleLabel, type TripOrigin } from '../../utils/trips'
 
 interface Trip {
   trip_id: string
@@ -12,6 +12,8 @@ interface Trip {
   end_date?: string | null
   notes?: string | null
   origin: TripOrigin
+  status?: string
+  lifecycle_state?: 'planning' | 'ongoing' | 'ended' | null
   version: number
   created_at: string
   updated_at: string
@@ -83,6 +85,34 @@ async function openTrip(trip: Trip) {
   }
 }
 
+async function markEnded(trip: TripDetail) {
+  if (trip.lifecycle_state === 'ended') return
+  try {
+    const updated = await apiRequest<TripDetail>(
+      `/api/trips/${encodeURIComponent(trip.trip_id)}/end?expected_version=${trip.version}`,
+      { method: 'POST' },
+    )
+    selected.value = { ...trip, ...updated }
+    trips.value = trips.value.map((row) => (row.trip_id === trip.trip_id ? { ...row, ...updated } : row))
+  } catch (exc) {
+    error.value = exc instanceof Error ? exc.message : '操作失败'
+  }
+}
+
+async function activateTrip(trip: TripDetail) {
+  if (trip.status !== 'ended') return
+  try {
+    const updated = await apiRequest<TripDetail>(
+      `/api/trips/${encodeURIComponent(trip.trip_id)}/activate?expected_version=${trip.version}`,
+      { method: 'POST' },
+    )
+    selected.value = { ...trip, ...updated }
+    trips.value = trips.value.map((row) => (row.trip_id === trip.trip_id ? { ...row, ...updated } : row))
+  } catch (exc) {
+    error.value = exc instanceof Error ? exc.message : '操作失败'
+  }
+}
+
 onMounted(loadTrips)
 </script>
 
@@ -100,7 +130,16 @@ onMounted(loadTrips)
     </header>
     <header v-else class="page-header detail-header">
       <button type="button" class="back-button" @click="selected = null"><ArrowLeft :size="15" />全部行程</button>
-      <div><span>TRIP · {{ selected.destinations.join(' / ') || '未设目的地' }}</span><h2>{{ selected.title }}</h2><p>{{ dateRange(selected) }} · {{ selected.days.length }} 天</p></div>
+      <div>
+        <span>TRIP · {{ selected.destinations.join(' / ') || '未设目的地' }}</span>
+        <h2>{{ selected.title }}</h2>
+        <p>{{ dateRange(selected) }} · {{ selected.days.length }} 天</p>
+        <div class="lifecycle-row">
+          <span class="lifecycle-badge" :class="selected.lifecycle_state || 'planning'">{{ lifecycleLabel(selected.lifecycle_state) }}</span>
+          <button v-if="selected.lifecycle_state !== 'ended'" type="button" class="quiet-button" @click="markEnded(selected)">标记为已结束</button>
+          <button v-if="selected.status === 'ended'" type="button" class="quiet-button" @click="activateTrip(selected)">恢复为进行中</button>
+        </div>
+      </div>
     </header>
     <div v-if="error" class="page-error">{{ error }}</div>
     <div v-if="loading" class="empty-state">正在读取行程…</div>
@@ -115,7 +154,7 @@ onMounted(loadTrips)
           <button v-for="trip in groupedTrips.saved" :key="trip.trip_id" type="button" class="trip-card" @click="openTrip(trip)">
             <span class="trip-icon"><Luggage :size="16" /></span>
             <span class="trip-copy"><strong>{{ trip.title }}</strong><small>{{ trip.destinations.join(' · ') || '未设目的地' }}</small><em><CalendarDays :size="12" />{{ dateRange(trip) }}</em></span>
-            <span class="version">v{{ trip.version }}</span>
+            <span class="version">{{ lifecycleLabel(trip.lifecycle_state) }} · v{{ trip.version }}</span>
           </button>
         </div>
       </section>
@@ -129,7 +168,7 @@ onMounted(loadTrips)
           <button v-for="trip in groupedTrips.drafts" :key="trip.trip_id" type="button" class="trip-card draft-card" @click="openTrip(trip)">
             <span class="trip-icon"><Luggage :size="16" /></span>
             <span class="trip-copy"><strong>{{ trip.title }}</strong><small>{{ trip.destinations.join(' · ') || '未设目的地' }}</small><em><CalendarDays :size="12" />{{ dateRange(trip) }}</em></span>
-            <span class="version">v{{ trip.version }}</span>
+            <span class="version">{{ lifecycleLabel(trip.lifecycle_state) }} · v{{ trip.version }}</span>
           </button>
         </div>
       </section>
@@ -197,6 +236,10 @@ li strong { font-size: 12px; font-weight: 500; }
 li small { color: var(--app-text-tertiary); font-size: 10px; }
 .no-items { margin: 12px 0 0; color: var(--app-text-tertiary); font-size: 11px; }
 .filtered-empty { margin-top: 4px; }
+.lifecycle-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.lifecycle-badge { padding: 2px 7px; border-radius: 999px; background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 9px; }
+.lifecycle-badge.ongoing { background: color-mix(in srgb, #2f9e44 14%, var(--app-bg-card)); color: #237a34; }
+.lifecycle-badge.ended { background: var(--app-bg-hover); color: var(--app-text-tertiary); }
 @media (max-width: 680px) {
   .trips-page { padding: 24px 16px; }
   .trip-grid { grid-template-columns: 1fr; }
