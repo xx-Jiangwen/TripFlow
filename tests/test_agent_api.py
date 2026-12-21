@@ -444,6 +444,67 @@ async def test_need_input_is_persisted_and_next_message_resumes(harness):
     )
 
 
+@pytest.mark.asyncio
+async def test_plugin_missing_args_is_persisted_and_next_message_resumes(harness):
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    harness.script_agents(
+        main=[call("delegate_transport", {
+            "task": "查询明天上海到东京的航班",
+            "context": {"出发地": "上海", "目的地": "东京", "出发日期": tomorrow},
+        }, "delegate-missing")],
+        transport=[call("flight_hotel_mock__search_flights", {}, "flight-missing")],
+    ).script(["好的，我会补全信息。"])
+
+    first = parse_sse((await harness.post({
+        "message": "明天上海飞东京有什么航班",
+    })).text)
+    assert any(event == "need_input" for event, _ in first)
+    assert first[-1] == ("done", {"reason": "need_input"})
+    sid = dict(first)["session"]["session_id"]
+    assert harness.store.pending_need_input[sid]["slot"] == "dest"
+
+    second = parse_sse((await harness.post({
+        "session_id": sid,
+        "message": "目的地是东京",
+    })).text)
+
+    assert second[-1] == ("done", {"reason": "completed"})
+    assert sid not in harness.store.pending_need_input
+
+
+@pytest.mark.asyncio
+async def test_dismiss_pending_need_input_route_clears_only_the_question(harness):
+    turn = await harness.store.begin_turn(harness.user, None, "帮我排行程")
+    cid = turn.conversation_id
+    await harness.store.set_pending_need_input(harness.user, cid, {
+        "slot": "start_date",
+        "question": "哪天出发？",
+        "options": [],
+    })
+    await harness.store.set_pending_confirm(harness.user, cid, {
+        "call_id": "confirm-1",
+        "plugin": "demo",
+        "tool": "write",
+        "args": {},
+    })
+    path = f"/api/agent/conversations/{cid}/pending-need-input"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        cleared = await client.delete(path, headers=HEADERS)
+        empty = await client.delete(path, headers=HEADERS)
+        harness.user = "another-user"
+        foreign = await client.delete(path, headers=HEADERS)
+
+    assert cleared.status_code == 200
+    assert cleared.json() == {"cleared": True}
+    assert cid not in harness.store.pending_need_input
+    assert cid in harness.store.pending_confirm
+    assert empty.json() == {"cleared": False}
+    assert foreign.status_code == 404
+
+
 # ---------------------------------------------------------------------------
 # DB-backed (tripflow_test schema, real lifespan pool)
 # ---------------------------------------------------------------------------
@@ -825,3 +886,41 @@ async def _retarget_conversation(pool, old_user: str, new_user: str) -> None:
                     (new_user, old_user),
                 )
         await conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_store_dismiss_pending_need_input_is_fenced_by_ownership_only(trip_pool):
+    from src.agent.store import ConversationNotFound, MySQLConversationStore
+
+    store = MySQLConversationStore(trip_pool)
+    owner = "dismiss-need-input-owner"
+    turn = await store.begin_turn(owner, None, "帮我排行程")
+    cid = turn.conversation_id
+    await store.set_pending_need_input(owner, cid, {
+        "slot": "start_date",
+        "question": "哪天出发？",
+        "options": [],
+    }, turn_index=turn.turn_index)
+    await store.set_pending_confirm(owner, cid, {
+        "call_id": "confirm-pending",
+        "plugin": "demo",
+        "tool": "write",
+        "args": {},
+    }, turn_index=turn.turn_index)
+
+    assert await store.dismiss_pending_need_input(owner, cid) is True
+    conversation = await store.get_conversation(owner, cid)
+    assert conversation["pending_need_input"] is None
+    assert conversation["pending_confirm"]["call_id"] == "confirm-pending"
+    assert await store.dismiss_pending_need_input(owner, cid) is False
+
+    assert await store.set_pending_memory_question(owner, cid, {
+        "kind": "memory",
+        "question": "以后还接受这个偏好吗？",
+        "options": ["接受", "不接受"],
+    }) is True
+    assert await store.dismiss_pending_need_input(owner, cid) is True
+    assert await store.get_pending_need_input(owner, cid) is None
+
+    with pytest.raises(ConversationNotFound):
+        await store.dismiss_pending_need_input("other-owner", cid)

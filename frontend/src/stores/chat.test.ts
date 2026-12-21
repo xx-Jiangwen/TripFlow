@@ -76,9 +76,6 @@ describe('stream state reducer', () => {
     state = beginUserTurn(state, 'finally', 'c1')
     state = apply(state, 'done', { reason: 'max_steps' })
     expect(state.feed.some((item) => item.kind === 'notice' && item.text.includes('步骤上限'))).toBe(true)
-    state = beginUserTurn(state, 'token budget', 'c1')
-    state = apply(state, 'done', { reason: 'token_budget' })
-    expect(state.feed.some((item) => item.kind === 'notice' && item.text.includes('token 上限'))).toBe(true)
   })
 
   it('labels an interruption as a restart under the new request', () => {

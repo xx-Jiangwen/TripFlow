@@ -591,6 +591,24 @@ async function answerNeedInput(value: string) {
   await settleRun(await executeTurn({ message: text }, { localUser: text }))
 }
 
+async function dismissNeedInput() {
+  if (chatState.value.busy) return
+  chatState.value = {
+    ...chatState.value,
+    feed: chatState.value.feed.filter((item) => item.kind !== 'need_input'),
+  }
+  const conversationId = currentId.value || chatState.value.sessionId
+  if (!conversationId) return
+  try {
+    await apiRequest(
+      `/api/agent/conversations/${encodeURIComponent(conversationId)}/pending-need-input`,
+      { method: 'DELETE' },
+    )
+  } catch {
+    // Dismissal is best-effort; the local card remains cleared for this view.
+  }
+}
+
 async function answerConfirm(approve: boolean) {
   const pending = [...chatState.value.feed].reverse().find((item) => item.kind === 'confirm')
   if (!pending || pending.kind !== 'confirm') return
@@ -860,6 +878,7 @@ onUnmounted(() => {
             :locked="locked"
             :user-email="user?.email || ''"
             @need-input="answerNeedInput"
+            @dismiss-need-input="dismissNeedInput"
             @confirm="answerConfirm"
             @auth="openPlugins"
             @lock="lockArtifact"

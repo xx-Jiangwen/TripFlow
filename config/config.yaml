@@ -51,3 +51,12 @@ plugins:
   quota_ttl_s: 1800
   disabled_by_default:
     - ctrip-wendao
+
+tools:
+  routing:
+    enabled: true
+    top_k: 8
+    skill_top_k: 2
+    vector: true
+    index: tool_catalog
+    sync_timeout_s: 10.0

@@ -6,11 +6,12 @@ any byte reaches a plugin:
 1. name not in the calling agent's mount set      -> DENIED
 2. plugin disabled                                -> SKIPPED
 3. token auth required (no AuthStore in step 1)   -> NEEDS_AUTH
-4. ``confirm: true`` tool (gate arrives in step 2) -> DENIED
-5. arguments fail the tool's inputSchema          -> ERROR(bad_arguments)
-6. call exceeds the server's ``timeoutS``         -> TIMEOUT
-7. MCP ``isError`` / transport failure            -> ERROR
-8. otherwise normalised to OK / EMPTY
+4. required arguments missing                     -> DENIED(need_input)
+5. ``confirm: true`` tool (gate arrives in step 2) -> DENIED
+6. other inputSchema violations                   -> ERROR(bad_arguments)
+7. call exceeds the server's ``timeoutS``         -> TIMEOUT
+8. MCP ``isError`` / transport failure            -> ERROR
+9. otherwise normalised to OK / EMPTY
 
 In-process servers are reached over the official SDK's in-memory transport,
 so built-in plugins exercise the same MCP protocol path as external ones.
@@ -44,7 +45,7 @@ from .outcome import (
     quota_failure,
     redact_sensitive,
 )
-from .registry import PluginRegistry, ToolEntry
+from .registry import PluginRegistry, SkillEntry, ToolEntry
 from .security import RemoteURLRejected, secure_http_client, validate_remote_url
 from .settings import plugin_settings
 from .cache import get_quota_store, get_tool_result_cache
@@ -468,6 +469,73 @@ def _validate_args(schema: dict, args: Any) -> str | None:
     return None
 
 
+def missing_required(schema: Any, args: Any) -> list[str]:
+    """Return required fields missing, null, or blank in their schema order."""
+    if not isinstance(schema, dict) or not isinstance(args, dict):
+        return []
+    required = schema.get("required")
+    if not isinstance(required, list):
+        return []
+    missing: list[str] = []
+    for name in required:
+        if not isinstance(name, str) or name in missing:
+            continue
+        value = args.get(name)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            missing.append(name)
+    return missing
+
+
+def _need_input_outcome(
+    entry: ToolEntry, missing: list[str], duration_ms: int,
+) -> ToolOutcome:
+    properties = entry.input_schema.get("properties")
+    properties = properties if isinstance(properties, dict) else {}
+
+    def field_spec(name: str) -> dict[str, Any]:
+        value = properties.get(name)
+        return value if isinstance(value, dict) else {}
+
+    labels: list[str] = []
+    for name in missing:
+        description = field_spec(name).get("description")
+        first = (
+            re.split(r"[，；。,;]", str(description), maxsplit=1)[0].strip()
+            if description is not None else ""
+        )
+        label = first or name
+        if len(label) > 24:
+            label = label[:24] + "…"
+        labels.append(label)
+    question = f"「{entry.display_name}」还需要补充：{'、'.join(labels)}。"
+
+    options: list[str] = []
+    enum = field_spec(missing[0]).get("enum")
+    if isinstance(enum, list):
+        for value in enum:
+            if (
+                isinstance(value, (str, int, float))
+                and not isinstance(value, bool)
+            ):
+                option = str(value)
+                if option not in options:
+                    options.append(option)
+                    if len(options) == 6:
+                        break
+    outcome = failure(
+        ToolStatus.DENIED,
+        question,
+        code="need_input",
+        duration_ms=duration_ms,
+    )
+    outcome.extra["need_input"] = {
+        "question": question,
+        "options": options,
+        "field": missing[0],
+    }
+    return outcome
+
+
 def _cached_outcome(cached: Any, cache: Any, artifact_id: str) -> ToolOutcome:
     age_minutes = max(0, int((cache.clock() - cached.fetched_monotonic) / 60))
     content = re.sub(
@@ -531,9 +599,9 @@ class PluginHost:
 
     async def skills_for_async(
         self, mount: str, user_id: str | None = None,
-    ) -> list[tuple[str, str, str]]:
+    ) -> list[SkillEntry]:
         """Return prompt-visible skills for plugins usable by this user."""
-        out: list[tuple[str, str, str]] = []
+        out: list[SkillEntry] = []
         for manifest in self.registry.manifests.values():
             if mount not in manifest.mounts or manifest.name in self.registry.disabled:
                 continue
@@ -543,12 +611,30 @@ class PluginHost:
                         continue
                 except Exception:  # noqa: BLE001 - prompt must fail closed
                     continue
-            out.extend((manifest.display_name, skill.description, skill.body)
-                       for skill in manifest.skills)
+            out.extend(
+                SkillEntry(
+                    plugin=manifest.name,
+                    plugin_display_name=manifest.display_name,
+                    name=skill.name,
+                    description=skill.description,
+                    body=skill.body,
+                    root=skill.root,
+                    resources=skill.resources,
+                )
+                for skill in manifest.skills
+            )
         return out
 
     def entry(self, name: str) -> ToolEntry | None:
         return self.registry.entries.get(name)
+
+    def missing_required_args(
+        self, name: str, args: Any, *, mount: str,
+    ) -> list[str]:
+        entry = self.registry.entries.get(name)
+        if entry is None or mount not in entry.mounts:
+            return []
+        return missing_required(entry.input_schema, args)
 
     async def call(self, name: str, args: Any, *, mount: str,
                    artifact_id: str | None = None,
@@ -594,6 +680,15 @@ class PluginHost:
                     code="privacy_filter_error",
                     duration_ms=ms(),
                 )
+        call_args = dict(outgoing_args) if isinstance(outgoing_args, dict) else outgoing_args
+        if isinstance(entry.server_obj, RemoteServer) and isinstance(call_args, dict):
+            # Host-owned hidden parameters never reach cache keys or transport.
+            call_args.pop("timeout", None)
+            if server is not None and server.auth_type == "token":
+                call_args.pop("token", None)
+        missing = missing_required(entry.input_schema, call_args)
+        if missing:
+            return _need_input_outcome(entry, missing, ms())
         if entry.spec.confirm and not confirmed:
             out = failure(
                 ToolStatus.DENIED,
@@ -607,12 +702,6 @@ class PluginHost:
                 "description": f"确认执行「{entry.display_name}」？",
             }
             return out
-        call_args = dict(outgoing_args) if isinstance(outgoing_args, dict) else outgoing_args
-        if isinstance(entry.server_obj, RemoteServer) and isinstance(call_args, dict):
-            # Host-owned hidden parameters never reach cache keys or transport.
-            call_args.pop("timeout", None)
-            if server is not None and server.auth_type == "token":
-                call_args.pop("token", None)
         problem = _validate_args(entry.input_schema, call_args)
         if problem:
             return failure(ToolStatus.ERROR, f"参数不合法：{problem}。请修正参数后再调用一次。",

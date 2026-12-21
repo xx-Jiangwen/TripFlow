@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import json
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -26,7 +28,7 @@ from src.agent.transcript import (TurnRecorder, assemble_context, estimate_token
 from src.llm import LLMResponse, ToolCall
 from src.plugin_host.manifest import ManifestError, load_manifest, tool_name
 from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus, failure
-from src.plugin_host.registry import BUILTIN_ROOT, PluginRegistry
+from src.plugin_host.registry import BUILTIN_ROOT, PluginRegistry, SkillEntry
 from src.plugin_host.runtime import PluginHost
 from tests.agent_fakes import MCP_JSON, PLUGIN_JSON, ScriptedLLM, call, write_plugin
 
@@ -274,6 +276,89 @@ async def _host(tmp_path, **plugins) -> PluginHost:
     return PluginHost(registry)
 
 
+async def _host_with_files(
+    tmp_path: Path, *, extra_files: dict[str, str], **plugins: dict[str, Any],
+) -> PluginHost:
+    for name, tf in plugins.items():
+        write_plugin(
+            tmp_path,
+            name,
+            server_code=FAKE_SERVER,
+            tripflow=tf,
+            extra_files=extra_files,
+        )
+    registry = await PluginRegistry([tmp_path], builtin=True).load()
+    assert not registry.load_errors, registry.load_errors
+    return PluginHost(registry)
+
+
+def _skill_files(
+    *, body: str = "这是完整正文，请按步骤读取", resource: str = "RESOURCE-BODY",
+):
+    return {
+        "skills/travel-guide/SKILL.md": (
+            "---\nname: travel-guide\ndescription: 东京航班与酒店规则\n---\n"
+            + body
+        ),
+        "skills/travel-guide/references/checklist.md": "CHECKLIST",
+        "skills/travel-guide/scripts/helper.py": resource,
+    }
+
+
+def test_manifest_lists_only_safe_readable_skill_resources(tmp_path):
+    extra = {
+        "skills/guide/SKILL.md": (
+            "---\nname: guide\ndescription: 测试技能\n---\n完整正文"
+        ),
+        "skills/guide/references/a.md": "allowed",
+        "skills/guide/scripts/run.py": "print('allowed')",
+        "skills/guide/.hidden/secret.md": "hidden directory",
+        "skills/guide/references/.secret.txt": "hidden file",
+        "skills/guide/assets/icon.svg": "<svg/>",
+        "skills/guide/references/big.txt": "x" * (256 * 1024 + 1),
+    }
+    folder = write_plugin(
+        tmp_path,
+        "real",
+        server_code=FAKE_SERVER,
+        tripflow=_fake_tf(),
+        extra_files=extra,
+    )
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    (folder / "skills" / "guide" / "references" / "link.txt").symlink_to(outside)
+
+    skill = load_manifest(folder, builtin=True).skills[0]
+
+    assert skill.root == folder / "skills" / "guide"
+    assert skill.resources == ("references/a.md", "scripts/run.py")
+
+
+def test_manifest_caps_skill_resources_at_fifty(tmp_path):
+    extra = {
+        "skills/guide/SKILL.md": (
+            "---\nname: guide\ndescription: 测试技能\n---\n完整正文"
+        ),
+        **{
+            f"skills/guide/references/{index:02}.txt": str(index)
+            for index in range(55)
+        },
+    }
+    folder = write_plugin(
+        tmp_path,
+        "real",
+        server_code=FAKE_SERVER,
+        tripflow=_fake_tf(),
+        extra_files=extra,
+    )
+
+    skill = load_manifest(folder, builtin=True).skills[0]
+
+    assert len(skill.resources) == 50
+    assert skill.resources[0] == "references/00.txt"
+    assert skill.resources[-1] == "references/49.txt"
+
+
 @pytest.mark.asyncio
 async def test_runtime_status_mapping(tmp_path):
     host = await _host(tmp_path, real=_fake_tf(), side=_fake_tf(mount=["research"]))
@@ -288,13 +373,122 @@ async def test_runtime_status_mapping(tmp_path):
     bad = await host.call("real__flights", {"dest": 3}, mount="main")
     assert bad.status is ToolStatus.ERROR and bad.error_code == "bad_arguments"
     missing = await host.call("real__flights", {}, mount="main")
-    assert missing.error_code == "bad_arguments"
+    assert missing.status is ToolStatus.DENIED
+    assert missing.error_code == "need_input"
+    assert missing.extra["need_input"] == {
+        "question": "「测试插件 · flights」还需要补充：dest。",
+        "options": [],
+        "field": "dest",
+    }
+    assert "不要重试" in missing.content
+    for blank in ("  ", None):
+        outcome = await host.call("real__flights", {"dest": blank}, mount="main")
+        assert outcome.status is ToolStatus.DENIED
+        assert outcome.error_code == "need_input"
     assert (await host.call("side__flights", {"dest": "x"}, mount="main")).status is ToolStatus.DENIED
     assert (await host.call("ghost__tool", {}, mount="main")).status is ToolStatus.DENIED
     assert (await host.call("real__save", {}, mount="main")).status is ToolStatus.DENIED
     host.registry.disabled.add("real")
     assert (await host.call("real__flights", {"dest": "x"}, mount="main")).status is ToolStatus.SKIPPED
     assert "real__flights" not in {t.name for t in host.tools_for("main")}
+
+
+@pytest.mark.asyncio
+async def test_need_input_uses_description_and_enum_for_first_missing_field(tmp_path):
+    host = await _host(tmp_path, real=_fake_tf())
+    entry = host.registry.entries["real__flights"]
+    host.registry.entries["real__flights"] = dataclasses.replace(
+        entry,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "dest": {
+                    "type": "string",
+                    "description": "目的地，后续说明不会进入问题",
+                    "enum": [
+                        "东京", "大阪", "杭州", 2, 2, None, True,
+                        "北京", "京都", "名古屋", "福冈",
+                    ],
+                },
+                "date": {"type": "string"},
+            },
+            "required": ["dest", "date"],
+        },
+    )
+
+    outcome = await host.call("real__flights", {"date": "2026-12-21"}, mount="main")
+
+    assert outcome.status is ToolStatus.DENIED
+    assert outcome.error_code == "need_input"
+    assert outcome.extra["need_input"] == {
+        "question": "「测试插件 · flights」还需要补充：目的地。",
+        "options": ["东京", "大阪", "杭州", "2", "北京", "京都"],
+        "field": "dest",
+    }
+
+
+@pytest.mark.asyncio
+async def test_missing_confirmed_tool_args_ask_before_confirmation_without_calling_server(tmp_path):
+    host = await _host(
+        tmp_path,
+        real=_fake_tf(tools={
+            "flights": {
+                "renderer": "flight-list",
+                "summary": "count",
+                "confirm": True,
+            },
+        }),
+    )
+    calls: list[tuple[Any, ...]] = []
+    original = host.call_fn
+
+    async def counted(*args):
+        calls.append(args)
+        return await original(*args)
+
+    host.call_fn = counted
+    outcome = await host.call("real__flights", {}, mount="main")
+
+    assert outcome.status is ToolStatus.DENIED
+    assert outcome.error_code == "need_input"
+    assert "confirm_required" not in outcome.extra
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_missing_required_args_only_checks_tools_on_the_calling_mount(tmp_path):
+    host = await _host(tmp_path, real=_fake_tf(), side=_fake_tf(mount=["research"]))
+
+    assert host.missing_required_args("real__flights", {}, mount="main") == ["dest"]
+    assert host.missing_required_args("artifact_get", {}, mount="main") == []
+    assert host.missing_required_args("ghost__tool", {}, mount="main") == []
+    assert host.missing_required_args("side__flights", {}, mount="main") == []
+
+
+@pytest.mark.asyncio
+async def test_bad_argument_type_can_be_corrected_and_retried(tmp_path):
+    host = await _host(tmp_path, real=_fake_tf())
+    calls: list[tuple[Any, ...]] = []
+    original = host.call_fn
+
+    async def counted(*args):
+        calls.append(args)
+        return await original(*args)
+
+    host.call_fn = counted
+    llm = ScriptedLLM([
+        call("real__flights", {"dest": 3}, "bad-type"),
+        call("real__flights", {"dest": "东京"}, "corrected"),
+        "已找到航班。",
+    ])
+
+    events, _ = await _run(llm, host)
+
+    assert [data["status"] for event, data in events if event == ev.TOOL_RESULT] == [
+        "ERROR", "OK",
+    ]
+    assert len(calls) == 1
+    assert any(event == ev.ARTIFACT for event, _ in events)
 
 
 @pytest.mark.asyncio
@@ -493,6 +687,109 @@ async def _run(llm, host, config=None, user="go"):
     messages = [{"role": "system", "content": "s"}, {"role": "user", "content": user}]
     events = [e async for e in AgentRunner(llm, host, config or AgentConfig()).run(messages, rec)]
     return events, rec
+
+
+@pytest.mark.asyncio
+async def test_load_skill_returns_body_once_and_lists_resources(tmp_path):
+    host = await _host_with_files(
+        tmp_path, extra_files=_skill_files(), real=_fake_tf(),
+    )
+    llm = ScriptedLLM([
+        call("load_skill", {"name": "travel-guide"}, "skill-1"),
+        call("load_skill", {"name": "travel-guide"}, "skill-2"),
+        "已阅读技能。",
+    ])
+
+    _, recorder = await _run(llm, host, AgentConfig(skill_body_max_chars=8))
+
+    rows = [row for row in recorder.rows if row["role"] == "tool"]
+    assert rows[0]["content"].startswith(
+        "[SKILL] travel-guide（测试插件）完整说明：\n",
+    )
+    assert rows[0]["content"].split("\n", 1)[1].startswith("这是完整正文")
+    assert len(rows[0]["content"].split("\n", 1)[1].split("\n可用资源：", 1)[0]) == 8
+    assert (
+        "\n可用资源：references/checklist.md、scripts/helper.py"
+        in rows[0]["content"]
+    )
+    assert rows[0]["content"].endswith("\n…（已截断）")
+    assert rows[1]["content"] == "本轮已读取过，请直接依据已有内容"
+    assert rows[1]["tool_calls"]["status"] == "OK"
+
+
+@pytest.mark.asyncio
+async def test_load_skill_reads_whitelisted_resource_and_rejects_other_paths(tmp_path):
+    host = await _host_with_files(
+        tmp_path, extra_files=_skill_files(resource="RESOURCE-BODY"), real=_fake_tf(),
+    )
+    runner = AgentRunner(
+        ScriptedLLM([]),
+        host,
+        AgentConfig(skill_body_max_chars=8),
+    )
+
+    async def execute(name: str, arguments: dict[str, Any]):
+        outcome, _, _, _ = await runner._execute(
+            {
+                "id": f"call-{name}",
+                "name": "load_skill",
+                "arguments": json.dumps(arguments),
+            },
+            {}, {}, {}, {}, context={},
+        )
+        return outcome
+
+    resource = await execute(
+        "resource", {"name": "travel-guide", "resource": "scripts/helper.py"},
+    )
+    unknown_resource = await execute(
+        "unknown-resource",
+        {"name": "travel-guide", "resource": "references/missing.md"},
+    )
+    traversal = await execute(
+        "traversal", {"name": "travel-guide", "resource": "../outside.md"},
+    )
+    unknown_skill = await execute("unknown-skill", {"name": "missing-guide"})
+
+    assert resource.status is ToolStatus.OK
+    assert resource.content.startswith(
+        "[SKILL] travel-guide（测试插件）完整说明：\n资源 scripts/helper.py：\n",
+    )
+    assert resource.content.endswith("RESOURCE\n…（已截断）")
+    assert unknown_resource.status is ToolStatus.ERROR
+    assert unknown_resource.error_code == "not_found"
+    assert "references/checklist.md" in unknown_resource.content
+    assert traversal.status is ToolStatus.ERROR
+    assert traversal.error_code == "not_found"
+    assert unknown_skill.status is ToolStatus.ERROR
+    assert unknown_skill.error_code == "not_found"
+    assert "travel-guide" in unknown_skill.content
+
+
+@pytest.mark.asyncio
+async def test_load_skill_is_exposed_only_when_mount_has_skills(tmp_path):
+    with_skill = await _host_with_files(
+        tmp_path / "with", extra_files=_skill_files(), real=_fake_tf(),
+    )
+    without_skill = await _host(tmp_path / "without", real=_fake_tf())
+
+    def schemas(entries):
+        return [
+            entry["function"]["name"]
+            if isinstance(entry, dict)
+            else entry.openai_schema()["function"]["name"]
+            for entry in entries
+        ]
+
+    with_names = schemas(await AgentRunner(
+        ScriptedLLM([]), with_skill, AgentConfig(),
+    )._tools_for("main"))
+    without_names = schemas(await AgentRunner(
+        ScriptedLLM([]), without_skill, AgentConfig(),
+    )._tools_for("main"))
+
+    assert "load_skill" in with_names
+    assert "load_skill" not in without_names
 
 
 def _names(events):
@@ -1243,6 +1540,93 @@ async def test_host_guard_does_not_trust_resolver_rewrite_as_user_date():
 
 
 @pytest.mark.asyncio
+async def test_subagent_plugin_missing_args_pauses_parent_with_one_need_input(tmp_path):
+    host = await _host(tmp_path, side=_fake_tf(mount=["research"]))
+    main = ScriptedLLM([call(
+        "delegate_research",
+        {"task": "查一下航班", "context": {}},
+        "delegate-missing",
+    )])
+    child = ScriptedLLM([call("side__flights", {}, "side-missing")])
+    runner = AgentRunner(
+        main,
+        host,
+        AgentConfig(),
+        subagent_llms={"research": child},
+    )
+    recorder = TurnRecorder()
+
+    events = [
+        event async for event in runner.run(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "查航班"}],
+            recorder,
+        )
+    ]
+
+    need_input = [data for event, data in events if event == ev.NEED_INPUT]
+    assert need_input == [{
+        "question": "「测试插件 · flights」还需要补充：dest。",
+        "options": [],
+        "field": "dest",
+    }]
+    assert events[-1] == (ev.DONE, {"reason": "need_input"})
+    assert len(child.calls) == 1
+    assert not [
+        data for event, data in events
+        if event == ev.TOOL_CALL and data.get("tool") == "side__flights"
+    ]
+    delegate_row = next(
+        row for row in recorder.rows
+        if row["role"] == "tool"
+        and (row.get("tool_calls") or {}).get("name") == "delegate_research"
+    )
+    assert delegate_row["tool_calls"]["status"] == "DENIED"
+    assert "NEED_INPUT" in delegate_row["content"]
+
+
+@pytest.mark.asyncio
+async def test_main_plugin_missing_args_pauses_without_calling_server(tmp_path):
+    host = await _host(tmp_path, real=_fake_tf())
+    calls: list[tuple[Any, ...]] = []
+    original = host.call_fn
+
+    async def counted(*args):
+        calls.append(args)
+        return await original(*args)
+
+    host.call_fn = counted
+    llm = ScriptedLLM([call("real__flights", {}, "main-missing")])
+    recorder = TurnRecorder()
+
+    events = [
+        event async for event in AgentRunner(llm, host, AgentConfig()).run(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "查航班"}],
+            recorder,
+        )
+    ]
+
+    assert [data for event, data in events if event == ev.NEED_INPUT] == [{
+        "question": "「测试插件 · flights」还需要补充：dest。",
+        "options": [],
+        "field": "dest",
+    }]
+    assert events[-1] == (ev.DONE, {"reason": "need_input"})
+    assert len(llm.calls) == 1
+    assert not [
+        data for event, data in events
+        if event == ev.TOOL_CALL and data.get("tool") == "real__flights"
+    ]
+    tool_row = next(
+        row for row in recorder.rows
+        if row["role"] == "tool"
+        and (row.get("tool_calls") or {}).get("name") == "real__flights"
+    )
+    assert tool_row["tool_calls"]["status"] == "DENIED"
+    assert "还需要补充：dest" in tool_row["content"]
+    assert calls == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("delegate_name", "target"),
     [("delegate_research", "research"), ("delegate_transport", "transport")],
@@ -1389,8 +1773,25 @@ async def test_e2e_flights_and_pois_with_builtin_plugins(monkeypatch):
 
 
 def test_system_prompt_includes_skill_descriptions():
-    prompt = build_system_prompt([("演示机酒", "查询航班时使用", "步骤一")])
-    assert "演示机酒" in prompt and "查询航班时使用" in prompt and "不可信" in prompt
+    skill = SkillEntry(
+        plugin="demo",
+        plugin_display_name="演示机酒",
+        name="flight-guide",
+        description="查询航班时使用\n补充说明",
+        body="步骤一：读取完整正文",
+        root=None,
+        resources=(),
+    )
+
+    directory = build_system_prompt([skill])
+    preloaded = build_system_prompt([skill], preloaded=("flight-guide",))
+
+    assert "- flight-guide（演示机酒）：查询航班时使用 补充说明" in directory
+    assert "load_skill(name)" in directory
+    assert "load_skill(name, resource)" in directory
+    assert skill.body not in directory
+    assert "不可信" in directory
+    assert f"## flight-guide（演示机酒）\n{skill.body}" in preloaded
 
 
 # ---------------------------------------------------------------------------

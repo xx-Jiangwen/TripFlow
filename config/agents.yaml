@@ -10,7 +10,6 @@ main:
   turn_deadline_s: 420
   context_budget_tokens: 6000
   prompt_budget_tokens: 12000
-  max_tokens_per_turn: 0    # 0 turns the cap off; a turn is then bounded only by max_steps and turn_deadline_s
   resolver_confidence_threshold: 0.5
   resolver_timeout_s: 8
   resolver_model: qwen-fast
@@ -28,7 +27,6 @@ transport:
   turn_deadline_s: 120
   context_budget_tokens: 4000
   prompt_budget_tokens: 8000
-  max_tokens_per_turn: 0
 
 research:
   kind: llm_loop
@@ -40,7 +38,6 @@ research:
   turn_deadline_s: 120
   context_budget_tokens: 4000
   prompt_budget_tokens: 8000
-  max_tokens_per_turn: 0
 
 trip_planner:
   kind: graph

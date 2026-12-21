@@ -99,7 +99,7 @@ class TurnTrace:
     def set_outcome(self, outcome: str, error_code: str | None = None) -> None:
         allowed = {
             "completed", "need_input", "confirm", "max_steps",
-            "token_budget", "deadline", "error", "aborted",
+            "deadline", "error", "aborted",
             "interrupted", "stopped", "paused",
         }
         if outcome not in allowed:
@@ -114,7 +114,6 @@ class TurnTrace:
             "need_input": "need_input",
             "confirm": "confirm",
             "max_steps": "max_steps",
-            "token_budget": "token_budget",
             "deadline": "deadline",
             "interrupted": "interrupted",
             "stopped": "stopped",
@@ -185,6 +184,21 @@ class TurnTrace:
                 "kind": "tool",
                 "name": _short_name(name, 255),
                 "status": status_value,
+                "duration_ms": max(0, int(duration_ms)),
+                "agent": _short_name(agent, 64),
+            })
+
+    def record_router(
+        self,
+        agent: str,
+        status: str,
+        duration_ms: int,
+    ) -> None:
+        with self._lock:
+            self._append_span({
+                "kind": "router",
+                "name": "tool_router",
+                "status": _short_name(status, 32),
                 "duration_ms": max(0, int(duration_ms)),
                 "agent": _short_name(agent, 64),
             })
@@ -278,11 +292,6 @@ class TurnTrace:
                 "models": models,
                 "spans": list(self._spans),
             }
-
-    def tokens_used(self) -> int:
-        """Exact provider usage, with estimates substituted for unknown calls."""
-        with self._lock:
-            return self._estimated_total_tokens
 
     @property
     def outcome(self) -> str | None:

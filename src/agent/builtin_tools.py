@@ -62,6 +62,25 @@ MEMORY_PROPOSE_SCHEMA = {
     },
 }
 
+LOAD_SKILL_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "load_skill",
+        "description": "读取当前挂载技能的完整说明，或读取说明中列出的一个资源文件",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "技能名称"},
+                "resource": {
+                    "type": "string",
+                    "description": "可选：技能目录内的准确资源路径",
+                },
+            },
+            "required": ["name"],
+        },
+    },
+}
+
 
 def _summary(artifact: dict[str, Any]) -> str:
     data = artifact.get("data")

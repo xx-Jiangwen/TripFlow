@@ -39,7 +39,9 @@ import yaml
 
 from src.models import TripState
 from src.plugin_host.outcome import ToolOutcome, ToolStatus, failure
+from src.plugin_host.registry import SkillEntry
 from src.plugin_host.runtime import new_artifact_id
+from src.plugin_host.tool_router import bm25_rank, get_default_tool_router
 from src.progress import cleanup_progress, get_progress
 from src.state import TravelState
 
@@ -47,6 +49,7 @@ from . import events as ev
 from .builtin_tools import (
     ARTIFACT_GET_SCHEMA,
     HISTORY_SEARCH_SCHEMA,
+    LOAD_SKILL_SCHEMA,
     MEMORY_PROPOSE_SCHEMA,
     artifact_get,
     history_search,
@@ -58,6 +61,7 @@ from .tianyi_artifact import compact_tianyi_content, tianyi_content_key
 from .travel_state import parse_day_number
 from .trace import get_current_trace, use_model_purpose
 from .transcript import (
+    SKILLS_MARKER,
     TurnRecorder,
     estimate_prompt_breakdown,
     estimate_prompt_tokens,
@@ -111,13 +115,13 @@ class AgentConfig:
     turn_deadline_s: float = 240.0
     context_budget_tokens: int = 6000
     prompt_budget_tokens: int = 12000
-    max_tokens_per_turn: int = 40000
     resolver_confidence_threshold: float = 0.5
     resolver_timeout_s: float = 8.0
     resolver_model: str | None = None
     topic_summary_char_cap: int = 400
     artifact_get_max_chars: int = 4000
     memory_context_tokens: int = 600
+    skill_body_max_chars: int = 12000
 
     @classmethod
     def load(cls, agent: str = "main", path: Path = AGENTS_CONFIG) -> "AgentConfig":
@@ -539,6 +543,10 @@ class _TurnCallState:
     artifacts: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
     artifact_reads: dict[str, int] = dataclasses.field(default_factory=dict)
     guard_texts: list[str] = dataclasses.field(default_factory=list)
+    skill_reads: set[tuple[str, str | None]] = dataclasses.field(default_factory=set)
+    skill_read_locks: dict[tuple[str, str | None], asyncio.Lock] = dataclasses.field(
+        default_factory=dict,
+    )
 
 
 def _already_shown(outcome: ToolOutcome) -> ToolOutcome:
@@ -602,8 +610,53 @@ def _compact_tianyi_outcome(outcome: ToolOutcome) -> ToolOutcome:
     return outcome
 
 
-def build_system_prompt(skills: list[tuple[str, str, str]],
-                        delegated: list[tuple[str, str]] | None = None) -> str:
+def _skill_entry(value: SkillEntry | tuple[str, str, str]) -> SkillEntry:
+    if isinstance(value, SkillEntry):
+        return value
+    display, description, body = value
+    return SkillEntry(
+        plugin="",
+        plugin_display_name=display,
+        name=display,
+        description=description,
+        body=body,
+        root=None,
+        resources=(),
+    )
+
+
+def _skills_section(
+    skills: list[SkillEntry] | list[tuple[str, str, str]],
+    preloaded: tuple[str, ...] | list[str] | set[str] = (),
+) -> str:
+    entries = [_skill_entry(skill) for skill in skills]
+    if not entries:
+        return ""
+    preload_names = set(preloaded)
+    prompt = SKILLS_MARKER
+    for skill in entries:
+        description = " ".join(skill.description.split())[:300]
+        prompt += (
+            f"\n- {skill.name}（{skill.plugin_display_name}）：{description}"
+        )
+    prompt += (
+        "\n\n需要完整说明时调用 `load_skill(name)`；说明里引用的模板、脚本、"
+        "参考文档用 `load_skill(name, resource)` 读取。"
+    )
+    for skill in entries:
+        if skill.name not in preload_names:
+            continue
+        prompt += (
+            f"\n\n## {skill.name}（{skill.plugin_display_name}）\n{skill.body}"
+        ).rstrip()
+    return prompt
+
+
+def build_system_prompt(
+    skills: list[SkillEntry] | list[tuple[str, str, str]],
+    delegated: list[tuple[str, str]] | None = None,
+    preloaded: tuple[str, ...] | list[str] | set[str] = (),
+) -> str:
     prompt = BASE_PROMPT.format(today=date.today().isoformat())
     if delegated:
         prompt += (
@@ -613,11 +666,125 @@ def build_system_prompt(skills: list[tuple[str, str, str]],
         )
         for name, desc in delegated:
             prompt += f"\n- {name}: {desc}"
-    if skills:
-        prompt += "\n\n已安装的能力说明："
-        for display, desc, body in skills:
-            prompt += f"\n\n## {display}\n适用场景：{desc}\n{body}".rstrip()
+    prompt += _skills_section(skills, preloaded)
     return prompt
+
+
+def _inject_skills_prompt(
+    messages: list[dict[str, Any]],
+    skills: list[SkillEntry] | list[tuple[str, str, str]],
+    preloaded: tuple[str, ...] | list[str] | set[str] = (),
+) -> list[dict[str, Any]]:
+    result = [dict(message) for message in messages]
+    section = _skills_section(skills, preloaded)
+    system_index = next(
+        (
+            index for index, message in enumerate(result)
+            if message.get("role") == "system"
+        ),
+        None,
+    )
+    if system_index is None:
+        if section:
+            result.insert(0, {"role": "system", "content": section.rstrip()})
+        return result
+    content = str(result[system_index].get("content") or "")
+    marker = content.find(SKILLS_MARKER)
+    base = (content[:marker] if marker >= 0 else content).rstrip()
+    combined = f"{base}{section}" if section else base
+    result[system_index] = {**result[system_index], "content": combined}
+    return result
+
+
+def _preload_skill_names(
+    skills: list[SkillEntry] | list[tuple[str, str, str]],
+    mounted_entries: list[Any],
+    selected_entries: list[Any],
+    ranked: list[str],
+    query: str,
+    limit: int,
+) -> list[str]:
+    entries = [_skill_entry(skill) for skill in skills]
+    if not entries or limit <= 0:
+        return []
+    mounted_by_plugin: dict[str, set[str]] = {}
+    for entry in mounted_entries:
+        plugin = str(getattr(entry, "plugin", "") or "")
+        name = str(getattr(entry, "name", "") or "")
+        if plugin and name:
+            mounted_by_plugin.setdefault(plugin, set()).add(name)
+    selected_names = {
+        str(getattr(entry, "name", "") or "")
+        for entry in selected_entries
+        if getattr(entry, "name", None)
+    }
+    rank_position = {name: index for index, name in enumerate(ranked)}
+    tool_candidates: list[tuple[int, int, SkillEntry]] = []
+    lexical_entries: list[tuple[int, SkillEntry]] = []
+    for index, skill in enumerate(entries):
+        mounted = mounted_by_plugin.get(skill.plugin)
+        if mounted:
+            selected = mounted & selected_names
+            if not selected:
+                continue
+            position = min(
+                rank_position.get(name, len(ranked)) for name in selected
+            )
+            tool_candidates.append((position, index, skill))
+        else:
+            lexical_entries.append((index, skill))
+    tool_candidates.sort(key=lambda item: (item[0], item[1]))
+
+    scored: list[tuple[float, int, SkillEntry]] = []
+    if query.strip() and lexical_entries:
+        lexical_docs = {
+            str(index): (
+                f"{skill.name} {skill.description} {skill.plugin_display_name}"
+            )
+            for index, skill in lexical_entries
+        }
+        scores = dict(bm25_rank(query, lexical_docs))
+        for index, skill in lexical_entries:
+            score = scores.get(str(index), 0.0)
+            if score > 0:
+                scored.append((score, index, skill))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+
+    ordered = [skill for _, _, skill in tool_candidates]
+    ordered.extend(skill for _, _, skill in scored)
+    result: list[str] = []
+    seen: set[str] = set()
+    for skill in ordered:
+        if skill.name in seen:
+            continue
+        seen.add(skill.name)
+        result.append(skill.name)
+        if len(result) == limit:
+            break
+    return result
+
+
+def _routing_query(
+    context: dict[str, Any], messages: list[dict[str, Any]],
+    *, max_chars: int | None = None,
+) -> str:
+    for key in ("routing_query", "rewritten", "user_text"):
+        value = context.get(key)
+        if isinstance(value, str) and value.strip():
+            query = value
+            break
+    else:
+        query = ""
+        for message in reversed(messages):
+            if message.get("role") != "user":
+                continue
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                query = content
+                break
+    if max_chars is not None and len(query) > max_chars:
+        query = query[:max_chars]
+    return query
 
 
 def _canonical(args: Any) -> str:
@@ -904,7 +1071,8 @@ class AgentRunner:
                  history_searcher: Any = None,
                  memory_service: Any = None,
                  memory_llm: Any = None,
-                 call_state: _TurnCallState | None = None):
+                 call_state: _TurnCallState | None = None,
+                 tool_router: Any = None):
         self.llm = llm
         self.host = host
         self.config = config or AgentConfig()
@@ -919,6 +1087,7 @@ class AgentRunner:
         self.memory_service = memory_service
         self.memory_llm = memory_llm
         self._call_state = call_state or _TurnCallState()
+        self.tool_router = tool_router
 
     # -- one LLM step, streaming text deltas out as events -----------------
 
@@ -982,8 +1151,6 @@ class AgentRunner:
                 yield ev.TEXT_DELTA, {"agent": agent_name, "delta": remainder}
         out["text"] = sanitized
         out["tool_calls"] = list(resp.tool_calls or []) if tools else []
-        out["prompt_estimate"] = estimate_prompt_tokens(messages, tools)
-        out["total_tokens"] = resp.total_tokens
 
     # -- tool execution -------------------------------------------------
 
@@ -996,7 +1163,7 @@ class AgentRunner:
 
     async def skills_for(
         self, mount: str, user_id: str | None = None,
-    ) -> list[tuple[str, str, str]]:
+    ) -> list[SkillEntry]:
         if hasattr(self.host, "skills_for_async"):
             return await self.host.skills_for_async(mount, user_id=user_id)
         if hasattr(self.host, "registry"):
@@ -1032,6 +1199,7 @@ class AgentRunner:
     async def _tools_for(
         self, mount: str, user_id: str | None = None, *,
         include_artifact_get: bool = True,
+        available_skills: list[SkillEntry] | None = None,
     ) -> list[Any]:
         if hasattr(self.host, "tools_for_async"):
             direct = await self.host.tools_for_async(mount, user_id=user_id)
@@ -1039,6 +1207,10 @@ class AgentRunner:
             direct = self.host.tools_for(mount)
         else:
             direct = []
+        if available_skills is None:
+            available_skills = await self.skills_for(mount, user_id)
+        if available_skills:
+            direct = [*direct, LOAD_SKILL_SCHEMA]
         if include_artifact_get:
             direct = [*direct, ARTIFACT_GET_SCHEMA]
         if mount != "main":
@@ -1049,6 +1221,16 @@ class AgentRunner:
             MEMORY_PROPOSE_SCHEMA,
             *(await self.available_delegates(user_id)),
         ]
+
+    def _lacks_required_args(self, name: str, arguments: Any) -> bool:
+        checker = getattr(self.host, "missing_required_args", None)
+        if not callable(checker):
+            return False
+        try:
+            args = json.loads(arguments or "{}")
+            return bool(checker(name, args, mount=self.mount))
+        except Exception:  # noqa: BLE001 - visibility hint only; host validates again
+            return False
 
     @staticmethod
     def _redacted(value: Any) -> Any:
@@ -1090,8 +1272,7 @@ class AgentRunner:
         started = time.monotonic()
         target = spec.target
         cfg = AgentConfig.load(target)
-        skills = await self.skills_for(target, context.get("user_id"))
-        system = build_system_prompt(skills) + (
+        system = build_system_prompt([]) + (
             "\n\n你是子 Agent，不面向用户，也不能继续委派。完成后最终只输出一个 JSON 对象，"
             "字段为 status(OK|PARTIAL|NEED_INPUT|ERROR)、summary(不超过500字)、artifacts(字符串数组)、"
             "need_input(可空，含 question/options/field)、issues(字符串数组)。"
@@ -1172,16 +1353,30 @@ class AgentRunner:
                             orchestrator_factory=self.orchestrator_factory,
                             artifact_getter=self.artifact_getter,
                             artifact_lister=self.artifact_lister,
-                            call_state=self._call_state)
+                            call_state=self._call_state,
+                            tool_router=self.tool_router)
         emitted: list[tuple[str, dict[str, Any]]] = []
+        need_input: dict[str, Any] | None = None
         stream = child.run(
-            messages, recorder, context=context, agent_name=target,
+            messages, recorder, context={
+                **context,
+                "routing_query": (
+                    str(task)
+                    + (
+                        "\n" + json.dumps(given_context, ensure_ascii=False)
+                        if given_context else ""
+                    )
+                ),
+            }, agent_name=target,
             parent_call_id=parent_call_id, emit_text=False, emit_done=False,
         )
         with use_model_purpose(f"subagent:{target}"):
             async with aclosing(stream):
                 async for event, data in stream:
                     data = dict(data)
+                    if event == ev.NEED_INPUT:
+                        need_input = dict(data)
+                        continue
                     if "call_id" in data:
                         nested_id = f"{parent_call_id}:{data['call_id']}"
                         if len(nested_id) > 128:
@@ -1190,7 +1385,22 @@ class AgentRunner:
                     if event in (ev.TOOL_CALL, ev.TOOL_RESULT, ev.ARTIFACT):
                         data["parent_call_id"] = parent_call_id
                     emitted.append((event, data))
-        report = parse_report(recorder.full_text, artifacts=list(getattr(child, "_artifact_ids", [])))
+        if need_input is not None:
+            question = str(need_input.get("question") or "需要补充信息").strip()[:500]
+            report = SubAgentReport(
+                status="NEED_INPUT",
+                summary=question or "需要补充信息",
+                need_input={
+                    "question": question or "需要补充信息",
+                    "options": list(need_input.get("options") or []),
+                    "field": need_input.get("field"),
+                },
+            )
+        else:
+            report = parse_report(
+                recorder.full_text,
+                artifacts=list(getattr(child, "_artifact_ids", [])),
+            )
         outcome = self._delegate_outcome(report)
         outcome.duration_ms = _elapsed_ms(started)
         return outcome, emitted
@@ -1547,6 +1757,111 @@ class AgentRunner:
                 service=self.memory_service,
             )
             return outcome, args, False, []
+        if call["name"] == "load_skill":
+            if not isinstance(args, dict):
+                return (
+                    failure(
+                        ToolStatus.ERROR, "参数不合法：参数必须是 JSON 对象",
+                        code="bad_arguments",
+                    ),
+                    args, False, [],
+                )
+            skill_name = args.get("name")
+            resource = args.get("resource")
+            if not isinstance(skill_name, str):
+                return (
+                    failure(
+                        ToolStatus.ERROR, "参数不合法：name 不能为空",
+                        code="bad_arguments",
+                    ),
+                    args, False, [],
+                )
+            if resource is not None and not isinstance(resource, str):
+                return (
+                    failure(
+                        ToolStatus.ERROR, "参数不合法：resource 必须是字符串",
+                        code="bad_arguments",
+                    ),
+                    args, False, [],
+                )
+            available = await self.skills_for(
+                self.mount, context.get("user_id"),
+            )
+            skill = next(
+                (entry for entry in available if entry.name == skill_name),
+                None,
+            )
+            if skill is None:
+                names = "、".join(entry.name for entry in available) or "无"
+                return (
+                    failure(
+                        ToolStatus.ERROR,
+                        f"技能 {skill_name} 不存在；可用技能：{names}。",
+                        code="not_found",
+                    ),
+                    args, False, [],
+                )
+            read_key = (skill_name, resource)
+            lock = self._call_state.skill_read_locks.setdefault(
+                read_key, asyncio.Lock(),
+            )
+            async with lock:
+                if read_key in self._call_state.skill_reads:
+                    return (
+                        ToolOutcome(
+                            ToolStatus.OK,
+                            "本轮已读取过，请直接依据已有内容",
+                            extra={"summary": "本轮已读取过该技能内容"},
+                        ),
+                        args, False, [],
+                    )
+                prefix = (
+                    f"[SKILL] {skill.name}（{skill.plugin_display_name}）完整说明："
+                )
+                max_chars = max(0, self.config.skill_body_max_chars)
+                if resource is not None:
+                    resources = "、".join(skill.resources) or "无"
+                    if resource not in skill.resources or skill.root is None:
+                        return (
+                            failure(
+                                ToolStatus.ERROR,
+                                f"技能资源 {resource} 不存在；可用资源：{resources}。",
+                                code="not_found",
+                            ),
+                            args, False, [],
+                        )
+                    try:
+                        text = (skill.root / resource).read_text(encoding="utf-8")
+                    except (OSError, UnicodeError):
+                        return (
+                            failure(
+                                ToolStatus.ERROR,
+                                f"技能资源 {resource} 无法读取；可用资源：{resources}。",
+                                code="not_found",
+                            ),
+                            args, False, [],
+                        )
+                    truncated = len(text) > max_chars
+                    excerpt = text[:max_chars]
+                    if truncated:
+                        excerpt += "\n…（已截断）"
+                    content = f"{prefix}\n资源 {resource}：\n{excerpt}"
+                else:
+                    truncated = len(skill.body) > max_chars
+                    content = f"{prefix}\n{skill.body[:max_chars]}"
+                    if skill.resources:
+                        content += "\n可用资源：" + "、".join(skill.resources)
+                    if truncated:
+                        content += "\n…（已截断）"
+                self._call_state.skill_reads.add(read_key)
+                return (
+                    ToolOutcome(
+                        ToolStatus.OK,
+                        content,
+                        extra={"summary": f"已读取技能 {skill.name} 的完整说明"},
+                    ),
+                    args, False, [],
+                )
         spec = next((s for s in DELEGATE_SPECS.values() if s.name == call["name"]), None)
         if spec is not None:
             delegate_started = time.monotonic()
@@ -1666,6 +1981,8 @@ class AgentRunner:
             self._call_state.artifacts.clear()
             self._call_state.artifact_content.clear()
             self._call_state.artifact_reads.clear()
+            self._call_state.skill_reads.clear()
+            self._call_state.skill_read_locks.clear()
             guard_texts = [
                 str(message.get("content") or "")
                 for message in messages
@@ -1685,11 +2002,108 @@ class AgentRunner:
                     guard_texts.append(fact)
             self._call_state.guard_texts = guard_texts
         deadline = time.monotonic() + cfg.turn_deadline_s
+        if self.tool_router is None:
+            self.tool_router = get_default_tool_router()
+        skills = await self.skills_for(self.mount, context.get("user_id"))
         tool_entries = await self._tools_for(
             self.mount,
             context.get("user_id"),
             include_artifact_get=self._has_artifact_context(messages, context),
+            available_skills=skills,
         )
+        plugin_entries = [
+            entry for entry in tool_entries
+            if hasattr(entry, "plugin") and hasattr(entry, "openai_schema")
+        ]
+        fixed_entries = [
+            entry for entry in tool_entries
+            if not (hasattr(entry, "plugin") and hasattr(entry, "openai_schema"))
+        ]
+        registry_names = [
+            str(getattr(entry, "name", "") or "")
+            for entry in plugin_entries
+        ]
+        routing_config = getattr(self.tool_router, "config", None)
+        query = _routing_query(
+            context,
+            messages,
+            max_chars=getattr(routing_config, "query_max_chars", 600),
+        )
+        pinned: set[str] = set()
+        for message in messages:
+            for raw_call in message.get("tool_calls") or []:
+                function = (
+                    raw_call.get("function")
+                    if isinstance(raw_call, dict) else None
+                )
+                name = function.get("name") if isinstance(function, dict) else None
+                if isinstance(name, str) and name:
+                    pinned.add(name)
+        router_started = time.monotonic()
+        selected_plugin_entries = plugin_entries
+        ranked_tools = registry_names
+        configured_enabled = bool(getattr(routing_config, "enabled", True))
+        configured_top_k = int(getattr(routing_config, "top_k", 8))
+        router_status = (
+            "OK"
+            if (
+                configured_enabled
+                and query.strip()
+                and len(plugin_entries) > configured_top_k
+            )
+            else "SKIPPED"
+        )
+        try:
+            selection = self.tool_router.select(
+                plugin_entries,
+                mount=self.mount,
+                user_id=context.get("user_id"),
+                query=query,
+                pinned=pinned,
+                registry=getattr(self.host, "registry", None),
+            )
+            if inspect.isawaitable(selection):
+                selection = await selection
+            candidates = list(getattr(selection, "entries"))
+            allowed = set(registry_names)
+            selected_plugin_entries = [
+                entry for entry in candidates
+                if str(getattr(entry, "name", "") or "") in allowed
+            ]
+            ranked_value = getattr(selection, "ranked", None)
+            if isinstance(ranked_value, (list, tuple)):
+                ranked_tools = [
+                    str(name) for name in ranked_value
+                    if str(name) in allowed
+                ]
+        except Exception as exc:  # noqa: BLE001 - routing must never block a turn
+            logger.warning(
+                "[agent] tool routing failed; exposing all tools (%s)",
+                type(exc).__name__,
+            )
+            selected_plugin_entries = plugin_entries
+            ranked_tools = registry_names
+            router_status = "ERROR"
+        trace = get_current_trace()
+        if trace is not None:
+            trace.record_router(
+                agent_name,
+                router_status,
+                _elapsed_ms(router_started),
+            )
+        preloaded = (
+            _preload_skill_names(
+                skills,
+                plugin_entries,
+                selected_plugin_entries,
+                ranked_tools,
+                query,
+                limit=int(getattr(routing_config, "skill_top_k", 2)),
+            )
+            if configured_enabled else []
+        )
+        messages = _inject_skills_prompt(messages, skills, preloaded)
+        tool_entries = [*selected_plugin_entries, *fixed_entries]
         fit = fit_prompt_to_budget(
             messages,
             tool_entries,
@@ -1720,7 +2134,6 @@ class AgentRunner:
         immediate: tuple[str, dict[str, Any]] | None = None
         guide_empty_answer = False
         stop_after_batch = False
-        local_token_estimate = 0
 
         async def run_tool_calls(
             calls: list[Any],
@@ -1770,6 +2183,8 @@ class AgentRunner:
                 for c in normalized
             ]})
             for c in normalized:
+                if self._lacks_required_args(c["name"], c["arguments"]):
+                    continue
                 try:
                     redacted_args = self._redacted(json.loads(c["arguments"] or "{}"))
                 except (TypeError, ValueError):
@@ -2010,21 +2425,7 @@ class AgentRunner:
                         schemas = refit.schemas or None
                         current_message_start = refit.history_message_count
                     prefetched = False
-                token_forced = False
-                if cfg.max_tokens_per_turn > 0 and step:
-                    trace = get_current_trace()
-                    used = max(
-                        local_token_estimate,
-                        trace.tokens_used() if trace is not None else 0,
-                    )
-                    next_call = estimate_prompt_tokens(messages, schemas or [])
-                    if used > 0 and used + next_call > cfg.max_tokens_per_turn:
-                        token_forced = True
-                        logger.debug(
-                            "[agent] token budget reached: used=%s next=%s cap=%s",
-                            used, next_call, cfg.max_tokens_per_turn,
-                        )
-                final_forced = token_forced or step >= cfg.max_steps
+                final_forced = step >= cfg.max_steps
                 out: dict[str, Any] = {}
                 step_messages = (
                     [*messages, {"role": "system", "content": _FORCED_FINAL_SYSTEM}]
@@ -2037,14 +2438,6 @@ class AgentRunner:
                     yield item
                 step += 1
                 text, calls = out["text"], out["tool_calls"]
-                model_text = text
-                prompt_estimate = int(out.get("prompt_estimate") or 0)
-                provider_total = out.get("total_tokens")
-                local_token_estimate += (
-                    int(provider_total)
-                    if provider_total is not None
-                    else prompt_estimate + estimate_tokens(model_text)
-                )
                 if final_forced and not text.strip():
                     text = _EMPTY_FORCED_FINAL_TEXT
                     out["text"] = text
@@ -2053,9 +2446,7 @@ class AgentRunner:
                 reply_text += text
                 if not calls:
                     recorder.assistant(text)
-                    if token_forced:
-                        reason = "token_budget"
-                    elif final_forced:
+                    if final_forced:
                         reason = "max_steps"
                     break
                 async for item in run_tool_calls(calls, assistant_text=text):

@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,11 @@ DEFAULT_HEDGE_INTERVAL_S = 9.0
 DEFAULT_HEDGE_MAX_IN_FLIGHT = 4
 DEFAULT_HEDGE_TOTAL_S = 45.0
 MAX_HEDGE_TOTAL_S = 300.0
+SKILL_RESOURCE_SUFFIXES = frozenset({
+    ".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".py", ".sh", ".sql",
+})
+SKILL_RESOURCE_MAX_BYTES = 256 * 1024
+SKILL_RESOURCE_MAX_FILES = 50
 
 _NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,62}[a-z0-9])?$")
 _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$")
@@ -119,6 +125,8 @@ class Skill:
     name: str
     description: str
     body: str
+    root: Path | None = None
+    resources: tuple[str, ...] = ()
 
 
 @dataclass
@@ -234,6 +242,38 @@ def _parse_frontmatter(text: str) -> tuple[dict, str] | None:
     return (meta if isinstance(meta, dict) else {}), parts[2].strip()
 
 
+def _load_skill_resources(folder: Path) -> tuple[str, ...]:
+    try:
+        paths = list(folder.rglob("*"))
+    except OSError:
+        return ()
+    resources: list[str] = []
+    for path in sorted(
+        paths, key=lambda item: item.relative_to(folder).as_posix(),
+    ):
+        relative = path.relative_to(folder)
+        if relative.as_posix() == "SKILL.md":
+            continue
+        if any(part.startswith(".") for part in relative.parts):
+            continue
+        if path.suffix.lower() not in SKILL_RESOURCE_SUFFIXES:
+            continue
+        try:
+            info = path.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_size > SKILL_RESOURCE_MAX_BYTES
+            ):
+                continue
+            path.read_bytes()
+        except OSError:
+            continue
+        resources.append(relative.as_posix())
+        if len(resources) == SKILL_RESOURCE_MAX_FILES:
+            break
+    return tuple(resources)
+
+
 def _load_skills(root: Path, errors: list[str], warnings: list[str]) -> list[Skill]:
     skills: list[Skill] = []
     base = root / "skills"
@@ -260,7 +300,13 @@ def _load_skills(root: Path, errors: list[str], warnings: list[str]) -> list[Ski
             warnings.append(f"技能 name {name!r} 与目录名 {folder.name!r} 不一致")
         if "[TODO" in body or "[TODO" in desc:
             errors.append(f"skills/{folder.name}/SKILL.md 残留 [TODO]")
-        skills.append(Skill(name=name, description=desc.strip(), body=body))
+        skills.append(Skill(
+            name=name,
+            description=desc.strip(),
+            body=body,
+            root=folder,
+            resources=_load_skill_resources(folder),
+        ))
     return skills
 
 

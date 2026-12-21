@@ -65,11 +65,23 @@ class ToolEntry:
     hedge_interval_s: float = DEFAULT_HEDGE_INTERVAL_S
     hedge_max_in_flight: int = DEFAULT_HEDGE_MAX_IN_FLIGHT
     hedge_total_s: float = DEFAULT_HEDGE_TOTAL_S
+    builtin: bool = False
 
     def openai_schema(self) -> dict[str, Any]:
         return {"type": "function", "function": {
             "name": self.name, "description": self.description[:1024],
             "parameters": self.input_schema or {"type": "object", "properties": {}}}}
+
+
+@dataclass(frozen=True)
+class SkillEntry:
+    plugin: str
+    plugin_display_name: str
+    name: str
+    description: str
+    body: str
+    root: Path | None
+    resources: tuple[str, ...]
 
 
 def sanitize_tool_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
@@ -211,7 +223,8 @@ class PluginRegistry:
                     stateless=server.stateless,
                     hedge_interval_s=server.hedge_interval_s,
                     hedge_max_in_flight=server.hedge_max_in_flight,
-                    hedge_total_s=server.hedge_total_s)
+                    hedge_total_s=server.hedge_total_s,
+                    builtin=manifest.builtin)
         self.manifests[manifest.name] = manifest
         self.entries.update(new_entries)
         if skipped:
@@ -222,12 +235,23 @@ class PluginRegistry:
     def tools_for(self, mount: str) -> list[ToolEntry]:
         return [e for e in self.entries.values() if mount in e.mounts and e.plugin not in self.disabled]
 
-    def skills_for(self, mount: str) -> list[tuple[str, str, str]]:
-        """(plugin display name, skill description, skill body) for plugins mounted on ``mount``."""
-        out = []
+    def skills_for(self, mount: str) -> list[SkillEntry]:
+        """Prompt-visible skills for plugins mounted on ``mount``."""
+        out: list[SkillEntry] = []
         for m in self.manifests.values():
             if mount in m.mounts and m.name not in self.disabled:
-                out.extend((m.display_name, s.description, s.body) for s in m.skills)
+                out.extend(
+                    SkillEntry(
+                        plugin=m.name,
+                        plugin_display_name=m.display_name,
+                        name=s.name,
+                        description=s.description,
+                        body=s.body,
+                        root=s.root,
+                        resources=s.resources,
+                    )
+                    for s in m.skills
+                )
         return out
 
 

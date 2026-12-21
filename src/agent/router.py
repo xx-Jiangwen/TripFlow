@@ -679,6 +679,22 @@ async def get_conversation(
     return _conversation_payload(await store.get_conversation(principal, conversation_id))
 
 
+@router.delete(
+    "/conversations/{conversation_id}/pending-need-input",
+    dependencies=[Depends(require_csrf)],
+)
+async def dismiss_pending_need_input(
+    conversation_id: str,
+    principal: Annotated[str, Depends(get_principal)],
+    store: Annotated[MySQLConversationStore, Depends(get_conversation_store)],
+):
+    return {
+        "cleared": await store.dismiss_pending_need_input(
+            principal, conversation_id,
+        ),
+    }
+
+
 @router.patch("/conversations/{conversation_id}", dependencies=[Depends(require_csrf)])
 async def rename_conversation(
     conversation_id: str,
@@ -1413,19 +1429,18 @@ async def agent_chat(
                     )
                     resolution.intent.trace["history_pre_retrieval"] = "error"
 
-            skills = await runner.skills_for(runner.mount, principal)
             delegated = []
             for spec in await runner.available_delegates(principal):
                 desc = AgentConfig.load(spec.target).description or spec.description
                 if hasattr(runner.host, "registry"):
                     skill_descriptions = [
-                        skill_desc for _, skill_desc, _ in
-                        runner.host.registry.skills_for(spec.target)
+                        skill.description
+                        for skill in runner.host.registry.skills_for(spec.target)
                     ]
                     if skill_descriptions:
                         desc += "；可用能力：" + "；".join(skill_descriptions)
                 delegated.append((spec.name, desc))
-            system_prompt = build_system_prompt(skills, delegated)
+            system_prompt = build_system_prompt([], delegated)
             if superseded:
                 system_prompt += (
                     "\n\n上一轮在执行中被用户的新消息打断；其结果基于旧约束，"

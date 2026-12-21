@@ -85,30 +85,28 @@ async def test_fresh_user_switch_defaults_and_explicit_override(trip_pool, monke
             tool.name for tool in await host.tools_for_async("transport", user)
         }
         main_skills = {
-            name for name, _description, _body in await host.skills_for_async("main", user)
+            skill.name for skill in await host.skills_for_async("main", user)
         }
         transport_skills = {
-            name
-            for name, _description, _body in await host.skills_for_async("transport", user)
+            skill.name for skill in await host.skills_for_async("transport", user)
         }
         assert "tianyi_travel__check_flight" not in main_tools
         assert "tianyi_travel__check_hotel" not in main_tools
         assert "tianyi_travel__check_flight" in transport_tools
         assert "ctrip_wendao__search_info" not in transport_tools
-        assert "天翼出行" not in main_skills and "天翼出行" in transport_skills
-        assert "携程问道" not in main_skills
-        assert "携程问道" not in transport_skills
+        assert "tianyi-travel" not in main_skills and "tianyi-travel" in transport_skills
+        assert "ctrip-wendao" not in main_skills
+        assert "ctrip-wendao" not in transport_skills
 
         await auth.set_enabled(user, "ctrip-wendao", True)
         enabled_tools = {
             tool.name for tool in await host.tools_for_async("transport", user)
         }
         enabled_skills = {
-            name
-            for name, _description, _body in await host.skills_for_async("transport", user)
+            skill.name for skill in await host.skills_for_async("transport", user)
         }
         assert "ctrip_wendao__search_info" in enabled_tools
-        assert "携程问道" in enabled_skills
+        assert "ctrip-wendao" in enabled_skills
         assert (await host.call(
             "ctrip_wendao__search_info",
             {"query": "上海到东京航班"},

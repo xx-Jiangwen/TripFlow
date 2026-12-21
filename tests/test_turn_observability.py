@@ -361,12 +361,17 @@ async def test_main_turn_writes_exactly_one_trace_with_tool_and_first_token(api_
     assert row["tool_calls"] == 2 and row["tool_failures"] == 0
     assert row["first_token_ms"] is not None and row["duration_ms"] >= 0
     spans = json.loads(row["spans"])
-    assert {span["kind"] for span in spans} == {"llm", "tool"}
+    assert {span["kind"] for span in spans} == {"llm", "tool", "router"}
     tool_spans = {span["name"]: span for span in spans if span["kind"] == "tool"}
     assert tool_spans["flight_hotel_mock__search_flights"]["status"] == "OK"
     assert tool_spans["flight_hotel_mock__search_flights"]["agent"] == "transport"
     assert tool_spans["delegate_transport"]["status"] == "OK"
     assert tool_spans["delegate_transport"]["agent"] == "main"
+    router_spans = [
+        span for span in spans
+        if span["kind"] == "router"
+    ]
+    assert {span["agent"] for span in router_spans} == {"main", "transport"}
 
 
 @pytest.mark.asyncio

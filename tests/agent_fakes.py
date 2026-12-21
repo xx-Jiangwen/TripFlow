@@ -142,6 +142,11 @@ class MemoryStore:
             raise NotFound("会话不存在")
         self.pending_need_input[conversation_id] = copy.deepcopy(pending)
 
+    async def dismiss_pending_need_input(self, user_id, conversation_id):
+        if self.conversations.get(conversation_id) != user_id:
+            raise NotFound("会话不存在")
+        return self.pending_need_input.pop(conversation_id, None) is not None
+
     async def take_pending_confirm(self, user_id, call_id, conversation_id=None):
         candidates = [conversation_id] if conversation_id else list(self.conversations)
         for cid in candidates:

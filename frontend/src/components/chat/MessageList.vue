@@ -5,6 +5,7 @@ import type { Artifact, ChatItem, ChatState } from '../../types/chat'
 import { buildMessageDisplayItems } from '../../utils/messageDisplay'
 import ArtifactCard from '../cards/ArtifactCard.vue'
 import AssistantMessage from './AssistantMessage.vue'
+import DecisionCard from './DecisionCard.vue'
 import ToolSteps from './ToolSteps.vue'
 import UserBubble from './UserBubble.vue'
 
@@ -15,6 +16,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   needInput: [value: string]
+  dismissNeedInput: []
   confirm: [approve: boolean]
   auth: [plugin: string]
   lock: [{ artifact_id: string; item_index: number }]
@@ -135,24 +137,32 @@ function endThumbDrag(event: PointerEvent) {
   if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId)
 }
 
-function showExpiry(item: ChatItem): boolean {
-  if (item.kind !== 'need_input') return false
-  return !item.options.length
+interface DecisionOption {
+  value: string
+  label: string
+  description?: string
 }
 
-function fieldLabel(field?: string): string {
-  const labels: Record<string, string> = {
-    start_date: '日期',
-    date: '日期',
-    origin: '出发地',
-    dest: '目的地',
-    destination: '目的地',
-    city: '城市',
-    members: '人数',
-    people: '人数',
-    days: '天数',
-  }
-  return (field && labels[field]) || field || '补充信息'
+const confirmOptions: DecisionOption[] = [
+  { value: 'deny', label: '取消' },
+  { value: 'approve', label: '确认执行' },
+]
+
+function needInputOptions(options: string[]): DecisionOption[] {
+  return options.map((option) => {
+    const separator = option.indexOf('｜')
+    if (separator < 0) return { value: option, label: option }
+    return {
+      value: option,
+      label: option.slice(0, separator),
+      description: option.slice(separator + 1),
+    }
+  })
+}
+
+function confirmDetail(item: Extract<ChatItem, { kind: 'confirm' }>): string {
+  const args = JSON.stringify(item.args, null, 2) || '{}'
+  return `执行 ${item.plugin} · ${item.tool}\n${args}`
 }
 
 onMounted(async () => {
@@ -229,30 +239,25 @@ onUnmounted(() => resizeObserver?.disconnect())
           <div v-else-if="display.item.kind === 'notice'" class="notice-line" :class="display.item.tone">
             {{ display.item.text }}
           </div>
-          <section v-else-if="display.item.kind === 'need_input'" class="interaction-card">
-            <p>{{ display.item.question }}</p>
-            <div v-if="display.item.options.length" class="option-row">
-              <button v-for="option in display.item.options" :key="option" type="button" @click="emit('needInput', option)">
-                {{ option }}
-              </button>
-            </div>
-            <form v-if="showExpiry(display.item)" class="free-answer" @submit.prevent>
-              <input
-                :placeholder="`请输入${fieldLabel(display.item.field)}…`"
-                @keydown.enter.prevent="emit('needInput', ($event.target as HTMLInputElement).value)"
-              />
-              <button type="button" @click="emit('needInput', (($event.currentTarget as HTMLElement).closest('form')?.querySelector('input')?.value) || '')">发送</button>
-            </form>
-          </section>
-          <section v-else-if="display.item.kind === 'confirm'" class="interaction-card confirm-card">
-            <header>需要你确认</header>
-            <p>执行 {{ display.item.plugin }} · {{ display.item.tool }}</p>
-            <pre>{{ JSON.stringify(display.item.args, null, 2) }}</pre>
-            <div class="option-row">
-              <button type="button" class="deny" @click="emit('confirm', false)">取消</button>
-              <button type="button" class="approve" @click="emit('confirm', true)">确认</button>
-            </div>
-          </section>
+          <DecisionCard
+            v-else-if="display.item.kind === 'need_input'"
+            class="decision-card"
+            :question="display.item.question"
+            :options="needInputOptions(display.item.options)"
+            @answer="emit('needInput', $event)"
+            @dismiss="emit('dismissNeedInput')"
+          />
+          <DecisionCard
+            v-else-if="display.item.kind === 'confirm'"
+            class="decision-card"
+            question="需要你确认"
+            :detail="confirmDetail(display.item)"
+            :options="confirmOptions"
+            :recommended-index="-1"
+            :free-text="false"
+            @answer="emit('confirm', $event === 'approve')"
+            @dismiss="emit('confirm', false)"
+          />
           <section v-else-if="display.item.kind === 'auth'" class="interaction-card auth-card">
             <header><PlugZap :size="15" /> 需要连接 {{ display.item.displayName }}</header>
             <p>连接后才能继续查询。授权信息会加密保存。</p>
@@ -322,15 +327,10 @@ onUnmounted(() => resizeObserver?.disconnect())
 .notice-line.success { color: var(--app-brand-deep); }
 .interaction-card { margin: 2px 0 20px 34px; padding: 12px; border: 1px solid var(--app-border); border-radius: var(--app-radius-xl); background: var(--app-bg-card); }
 .interaction-card p { margin: 0; line-height: 1.6; }
-.option-row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
-.option-row button, .auth-card > button, .free-answer button { min-height: 30px; padding: 0 11px; border: 1px solid var(--app-border); border-radius: var(--app-radius-lg); background: var(--app-bg-card); font-size: 12px; }
-.option-row button:hover, .auth-card > button:hover { background: var(--app-bg-hover); }
-.option-row .approve { border-color: var(--app-brand); background: var(--app-brand); color: #fff; }
-.option-row .approve:hover { background: var(--app-brand-hover); }
-.confirm-card header, .auth-card header { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; font-weight: 600; }
-.confirm-card pre { max-height: 140px; margin: 9px 0 0; padding: 8px; overflow: auto; border-radius: var(--app-radius-lg); background: var(--app-bg-hover); font: 11px/1.5 var(--app-font-mono); white-space: pre-wrap; }
-.free-answer { display: flex; gap: 8px; margin-top: 10px; }
-.free-answer input { min-width: 0; flex: 1; height: 32px; padding: 0 9px; border: 1px solid var(--app-border); border-radius: var(--app-radius-lg); background: var(--app-bg-content); outline: none; font-size: 12px; }
+.decision-card { margin: 2px 0 20px 34px; }
+.auth-card > button { min-height: 30px; padding: 0 11px; border: 1px solid var(--app-border); border-radius: var(--app-radius-lg); background: var(--app-bg-card); font-size: 12px; }
+.auth-card > button:hover { background: var(--app-bg-hover); }
+.auth-card header { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; font-weight: 600; }
 .undo-line { display: flex; align-items: center; gap: 7px; margin: -8px 0 20px 34px; color: var(--app-text-tertiary); font-size: 11px; }
 .undo-line button { padding: 2px 5px; background: transparent; color: var(--app-link); font-size: 11px; }
 .thinking { display: flex; gap: 4px; margin-left: 34px; padding: 5px 0 12px; }
@@ -345,6 +345,6 @@ onUnmounted(() => resizeObserver?.disconnect())
 }
 @media (max-width: 480px) {
   .messages-inner { width: calc(100% - 20px); padding: 0 2px; }
-  .interaction-card, .notice-line, .intent-line { margin-left: 30px; }
+  .interaction-card, .decision-card, .notice-line, .intent-line { margin-left: 30px; }
 }
 </style>

@@ -358,7 +358,6 @@ export function reduceChatEvent(
           : [...feed, notice]
       } else if (
         reason === 'max_steps'
-        || reason === 'token_budget'
         || reason === 'deadline'
         || reason === 'interrupted'
         || reason === 'stopped'
@@ -374,8 +373,6 @@ export function reduceChatEvent(
             text:
               reason === 'max_steps'
                 ? '本轮已达到步骤上限，结果可能不完整。'
-                : reason === 'token_budget'
-                  ? '本轮已达到 token 上限，结果可能不完整。'
                 : reason === 'deadline'
                   ? '本轮处理超过时间上限，已停止，结果可能不完整。'
                   : reason === 'interrupted'

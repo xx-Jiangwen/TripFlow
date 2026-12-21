@@ -410,11 +410,23 @@ async def _startup_search():
 
 
 async def _shutdown_search():
+    from src.plugin_host.tool_router import (
+        get_default_tool_router,
+        reset_default_tool_router,
+    )
+
     worker = getattr(app.state, "outbox_worker", None)
     index = getattr(app.state, "search_index", None)
     if worker is not None:
         await worker.stop()
     if index is not None:
         await index.close()
+    try:
+        catalog = getattr(get_default_tool_router(), "catalog", None)
+        close_catalog = getattr(catalog, "close", None)
+        if callable(close_catalog):
+            await close_catalog()
+    finally:
+        reset_default_tool_router()
     app.state.outbox_worker = None
     app.state.search_index = None

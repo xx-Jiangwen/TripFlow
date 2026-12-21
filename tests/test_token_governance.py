@@ -1,4 +1,4 @@
-"""Token governance acceptance: attribution, prompt fitting and the hard cap."""
+"""Token governance acceptance: attribution and prompt fitting."""
 
 from __future__ import annotations
 
@@ -6,18 +6,13 @@ import logging
 from types import SimpleNamespace
 from typing import Any
 
-import httpx
 import pytest
-import pytest_asyncio
 
 from scripts.metrics_report import format_report
 from src.agent.loop import (
-    AgentConfig,
-    AgentRunner,
     build_system_prompt,
     fit_prompt_to_budget,
 )
-from src.agent.router import get_agent_runner
 from src.agent.trace import (
     TurnTrace,
     aggregate_traces,
@@ -26,14 +21,9 @@ from src.agent.trace import (
 )
 from src.agent.transcript import (
     SKILLS_MARKER,
-    TurnRecorder,
     estimate_prompt_breakdown,
     estimate_prompt_tokens,
 )
-from src.api import app
-from src.llm import LLMResponse, ToolCall
-from src.plugin_host.outcome import ToolOutcome, ToolStatus
-from tests.agent_fakes import parse_sse
 
 
 def _tool(name: str, *, idempotent: bool = False, confirm: bool = False) -> Any:
@@ -87,7 +77,7 @@ def test_skill_body_is_attributed_separately_from_system_prompt():
     skill_body = "这是仅属于插件技能的长篇说明，用于验证技能 token 归因。" * 8
     prompt = build_system_prompt([
         ("示例技能", "适合处理测试场景", skill_body),
-    ])
+    ], preloaded=("示例技能",))
     breakdown = estimate_prompt_breakdown([{"role": "system", "content": prompt}])
 
     system_part, skills_part = prompt.split(SKILLS_MARKER, 1)
@@ -95,6 +85,13 @@ def test_skill_body_is_attributed_separately_from_system_prompt():
     assert skill_body not in system_part
     assert breakdown["skills"] > 0
     assert breakdown["system"] > 0
+
+
+def test_removed_per_turn_cap_is_not_a_supported_turn_outcome():
+    trace = TurnTrace("outcome-user", "message")
+
+    with pytest.raises(ValueError):
+        trace.set_outcome("token_" + "budget")
 
 
 def test_prompt_fitting_evicts_in_order_and_keeps_newest_turn(caplog):
@@ -155,89 +152,3 @@ def test_prompt_fitting_evicts_in_order_and_keeps_newest_turn(caplog):
 
 def _schema_name(schema: dict[str, Any]) -> str:
     return str(schema.get("function", {}).get("name") or "")
-
-
-class _UsageLLM:
-    def __init__(self):
-        self.calls: list[list[dict[str, Any]] | None] = []
-
-    async def chat_messages(self, messages, tools=None, **kwargs):
-        self.calls.append(tools)
-        if len(self.calls) == 1:
-            return LLMResponse(
-                tool_calls=[ToolCall(id="c1", name="p__read", arguments="{}")],
-                prompt_tokens=39000,
-                completion_tokens=1000,
-                total_tokens=40000,
-            )
-        return LLMResponse(content="已达到本轮预算，这是最终回答。")
-
-
-class _CapHost:
-    def tools_for(self, _mount):
-        entry = _tool("p__read")
-        entry.openai_schema = lambda: {
-            "type": "function",
-            "function": {
-                "name": "p__read",
-                "description": "read",
-                "parameters": {"type": "object", "properties": {}},
-            },
-        }
-        return [entry]
-
-    def entry(self, name):
-        return SimpleNamespace(plugin="p", display_name=name)
-
-    async def call(self, name, _args, *, mount, artifact_id=None):
-        return ToolOutcome(ToolStatus.OK, f"{name} result", extra={"summary": "ok"})
-
-
-@pytest_asyncio.fixture
-async def token_api_db(trip_pool):
-    previous = getattr(app.state, "trip_pool", None)
-    app.state.trip_pool = trip_pool
-    app.dependency_overrides.clear()
-    try:
-        yield trip_pool
-    finally:
-        app.dependency_overrides.clear()
-        app.state.trip_pool = previous
-
-
-@pytest.mark.asyncio
-async def test_cap_forces_tool_free_final_answer_and_one_trace_row(token_api_db):
-    llm = _UsageLLM()
-    runner = AgentRunner(
-        llm,
-        _CapHost(),
-        AgentConfig(max_tokens_per_turn=40000, max_steps=6),
-    )
-    app.dependency_overrides[get_agent_runner] = lambda: runner
-    headers = {
-        "X-Requested-With": "XMLHttpRequest",
-        "X-User-Id": "token-cap-user",
-    }
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test",
-    ) as client:
-        response = await client.post(
-            "/api/agent/chat", headers=headers, json={"message": "读取并回答"},
-        )
-        metrics = await client.get("/api/agent/metrics?days=1", headers=headers)
-
-    assert response.status_code == 200
-    assert parse_sse(response.text)[-1] == ("done", {"reason": "token_budget"})
-    assert llm.calls[0] is not None and llm.calls[1] is None
-    assert metrics.status_code == 200
-    assert "tokens_by_purpose" in metrics.json()
-    assert "prompt_breakdown_average" in metrics.json()
-    async with token_api_db.acquire() as connection:
-        async with connection.cursor() as cursor:
-            await cursor.execute(
-                "SELECT outcome FROM agent_turn_traces WHERE user_id=%s",
-                ("token-cap-user",),
-            )
-            rows = await cursor.fetchall()
-        await connection.commit()
-    assert rows == [{"outcome": "token_budget"}]

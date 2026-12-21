@@ -126,6 +126,7 @@ async def test_subagent_tool_menu_never_contains_delegate_tools():
         "poi_search__search_pois",
         "guide_search__search_guides",
         "artifact_get",
+        "load_skill",
     }
     assert not any(name.startswith("delegate_") for name in tool_names)
 

@@ -99,18 +99,16 @@ async def _main_agent_parts() -> tuple[AgentConfig, str, list[Any]]:
     registry = await PluginRegistry().load()
     host = PluginHost(registry)
     runner = AgentRunner(None, host, config)
-    skills = await runner.skills_for("main")
     delegated = []
     for spec in await runner.available_delegates():
         description = AgentConfig.load(spec.target).description or spec.description
         skill_descriptions = [
-            skill_description
-            for _, skill_description, _ in registry.skills_for(spec.target)
+            skill.description for skill in registry.skills_for(spec.target)
         ]
         if skill_descriptions:
             description += "；可用能力：" + "；".join(skill_descriptions)
         delegated.append((spec.name, description))
-    system_prompt = build_system_prompt(skills, delegated)
+    system_prompt = build_system_prompt([], delegated)
     tools = await runner._tools_for("main", include_artifact_get=False)
     return config, system_prompt, tools
 

@@ -766,6 +766,30 @@ class MySQLConversationStore:
                 pending = None
         return pending if isinstance(pending, dict) else None
 
+    async def dismiss_pending_need_input(
+        self, user_id: str, conversation_id: str,
+    ) -> bool:
+        """Clear one user-owned pending question without a turn fence."""
+        async with self._tx() as cur:
+            await cur.execute(
+                "SELECT pending_need_input FROM conversations "
+                "WHERE id=%s AND user_id=%s FOR UPDATE",
+                (conversation_id, user_id),
+            )
+            row = await cur.fetchone()
+            if not row:
+                raise ConversationNotFound("会话不存在")
+            if _json_value(row.get("pending_need_input")) is None:
+                return False
+            await cur.execute(
+                "UPDATE conversations SET pending_need_input=NULL "
+                "WHERE id=%s AND user_id=%s",
+                (conversation_id, user_id),
+            )
+            if cur.rowcount != 1:
+                raise ConversationNotFound("会话不存在")
+        return True
+
     async def clear_pending_need_input(self, user_id: str, conversation_id: str, *,
                                        turn_index: int | None = None) -> None:
         async with self._tx() as cur:

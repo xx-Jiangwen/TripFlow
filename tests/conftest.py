@@ -36,6 +36,7 @@ os.environ["TRIPFLOW_ENV"] = "dev"
 # never construct the real network provider or spend real embedding requests.
 os.environ["TRIPFLOW_EMBEDDING_PROVIDER"] = "none"
 os.environ["TRIPFLOW_MAINTENANCE"] = "0"
+os.environ.setdefault("TRIPFLOW_TOOL_ROUTING_VECTOR", "0")
 
 from src.trips import db as trip_db
 from src.trips.migrate import apply_migrations
