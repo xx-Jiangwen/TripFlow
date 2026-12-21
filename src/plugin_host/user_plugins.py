@@ -22,6 +22,9 @@ from .settings import plugin_settings
 USER_PLUGIN_ROOT = Path(__file__).resolve().parent.parent.parent / "data" / "plugins" / "users"
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,62}[a-z0-9])?$")
+_CONTROL_SCHEMA_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_MAX_TOOL_DESCRIPTION_CHARS = 1024
+_MAX_TOOL_SCHEMA_BYTES = 64 * 1024
 _LOCKS: dict[str, asyncio.Lock] = {}
 _ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <rect width="64" height="64" rx="14" fill="#2f6feb"/>
@@ -345,19 +348,78 @@ async def delete_user_plugin(user_id: str, name: str) -> None:
         shutil.rmtree(target)
 
 
-def record_tool_contract(user_id: str, name: str, tool_names: list[str]) -> None:
+def _clean_remote_description(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return _CONTROL_SCHEMA_CHARS.sub("", value)[:_MAX_TOOL_DESCRIPTION_CHARS]
+
+
+def _clean_remote_schema(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    if value.get("type", "object") != "object":
+        return None
+    if "properties" in value and not isinstance(value["properties"], dict):
+        return None
+    required = value.get("required", [])
+    if (
+        not isinstance(required, list)
+        or not all(isinstance(item, str) for item in required)
+    ):
+        return None
+    try:
+        encoded = json.dumps(
+            value,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError, OverflowError, RecursionError, UnicodeError):
+        return None
+    if len(encoded) > _MAX_TOOL_SCHEMA_BYTES:
+        return None
+    return value
+
+
+def record_tool_contract(user_id: str, name: str, tools: list[dict]) -> None:
     package = get_user_package(user_id, name)
     path = package.root / "ai.TripFlow" / "plugin.json"
     ext = _json(path, {})
-    tools = ext.get("tools") if isinstance(ext.get("tools"), dict) else {}
-    for tool in tool_names:
-        if isinstance(tool, str) and tool.strip():
-            tools.setdefault(tool.strip(), {
-                "renderer": "markdown",
-                "summary": "text",
-                "idempotent": False,
-            })
-    ext["tools"] = tools
+    existing = ext.get("tools") if isinstance(ext.get("tools"), dict) else {}
+    contract: dict[str, Any] = {}
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        raw_name = tool.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        tool_name = raw_name.strip()
+        spec: dict[str, Any] = {
+            "renderer": "markdown",
+            "summary": "text",
+            "idempotent": False,
+        }
+        previous = existing.get(tool_name)
+        if isinstance(previous, dict):
+            for key in (
+                "renderer",
+                "summary",
+                "extract",
+                "confirm",
+                "displayName",
+                "idempotent",
+                "cache",
+            ):
+                if key in previous:
+                    spec[key] = previous[key]
+        description = _clean_remote_description(tool.get("description"))
+        if description is not None:
+            spec["description"] = description
+        input_schema = _clean_remote_schema(tool.get("input_schema"))
+        if input_schema is not None:
+            spec["inputSchema"] = input_schema
+        contract[tool_name] = spec
+    ext["tools"] = contract
     path.write_text(json.dumps(ext, ensure_ascii=False, indent=2), encoding="utf-8")
     load_manifest(package.root, builtin=False)
 

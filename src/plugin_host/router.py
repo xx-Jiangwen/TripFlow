@@ -378,7 +378,7 @@ async def test_custom_plugin(
     except Exception as exc:  # noqa: BLE001
         logger.warning("[plugins] %s connection test failed: %s", plugin_id, type(exc).__name__)
         raise PluginConnectionError("插件连接失败") from None
-    record_tool_contract(user_id, plugin_id, [tool["name"] for tool in tools])
+    record_tool_contract(user_id, plugin_id, tools)
     await get_registry_for_user(user_id, refresh=True)
     return {
         "id": plugin_id,

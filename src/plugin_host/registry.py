@@ -192,10 +192,14 @@ class PluginRegistry:
                 # tool contract provides the model schema; /test performs an
                 # authenticated tools/list and reports the live inventory.
                 if manifest.tools:
-                    server_tools = [
-                        _FallbackTool(name, manifest.tool_spec(name).input_schema)
-                        for name in manifest.tools
-                    ]
+                    server_tools = []
+                    for name in manifest.tools:
+                        spec = manifest.tool_spec(name)
+                        server_tools.append(_FallbackTool(
+                            name,
+                            spec.input_schema,
+                            description=spec.description,
+                        ))
                 else:
                     # A newly created user package gains its live tool contract
                     # after the first successful /custom/{id}/test call.
@@ -296,9 +300,15 @@ def clear_user_registry_cache() -> None:
 class _FallbackTool:
     """Minimal tools/list-compatible object when auth hides the schema."""
 
-    def __init__(self, name: str, input_schema: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        name: str,
+        input_schema: dict[str, Any] | None = None,
+        *,
+        description: str = "",
+    ):
         self.name = name
-        self.description = name
+        self.description = description
         self.input_schema = input_schema or {
             "type": "object",
             "properties": {

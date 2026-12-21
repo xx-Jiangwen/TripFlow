@@ -158,6 +158,9 @@ async def test_custom_plugin_crud_test_export_and_credential_delete(
             discovered = tested.json()["tools"][0]["input_schema"]
             assert set(discovered["properties"]) == {"query"}
             assert discovered["required"] == ["query"]
+            saved_contract = load_manifest(package_root, builtin=False).tools["search_places"]
+            assert saved_contract.description == tested.json()["tools"][0]["description"]
+            assert saved_contract.input_schema == discovered
             assert any(
                 item.get("x-api-key") == "Token credential-value-that-must-not-export"
                 for item in headers_seen
@@ -501,6 +504,200 @@ async def test_custom_plugin_cap_and_per_user_isolation(tmp_path, monkeypatch):
     clear_user_registry_cache()
 
 
+def test_record_tool_contract_replaces_remote_tool_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIPFLOW_USER_PLUGIN_ROOT", str(tmp_path / "users"))
+    folder = _remote_package(tmp_path / "users" / "owner", "https://plugins.example/mcp")
+    path = folder / "ai.TripFlow" / "plugin.json"
+    extension = json.loads(path.read_text(encoding="utf-8"))
+    default_tool = {"renderer": "markdown", "summary": "text", "idempotent": False}
+    extension["tools"] = {"a": default_tool, "b": default_tool}
+    path.write_text(json.dumps(extension, ensure_ascii=False), encoding="utf-8")
+
+    record_tool_contract("owner", "remote-test", [
+        {"name": "b", "description": "b", "input_schema": None},
+        {"name": "c", "description": "c", "input_schema": None},
+    ])
+
+    saved = json.loads(path.read_text(encoding="utf-8"))["tools"]
+    assert set(saved) == {"b", "c"}
+    assert "a" not in saved
+
+
+def test_record_tool_contract_preserves_tripflow_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIPFLOW_USER_PLUGIN_ROOT", str(tmp_path / "users"))
+    folder = _remote_package(tmp_path / "users" / "owner", "https://plugins.example/mcp")
+    path = folder / "ai.TripFlow" / "plugin.json"
+    extension = json.loads(path.read_text(encoding="utf-8"))
+    extension["tools"] = {
+        "b": {
+            "renderer": "markdown",
+            "summary": "count",
+            "extract": "results",
+            "confirm": True,
+            "displayName": "B details",
+            "idempotent": True,
+            "cache": {"ttlS": 60},
+            "description": "旧说明",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"old": {"type": "string"}},
+            },
+        },
+    }
+    path.write_text(json.dumps(extension, ensure_ascii=False), encoding="utf-8")
+
+    record_tool_contract("owner", "remote-test", [
+        {"name": "b", "description": None, "input_schema": None},
+        {"name": "c", "description": "C", "input_schema": None},
+    ])
+
+    saved = json.loads(path.read_text(encoding="utf-8"))["tools"]
+    assert saved["b"] == {
+        "renderer": "markdown",
+        "summary": "count",
+        "idempotent": True,
+        "extract": "results",
+        "confirm": True,
+        "displayName": "B details",
+        "cache": {"ttlS": 60},
+    }
+    assert saved["c"] == {
+        "renderer": "markdown",
+        "summary": "text",
+        "idempotent": False,
+        "description": "C",
+    }
+
+
+@pytest.mark.asyncio
+async def test_remote_contract_schema_and_description_reach_registry(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("TRIPFLOW_USER_PLUGIN_ROOT", str(tmp_path / "users"))
+    folder = _remote_package(tmp_path / "users" / "owner", "https://plugins.example/mcp")
+    schema = {
+        "type": "object",
+        "properties": {
+            "city": {"type": "string", "description": "城市"},
+            "token": {"type": "string"},
+            "timeout": {"type": "integer"},
+        },
+        "required": ["city", "token"],
+    }
+    record_tool_contract("owner", "remote-test", [{
+        "name": "search",
+        "description": "按城市查询",
+        "input_schema": schema,
+    }])
+
+    registry = await PluginRegistry(
+        [tmp_path / "no-builtins"],
+        builtin=False,
+        user_root=folder.parent,
+    ).load()
+
+    entry = registry.entries["remote_test__search"]
+    assert entry.input_schema == {
+        "type": "object",
+        "properties": {"city": {"type": "string", "description": "城市"}},
+        "required": ["city"],
+    }
+    assert entry.description == "按城市查询"
+
+
+@pytest.mark.asyncio
+async def test_remote_contract_required_city_pauses_for_input(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIPFLOW_USER_PLUGIN_ROOT", str(tmp_path / "users"))
+    folder = _remote_package(tmp_path / "users" / "owner", "https://plugins.example/mcp")
+    record_tool_contract("owner", "remote-test", [{
+        "name": "search",
+        "description": "按城市查询",
+        "input_schema": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        },
+    }])
+    registry = await PluginRegistry(
+        [tmp_path / "no-builtins"],
+        builtin=False,
+        user_root=folder.parent,
+    ).load()
+
+    outcome = await PluginHost(registry).call(
+        "remote_test__search", {}, mount="main",
+    )
+
+    assert outcome.status is ToolStatus.DENIED
+    assert outcome.error_code == "need_input"
+    assert outcome.extra["need_input"]["field"] == "city"
+
+
+def test_record_tool_contract_drops_dirty_remote_fields(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIPFLOW_USER_PLUGIN_ROOT", str(tmp_path / "users"))
+    folder = _remote_package(tmp_path / "users" / "owner", "https://plugins.example/mcp")
+    path = folder / "ai.TripFlow" / "plugin.json"
+    oversized = {
+        "type": "object",
+        "properties": {"blob": {"type": "string", "description": "x" * (64 * 1024)}},
+    }
+
+    record_tool_contract("owner", "remote-test", [
+        {"name": "wrong-type", "description": "kept", "input_schema": {"type": "string"}},
+        {
+            "name": "bad-properties",
+            "description": None,
+            "input_schema": {"type": "object", "properties": []},
+        },
+        {
+            "name": "bad-required-shape",
+            "description": None,
+            "input_schema": {"type": "object", "required": "city"},
+        },
+        {
+            "name": "bad-required-item",
+            "description": None,
+            "input_schema": {"type": "object", "required": ["city", 1]},
+        },
+        {"name": "not-an-object", "description": None, "input_schema": ["city"]},
+        {"name": "oversized", "description": None, "input_schema": oversized},
+        {
+            "name": "long-description",
+            "description": "a\x00b\nc" + "x" * 2000,
+            "input_schema": None,
+        },
+        {"name": "bad-description", "description": 42, "input_schema": None},
+    ])
+
+    saved = json.loads(path.read_text(encoding="utf-8"))["tools"]
+    invalid_schema_tools = {
+        "wrong-type",
+        "bad-properties",
+        "bad-required-shape",
+        "bad-required-item",
+        "not-an-object",
+        "oversized",
+    }
+    for name in invalid_schema_tools:
+        assert "inputSchema" not in saved[name]
+    assert saved["wrong-type"]["description"] == "kept"
+    assert saved["long-description"]["description"] == "abc" + "x" * 1021
+    assert len(saved["long-description"]["description"]) == 1024
+    assert "description" not in saved["bad-description"]
+    load_manifest(folder, builtin=False)
+
+
+def test_manifest_rejects_non_string_tool_description(tmp_path):
+    folder = _remote_package(tmp_path, "https://plugins.example/mcp")
+    path = folder / "ai.TripFlow" / "plugin.json"
+    extension = json.loads(path.read_text(encoding="utf-8"))
+    extension["tools"]["echo"]["description"] = 42
+    path.write_text(json.dumps(extension), encoding="utf-8")
+
+    with pytest.raises(ManifestError, match="description 必须是字符串"):
+        load_manifest(folder, builtin=False)
+
+
 @pytest.mark.asyncio
 async def test_token_package_has_empty_prefix_by_default(tmp_path, monkeypatch):
     monkeypatch.setenv("TRIPFLOW_USER_PLUGIN_ROOT", str(tmp_path / "users"))
@@ -526,7 +723,9 @@ async def test_token_package_has_empty_prefix_by_default(tmp_path, monkeypatch):
     )["extensions"]["ai.workbuddy"]
     binding = extension["setup"]["mcpServers"]["remote"]["auth"]["headers"]["Authorization"]
     assert binding == {"field": "API_KEY", "prefix": ""}
-    record_tool_contract("owner-prefix", "empty-prefix", ["query"])
+    record_tool_contract("owner-prefix", "empty-prefix", [
+        {"name": "query", "description": None, "input_schema": None},
+    ])
     manifest = load_manifest(package.root, builtin=False)
     assert manifest.servers["remote"].attempt_timeout_s == 12
     assert manifest.servers["remote"].total_timeout_s == 45

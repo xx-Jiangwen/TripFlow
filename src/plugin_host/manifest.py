@@ -78,7 +78,7 @@ _TF_SERVER_KEYS = {
 _TF_HEDGE_KEYS = {"intervalS", "maxInFlight", "totalS"}
 _TF_TOOL_KEYS = {
     "renderer", "extract", "confirm", "summary", "displayName", "idempotent",
-    "cache", "inputSchema",
+    "cache", "inputSchema", "description",
 }
 _TF_CACHE_KEYS = {"ttlS"}
 
@@ -102,6 +102,7 @@ class ToolSpec:
     idempotent: bool = False
     cache_ttl_s: float | None = None
     input_schema: dict[str, Any] = field(default_factory=dict)
+    description: str = ""
 
 
 @dataclass(frozen=True)
@@ -663,6 +664,8 @@ def _validate_tripflow(root: Path, servers: dict[str, dict], errors: list[str], 
                 errors.append(f"{cache_where}.ttlS 必须在 (0, 604800] 内")
         if "extract" in spec and not isinstance(spec["extract"], str):
             errors.append(f"{where}.extract 必须是字符串")
+        if "description" in spec and not isinstance(spec["description"], str):
+            errors.append(f"{where}.description 必须是字符串")
         input_schema = spec.get("inputSchema")
         if input_schema is not None:
             if not isinstance(input_schema, dict):
@@ -719,7 +722,8 @@ def load_manifest(path: str | Path, *, builtin: bool = False) -> PluginManifest:
                             if isinstance(spec.get("cache"), dict)
                             and "ttlS" in spec["cache"] else None
                         ),
-                        input_schema=dict(spec.get("inputSchema") or {}))
+                        input_schema=dict(spec.get("inputSchema") or {}),
+                        description=spec.get("description", ""))
         for tname, spec in (ext.get("tools") or {}).items()
     }
     return PluginManifest(
