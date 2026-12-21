@@ -9,6 +9,7 @@ import ArtifactPanel from './components/panels/ArtifactPanel.vue'
 import MapPanel from './components/panels/MapPanel.vue'
 import PluginPanel from './components/panels/PluginPanel.vue'
 import PreferencesPanel from './components/panels/PreferencesPanel.vue'
+import TripDetailPanel from './components/panels/TripDetailPanel.vue'
 import TripsPanel from './components/panels/TripsPanel.vue'
 import AuthScreen from './components/shell/AuthScreen.vue'
 import Composer from './components/shell/Composer.vue'
@@ -55,8 +56,10 @@ import {
   type ConversationSummary,
 } from './types/chat'
 import { artifactMapPoints } from './utils/map'
+import { conversationHotels } from './utils/mapRoute'
 
 type View = 'home' | 'conversation' | 'preferences' | 'trips'
+type DetailTab = 'itinerary' | 'map' | 'hotels'
 interface User { user_id: string; email: string }
 interface PluginChoice {
   id: string
@@ -125,6 +128,8 @@ const initialSidebarCollapsed = (): boolean => {
 const sidebarCollapsed = ref(initialSidebarCollapsed())
 const detailArtifact = ref<Artifact | null>(null)
 const mapArtifact = ref<Artifact | null>(null)
+const detailTab = ref<DetailTab>('itinerary')
+const detailPanelKey = ref(0)
 const toast = ref('')
 const toastTone = ref<'neutral' | 'error'>('neutral')
 let interruptRestart = false
@@ -149,6 +154,7 @@ const title = computed(() => {
 })
 const mapPoints = computed(() => (mapArtifact.value ? artifactMapPoints(mapArtifact.value) : []))
 const mapTitle = computed(() => mapArtifact.value?.title || '地图')
+const tripHotels = computed(() => conversationHotels(chatState.value.feed))
 
 function latestArtifact(state = chatState.value): Artifact | null {
   for (let index = state.feed.length - 1; index >= 0; index -= 1) {
@@ -161,7 +167,9 @@ function latestArtifact(state = chatState.value): Artifact | null {
 const previewArtifact = computed(() => latestArtifact(chatState.value))
 
 function reopenPreview() {
-  detailArtifact.value = latestArtifact(chatState.value)
+  const artifact = latestArtifact(chatState.value)
+  detailArtifact.value = artifact
+  if (artifact?.renderer === 'itinerary') detailTab.value = 'itinerary'
 }
 
 function showToast(message: string, tone: 'neutral' | 'error' = 'neutral') {
@@ -282,6 +290,7 @@ async function openConversation(id: string) {
       (detail.locks || []).map((lock) => [lock.artifact_id, lock.item_index]),
     )
     detailArtifact.value = latestArtifact(chatState.value)
+    detailTab.value = 'itinerary'
     draft.value = ''
   } catch (exc) {
     if (exc instanceof ApiError && exc.status === 404) {
@@ -465,7 +474,11 @@ async function runStream(
       if (data !== null) {
         if (message.event === 'done') doneReason = String((data as Record<string, unknown>).reason || 'completed')
         if (message.event === 'error') streamError = true
-        if (message.event === 'artifact') detailArtifact.value = data as unknown as Artifact
+        if (message.event === 'artifact') {
+          const artifact = data as unknown as Artifact
+          detailArtifact.value = artifact
+          if (artifact.renderer === 'itinerary') detailTab.value = 'itinerary'
+        }
         setChatState(reduceChatEvent(chatState.value, message.event, data, { resume: resumeRun }))
       }
     })
@@ -642,6 +655,19 @@ async function refreshArtifact(_artifact: Artifact) {
 function openArtifact(artifact: Artifact) {
   detailArtifact.value = artifact
   mapArtifact.value = null
+  detailTab.value = 'itinerary'
+  detailPanelKey.value += 1
+}
+
+function openArtifactMap(artifact: Artifact) {
+  if (artifact.renderer === 'itinerary') {
+    detailArtifact.value = artifact
+    mapArtifact.value = null
+    detailTab.value = 'map'
+    detailPanelKey.value += 1
+    return
+  }
+  mapArtifact.value = artifact
 }
 
 async function stopGenerating() {
@@ -882,7 +908,7 @@ onUnmounted(() => {
             @confirm="answerConfirm"
             @auth="openPlugins"
             @lock="lockArtifact"
-            @map="mapArtifact = $event"
+            @map="openArtifactMap"
             @open="openArtifact"
             @refresh="refreshArtifact"
             @undo="undoMemory"
@@ -921,13 +947,21 @@ onUnmounted(() => {
         </div>
         <div v-else-if="view === 'preferences'" class="page-shell"><PreferencesPanel /></div>
         <div v-else class="page-shell"><TripsPanel /></div>
+        <TripDetailPanel
+          v-if="detailArtifact && !mapArtifact && detailArtifact.renderer === 'itinerary'"
+          :key="detailPanelKey"
+          :artifact="detailArtifact"
+          :hotels="tripHotels"
+          :initial-tab="detailTab"
+          @close="detailArtifact = null"
+        />
         <ArtifactPanel
-          v-if="detailArtifact && !mapArtifact"
+          v-else-if="detailArtifact && !mapArtifact"
           :artifact="detailArtifact"
           :locked-index="locked[detailArtifact.id]"
           @close="detailArtifact = null"
           @lock="lockArtifact"
-          @map="mapArtifact = $event"
+          @map="openArtifactMap"
           @refresh="refreshArtifact"
         />
         <MapPanel
