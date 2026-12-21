@@ -33,6 +33,7 @@ from collections.abc import AsyncIterator
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -70,9 +71,113 @@ class RemoteAttemptsTimedOut(TimeoutError):
 
 
 class RemoteHTTPError(Exception):
-    def __init__(self, status_code: int):
+    """An upstream HTTP failure with a bounded, credential-free diagnostic."""
+
+    def __init__(
+        self,
+        status_code: int,
+        body: Any = "",
+        *,
+        sensitive_values: tuple[str, ...] | list[str] = (),
+        retry_after_s: float | None = None,
+    ):
         self.status_code = status_code
-        super().__init__(f"remote HTTP {status_code}")
+        excerpt = redact_sensitive(body, sensitive_values).strip()
+        if len(excerpt) > 300:
+            excerpt = excerpt[:299] + "…"
+        self.body_excerpt = excerpt
+        self.retry_after_s = retry_after_s
+        detail = f": {excerpt}" if excerpt else ""
+        super().__init__(f"remote HTTP {status_code}{detail}")
+
+
+def _header_sensitive_values(headers: dict[str, str]) -> tuple[str, ...]:
+    values: list[str] = []
+    for value in headers.values():
+        value = str(value or "").strip()
+        if not value:
+            continue
+        values.append(value)
+        parts = value.split(None, 1)
+        if len(parts) == 2:
+            values.append(parts[1])
+    return tuple(dict.fromkeys(values))
+
+
+def _retry_after_seconds(response: Any) -> float | None:
+    raw = getattr(getattr(response, "headers", None), "get", lambda *_: None)(
+        "retry-after",
+    )
+    if raw is None:
+        return None
+    raw = str(raw).strip()
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        try:
+            target = parsedate_to_datetime(raw)
+            if target.tzinfo is None:
+                target = target.replace(tzinfo=timezone.utc)
+            return max(0.0, (target - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+async def _response_http_error(
+    response: Any,
+    sensitive_values: tuple[str, ...] | list[str] = (),
+) -> RemoteHTTPError:
+    try:
+        await response.aread()
+    except Exception:  # noqa: BLE001 - an unreadable body must not hide the status
+        pass
+    try:
+        body = bytes(response.content[:4000]).decode("utf-8", errors="replace")
+    except (AttributeError, TypeError):
+        body = ""
+    return RemoteHTTPError(
+        response.status_code,
+        body,
+        sensitive_values=sensitive_values,
+        retry_after_s=_retry_after_seconds(response),
+    )
+
+
+def _find_remote_http_error(exc: BaseException) -> RemoteHTTPError | None:
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, RemoteHTTPError):
+            return current
+        for nested in (getattr(current, "exceptions", ()) or ()):
+            if isinstance(nested, BaseException):
+                stack.append(nested)
+        for nested in (current.__cause__, current.__context__):
+            if isinstance(nested, BaseException):
+                stack.append(nested)
+    return None
+
+
+_RATE_LIMIT_RESPONSE_MARKERS = (
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "频繁",
+    "限流",
+    "并发",
+    "quota",
+    "访问过快",
+    "请求过多",
+)
+
+
+def _is_rate_limit_response(detail: str) -> bool:
+    lowered = detail.casefold()
+    return any(marker in lowered for marker in _RATE_LIMIT_RESPONSE_MARKERS)
 
 
 class DirectRPCProtocolError(Exception):
@@ -121,7 +226,10 @@ async def _remote_session_call(server: RemoteServer, tool: str, args: dict) -> A
     async with contextlib.AsyncExitStack() as stack:
         async def check_status(response) -> None:
             if response.status_code >= 400:
-                raise RemoteHTTPError(response.status_code)
+                raise await _response_http_error(
+                    response,
+                    _header_sensitive_values(server.headers),
+                )
 
         client = await stack.enter_async_context(secure_http_client(
             headers=server.headers,
@@ -253,7 +361,10 @@ async def _direct_rpc_once(
 
     async def check_status(response: Any) -> None:
         if response.status_code >= 400:
-            raise RemoteHTTPError(response.status_code)
+            raise await _response_http_error(
+                response,
+                _header_sensitive_values(server.headers),
+            )
 
     async with secure_http_client(
         headers=headers,
@@ -906,6 +1017,48 @@ class PluginHost:
         except Exception as exc:  # noqa: BLE001 - transport failures become ERROR, not 500
             from .registry import _exception_status
 
+            http_error = _find_remote_http_error(exc)
+            if http_error is not None:
+                status_code = http_error.status_code
+                excerpt = http_error.body_excerpt
+                logger.warning(
+                    "[plugins] %s upstream HTTP %d: %s",
+                    name,
+                    status_code,
+                    excerpt or "无响应摘要",
+                )
+                diagnostic = f"上游返回 {status_code}"
+                if excerpt:
+                    diagnostic += f"：{excerpt}"
+                limited = status_code == 429 or (
+                    status_code == 403 and _is_rate_limit_response(excerpt)
+                )
+                if limited:
+                    out = failure(
+                        ToolStatus.ERROR,
+                        f"请求太频繁，请稍后重试（{diagnostic}）",
+                        code="rate_limited",
+                        duration_ms=ms(),
+                    )
+                    out.content += " 不要重试。"
+                elif status_code in (401, 403):
+                    out = failure(
+                        ToolStatus.NEEDS_AUTH,
+                        f"{entry.display_name} 授权已失效（{diagnostic}），请重新连接",
+                        code="needs_auth",
+                        duration_ms=ms(),
+                    )
+                else:
+                    out = failure(
+                        ToolStatus.ERROR,
+                        f"{entry.display_name} {diagnostic}",
+                        code="transport_error",
+                        duration_ms=ms(),
+                    )
+                out.extra["upstream_status"] = status_code
+                if http_error.retry_after_s is not None:
+                    out.extra["retry_after_s"] = http_error.retry_after_s
+                return out
             if _exception_status(exc) in (401, 403):
                 return failure(ToolStatus.NEEDS_AUTH, f"{entry.display_name} 授权已失效，请重新连接",
                                code="needs_auth", duration_ms=ms())

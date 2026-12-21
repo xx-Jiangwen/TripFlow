@@ -568,8 +568,10 @@ async def test_api_resumes_date_and_split_then_emits_route_card():
                 "北京：人文景点集中；上海：适合多留一天；广州：交通与美食兼顾"
             )
             assert need["options"][1:] == [
-                "北京 3 天 · 上海 3 天 · 广州 4 天",
-                "北京 4 天 · 上海 3 天 · 广州 3 天",
+                    "北京 3 天 · 上海 3 天 · 广州 4 天｜"
+                    "按城市均分，多出的 1 天给最后一个城市",
+                    "北京 4 天 · 上海 3 天 · 广州 3 天｜"
+                    "按城市均分，多出的 1 天给第一个城市",
             ]
             assert store.route_drafts[sid]["preferences"] == "人文历史"
             assert store.route_drafts[sid]["pending"] == "days_per_city"
@@ -816,9 +818,12 @@ async def test_full_resume_paths_for_days_mismatch_keep_n_and_adopt_x():
     keep_need = [data for event, data in keep_ten if event == "need_input"]
     assert len(keep_need) == 1
     assert keep_need[0]["field"] == "route_days_per_city"
-    assert keep_need[0]["options"][0] == (
-        "北京 3 天 · 上海 3 天 · 广州 4 天｜均分，未参考攻略"
-    )
+    assert keep_need[0]["options"] == [
+        "北京 3 天 · 上海 3 天 · 广州 4 天｜"
+        "按城市均分，多出的 1 天给最后一个城市",
+        "北京 4 天 · 上海 3 天 · 广州 3 天｜"
+        "按城市均分，多出的 1 天给第一个城市",
+    ]
     assert kept_saves[-1]["pending"] == "days_per_city"
     assert kept_saves[-1]["days_per_city"] is None
     assert keep_context["route_draft"]["pending"] == "days_per_city"
@@ -1062,6 +1067,9 @@ async def test_auth_failure_shows_card_without_options_or_train_queries():
     assert outcome.artifact is not None
     assert outcome.extra.get("need_input") is None
     assert "更新天翼出行的 Key" in outcome.content
+    assert "更新天翼出行的 Key" in outcome.summary
+    assert "请求太频繁" not in outcome.content
+    assert any("更新天翼出行的 Key" in note for note in outcome.artifact.data["notes"])
     assert saved[-1]["pending"] is None
     assert all(
         leg["status"] == "auth"

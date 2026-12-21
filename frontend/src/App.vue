@@ -128,6 +128,7 @@ const initialSidebarCollapsed = (): boolean => {
 }
 const sidebarCollapsed = ref(initialSidebarCollapsed())
 const detailArtifact = ref<Artifact | null>(null)
+const detailExpanded = ref(false)
 const mapArtifact = ref<Artifact | null>(null)
 const detailTab = ref<DetailTab>('itinerary')
 const detailPanelKey = ref(0)
@@ -146,6 +147,14 @@ watch(sidebarCollapsed, (value) => {
     // The current session still keeps the chosen state.
   }
 })
+
+watch(
+  [detailArtifact, mapArtifact],
+  ([artifact, map]) => {
+    if (!artifact || artifact.renderer !== 'itinerary' || map) detailExpanded.value = false
+  },
+  { immediate: true },
+)
 
 const title = computed(() => {
   if (view.value === 'preferences') return '我的偏好'
@@ -176,6 +185,11 @@ function reopenPreview() {
   const artifact = latestArtifact(chatState.value)
   detailArtifact.value = artifact
   if (artifact?.renderer === 'itinerary') detailTab.value = 'itinerary'
+}
+
+function closeDetailPanel() {
+  detailExpanded.value = false
+  detailArtifact.value = null
 }
 
 function showToast(message: string, tone: 'neutral' | 'error' = 'neutral') {
@@ -884,7 +898,7 @@ onUnmounted(() => {
       />
 
       <div class="workspace">
-        <div v-if="view === 'home'" class="main-content">
+        <div v-if="view === 'home'" v-show="!detailExpanded" class="main-content">
           <HomeView @prompt="sendMessage" />
           <Composer
             v-model="draft"
@@ -902,7 +916,11 @@ onUnmounted(() => {
             @queue-send-now="sendQueuedNow"
           />
         </div>
-        <div v-else-if="view === 'conversation'" class="main-content conversation-view">
+        <div
+          v-else-if="view === 'conversation'"
+          v-show="!detailExpanded"
+          class="main-content conversation-view"
+        >
           <div v-if="conversationLoading" class="conversation-loading">
             <span class="typing-dot" /><span class="typing-dot" /><span class="typing-dot" />
             <p>正在恢复对话…</p>
@@ -963,13 +981,15 @@ onUnmounted(() => {
           :artifact="detailArtifact"
           :hotels="tripHotels"
           :initial-tab="detailTab"
-          @close="detailArtifact = null"
+          :expanded="detailExpanded"
+          @toggle-expand="detailExpanded = !detailExpanded"
+          @close="closeDetailPanel"
         />
         <ArtifactPanel
           v-else-if="detailArtifact && !mapArtifact"
           :artifact="detailArtifact"
           :locked-index="locked[detailArtifact.id]"
-          @close="detailArtifact = null"
+          @close="closeDetailPanel"
           @lock="lockArtifact"
           @map="openArtifactMap"
           @refresh="refreshArtifact"

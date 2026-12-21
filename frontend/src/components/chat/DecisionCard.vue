@@ -2,11 +2,11 @@
 import { computed, ref, watch } from 'vue'
 import {
   Check,
-  CircleQuestionMark,
   CornerDownLeft,
   MessageSquare,
   X,
 } from '@lucide/vue'
+import DateRangeCalendar, { type DateRangeValue } from './DateRangeCalendar.vue'
 
 export interface DecisionOption {
   value: string
@@ -52,6 +52,7 @@ const submitted = ref(false)
 const dateValue = ref('')
 const rangeStart = ref('')
 const rangeEnd = ref('')
+const datePickerOpen = ref(false)
 
 watch(answerText, (value) => {
   selectedIndex.value = value.length ? null : recommendedSelection()
@@ -73,12 +74,6 @@ const rangeIsBackwards = computed(() => (
   && rangeEndAllowed.value
   && rangeEnd.value < rangeStart.value
 ))
-const returnMin = computed(() => (
-  rangeStart.value && (!props.min || rangeStart.value > props.min)
-    ? rangeStart.value
-    : props.min || undefined
-))
-
 const canSubmit = computed(() => {
   if (submitted.value) return false
   if (props.inputType === 'date') return isAllowedDate(dateValue.value)
@@ -94,6 +89,17 @@ const canSubmit = computed(() => {
 
 function choose(index: number) {
   selectedIndex.value = index
+}
+
+function updateCalendarValue(value: string | DateRangeValue) {
+  if (typeof value === 'string') {
+    if (props.inputType === 'date') dateValue.value = value
+    return
+  }
+  if (props.inputType === 'date_range') {
+    rangeStart.value = value.start
+    rangeEnd.value = value.end
+  }
 }
 
 function submit() {
@@ -128,7 +134,6 @@ function onKeydown(event: KeyboardEvent) {
   <section class="decision-card">
     <header class="decision-header">
       <div class="decision-question">
-        <CircleQuestionMark :size="16" aria-hidden="true" />
         <span>{{ question }}</span>
       </div>
       <button
@@ -188,39 +193,57 @@ function onKeydown(event: KeyboardEvent) {
         />
       </label>
 
-      <label v-else-if="inputType === 'date'" class="date-field">
-        <span>日期</span>
-        <input
-          v-model="dateValue"
-          type="date"
+      <div
+        v-else-if="inputType === 'date' || inputType === 'date_range'"
+        class="date-picker"
+      >
+        <button
+          v-if="inputType === 'date'"
+          type="button"
+          class="date-trigger"
           aria-label="日期"
-          :min="min || undefined"
-          :max="max || undefined"
-        />
-      </label>
-
-      <div v-else-if="inputType === 'date_range'" class="date-fields">
-        <label class="date-field">
-          <span>出发</span>
-          <input
-            v-model="rangeStart"
-            type="date"
+          aria-haspopup="dialog"
+          :aria-expanded="datePickerOpen"
+          @click="datePickerOpen = !datePickerOpen"
+        >
+          <span class="date-trigger-label">日期</span>
+          <span :class="{ placeholder: !dateValue }">{{ dateValue || '添加日期' }}</span>
+        </button>
+        <div v-else class="date-fields">
+          <button
+            type="button"
+            class="date-trigger"
             aria-label="出发日期"
-            :min="min || undefined"
-            :max="max || undefined"
-          />
-        </label>
-        <label class="date-field">
-          <span>返程</span>
-          <input
-            v-model="rangeEnd"
-            type="date"
+            aria-haspopup="dialog"
+            :aria-expanded="datePickerOpen"
+            @click="datePickerOpen = !datePickerOpen"
+          >
+            <span class="date-trigger-label">出发</span>
+            <span :class="{ placeholder: !rangeStart }">{{ rangeStart || '添加日期' }}</span>
+          </button>
+          <button
+            type="button"
+            class="date-trigger"
             aria-label="返程日期"
-            :min="returnMin"
-            :max="max || undefined"
+            aria-haspopup="dialog"
+            :aria-expanded="datePickerOpen"
             :aria-invalid="rangeIsBackwards"
+            @click="datePickerOpen = !datePickerOpen"
+          >
+            <span class="date-trigger-label">返程</span>
+            <span :class="{ placeholder: !rangeEnd }">{{ rangeEnd || '添加日期' }}</span>
+          </button>
+        </div>
+        <div v-if="datePickerOpen" class="calendar-popover">
+          <DateRangeCalendar
+            :mode="inputType === 'date' ? 'single' : 'range'"
+            :model-value="inputType === 'date' ? dateValue : { start: rangeStart, end: rangeEnd }"
+            :min="min"
+            :max="max"
+            @update:model-value="updateCalendarValue"
+            @close="datePickerOpen = false"
           />
-        </label>
+        </div>
       </div>
       <p v-if="rangeIsBackwards" class="date-error" role="alert">
         返程日期不能早于出发日期
@@ -243,7 +266,7 @@ function onKeydown(event: KeyboardEvent) {
 
 <style scoped>
 .decision-card {
-  overflow: hidden;
+  overflow: visible;
   border: 1px solid var(--app-border);
   border-radius: var(--app-radius-2xl);
   background: var(--app-bg-card);
@@ -264,16 +287,9 @@ function onKeydown(event: KeyboardEvent) {
   display: flex;
   min-width: 0;
   align-items: flex-start;
-  gap: 8px;
   font-size: 14px;
   font-weight: 600;
   line-height: 1.5;
-}
-
-.decision-question svg {
-  flex: none;
-  margin-top: 2px;
-  color: var(--app-text-secondary);
 }
 
 .decision-close {
@@ -399,9 +415,13 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 .option-description {
+  display: -webkit-box;
+  overflow: hidden;
   color: var(--app-text-secondary);
   font-size: 12px;
   line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
 }
 
 .answer-row {
@@ -449,34 +469,51 @@ function onKeydown(event: KeyboardEvent) {
   gap: 10px;
 }
 
-.date-field {
-  display: grid;
-  min-width: 0;
-  gap: 6px;
-  color: var(--app-text-secondary);
-  font-size: 11px;
+.date-picker {
+  position: relative;
 }
 
-.date-field input {
+.date-trigger {
+  display: grid;
   width: 100%;
   min-width: 0;
-  height: 42px;
-  padding: 0 11px;
+  min-height: 54px;
+  align-content: center;
+  gap: 3px;
+  padding: 8px 12px;
   border: 1px solid var(--app-border-subtle);
   border-radius: var(--app-radius-xl);
-  outline: none;
   background: color-mix(in srgb, var(--app-bg-card) 98%, var(--app-text-primary));
   color: var(--app-text-primary);
-  font: 13px var(--app-font);
+  text-align: left;
 }
 
-.date-field input:focus {
+.date-trigger:hover,
+.date-trigger:focus-visible {
   border-color: var(--app-border-solid);
   background: var(--app-bg-selected);
 }
 
-.date-field input[aria-invalid="true"] {
+.date-trigger[aria-invalid="true"] {
   border-color: var(--app-danger, #c0362c);
+}
+
+.date-trigger-label {
+  color: var(--app-text-secondary);
+  font-size: 10px;
+  font-weight: 550;
+}
+
+.date-trigger .placeholder {
+  color: var(--app-text-tertiary);
+}
+
+.calendar-popover {
+  position: absolute;
+  z-index: 40;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: min(520px, 100%);
 }
 
 .date-error {

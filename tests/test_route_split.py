@@ -6,7 +6,7 @@ import json
 import pytest
 
 from src.agent.route_plan import RouteDraft
-from src.agent.route_split import REQUEST_TIMEOUT_S, suggest_split
+from src.agent.route_split import REQUEST_TIMEOUT_S, suggest_splits
 from src.llm import LLMResponse
 
 
@@ -38,10 +38,22 @@ def _draft(**overrides) -> RouteDraft:
 
 
 @pytest.mark.asyncio
-async def test_suggest_split_returns_valid_days_and_uses_the_bounded_llm_call():
+async def test_suggest_splits_returns_up_to_three_valid_plans_in_model_order():
     llm = SplitLLM(json.dumps({
-        "days": [4, 2, 4],
-        "reasons": ["经典景点集中", "适合短暂停留", "博物馆和古迹多"],
+        "options": [
+            {
+                "days": [4, 2, 4],
+                "reasons": ["经典景点集中", "适合短暂停留", "博物馆和古迹多"],
+            },
+            {
+                "days": [3, 3, 4],
+                "reasons": ["景点多", "适中", "慢游"],
+            },
+            {
+                "days": [4, 3, 3],
+                "reasons": ["历史景点多", "交通方便", "适合收尾"],
+            },
+        ],
     }, ensure_ascii=False))
     guide_rows = [{
         "city": city,
@@ -53,9 +65,13 @@ async def test_suggest_split_returns_valid_days_and_uses_the_bounded_llm_call():
         }],
     } for city in ("北京", "上海", "南京")]
 
-    result = await suggest_split(_draft(), guide_rows, llm)
+    result = await suggest_splits(_draft(), guide_rows, llm)
 
-    assert result == ([4, 2, 4], ["经典景点集中", "适合短暂停留", "博物馆和古迹多"])
+    assert result == [
+        ([4, 2, 4], ["经典景点集中", "适合短暂停留", "博物馆和古迹多"]),
+        ([3, 3, 4], ["景点多", "适中", "慢游"]),
+        ([4, 3, 3], ["历史景点多", "交通方便", "适合收尾"]),
+    ]
     assert REQUEST_TIMEOUT_S == 30.0
     call = llm.calls[0]
     assert call["stream"] is False
@@ -69,13 +85,16 @@ async def test_suggest_split_returns_valid_days_and_uses_the_bounded_llm_call():
     assert all(len(row["clues"]) <= 300 for row in payload["guides"])
     assert "成都" not in call["messages"][1]["content"]
     assert "不应进入提示词" not in call["messages"][1]["content"]
+    assert "options" in call["messages"][0]["content"]
 
 
 @pytest.mark.asyncio
-async def test_suggest_split_accepts_json_wrapped_in_a_markdown_fence():
+async def test_suggest_splits_accepts_json_wrapped_in_a_markdown_fence():
     payload = {
-        "days": [4, 2, 4],
-        "reasons": ["经典景点集中", "适合短暂停留", "博物馆和古迹多"],
+        "options": [{
+            "days": [4, 2, 4],
+            "reasons": ["经典景点集中", "适合短暂停留", "博物馆和古迹多"],
+        }],
     }
     llm = SplitLLM(
         "```json\n"
@@ -83,29 +102,47 @@ async def test_suggest_split_accepts_json_wrapped_in_a_markdown_fence():
         + "\n```",
     )
 
-    result = await suggest_split(_draft(), [], llm)
+    result = await suggest_splits(_draft(), [], llm)
 
-    assert result == ([4, 2, 4], ["经典景点集中", "适合短暂停留", "博物馆和古迹多"])
+    assert result == [
+        ([4, 2, 4], ["经典景点集中", "适合短暂停留", "博物馆和古迹多"]),
+    ]
 
 
 @pytest.mark.asyncio
-async def test_suggest_split_marks_missing_guides_and_truncates_or_pads_reasons():
+async def test_suggest_splits_accepts_the_legacy_single_plan_shape():
     llm = SplitLLM(json.dumps({
-        "days": [5, 5],
-        "reasons": ["  " + "很长的理由" * 20],
+        "days": [4, 2, 4],
+        "reasons": ["经典景点集中", "适合短暂停留", "博物馆和古迹多"],
     }, ensure_ascii=False))
 
-    result = await suggest_split(
+    result = await suggest_splits(_draft(), [], llm)
+
+    assert result == [
+        ([4, 2, 4], ["经典景点集中", "适合短暂停留", "博物馆和古迹多"]),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_suggest_splits_pads_empty_reasons_and_caps_each_reason_at_forty_chars():
+    llm = SplitLLM(json.dumps({
+        "options": [{
+            "days": [5, 5],
+            "reasons": ["  " + "很长的理由" * 20],
+        }],
+    }, ensure_ascii=False))
+
+    result = await suggest_splits(
         _draft(destinations=["北京", "上海"]),
         [{"city": "北京", "guides": []}],
         llm,
     )
 
     assert result is not None
-    assert result[0] == [5, 5]
-    assert len(result[1]) == 2
-    assert len(result[1][0]) == 40
-    assert result[1][1] == ""
+    assert result[0][0] == [5, 5]
+    assert len(result[0][1]) == 2
+    assert len(result[0][1][0]) == 40
+    assert result[0][1][1] == ""
     payload = json.loads(llm.calls[0]["messages"][1]["content"])
     assert payload["guides"] == [
         {"city": "北京", "clues": "暂无采集攻略"},
@@ -114,22 +151,44 @@ async def test_suggest_split_marks_missing_guides_and_truncates_or_pads_reasons(
 
 
 @pytest.mark.asyncio
+async def test_suggest_splits_drops_only_invalid_options():
+    llm = SplitLLM(json.dumps({
+        "options": [
+            {"days": [4, 2, 3], "reasons": []},
+            {"days": [4, 2, 4], "reasons": ["集中", "适中", "充分"]},
+            {"days": ["4", 2, 4], "reasons": []},
+            {"days": [4, 2, 4], "reasons": ["重复", "应丢弃", "重复"]},
+            {"days": [6, 2, 2], "reasons": "不是数组"},
+            {"days": [3, 3, 4], "reasons": ["景点多", "适中", "慢游"]},
+        ],
+    }, ensure_ascii=False))
+
+    result = await suggest_splits(_draft(), [], llm)
+
+    assert result == [
+        ([4, 2, 4], ["集中", "适中", "充分"]),
+        ([3, 3, 4], ["景点多", "适中", "慢游"]),
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "payload",
     [
-        {"days": [4, 2, 3], "reasons": []},
-        {"days": [4, 4], "reasons": []},
-        {"days": ["4", 2, 4], "reasons": []},
-        {"days": [True, 5, 4], "reasons": []},
-        {"days": [0, 5, 5], "reasons": []},
-        {"days": [4, 2, 4], "reasons": "不是数组"},
-        {"reasons": ["缺天数"]},
+        {"options": []},
+        {"options": [{"days": [4, 2, 3], "reasons": []}]},
+        {"options": [{"days": [4, 4], "reasons": []}]},
+        {"options": [{"days": [True, 5, 4], "reasons": []}]},
+        {"options": [{"days": [0, 5, 5], "reasons": []}]},
+        {"options": [{"days": [4, 2, 4], "reasons": "不是数组"}]},
+        {"options": [{"days": [4, 2, 4], "reasons": ["合法", 1, "非法"]}]},
+        {"options": "不是数组"},
     ],
 )
-async def test_suggest_split_rejects_invalid_days_or_reason_types(payload):
+async def test_suggest_splits_returns_none_when_every_option_is_invalid(payload):
     llm = SplitLLM(json.dumps(payload, ensure_ascii=False))
 
-    assert await suggest_split(_draft(), [], llm) is None
+    assert await suggest_splits(_draft(), [], llm) is None
 
 
 @pytest.mark.asyncio
@@ -138,27 +197,31 @@ async def test_suggest_split_rejects_invalid_days_or_reason_types(payload):
     [
         "not json",
         json.dumps([4, 2, 4]),
+        json.dumps({"unexpected": []}),
         None,
     ],
 )
-async def test_suggest_split_rejects_non_object_or_malformed_output(response):
-    assert await suggest_split(_draft(), [], SplitLLM(response)) is None
+async def test_suggest_splits_rejects_non_object_or_malformed_output(response):
+    assert await suggest_splits(_draft(), [], SplitLLM(response)) is None
 
 
 @pytest.mark.asyncio
-async def test_suggest_split_returns_none_when_the_model_raises():
+async def test_suggest_splits_returns_none_when_the_model_raises():
     llm = SplitLLM(error=RuntimeError("model unavailable"))
 
-    assert await suggest_split(_draft(), [], llm) is None
+    assert await suggest_splits(_draft(), [], llm) is None
 
 
 @pytest.mark.asyncio
-async def test_suggest_split_timeout_falls_back_to_none(monkeypatch):
+async def test_suggest_splits_timeout_falls_back_to_none(monkeypatch):
     monkeypatch.setattr("src.agent.route_split.REQUEST_TIMEOUT_S", 0.01)
     llm = SplitLLM(
-        json.dumps({"days": [4, 2, 4], "reasons": []}),
+        json.dumps({"options": [{
+            "days": [4, 2, 4],
+            "reasons": [],
+        }]}),
         delay=0.05,
     )
 
-    assert await suggest_split(_draft(), [], llm) is None
+    assert await suggest_splits(_draft(), [], llm) is None
     assert len(llm.calls) == 1

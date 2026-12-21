@@ -6,9 +6,9 @@ Host-enforced rules implemented here in code, not in the prompt:
   with ``tools=None`` (the model cannot keep calling tools);
 * at most ``max_parallel_tool_calls`` tool calls in flight;
 * a per-turn deadline;
-* non-retryable outcomes (NEEDS_AUTH / DENIED for a tool, EMPTY for the same
-  arguments) are answered from cache for the rest of the turn without touching
-  the plugin again;
+* non-retryable outcomes (NEEDS_AUTH / DENIED or rate_limited for a tool, EMPTY
+  for the same arguments) are answered from cache for the rest of the turn
+  without touching the plugin again;
 * if a tool TIMEOUT / ERROR is not mentioned in the model's reply, the host
   appends a notice so the user always learns the answer is incomplete.
 
@@ -32,7 +32,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -75,7 +75,7 @@ from .route_plan import (
     rank,
     route_digest,
 )
-from .route_split import suggest_split
+from .route_split import suggest_splits
 from .route_tools import (
     classify,
     flight_args,
@@ -105,6 +105,11 @@ logger = logging.getLogger("tripflow")
 AGENTS_CONFIG = Path(__file__).resolve().parent.parent.parent / "config" / "agents.yaml"
 _SENTINEL = object()
 _GUIDE_TOOL = "guide_search__search_guides"
+ROUTE_PLUGIN_MIN_INTERVAL_S = 0.25
+ROUTE_RATE_LIMIT_PAUSE_S = 10.0
+ROUTE_RATE_LIMIT_MAX_PAUSE_S = 30.0
+ROUTE_RATE_LIMIT_RETRIES = 2
+ROUTE_RATE_LIMIT_MESSAGE = "请求太频繁，已暂停查询，请稍后重试"
 
 
 @dataclass(frozen=True)
@@ -123,6 +128,50 @@ class _RouteQuerySpec:
 class _RoutePluginBlock:
     status: str
     message: str
+
+
+class _RouteRateLimited(Exception):
+    def __init__(self, retry_after_s: float | None = None):
+        self.retry_after_s = retry_after_s
+        super().__init__("route plugin rate limited")
+
+
+@dataclass
+class _RoutePluginSchedule:
+    max_parallel: int
+    min_interval_s: float
+    semaphore: asyncio.Semaphore = field(init=False)
+    pace_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    paused_until: float = field(default=0.0, init=False)
+    next_start: float = field(default=0.0, init=False)
+
+    def __post_init__(self) -> None:
+        self.semaphore = asyncio.Semaphore(max(1, int(self.max_parallel)))
+
+    async def wait_for_pause(self) -> None:
+        while True:
+            delay = self.paused_until - time.monotonic()
+            if delay <= 0:
+                return
+            await asyncio.sleep(delay)
+
+    def pause(self, retry_after_s: float | None = None) -> None:
+        delay = ROUTE_RATE_LIMIT_PAUSE_S if retry_after_s is None else retry_after_s
+        delay = max(0.0, min(ROUTE_RATE_LIMIT_MAX_PAUSE_S, float(delay)))
+        self.paused_until = max(
+            self.paused_until,
+            time.monotonic() + delay,
+        )
+
+    async def prepare_start(self) -> None:
+        async with self.pace_lock:
+            while True:
+                now = time.monotonic()
+                ready_at = max(self.next_start, self.paused_until)
+                if ready_at <= now:
+                    break
+                await asyncio.sleep(ready_at - now)
+            self.next_start = time.monotonic() + max(0.0, self.min_interval_s)
 
 
 def _route_today(context: dict[str, Any]) -> date:
@@ -197,6 +246,7 @@ class AgentConfig:
     artifact_get_max_chars: int = 4000
     memory_context_tokens: int = 600
     skill_body_max_chars: int = 12000
+    route_plugin_parallel: int = 2
 
     @classmethod
     def load(cls, agent: str = "main", path: Path = AGENTS_CONFIG) -> "AgentConfig":
@@ -1475,6 +1525,11 @@ class AgentRunner:
                 demo=spec.demo,
                 message="查询异常",
             )
+        if outcome.error_code == "rate_limited":
+            retry_after = outcome.extra.get("retry_after_s")
+            if isinstance(retry_after, bool) or not isinstance(retry_after, (int, float)):
+                retry_after = None
+            raise _RouteRateLimited(retry_after)
         block: _RoutePluginBlock | None = None
         if (
             outcome.status is ToolStatus.NEEDS_AUTH
@@ -1611,6 +1666,24 @@ class AgentRunner:
             source=spec.source,
             demo=spec.demo,
             message=block.message,
+        )
+
+    @staticmethod
+    def _rate_limited_route_result(
+        spec: _RouteQuerySpec,
+    ) -> Any:
+        if spec.kind == "guide":
+            return {
+                "city": spec.key[0],
+                "status": "error",
+                "snapshot_date": "",
+                "notes": [],
+            }
+        return RouteQueryResult(
+            status="error",
+            source=spec.source,
+            demo=spec.demo,
+            message=ROUTE_RATE_LIMIT_MESSAGE,
         )
 
     async def available_delegates(
@@ -2108,27 +2181,61 @@ class AgentRunner:
         days: list[int],
         reasons: list[str] | None = None,
         *,
-        fallback: bool = False,
+        fallback_description: str = "",
+        guide_note: str = "",
     ) -> str:
         allocation = " · ".join(
             f"{city} {count} 天"
             for city, count in zip(cities, days, strict=True)
         )
-        if fallback:
-            return f"{allocation}｜均分，未参考攻略"
-        if reasons is None:
-            return allocation
         details: list[str] = []
-        for city, reason in zip(cities, reasons, strict=True):
-            reason = reason.strip()
-            prefix = f"{city}："
-            if reason.startswith(prefix):
-                reason = reason[len(prefix):].strip()
-            if reason:
-                details.append(f"{prefix}{reason}")
-        if not details:
-            return allocation
-        return f"{allocation}｜{'；'.join(details)}"[:80]
+        if reasons is not None:
+            for city, reason in zip(cities, reasons, strict=True):
+                reason = reason.strip()
+                prefix = f"{city}："
+                if reason.startswith(prefix):
+                    reason = reason[len(prefix):].strip()
+                if reason:
+                    details.append(f"{prefix}{reason}")
+        description = "；".join(details) or fallback_description.strip() or "按城市数量均分"
+        if guide_note:
+            suffix = f"；{guide_note}"
+            description = description[:160 - len(suffix)] + suffix
+        else:
+            description = description[:160]
+        return f"{allocation}｜{description[:160]}"
+
+    @staticmethod
+    def _route_split_fallback_description(
+        cities: list[str],
+        days: list[int],
+    ) -> str:
+        count = len(cities)
+        total = sum(days)
+        if count == 1:
+            description = f"只有一个城市，安排 {total} 天"
+        else:
+            base, remainder = divmod(total, count)
+            if remainder == 0:
+                description = f"按城市均分，每城 {base} 天"
+            elif (
+                all(value == base for value in days[:-1])
+                and days[-1] == base + remainder
+            ):
+                description = f"按城市均分，多出的 {remainder} 天给最后一个城市"
+            elif (
+                days[0] == base + remainder
+                and all(value == base for value in days[1:])
+            ):
+                description = f"按城市均分，多出的 {remainder} 天给第一个城市"
+            elif days == [
+                base + (1 if index < remainder else 0)
+                for index in range(count)
+            ]:
+                description = f"按城市均分，前 {remainder} 个城市各多 1 天"
+            else:
+                description = "按城市数量和天数顺序分配"
+        return description
 
     async def _route_split_question(
         self,
@@ -2141,7 +2248,7 @@ class AgentRunner:
         research_entries = await self._mount_entries(
             "research", context.get("user_id"),
         )
-        guide_available = any(
+        guide_tool_available = any(
             str(
                 entry.get("name") or ""
                 if isinstance(entry, dict)
@@ -2149,7 +2256,7 @@ class AgentRunner:
             ) == _GUIDE_TOOL
             for entry in research_entries
         )
-        if guide_available:
+        if guide_tool_available:
             for city in cities:
                 rows: list[dict[str, Any]] = []
                 try:
@@ -2179,27 +2286,39 @@ class AgentRunner:
                     )
                 guide_rows.append({"city": city, "guides": rows})
 
+        guides_available = any(row.get("guides") for row in guide_rows)
         llm = self.subagent_llms.get("route_planner") or self.llm
-        suggestion = await suggest_split(draft, guide_rows, llm)
+        suggestions = await suggest_splits(draft, guide_rows, llm)
         proposals = propose_splits(cities, int(draft.days_total or 0))
-        if suggestion is None:
-            logger.info("[route] split suggestion unavailable; using equal fallback")
-            options = [
-                self._route_split_option(cities, split, fallback=True)
-                if index == 0
-                else self._route_split_option(cities, split)
-                for index, split in enumerate(proposals)
-            ]
-        else:
-            suggested_days, reasons = suggestion
-            options = [
-                self._route_split_option(cities, suggested_days, reasons),
-                *[
-                    self._route_split_option(cities, split)
-                    for split in proposals
-                    if split != suggested_days
-                ],
-            ]
+        if not suggestions:
+            logger.info("[route] split suggestions unavailable; using deterministic plans")
+
+        options: list[str] = []
+        seen: set[tuple[int, ...]] = set()
+
+        def add_option(
+            days: list[int],
+            reasons: list[str] | None,
+        ) -> None:
+            marker = tuple(days)
+            if marker in seen or len(options) == 3:
+                return
+            seen.add(marker)
+            options.append(AgentRunner._route_split_option(
+                cities,
+                days,
+                reasons,
+                fallback_description=AgentRunner._route_split_fallback_description(
+                    cities,
+                    days,
+                ),
+                guide_note="" if guides_available else "未参考攻略",
+            ))
+
+        for suggested_days, reasons in suggestions or []:
+            add_option(suggested_days, reasons)
+        for split in proposals:
+            add_option(split, None)
         return question.model_copy(update={"options": options})
 
     async def _run_route_planner(
@@ -2514,15 +2633,40 @@ class AgentRunner:
             min(4, max(1, int(cfg.max_parallel_tool_calls))),
         )
         plugin_blocks: dict[str, _RoutePluginBlock] = {}
+        plugin_schedules: dict[str, _RoutePluginSchedule] = {}
+        rate_limited_queries = False
+
+        def schedule_for(source: str) -> _RoutePluginSchedule:
+            schedule = plugin_schedules.get(source)
+            if schedule is None:
+                schedule = _RoutePluginSchedule(
+                    max_parallel=max(1, int(cfg.route_plugin_parallel)),
+                    min_interval_s=ROUTE_PLUGIN_MIN_INTERVAL_S,
+                )
+                plugin_schedules[source] = schedule
+            return schedule
 
         async def guarded(spec_item: _RouteQuerySpec) -> tuple[_RouteQuerySpec, Any]:
-            async with semaphore:
-                block = plugin_blocks.get(spec_item.source)
-                if block is not None:
-                    return spec_item, self._blocked_route_result(spec_item, block)
-                return spec_item, await self._perform_route_query(
-                    spec_item, context, plugin_blocks,
-                )
+            nonlocal rate_limited_queries
+            schedule = schedule_for(spec_item.source)
+            for attempt in range(ROUTE_RATE_LIMIT_RETRIES + 1):
+                await schedule.wait_for_pause()
+                async with semaphore, schedule.semaphore:
+                    block = plugin_blocks.get(spec_item.source)
+                    if block is not None:
+                        return spec_item, self._blocked_route_result(spec_item, block)
+                    await schedule.prepare_start()
+                    try:
+                        return spec_item, await self._perform_route_query(
+                            spec_item, context, plugin_blocks,
+                        )
+                    except _RouteRateLimited as limited:
+                        schedule.pause(limited.retry_after_s)
+                        if attempt < ROUTE_RATE_LIMIT_RETRIES:
+                            continue
+                        rate_limited_queries = True
+                        return spec_item, self._rate_limited_route_result(spec_item)
+            raise AssertionError("unreachable route retry state")
 
         task_specs = {
             asyncio.create_task(guarded(spec_item)): spec_item
@@ -2934,6 +3078,14 @@ class AgentRunner:
             bool(getattr(item, "demo", False))
             for item in results.values()
         )
+        route_notes = [
+            "价格为参考价，实时变动，以预订链接页为准。",
+            "酒店参考价取返回列表每晚价的中位数。",
+        ]
+        if auth_failed:
+            route_notes.append("天翼出行鉴权失败，请更新天翼出行的 Key 后重试。")
+        if rate_limited_queries:
+            route_notes.append(ROUTE_RATE_LIMIT_MESSAGE + "。")
         data = {
             "request": request_payload,
             "routes": route_payload,
@@ -2947,10 +3099,7 @@ class AgentRunner:
                 "elapsed_ms": _elapsed_ms(started),
             },
             "generated_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds"),
-            "notes": [
-                "价格为参考价，实时变动，以预订链接页为准。",
-                "酒店参考价取返回列表每晚价的中位数。",
-            ],
+            "notes": route_notes,
         }
         artifact = __import__("src.plugin_host.outcome", fromlist=["Artifact"]).Artifact(
             id=new_artifact_id(),
@@ -2968,10 +3117,16 @@ class AgentRunner:
         digest = route_digest(draft, ranked, guides)
         if auth_failed:
             digest += "\n天翼出行鉴权失败，请更新天翼出行的 Key 后重试；本轮不再查询。"
+        if rate_limited_queries:
+            digest += f"\n天翼出行{ROUTE_RATE_LIMIT_MESSAGE}。"
         complete = sum(1 for item in ranked if item.complete)
         summary = f"已比较 {len(ranked)} 条路线，其中 {complete} 条价格完整"
         if ranked:
             summary += f"，当前第 1 条为 {'→'.join(ranked[0].order)}"
+        if auth_failed:
+            summary += "；鉴权失败，请更新天翼出行的 Key"
+        if rate_limited_queries:
+            summary += f"；{ROUTE_RATE_LIMIT_MESSAGE}"
         if question is not None:
             need_input = {
                 "question": question.question,
@@ -2983,7 +3138,11 @@ class AgentRunner:
                 need_input.update({"min": question.min, "max": question.max})
             report = SubAgentReport(
                 status="NEED_INPUT",
-                summary=question.question,
+                summary=(
+                    f"{question.question}；{ROUTE_RATE_LIMIT_MESSAGE}"
+                    if rate_limited_queries
+                    else question.question
+                ),
                 artifacts=[artifact.id],
                 need_input=need_input,
             )
@@ -3025,8 +3184,14 @@ class AgentRunner:
                             code="bad_arguments"), None, False, [])
         if call["name"] in blocked:
             prev = blocked[call["name"]]
-            return (failure(prev.status, f"本轮已返回 {prev.status}（{prev.summary}）",
-                            code="not_retried"), args, False, [])
+            outcome = failure(
+                prev.status,
+                f"本轮已返回 {prev.status}（{prev.summary}）",
+                code="not_retried",
+            )
+            if prev.error_code == "rate_limited":
+                outcome.content += " 不要重试。"
+            return outcome, args, False, []
         if call["name"] == "artifact_get":
             artifact_id = args.get("id") if isinstance(args, dict) else None
             if not isinstance(artifact_id, str) or not artifact_id:
@@ -3334,7 +3499,10 @@ class AgentRunner:
         except Exception as exc:  # noqa: BLE001 - a host bug must not kill the turn
             logger.exception("[agent] host.call crashed for %s", call["name"])
             outcome = failure(ToolStatus.ERROR, f"工具执行异常（{type(exc).__name__}）", code="host_error")
-        if outcome.status in (ToolStatus.NEEDS_AUTH, ToolStatus.DENIED):
+        if (
+            outcome.status in (ToolStatus.NEEDS_AUTH, ToolStatus.DENIED)
+            or outcome.error_code == "rate_limited"
+        ):
             blocked[call["name"]] = outcome
         elif outcome.error_code == "quota_exceeded" and entry is not None:
             blocked_plugins[entry.plugin] = copy.deepcopy(outcome)

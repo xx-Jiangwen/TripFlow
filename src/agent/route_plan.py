@@ -423,10 +423,7 @@ def next_question(draft: RouteDraft, today: date) -> Question | None:
         return _with_date_feedback(
             Question(
                 kind="too_few_days",
-                question=(
-                    f"只有 {valid_total} 天，不够每个城市至少 1 天，要玩几天？"
-                    "（N 天按 N−1 晚、最后一天返程理解）"
-                ),
+                question=f"只有 {valid_total} 天，不够每个城市至少 1 天，要玩几天？",
             ),
             draft,
         )
@@ -444,10 +441,7 @@ def next_question(draft: RouteDraft, today: date) -> Question | None:
         ]
         return Question(
             kind="days_per_city",
-            question=(
-                f"每个城市各玩几天？（共 {valid_total} 天；"
-                "N 天按 N−1 晚、最后一天返程理解）"
-            ),
+            question="每个城市各玩几天？",
             options=options,
         )
     allocated = sum(draft.days_per_city)
@@ -624,7 +618,8 @@ def parse_answer(draft: RouteDraft, text: str, today: date) -> dict[str, Any] | 
         preference = raw.split("｜", 1)[0].strip()
         return {"preferences": preference} if preference else None
     if kind == "days_per_city":
-        parsed = parse_days_per_city(raw, draft.destinations or [])
+        allocation = raw.split("｜", 1)[0].strip()
+        parsed = parse_days_per_city(allocation, draft.destinations or [])
         return {"days_per_city": parsed} if parsed is not None else None
     if kind == "days_mismatch":
         total = draft.days_total

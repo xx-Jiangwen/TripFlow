@@ -40,6 +40,9 @@ class _FlakyMiddleware:
         self.require_auth = False
         self.expected_auth = "Bearer good-secret"
         self.requests: list[dict[str, str | None]] = []
+        self.forced_status: int | None = None
+        self.forced_body = b""
+        self.forced_headers: list[tuple[bytes, bytes]] = []
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -82,6 +85,19 @@ class _FlakyMiddleware:
                 "headers": [
                     (b"content-type", b"text/plain"),
                     (b"content-length", str(len(payload)).encode()),
+                ],
+            })
+            await send({"type": "http.response.body", "body": payload})
+            return
+        if self.forced_status is not None:
+            payload = self.forced_body
+            await send({
+                "type": "http.response.start",
+                "status": self.forced_status,
+                "headers": [
+                    (b"content-type", b"text/plain; charset=utf-8"),
+                    (b"content-length", str(len(payload)).encode()),
+                    *self.forced_headers,
                 ],
             })
             await send({"type": "http.response.body", "body": payload})
@@ -295,8 +311,97 @@ async def test_401_is_needs_auth_and_never_retried(flaky_wendao, tmp_path):
     )
     assert outcome.status is ToolStatus.NEEDS_AUTH
     assert outcome.error_code == "needs_auth"
+    assert "上游返回 401" in outcome.summary
+    assert "wrong-secret" not in outcome.summary
     assert len(middleware.requests) == 1
     assert middleware.requests[0]["authorization"] == "Bearer wrong-secret"
+
+
+@pytest.mark.asyncio
+async def test_429_is_rate_limited_with_a_bounded_diagnostic(
+    flaky_wendao, tmp_path, caplog,
+):
+    url, middleware, _tool_calls = flaky_wendao
+    middleware.forced_status = 429
+    middleware.forced_headers = [(b"retry-after", b"3")]
+    middleware.forced_body = b"Too Many Requests: token=top-secret-value; " + b"x" * 500
+    folder = _remote_plugin(tmp_path, url)
+    registry = await PluginRegistry([folder.parent]).load()
+    caplog.set_level(logging.WARNING)
+
+    outcome = await PluginHost(registry).call(
+        "ctrip_wendao__search_info",
+        {"query": "上海去东京"},
+        mount="transport",
+    )
+
+    assert outcome.status is ToolStatus.ERROR
+    assert outcome.error_code == "rate_limited"
+    assert outcome.summary.startswith("请求太频繁，请稍后重试")
+    assert "上游返回 429" in outcome.summary
+    assert "top-secret-value" not in outcome.summary
+    assert len(outcome.summary) < 380
+    assert outcome.extra["upstream_status"] == 429
+    assert outcome.extra["retry_after_s"] == 3
+    assert "不要重试" in outcome.content
+    assert "upstream HTTP 429" in caplog.text
+    assert "top-secret-value" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_403_rate_limit_body_is_not_needs_auth_and_redacts_credentials(
+    flaky_wendao, tmp_path, caplog,
+):
+    url, middleware, _tool_calls = flaky_wendao
+    middleware.forced_status = 403
+    middleware.forced_body = (
+        b"rate limit reached for credential good-secret; " + b"x" * 500
+    )
+    folder = _remote_plugin(tmp_path, url, token_auth=True)
+    registry = await PluginRegistry([folder.parent]).load()
+    caplog.set_level(logging.WARNING)
+
+    outcome = await PluginHost(
+        registry,
+        auth_store=_FakeAuthStore("good-secret"),
+    ).call(
+        "ctrip_wendao__search_info",
+        {"query": "上海去东京"},
+        mount="transport",
+        user_id="u403-rate",
+    )
+
+    assert outcome.status is ToolStatus.ERROR
+    assert outcome.error_code == "rate_limited"
+    assert "请求太频繁" in outcome.summary
+    assert "上游返回 403" in outcome.summary
+    assert "good-secret" not in outcome.summary
+    assert "[REDACTED]" in outcome.summary
+    assert "good-secret" not in caplog.text
+    assert "upstream HTTP 403" in caplog.text
+    assert middleware.requests[0]["authorization"] == "Bearer good-secret"
+
+
+@pytest.mark.asyncio
+async def test_403_without_rate_limit_features_remains_needs_auth(
+    flaky_wendao, tmp_path,
+):
+    url, middleware, _tool_calls = flaky_wendao
+    middleware.forced_status = 403
+    middleware.forced_body = b"forbidden: invalid token"
+    folder = _remote_plugin(tmp_path, url)
+    registry = await PluginRegistry([folder.parent]).load()
+
+    outcome = await PluginHost(registry).call(
+        "ctrip_wendao__search_info",
+        {"query": "上海去东京"},
+        mount="transport",
+    )
+
+    assert outcome.status is ToolStatus.NEEDS_AUTH
+    assert outcome.error_code == "needs_auth"
+    assert "上游返回 403" in outcome.summary
+    assert "invalid token" in outcome.summary
 
 
 @pytest.mark.asyncio

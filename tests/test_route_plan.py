@@ -178,6 +178,8 @@ def test_next_question_order_and_messages():
         TODAY,
     )
     assert too_few.kind == "too_few_days"
+    assert too_few.question == "只有 1 天，不够每个城市至少 1 天，要玩几天？"
+    assert "N−1 晚" not in too_few.question
     expired_start = next_question(
         RouteDraft(
             origin="成都", destinations=["北京", "上海"], days_total=3,
@@ -196,6 +198,8 @@ def test_next_question_order_and_messages():
         TODAY,
     )
     assert split.kind == "days_per_city"
+    assert split.question == "每个城市各玩几天？"
+    assert "N−1 晚" not in split.question
     assert split.options[0] == "北京 3 天 · 上海 3 天 · 广州 4 天"
     mismatch = next_question(
         _draft(days_per_city=[3, 3, 2]),
@@ -322,6 +326,19 @@ def test_parse_answer_covers_city_day_date_and_mismatch_choices():
             destinations=["北京", "上海", "广州"], pending="days_per_city",
         ),
         "3 3 4",
+        TODAY,
+    ) == {"days_per_city": [3, 3, 4]}
+    long_evidence = "；".join([
+        "北京：故宫和长城集中，建议慢游并多留一天",
+        "上海：交通方便，适合短暂停留",
+        "广州：街巷和美食丰富，最后一天返程",
+    ] * 4)
+    assert len(long_evidence) > 160
+    assert parse_answer(
+        RouteDraft(
+            destinations=["北京", "上海", "广州"], pending="days_per_city",
+        ),
+        f"北京 3 天 · 上海 3 天 · 广州 4 天｜{long_evidence}",
         TODAY,
     ) == {"days_per_city": [3, 3, 4]}
     mismatch = _draft(days_per_city=[3, 3, 2], pending="days_mismatch")

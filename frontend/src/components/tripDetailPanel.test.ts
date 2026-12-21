@@ -76,6 +76,7 @@ function mountHotelList(hotels: Array<Record<string, unknown>>) {
 afterEach(() => {
   while (mounted.length) mounted.pop()!.unmount()
   document.body.innerHTML = ''
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
@@ -148,6 +149,30 @@ describe('TripDetailPanel', () => {
     await nextTick()
 
     expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('toggles between expand and show-conversation without persisting state', async () => {
+    const onToggleExpand = vi.fn()
+    const setItem = vi.fn()
+    vi.stubGlobal('localStorage', { setItem })
+    const root = mount({}, { onToggleExpand })
+    const panel = root.querySelector('.trip-detail-panel')!
+    const collapsed = buttonByText(root, '展开')
+
+    expect(panel.classList.contains('expanded')).toBe(false)
+    expect(collapsed.getAttribute('aria-label')).toBe('展开行程面板')
+    expect(collapsed.getAttribute('aria-expanded')).toBe('false')
+
+    collapsed.click()
+    await nextTick()
+    expect(onToggleExpand).toHaveBeenCalledOnce()
+
+    const expandedRoot = mount({ expanded: true })
+    const expanded = buttonByText(expandedRoot, '显示对话')
+    expect(expandedRoot.querySelector('.trip-detail-panel')?.classList.contains('expanded')).toBe(true)
+    expect(expanded.getAttribute('aria-label')).toBe('显示对话')
+    expect(expanded.getAttribute('aria-expanded')).toBe('true')
+    expect(setItem).not.toHaveBeenCalled()
   })
 
   it('shows the empty state when there are no hotels in this conversation', async () => {

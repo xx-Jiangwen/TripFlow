@@ -984,6 +984,32 @@ async def test_needs_auth_and_denied_are_not_retried_within_a_turn():
 
 
 @pytest.mark.asyncio
+async def test_rate_limited_is_not_retried_within_the_same_turn():
+    host = FakeHost({
+        "p__t0": failure(
+            ToolStatus.ERROR,
+            "请求太频繁，请稍后重试",
+            code="rate_limited",
+        ),
+    })
+    llm = ScriptedLLM([
+        call("p__t0", {}, "c1"),
+        call("p__t0", {}, "c2"),
+        "稍后重试",
+    ])
+
+    events, _ = await _run(llm, host)
+
+    assert [name for name, _ in host.calls] == ["p__t0"]
+    results = [data for event, data in events if event == "tool_result"]
+    assert len(results) == 2
+    assert results[0]["error_code"] == "rate_limited"
+    assert results[1]["error_code"] == "not_retried"
+    assert "请求太频繁" in llm.calls[2]["messages"][-1]["content"]
+    assert "不要重试" in llm.calls[2]["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
 async def test_empty_result_with_same_args_is_not_retried():
     host = FakeHost({"p__t0": ToolOutcome(ToolStatus.EMPTY, "[EMPTY] 无", extra={"summary": "无"})})
     llm = ScriptedLLM([call("p__t0", {"a": 1}, "c1"), call("p__t0", {"a": 1}, "c2"),

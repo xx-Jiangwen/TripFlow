@@ -85,9 +85,10 @@ def _messages(draft: RouteDraft, guide_rows: Any) -> list[dict[str, str]]:
             "role": "system",
             "content": (
                 "你是旅行路线天数分配助手。只依据用户偏好和给定采集攻略分配天数，"
-                "不要补充未提供的景点事实。只输出一个 JSON 对象，字段为 "
-                "days 和 reasons。days 是按 cities 顺序排列的整数数组，每项至少 1，"
-                "总和等于 days_total；reasons 与城市数等长，每项是不超过 30 字的中文理由，"
+                "不要补充未提供的景点事实。只输出一个 JSON 对象，字段为 options，"
+                "最多 3 个分法，第 1 个是最推荐的分法。每个 option 包含 days 和 reasons："
+                "days 是按 cities 顺序排列的整数数组，每项至少 1，总和等于 days_total；"
+                "reasons 与城市数等长，每项是不超过 30 字、说明该城市为何这样安排的中文理由，"
                 "不写城市名，没有依据时可留空。不要输出 Markdown 或额外说明。"
             ),
         },
@@ -98,12 +99,12 @@ def _messages(draft: RouteDraft, guide_rows: Any) -> list[dict[str, str]]:
     ]
 
 
-async def suggest_split(
+async def suggest_splits(
     draft: RouteDraft,
     guide_rows: Any,
     llm: Any,
-) -> tuple[list[int], list[str]] | None:
-    """Ask for one bounded split; invalid, failed, or late output means fallback."""
+) -> list[tuple[list[int], list[str]]] | None:
+    """Return up to three validated splits, preserving the model's preference order."""
     cities = list(draft.destinations or [])
     if not cities or llm is None or draft.days_total is None:
         return None
@@ -120,22 +121,47 @@ async def suggest_split(
         parsed = extract_json(response.content or "")
         if not isinstance(parsed, dict):
             return None
-        days = parsed.get("days")
-        reasons = parsed.get("reasons", [])
-        if (
-            not isinstance(days, list)
-            or any(type(value) is not int for value in days)
-            or len(days) != len(cities)
-            or any(value < 1 for value in days)
-            or sum(days) != draft.days_total
-            or not isinstance(reasons, list)
-            or any(not isinstance(value, str) for value in reasons)
-        ):
-            return None
-        normalized_reasons = [
-            (reasons[index] if index < len(reasons) else "").strip()[:REASON_MAX_CHARS]
-            for index in range(len(cities))
-        ]
-        return list(days), normalized_reasons
+        if "options" in parsed:
+            candidates = parsed.get("options")
+            if not isinstance(candidates, list):
+                return None
+        else:
+            # Accept the original single-plan shape so persisted or older
+            # model responses remain usable while the new contract rolls out.
+            candidates = [parsed] if "days" in parsed or "reasons" in parsed else []
+
+        accepted: list[tuple[list[int], list[str]]] = []
+        seen: set[tuple[int, ...]] = set()
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            days = candidate.get("days")
+            raw_reasons = candidate.get("reasons", [])
+            if (
+                not isinstance(days, list)
+                or any(type(value) is not int for value in days)
+                or len(days) != len(cities)
+                or any(value < 1 for value in days)
+                or sum(days) != draft.days_total
+                or not isinstance(raw_reasons, list)
+                or any(not isinstance(value, str) for value in raw_reasons)
+            ):
+                continue
+            key = tuple(days)
+            if key in seen:
+                continue
+            seen.add(key)
+            reasons = [
+                (
+                    raw_reasons[index]
+                    if index < len(raw_reasons)
+                    else ""
+                ).strip()[:REASON_MAX_CHARS]
+                for index in range(len(cities))
+            ]
+            accepted.append((list(days), reasons))
+            if len(accepted) == 3:
+                break
+        return accepted or None
     except Exception:  # noqa: BLE001
         return None

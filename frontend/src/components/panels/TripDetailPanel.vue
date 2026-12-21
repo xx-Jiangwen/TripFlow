@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { BedDouble, ClipboardList, Map as MapIcon, PanelRightClose } from '@lucide/vue'
+import {
+  BedDouble,
+  ClipboardList,
+  Map as MapIcon,
+  MessageSquare,
+  PanelRightClose,
+  PanelRightOpen,
+} from '@lucide/vue'
 import type { Artifact } from '../../types/chat'
 import { dayStops, type HotelRow, type MapStop } from '../../utils/mapRoute'
 import HotelListCard from '../cards/HotelListCard.vue'
@@ -25,10 +32,12 @@ const props = withDefaults(defineProps<{
   artifact: Artifact
   hotels: HotelRow[]
   initialTab?: DetailTab
+  expanded?: boolean
 }>(), {
   initialTab: 'itinerary',
+  expanded: false,
 })
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: []; 'toggle-expand': [] }>()
 
 const tabs = [
   { value: 'itinerary', label: '行程', icon: ClipboardList },
@@ -122,7 +131,7 @@ function itemTitle(item: ItineraryItem): string {
 </script>
 
 <template>
-  <aside class="trip-detail-panel" aria-label="行程详情">
+  <aside class="trip-detail-panel" :class="{ expanded }" aria-label="行程详情">
     <header class="panel-toolbar">
       <div class="trip-tabs" role="tablist" aria-label="行程详情标签">
         <button
@@ -142,15 +151,29 @@ function itemTitle(item: ItineraryItem): string {
           {{ tab.label }}
         </button>
       </div>
-      <button
-        type="button"
-        class="panel-close"
-        aria-label="关闭行程面板"
-        title="关闭"
-        @click="emit('close')"
-      >
-        <PanelRightClose :size="17" />
-      </button>
+      <div class="panel-actions">
+        <button
+          type="button"
+          class="panel-expand"
+          :aria-label="expanded ? '显示对话' : '展开行程面板'"
+          :aria-expanded="expanded"
+          :title="expanded ? '显示对话' : '展开'"
+          @click="emit('toggle-expand')"
+        >
+          <MessageSquare v-if="expanded" :size="15" aria-hidden="true" />
+          <PanelRightOpen v-else :size="15" aria-hidden="true" />
+          <span>{{ expanded ? '显示对话' : '展开' }}</span>
+        </button>
+        <button
+          type="button"
+          class="panel-close"
+          aria-label="关闭行程面板"
+          title="关闭"
+          @click="emit('close')"
+        >
+          <PanelRightClose :size="17" />
+        </button>
+      </div>
     </header>
 
     <section
@@ -260,11 +283,15 @@ function itemTitle(item: ItineraryItem): string {
   border-left: 1px solid var(--app-border-subtle);
   background: var(--app-bg-content);
 }
+.trip-detail-panel.expanded { width: auto; max-width: none; flex: 1 1 0; }
 .panel-toolbar { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 14px 10px; }
 .trip-tabs { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 13px; background: var(--app-bg-hover); }
 .trip-tab { display: inline-flex; min-height: 31px; align-items: center; gap: 5px; padding: 0 12px; border-radius: 10px; background: transparent; color: var(--app-text-secondary); font-size: 12px; font-weight: 500; white-space: nowrap; }
 .trip-tab:hover { color: var(--app-text-primary); }
 .trip-tab.selected { background: var(--app-bg-card); color: var(--app-text-primary); box-shadow: var(--app-shadow-sm); font-weight: 600; }
+.panel-actions { display: inline-flex; flex: none; align-items: center; gap: 4px; }
+.panel-expand { display: inline-flex; min-height: 30px; align-items: center; gap: 5px; padding: 0 8px; border-radius: 9px; background: transparent; color: var(--app-text-secondary); font-size: 11px; font-weight: 550; white-space: nowrap; }
+.panel-expand:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
 .panel-close { display: grid; width: 30px; height: 30px; flex: none; place-items: center; border-radius: 9px; background: transparent; color: var(--app-text-tertiary); }
 .panel-close:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
 .trip-view { min-height: 0; flex: 1; }
@@ -303,5 +330,6 @@ function itemTitle(item: ItineraryItem): string {
 .hotel-empty { padding: 30px 0; }
 @media (max-width: 860px) {
   .trip-detail-panel { position: fixed; z-index: 70; inset: 0; width: 100%; }
+  .panel-expand { display: none; }
 }
 </style>

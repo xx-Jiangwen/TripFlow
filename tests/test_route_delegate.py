@@ -76,10 +76,17 @@ class RouteHost:
         self.first_plugin_failure = first_plugin_failure
         self._first_failure_sent = False
         self.calls: list[tuple[str, dict[str, Any], str]] = []
+        self.call_times: list[float] = []
         self.active = 0
         self.peak = 0
+        self.plugin_active: dict[str, int] = {}
+        self.plugin_peak: dict[str, int] = {}
         self.overrides: dict[tuple[Any, ...], ToolStatus] = {}
         self.empty_guides: set[str] = set()
+        self.rate_limit_first: dict[str, int] = {}
+        self.rate_limit_always: set[str] = set()
+        self.rate_limit_retry_after_s = 0.0
+        self.rate_limited_args: list[tuple[str, dict[str, Any]]] = []
 
     async def tools_for_async(self, mount: str, user_id: str | None = None):
         if mount == "main":
@@ -98,13 +105,32 @@ class RouteHost:
 
     async def call(self, name: str, args: dict[str, Any], *, mount: str, **kwargs):
         self.calls.append((name, dict(args), mount))
+        self.call_times.append(time.monotonic())
+        plugin = name.split("__", 1)[0]
         self.active += 1
         self.peak = max(self.peak, self.active)
+        self.plugin_active[plugin] = self.plugin_active.get(plugin, 0) + 1
+        self.plugin_peak[plugin] = max(
+            self.plugin_peak.get(plugin, 0),
+            self.plugin_active[plugin],
+        )
         try:
             if self.delay:
                 await asyncio.sleep(self.delay)
         finally:
             self.active -= 1
+            self.plugin_active[plugin] -= 1
+        if name in self.rate_limit_always or self.rate_limit_first.get(name, 0) > 0:
+            if self.rate_limit_first.get(name, 0) > 0:
+                self.rate_limit_first[name] -= 1
+            self.rate_limited_args.append((name, dict(args)))
+            outcome = failure(
+                ToolStatus.ERROR,
+                "请求太频繁，请稍后重试",
+                code="rate_limited",
+            )
+            outcome.extra["retry_after_s"] = self.rate_limit_retry_after_s
+            return outcome
         if (
             self.first_plugin_failure
             and not self._first_failure_sent
@@ -344,7 +370,8 @@ async def test_route_delegate_builds_one_complete_card_and_hides_raw_query_artif
     assert len(guide_calls) == 3
     assert len({tuple(sorted(args.items())) for _, args, _ in flight_calls}) == 18
     assert len({tuple(sorted(args.items())) for _, args, _ in hotel_calls}) == 11
-    assert 2 <= host.peak <= 4
+    assert host.peak <= 4
+    assert host.plugin_peak.get("flight_hotel_mock", 0) <= 2
 
     routes = card["routes"]
     assert [route["rank"] for route in routes] == list(range(1, 7))
@@ -525,6 +552,104 @@ async def test_plugin_auth_or_quota_failure_short_circuits_remaining_queries(
 
 
 @pytest.mark.asyncio
+async def test_route_plugin_concurrency_defaults_to_two_and_spaces_call_starts():
+    host = RouteHost(delay=0.32)
+    constraints = _constraints(
+        destinations=["北京"],
+        days_total=2,
+        days_per_city=[2],
+    )
+
+    outcome, _ = await _plan(host, constraints)
+
+    assert AgentConfig.load("route_planner").route_plugin_parallel == 2
+    assert outcome.artifact is not None
+    assert host.plugin_peak["flight_hotel_mock"] == 2
+    starts = [
+        started
+        for (name, _, _), started in zip(host.calls, host.call_times, strict=True)
+        if name in {MOCK_FLIGHT, MOCK_HOTEL}
+    ]
+    assert len(starts) >= 3
+    assert all(
+        later - earlier >= 0.24
+        for earlier, later in zip(starts, starts[1:])
+    )
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_pauses_then_retries_without_blocking_the_plugin():
+    host = RouteHost()
+    host.rate_limit_first[MOCK_FLIGHT] = 1
+    host.rate_limit_retry_after_s = 0.36
+    constraints = _constraints(
+        destinations=["北京"],
+        days_total=2,
+        days_per_city=[2],
+    )
+
+    outcome, _ = await _plan(host, constraints)
+
+    assert outcome.artifact is not None
+    assert outcome.artifact.data["stats"]["failed"] == 0
+    limited_name, limited_args = host.rate_limited_args[0]
+    matching = [
+        index
+        for index, (name, args, _) in enumerate(host.calls)
+        if name == limited_name and args == limited_args
+    ]
+    assert len(matching) == 2
+    assert host.call_times[matching[1]] - host.call_times[matching[0]] >= 0.34
+    assert len([call for call in host.calls if call[0] == MOCK_FLIGHT]) == 3
+    assert any(call[0] == MOCK_HOTEL for call in host.calls)
+    assert "请求太频繁" not in outcome.content
+
+
+@pytest.mark.asyncio
+async def test_exhausted_rate_limit_retries_twice_then_continues_other_queries():
+    host = RouteHost()
+    host.rate_limit_always.add(MOCK_FLIGHT)
+
+    outcome, _ = await _plan(host)
+
+    assert outcome.artifact is not None
+    flight_queries = outcome.artifact.data["stats"]["flight_queries"]
+    assert flight_queries == 18
+    assert len([
+        call for call in host.calls if call[0] == MOCK_FLIGHT
+    ]) == flight_queries * 3
+    stays = [
+        stay
+        for route in outcome.artifact.data["routes"]
+        for stay in route["stays"]
+    ]
+    assert any(stay["status"] == "ok" for stay in stays)
+    assert all(
+        leg["message"] == "请求太频繁，已暂停查询，请稍后重试"
+        for route in outcome.artifact.data["routes"]
+        for leg in route["legs"]
+        if leg["status"] != "ok"
+    )
+    assert "请求太频繁，已暂停查询，请稍后重试" in outcome.content
+    assert "请更新天翼出行的 Key" not in outcome.content
+    assert any("请求太频繁" in note for note in outcome.artifact.data["notes"])
+
+
+def test_rate_limit_pause_defaults_to_ten_seconds_and_caps_retry_after_at_thirty():
+    default_schedule = loop_module._RoutePluginSchedule(2, 0)
+    default_schedule.pause()
+    assert 9.5 < default_schedule.paused_until - time.monotonic() <= 10.0
+
+    capped_schedule = loop_module._RoutePluginSchedule(2, 0)
+    capped_schedule.pause(120)
+    assert 29.5 < capped_schedule.paused_until - time.monotonic() <= 30.0
+
+    override_schedule = loop_module._RoutePluginSchedule(2, 0)
+    override_schedule.pause(2)
+    assert 1.5 < override_schedule.paused_until - time.monotonic() <= 2.0
+
+
+@pytest.mark.asyncio
 async def test_overall_deadline_keeps_finished_results_and_marks_the_rest_timeout():
     host = RouteHost(delay=0.04)
     deadline = time.monotonic() + 0.065
@@ -644,9 +769,13 @@ async def test_missing_city_split_pauses_with_guided_fallback_without_route_quer
 
     assert outcome.artifact is None
     assert outcome.extra["need_input"]["field"] == "route_days_per_city"
-    assert outcome.extra["need_input"]["options"][0] == (
-        "北京 3 天 · 上海 3 天 · 广州 4 天｜均分，未参考攻略"
-    )
+    assert outcome.extra["need_input"]["options"] == [
+        "北京 3 天 · 上海 3 天 · 广州 4 天｜"
+        "按城市均分，多出的 1 天给最后一个城市",
+        "北京 4 天 · 上海 3 天 · 广州 3 天｜"
+        "按城市均分，多出的 1 天给第一个城市",
+    ]
+    assert all("｜" in option for option in outcome.extra["need_input"]["options"])
     assert outcome.extra["route_draft"]["days_per_city"] is None
     assert outcome.extra["route_draft"]["pending"] == "days_per_city"
     assert [name for name, _, _ in host.calls] == [GUIDE, GUIDE, GUIDE]
@@ -671,8 +800,10 @@ async def test_guide_backed_split_is_the_first_option_and_is_not_written_to_the_
     assert need["options"] == [
         "北京 2 天 · 上海 5 天 · 广州 3 天｜"
         "北京：故宫和长城集中；上海：适合多留一天；广州：美食与街巷丰富",
-        "北京 3 天 · 上海 3 天 · 广州 4 天",
-        "北京 4 天 · 上海 3 天 · 广州 3 天",
+        "北京 3 天 · 上海 3 天 · 广州 4 天｜"
+        "按城市均分，多出的 1 天给最后一个城市",
+        "北京 4 天 · 上海 3 天 · 广州 3 天｜"
+        "按城市均分，多出的 1 天给第一个城市",
     ]
     assert len(split_llm.calls) == 1
     assert split_llm.calls[0]["disable_thinking"] is True
@@ -683,6 +814,31 @@ async def test_guide_backed_split_is_the_first_option_and_is_not_written_to_the_
     assert outcome.extra["route_draft"]["pending"] == "days_per_city"
 
 
+@pytest.mark.asyncio
+async def test_multiple_model_splits_keep_order_evidence_and_the_three_option_cap():
+    host = RouteHost()
+    constraints = _constraints()
+    constraints.pop("days_per_city")
+    split_llm = ScriptedLLM([json.dumps({
+        "options": [
+            {"days": [2, 5, 3], "reasons": ["集中", "多留一天", "收尾"]},
+            {"days": [3, 2, 5], "reasons": ["适中", "短暂", "慢游"]},
+            {"days": [4, 3, 3], "reasons": ["景点多", "均衡", "适中"]},
+        ],
+    }, ensure_ascii=False)])
+
+    outcome, _ = await _plan(host, constraints, split_llm=split_llm)
+
+    options = outcome.extra["need_input"]["options"]
+    assert len(options) == 3
+    assert [option.split("｜", 1)[0] for option in options] == [
+        "北京 2 天 · 上海 5 天 · 广州 3 天",
+        "北京 3 天 · 上海 2 天 · 广州 5 天",
+        "北京 4 天 · 上海 3 天 · 广州 3 天",
+    ]
+    assert all("｜" in option and option.split("｜", 1)[1] for option in options)
+
+
 def constrained_guide_calls(host: RouteHost) -> int:
     return sum(
         name == GUIDE and set(args) == {"city"}
@@ -690,15 +846,18 @@ def constrained_guide_calls(host: RouteHost) -> int:
     )
 
 
-def test_recommended_split_option_is_bounded_to_eighty_characters():
+def test_recommended_split_option_keeps_the_label_and_caps_only_the_description():
     option = AgentRunner._route_split_option(
         ["北京", "上海", "南京"],
         [4, 2, 4],
-        ["理由" * 20, "理由" * 20, "理由" * 20],
+        ["理由" * 50, "理由" * 50, "理由" * 50],
     )
+    label, description = option.split("｜", 1)
 
-    assert len(option) == 80
-    assert option.startswith("北京 4 天 · 上海 2 天 · 南京 4 天｜北京：")
+    assert label == "北京 4 天 · 上海 2 天 · 南京 4 天"
+    assert len(option) > 80
+    assert len(description) == 160
+    assert description.startswith("北京：")
 
 
 @pytest.mark.asyncio
@@ -741,8 +900,10 @@ async def test_invalid_or_failed_split_uses_equal_fallback_with_explicit_note(re
     )
 
     assert outcome.extra["need_input"]["options"] == [
-        "北京 3 天 · 上海 3 天 · 广州 4 天｜均分，未参考攻略",
-        "北京 4 天 · 上海 3 天 · 广州 3 天",
+        "北京 3 天 · 上海 3 天 · 广州 4 天｜"
+        "按城市均分，多出的 1 天给最后一个城市",
+        "北京 4 天 · 上海 3 天 · 广州 3 天｜"
+        "按城市均分，多出的 1 天给第一个城市",
     ]
 
 
@@ -790,6 +951,8 @@ async def test_missing_guide_tool_is_skipped_before_asking_for_a_split():
     assert outcome.extra["need_input"]["options"][0].startswith(
         "北京 4 天 · 上海 3 天 · 广州 3 天｜",
     )
+    assert outcome.extra["need_input"]["options"][0].endswith("；未参考攻略")
+    assert outcome.extra["need_input"]["options"][1].endswith("；未参考攻略")
 
 
 @pytest.mark.asyncio

@@ -78,6 +78,21 @@ describe('DecisionCard inside Composer', () => {
     expect(options[0].textContent).toContain('宽窄巷子、春熙路、人民公园，节奏轻松')
     expect(options[0].textContent).toContain('推荐')
     expect(root.querySelectorAll('.recommended')).toHaveLength(1)
+    expect(root.querySelectorAll('.option-description')).toHaveLength(3)
+    expect(Array.from(root.querySelectorAll('.option-description')).map(
+      (item) => item.textContent?.trim(),
+    )).toEqual([
+      '宽窄巷子、春熙路、人民公园，节奏轻松',
+      '都江堰、青城山、大熊猫基地',
+      '火锅、串串、苍蝇馆子，重点找吃的',
+    ])
+  })
+
+  it('renders the question title without a question-mark icon', () => {
+    const root = mountComposer()
+
+    expect(root.querySelector('.decision-question')?.textContent).toContain('这次去成都')
+    expect(root.querySelectorAll('.decision-question svg')).toHaveLength(0)
   })
 
   it('sits directly above the composer box and submits an option once', async () => {
@@ -129,7 +144,7 @@ describe('DecisionCard inside Composer', () => {
     expect(secondRoot.querySelector('[role="radio"]')?.getAttribute('aria-checked')).toBe('true')
   })
 
-  it('renders a date input with bounds, hides free text, and only submits an allowed ISO date', async () => {
+  it('selects a bounded ISO date from the calendar and submits only after the card submit', async () => {
     const onAnswer = vi.fn()
     const root = mountComposer(question({
       question: '哪天出发？',
@@ -138,28 +153,43 @@ describe('DecisionCard inside Composer', () => {
       min: '2026-12-21',
       max: '2027-12-21',
     }), { onAnswer })
-    const input = root.querySelector<HTMLInputElement>('input[type="date"]')!
     const submit = root.querySelector<HTMLButtonElement>('.decision-submit')!
+    const trigger = root.querySelector<HTMLButtonElement>('button[aria-label="日期"]')!
 
     expect(root.querySelector('.answer-row')).toBeNull()
     expect(root.querySelector('[role="radio"]')).toBeNull()
-    expect(input.min).toBe('2026-12-21')
-    expect(input.max).toBe('2027-12-21')
+    expect(root.querySelector('input[type="date"]')).toBeNull()
+    expect(trigger.textContent).toContain('添加日期')
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
     expect(submit.disabled).toBe(true)
 
-    setInputValue(input, '2026-12-20')
+    trigger.click()
+    await nextTick()
+    expect(root.querySelector('.date-range-calendar')).toBeTruthy()
+    expect(trigger.getAttribute('aria-expanded')).toBe('true')
+    const belowMin = root.querySelector<HTMLButtonElement>('[data-date="2026-12-20"]')!
+    expect(belowMin.disabled).toBe(true)
+    belowMin.click()
     await nextTick()
     expect(submit.disabled).toBe(true)
 
-    setInputValue(input, '2026-12-24')
+    const chosen = root.querySelector<HTMLButtonElement>('[data-date="2026-12-24"]')!
+    expect(chosen.disabled).toBe(false)
+    chosen.click()
     await nextTick()
     expect(submit.disabled).toBe(false)
+    expect(trigger.textContent).toContain('2026-12-24')
+    root.querySelector<HTMLButtonElement>('.calendar-done')!.click()
+    await nextTick()
+    expect(root.querySelector('.date-range-calendar')).toBeNull()
+    expect(onAnswer).not.toHaveBeenCalled()
+
     submit.click()
     await nextTick()
     expect(onAnswer).toHaveBeenCalledWith('2026-12-24')
   })
 
-  it('renders a date range, rejects a backwards range, and submits both ISO dates', async () => {
+  it('selects a date range in order, restarts when clicking earlier, and submits both ISO dates', async () => {
     const onAnswer = vi.fn()
     const root = mountComposer(question({
       question: '哪天出发、哪天返程？',
@@ -168,27 +198,41 @@ describe('DecisionCard inside Composer', () => {
       min: '2026-12-21',
       max: '2027-12-21',
     }), { onAnswer })
-    const [start, end] = Array.from(root.querySelectorAll<HTMLInputElement>('input[type="date"]'))
     const submit = root.querySelector<HTMLButtonElement>('.decision-submit')!
+    const startTrigger = root.querySelector<HTMLButtonElement>('button[aria-label="出发日期"]')!
+    const endTrigger = root.querySelector<HTMLButtonElement>('button[aria-label="返程日期"]')!
 
     expect(root.querySelector('.answer-row')).toBeNull()
-    expect(start.min).toBe('2026-12-21')
-    expect(end.max).toBe('2027-12-21')
+    expect(startTrigger.textContent).toContain('添加日期')
+    expect(endTrigger.textContent).toContain('添加日期')
     expect(submit.disabled).toBe(true)
 
-    setInputValue(start, '2026-12-25')
-    setInputValue(end, '2026-12-24')
+    startTrigger.click()
     await nextTick()
-    expect(end.min).toBe('2026-12-25')
+    root.querySelector<HTMLButtonElement>('[data-date="2026-12-25"]')!.click()
+    await nextTick()
+    expect(startTrigger.textContent).toContain('2026-12-25')
+    expect(endTrigger.textContent).toContain('添加日期')
     expect(submit.disabled).toBe(true)
-    expect(root.querySelector('[role="alert"]')?.textContent).toContain('返程日期不能早于出发日期')
 
-    setInputValue(end, '2026-12-27')
+    root.querySelector<HTMLButtonElement>('[data-date="2026-12-24"]')!.click()
     await nextTick()
+    expect(startTrigger.textContent).toContain('2026-12-24')
+    expect(endTrigger.textContent).toContain('添加日期')
+    expect(submit.disabled).toBe(true)
+
+    root.querySelector<HTMLButtonElement>('[data-date="2026-12-27"]')!.click()
+    await nextTick()
+    expect(endTrigger.textContent).toContain('2026-12-27')
     expect(submit.disabled).toBe(false)
+    expect(root.querySelector('.calendar-day.range-start')?.getAttribute('data-date')).toBe('2026-12-24')
+    expect(root.querySelector('.calendar-day.range-end')?.getAttribute('data-date')).toBe('2026-12-27')
+    expect(root.querySelectorAll('.calendar-day.in-range').length).toBeGreaterThanOrEqual(4)
+    root.querySelector<HTMLButtonElement>('.calendar-done')!.click()
+    await nextTick()
     submit.click()
     await nextTick()
-    expect(onAnswer).toHaveBeenCalledWith('2026-12-25 至 2026-12-27')
+    expect(onAnswer).toHaveBeenCalledWith('2026-12-24 至 2026-12-27')
   })
 
   it('emits dismiss from the close control', async () => {
