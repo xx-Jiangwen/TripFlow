@@ -15,7 +15,13 @@ interface Hotel {
   tags?: string[]
 }
 
-const props = defineProps<{ hotels: Hotel[]; lockedIndex?: number }>()
+const props = withDefaults(defineProps<{
+  hotels: Hotel[]
+  lockedIndex?: number
+  hideLock?: boolean
+}>(), {
+  hideLock: false,
+})
 const emit = defineEmits<{ lock: [index: number] }>()
 const expanded = ref(false)
 const rows = computed(() => (expanded.value ? props.hotels : props.hotels.slice(0, 4)))
@@ -42,7 +48,12 @@ const rows = computed(() => (expanded.value ? props.hotels : props.hotels.slice(
         <div class="actions">
           <a v-if="safeHref(hotel.link)" :href="safeHref(hotel.link)!" target="_blank" rel="noopener noreferrer">查看 <ExternalLink :size="12" /></a>
           <span v-else class="no-link">暂无详情链接</span>
-          <button type="button" :disabled="lockedIndex === index" @click="emit('lock', index)">
+          <button
+            v-if="!hideLock"
+            type="button"
+            :disabled="lockedIndex === index"
+            @click="emit('lock', index)"
+          >
             {{ lockedIndex === index ? '已锁定' : '用这个' }}
           </button>
         </div>
