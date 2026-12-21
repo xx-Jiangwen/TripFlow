@@ -606,11 +606,15 @@ def _conversation_payload(data: dict[str, Any]) -> dict[str, Any]:
     messages.sort(key=lambda item: (
         int(item.get("turn_index") or 0), int(item.get("seq") or 0)
     ))
+    pending_need_input = data.get("pending_need_input")
+    if isinstance(pending_need_input, dict):
+        pending_need_input = ev.normalize_need_input(pending_need_input)
     return {
         **{key: data.get(key) for key in (
             "id", "title", "created_at", "updated_at",
-            "pending_need_input", "pending_confirm", "locks", "paused_task",
+            "pending_confirm", "locks", "paused_task",
         )},
+        "pending_need_input": pending_need_input,
         "messages": messages,
         "topics": [
             {
@@ -1615,11 +1619,11 @@ async def agent_chat(
                 try:
                     yield ev.sse(ev.SESSION, {"session_id": cid})
                     yield ev.sse(ev.INTENT, resolution.event())
-                    yield ev.sse(ev.NEED_INPUT, {
+                    yield ev.sse(ev.NEED_INPUT, ev.normalize_need_input({
                         "question": ambiguity.question if ambiguity else "请选择",
                         "options": ambiguity.options if ambiguity else [],
                         "field": "topic_mode",
-                    })
+                    }))
                     await finish(principal, cid, tix, [], topic_id, trip_id)
                     persisted = True
                     trace.set_outcome("need_input")
@@ -1725,25 +1729,29 @@ async def agent_chat(
                     runner.run(messages, recorder, context=run_context),
                 ) as runner_events:
                     async for event, data in runner_events:
+                        if event == ev.NEED_INPUT:
+                            data = ev.normalize_need_input(data)
                         if event == ev.TEXT_DELTA:
                             trace.mark_first_token()
                         if event == ev.NEED_INPUT:
+                            pending = {
+                                "topic_id": topic_id,
+                                "slot": data.get("field"),
+                                "question": data.get("question"),
+                                "options": data.get("options") or [],
+                                "input_type": data["input_type"],
+                            }
+                            for key in ("min", "max"):
+                                if key in data:
+                                    pending[key] = data[key]
                             if isinstance(store, MySQLConversationStore):
                                 await store.set_pending_need_input(
-                                    principal, cid, {
-                                        "topic_id": topic_id,
-                                        "slot": data.get("field"),
-                                        "question": data.get("question"),
-                                        "options": data.get("options") or [],
-                                    }, turn_index=tix,
+                                    principal, cid, pending, turn_index=tix,
                                 )
                             else:
-                                await store.set_pending_need_input(principal, cid, {
-                                    "topic_id": topic_id,
-                                    "slot": data.get("field"),
-                                    "question": data.get("question"),
-                                    "options": data.get("options") or [],
-                                })
+                                await store.set_pending_need_input(
+                                    principal, cid, pending,
+                                )
                         elif event == ev.CONFIRM_REQUIRED:
                             if isinstance(store, MySQLConversationStore):
                                 await store.set_pending_confirm(
@@ -1844,11 +1852,11 @@ async def agent_chat(
                                         )
                                         stored = False
                                     if stored:
-                                        yield ev.sse(ev.NEED_INPUT, {
+                                        yield ev.sse(ev.NEED_INPUT, ev.normalize_need_input({
                                             "question": merge_payload.get("question") or "",
                                             "options": merge_payload.get("options") or [],
                                             "field": "memory",
-                                        })
+                                        }))
                                         trace.record_memory(
                                             str(
                                                 merge_payload.get("relation")
@@ -1910,7 +1918,9 @@ async def agent_chat(
                                     if stored:
                                         yield ev.sse(
                                             ev.NEED_INPUT,
-                                            memory_question.event_payload(),
+                                            ev.normalize_need_input(
+                                                memory_question.event_payload(),
+                                            ),
                                         )
                                         trace.record_memory(
                                             memory_question.kind, "asked", "OK",

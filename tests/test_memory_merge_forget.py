@@ -812,6 +812,7 @@ async def test_merge_question_emitted_at_turn_and_answer_is_host_only(api_pool):
         "question": "你之前记的是『不吃海鲜』，还记了『不吃虾』。哪一条对？",
         "options": ["保留旧的", "保留新的", "两条都留"],
         "field": "memory",
+            "input_type": "text",
     }]
     cid = _event(first, "session")[0]["session_id"]
     assert len(main.calls) == 1 and len(resolver.calls) == 1

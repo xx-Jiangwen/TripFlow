@@ -895,6 +895,7 @@ async def test_runtime_relation_trace_records_purpose_and_question(
         "question": "你之前记的是『参观博物馆』，这次说的是『逛博物馆』。要改成新的，还是两条都留？",
         "options": ["改成新的", "两条都留"],
         "field": "memory",
+        "input_type": "text",
     }]
     assert len(memory_llm.calls) == 1
     assert memory_llm.calls[0]["purpose"] == "memory_relation"

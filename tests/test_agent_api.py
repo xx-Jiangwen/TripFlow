@@ -429,10 +429,16 @@ async def test_need_input_is_persisted_and_next_message_resumes(harness):
         orchestrator=lambda: IncompletePlanner(),
     ).script(["那就 12 月 20 日出发。"])
     first = parse_sse((await harness.post({"message": "帮我排四天"})).text)
-    assert ("need_input", {"question": "请问什么时候出发？", "options": [], "field": "start_date"}) in first
+    assert ("need_input", {
+        "question": "请问什么时候出发？",
+        "options": [],
+        "field": "start_date",
+        "input_type": "text",
+    }) in first
     assert first[-1] == ("done", {"reason": "need_input"})
     sid = dict(first)["session"]["session_id"]
     assert harness.store.pending_need_input[sid]["slot"] == "start_date"
+    assert harness.store.pending_need_input[sid]["input_type"] == "text"
     second = parse_sse((await harness.post({
         "session_id": sid, "message": "12 月 20 日出发",
     })).text)
@@ -442,6 +448,52 @@ async def test_need_input_is_persisted_and_next_message_resumes(harness):
         m.get("content") == "12 月 20 日出发"
         for m in harness.llms[-1].calls[0]["messages"]
     )
+
+
+@pytest.mark.asyncio
+async def test_typed_need_input_round_trips_through_event_persist_and_detail(
+    harness, monkeypatch,
+):
+    bounds = {"min": "2026-12-21", "max": "2027-12-21"}
+
+    async def run(_self, _messages, recorder, **_kwargs):
+        recorder.assistant("请选择日期。")
+        yield ev.NEED_INPUT, {
+            "question": "哪天出发、哪天返程？",
+            "options": [],
+            "field": "route_date_range",
+            "input_type": "date_range",
+            **bounds,
+        }
+        yield ev.DONE, {"reason": "need_input"}
+
+    monkeypatch.setattr(AgentRunner, "run", run)
+    response = await harness.post({"message": "从成都去北京和上海"})
+    events = parse_sse(response.text)
+    emitted = dict(events)["need_input"]
+    assert emitted == {
+        "question": "哪天出发、哪天返程？",
+        "options": [],
+        "field": "route_date_range",
+        "input_type": "date_range",
+        **bounds,
+    }
+    sid = dict(events)["session"]["session_id"]
+    pending = harness.store.pending_need_input[sid]
+    assert pending["slot"] == "route_date_range"
+    assert pending["input_type"] == "date_range"
+    assert pending["min"] == bounds["min"]
+    assert pending["max"] == bounds["max"]
+
+    from src.agent.router import _conversation_payload
+    detail = _conversation_payload({
+        "id": sid,
+        "title": "路线",
+        "messages": [],
+        "topics": [],
+        "pending_need_input": pending,
+    })
+    assert detail["pending_need_input"] == pending
 
 
 @pytest.mark.asyncio

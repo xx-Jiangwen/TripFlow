@@ -408,6 +408,58 @@ describe('conversation hydration', () => {
     expect(state.feed.some((item) => item.kind === 'need_input')).toBe(true)
   })
 
+  it('restores typed pending questions with their date bounds and defaults legacy questions to text', () => {
+    const restored = hydrateConversation({
+      id: 'c-date',
+      title: '日期',
+      messages: [],
+      topics: [],
+      pending_need_input: {
+        question: '哪天出发、哪天返程？',
+        options: [],
+        slot: 'route_date_range',
+        input_type: 'date_range',
+        min: '2026-12-21',
+        max: '2027-12-21',
+      },
+    })
+    expect(restored.feed.find((item) => item.kind === 'need_input')).toMatchObject({
+      inputType: 'date_range',
+      min: '2026-12-21',
+      max: '2027-12-21',
+    })
+
+    const legacy = hydrateConversation({
+      id: 'c-legacy',
+      title: '旧问题',
+      messages: [],
+      topics: [],
+      pending_need_input: {
+        question: '想怎么玩？',
+        options: ['经典景点'],
+        slot: 'route_preferences',
+      },
+    })
+    expect(legacy.feed.find((item) => item.kind === 'need_input')).toMatchObject({
+      inputType: 'text',
+    })
+
+    const streamed = reduceChatEvent(emptyChatState(), 'need_input', {
+      question: '哪天出发？',
+      options: [],
+      field: 'route_start_date',
+      input_type: 'date',
+      min: '2026-12-21',
+      max: '2027-12-21',
+    })
+    expect(streamed.feed[0]).toMatchObject({
+      kind: 'need_input',
+      inputType: 'date',
+      min: '2026-12-21',
+      max: '2027-12-21',
+    })
+  })
+
   it('merges multiple assistant rows from the same persisted turn', () => {
     const state = hydrateConversation({
       id: 'c1',

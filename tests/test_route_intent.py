@@ -63,3 +63,72 @@ def test_request_without_origin_is_still_parsed_for_explicit_model_calls(text):
     assert parsed["destinations"] == ["北京", "上海"]
     assert parsed["days_total"] == 3
     assert "origin" not in parsed
+
+
+def test_two_dates_in_first_request_set_start_end_and_total_days():
+    parsed = parse_request(
+        "从成都出发，想去杭州、南京、上海玩，2027-10-01出发，2027-10-10返程",
+        TODAY,
+    )
+
+    assert parsed["origin"] == "成都"
+    assert parsed["destinations"] == ["杭州", "南京", "上海"]
+    assert parsed["start_date"] == date(2027, 10, 1)
+    assert parsed["end_date"] == date(2027, 10, 10)
+    assert parsed["days_total"] == 10
+
+
+def test_chinese_date_pair_and_origin_only_request_are_recognized():
+    pair = parse_request(
+        "从成都出发，想去杭州、南京，10月1日到10月5日玩一下",
+        TODAY,
+    )
+    assert pair["start_date"] == date(2027, 10, 1)
+    assert pair["end_date"] == date(2027, 10, 5)
+    assert pair["days_total"] == 5
+
+    no_duration = parse_request(
+        "从成都出发，想去杭州、南京、上海玩一下",
+        TODAY,
+    )
+    assert no_duration == {
+        "origin": "成都",
+        "destinations": ["杭州", "南京", "上海"],
+    }
+
+
+def test_single_date_in_first_request_is_still_the_start_date():
+    parsed = parse_request(
+        "从成都出发，想去杭州、南京、上海玩一下，2027-10-01出发",
+        TODAY,
+    )
+
+    assert parsed["start_date"] == date(2027, 10, 1)
+    assert "end_date" not in parsed
+    assert "days_total" not in parsed
+
+
+@pytest.mark.parametrize(
+    "keyword",
+    [
+        "轻松", "慢游", "慢一点", "不赶", "特种兵", "美食", "吃", "拍照",
+        "出片", "人文", "历史", "博物馆", "自然", "山水", "亲子", "带娃",
+        "父母", "老人",
+    ],
+)
+def test_first_request_preference_keywords_are_kept_as_user_words(keyword):
+    text = f"     想去北京和上海玩10天，{keyword}一点，     "
+
+    parsed = parse_request(text, TODAY)
+
+    assert parsed["preferences"] == text.strip()[:200]
+
+
+def test_first_request_preferences_are_bounded_to_two_hundred_characters():
+    parsed = parse_request(
+        "想去北京和上海玩10天，带孩子体验博物馆" + "慢一点" * 100,
+        TODAY,
+    )
+
+    assert len(parsed["preferences"]) == 200
+    assert parsed["preferences"].startswith("想去北京和上海玩10天")

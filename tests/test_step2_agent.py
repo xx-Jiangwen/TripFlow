@@ -140,7 +140,9 @@ async def test_planner_need_input_ends_turn_in_host_code():
     runner = AgentRunner(main, PluginHost(await PluginRegistry().load()), AgentConfig(max_steps=3),
                          orchestrator_factory=lambda: Planner(complete=False))
     events = [item async for item in runner.run([{"role": "user", "content": "排四天"}], TurnRecorder())]
-    assert ("need_input", {"question": "还需要出发日期", "options": []}) in events
+    assert ("need_input", {
+        "question": "还需要出发日期", "options": [], "input_type": "text",
+    }) in events
     assert events[-1] == ("done", {"reason": "need_input"})
     assert len(main.calls) == 1
 

@@ -310,6 +310,7 @@ async def test_multi_topic_ambiguity_pauses_and_choice_keeps_tokyo_state(api_poo
         "question": "换成杭州，还是另开一趟？",
         "options": ["替换", "另开"],
         "field": "topic_mode",
+        "input_type": "text",
     }
     assert dict(ambiguity)["done"] == {"reason": "need_input"}
 

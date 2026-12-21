@@ -1501,6 +1501,7 @@ async def test_host_asks_before_transport_subagent_queries_without_date():
     assert len(main.calls) == 1
     assert (ev.NEED_INPUT, {
         "question": "请问您计划哪天出发？", "options": [], "field": "start_date",
+        "input_type": "text",
     }) in events
     assert events[-1] == (ev.DONE, {"reason": "need_input"})
     tool_row = next(row for row in rec.rows if row["role"] == "tool")
@@ -1535,6 +1536,7 @@ async def test_host_guard_does_not_trust_resolver_rewrite_as_user_date():
     assert child.calls == []
     assert (ev.NEED_INPUT, {
         "question": "请问您计划哪天出发？", "options": [], "field": "start_date",
+        "input_type": "text",
     }) in events
     assert events[-1] == (ev.DONE, {"reason": "need_input"})
 
@@ -1568,6 +1570,7 @@ async def test_subagent_plugin_missing_args_pauses_parent_with_one_need_input(tm
         "question": "「测试插件 · flights」还需要补充：dest。",
         "options": [],
         "field": "dest",
+        "input_type": "text",
     }]
     assert events[-1] == (ev.DONE, {"reason": "need_input"})
     assert len(child.calls) == 1
@@ -1609,6 +1612,7 @@ async def test_main_plugin_missing_args_pauses_without_calling_server(tmp_path):
         "question": "「测试插件 · flights」还需要补充：dest。",
         "options": [],
         "field": "dest",
+        "input_type": "text",
     }]
     assert events[-1] == (ev.DONE, {"reason": "need_input"})
     assert len(llm.calls) == 1

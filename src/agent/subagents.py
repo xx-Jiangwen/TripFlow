@@ -14,6 +14,9 @@ class NeedInput(BaseModel):
     question: str = Field(min_length=1, max_length=500)
     options: list[str] = Field(default_factory=list)
     field: str | None = None
+    input_type: Literal["text", "date", "date_range"] = "text"
+    min: str | None = None
+    max: str | None = None
 
 
 class SubAgentReport(BaseModel):

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
-from datetime import date
+from datetime import date, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -329,6 +329,7 @@ def _one_city_draft(**updates: Any) -> RouteDraft:
         "destinations": ["北京"],
         "days_total": 2,
         "start_date": "2027-10-01",
+        "preferences": "经典景点",
         "days_per_city": [2],
     }
     values.update(updates)
@@ -341,8 +342,18 @@ async def _invoke_planner(
     *,
     refresh_keys: list[list[str]] | None = None,
     user_text: str = "比较路线",
+    split_llm=None,
 ):
-    runner = AgentRunner(ScriptedLLM([]), host, AgentConfig())
+    runner = AgentRunner(
+        ScriptedLLM([]),
+        host,
+        AgentConfig(),
+        subagent_llms=(
+            {"route_planner": split_llm}
+            if split_llm is not None
+            else None
+        ),
+    )
     saved: list[dict[str, Any] | None] = []
 
     async def save(value: dict[str, Any] | None) -> None:
@@ -502,6 +513,15 @@ async def test_api_resumes_date_and_split_then_emits_route_card():
     runners = [
         AgentRunner(ScriptedLLM([]), host, AgentConfig(max_steps=4)),
         AgentRunner(ScriptedLLM([]), host, AgentConfig(max_steps=4)),
+        AgentRunner(
+            ScriptedLLM([]),
+            host,
+            AgentConfig(max_steps=4),
+            subagent_llms={"route_planner": ScriptedLLM([json.dumps({
+                "days": [2, 5, 3],
+                "reasons": ["人文景点集中", "适合多留一天", "交通与美食兼顾"],
+            }, ensure_ascii=False)])},
+        ),
         AgentRunner(ScriptedLLM(["已生成路线对比。"]), host, AgentConfig(max_steps=4)),
     ]
     app.dependency_overrides[get_principal] = lambda: "api-route-owner"
@@ -528,28 +548,152 @@ async def test_api_resumes_date_and_split_then_emits_route_card():
                 headers=HEADERS,
             )
             second_events = parse_sse(second.text)
-            need = dict(second_events)["need_input"]
+            preference = dict(second_events)["need_input"]
+            assert preference["field"] == "route_preferences"
+            assert preference["input_type"] == "text"
+            assert preference["question"] == "这次更想怎么玩？"
+            assert preference["options"][0] == "经典景点｜第一次去，标志性景点都想看"
+            assert store.route_drafts[sid]["pending"] == "preferences"
+
+            preference_reply = await client.post(
+                "/api/agent/chat",
+                json={"session_id": sid, "message": "人文历史｜博物馆、古迹、老街"},
+                headers=HEADERS,
+            )
+            preference_events = parse_sse(preference_reply.text)
+            need = dict(preference_events)["need_input"]
             assert need["field"] == "route_days_per_city"
-            assert need["options"] == [
+            assert need["options"][0] == (
+                "北京 2 天 · 上海 5 天 · 广州 3 天｜"
+                "北京：人文景点集中；上海：适合多留一天；广州：交通与美食兼顾"
+            )
+            assert need["options"][1:] == [
                 "北京 3 天 · 上海 3 天 · 广州 4 天",
                 "北京 4 天 · 上海 3 天 · 广州 3 天",
             ]
+            assert store.route_drafts[sid]["preferences"] == "人文历史"
             assert store.route_drafts[sid]["pending"] == "days_per_city"
 
-            third = await client.post(
+            final = await client.post(
                 "/api/agent/chat",
                 json={"session_id": sid, "message": "3 3 4"},
                 headers=HEADERS,
             )
-            third_events = parse_sse(third.text)
+            third_events = parse_sse(final.text)
             artifacts = [
                 data for event, data in third_events if event == "artifact"
             ]
             assert len(artifacts) == 1
             assert artifacts[0]["renderer"] == "route-compare"
             assert len(artifacts[0]["data"]["routes"]) == 6
+            assert artifacts[0]["data"]["request"]["preferences"] == "人文历史"
             assert store.route_drafts[sid]["pending"] is None
             assert store.route_drafts[sid]["days_per_city"] == [3, 3, 4]
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_api_asks_date_range_reports_invalid_range_then_collects_dates_and_split():
+    store = MemoryStore()
+    host = RouteResumeHost()
+    runners = [
+        AgentRunner(ScriptedLLM([]), host, AgentConfig(max_steps=4)),
+        AgentRunner(ScriptedLLM([]), host, AgentConfig(max_steps=4)),
+        AgentRunner(ScriptedLLM([]), host, AgentConfig(max_steps=4)),
+        AgentRunner(
+            ScriptedLLM([]),
+            host,
+            AgentConfig(max_steps=4),
+            subagent_llms={"route_planner": ScriptedLLM([json.dumps({
+                "days": [4, 3, 3],
+                "reasons": ["西湖山水", "古迹集中", "城市漫游"],
+            }, ensure_ascii=False)])},
+        ),
+        AgentRunner(ScriptedLLM(["已生成路线对比。"]), host, AgentConfig(max_steps=4)),
+    ]
+    app.dependency_overrides[get_principal] = lambda: "api-range-owner"
+    app.dependency_overrides[get_conversation_store] = lambda: store
+    app.dependency_overrides[get_agent_runner] = lambda: runners.pop(0)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            first = await client.post(
+                "/api/agent/chat",
+                json={"message": "从成都出发，想去杭州、南京、上海玩一下"},
+                headers=HEADERS,
+            )
+            first_events = parse_sse(first.text)
+            sid = dict(first_events)["session"]["session_id"]
+            date_range = dict(first_events)["need_input"]
+            host_today = date.today()
+            assert date_range == {
+                "question": "哪天出发、哪天返程？",
+                "options": [],
+                "field": "route_date_range",
+                "input_type": "date_range",
+                "min": host_today.isoformat(),
+                "max": (host_today + timedelta(days=365)).isoformat(),
+            }
+            assert store.route_drafts[sid]["pending"] == "date_range"
+
+            invalid = await client.post(
+                "/api/agent/chat",
+                json={
+                    "session_id": sid,
+                    "message": "2027-10-01 至 2027-11-01",
+                },
+                headers=HEADERS,
+            )
+            invalid_events = parse_sse(invalid.text)
+            retry = dict(invalid_events)["need_input"]
+            assert retry["field"] == "route_date_range"
+            assert retry["input_type"] == "date_range"
+            assert "超过了 30 天，请缩短" in retry["question"]
+            assert store.route_drafts[sid]["start_date"] is None
+
+            valid = await client.post(
+                "/api/agent/chat",
+                json={
+                    "session_id": sid,
+                    "message": "2027-10-01 至 2027-10-10",
+                },
+                headers=HEADERS,
+            )
+            valid_events = parse_sse(valid.text)
+            preference = dict(valid_events)["need_input"]
+            assert preference["field"] == "route_preferences"
+            assert store.route_drafts[sid]["start_date"] == "2027-10-01"
+            assert store.route_drafts[sid]["end_date"] == "2027-10-10"
+            assert store.route_drafts[sid]["days_total"] == 10
+
+            preference_reply = await client.post(
+                "/api/agent/chat",
+                json={"session_id": sid, "message": "自然风光，慢一点"},
+                headers=HEADERS,
+            )
+            preference_events = parse_sse(preference_reply.text)
+            split = dict(preference_events)["need_input"]
+            assert split["field"] == "route_days_per_city"
+            assert split["options"][0].startswith(
+                "杭州 4 天 · 南京 3 天 · 上海 3 天｜杭州：西湖山水；南京：古迹集中",
+            )
+            assert store.route_drafts[sid]["preferences"] == "自然风光，慢一点"
+
+            final = await client.post(
+                "/api/agent/chat",
+                json={"session_id": sid, "message": "3 3 4"},
+                headers=HEADERS,
+            )
+            final_events = parse_sse(final.text)
+            artifact = next(
+                data for event, data in final_events if event == "artifact"
+            )
+            assert artifact["renderer"] == "route-compare"
+            assert artifact["data"]["request"]["end_date"] == "2027-10-10"
+            assert artifact["data"]["request"]["preferences"] == "自然风光，慢一点"
     finally:
         app.dependency_overrides.clear()
 
@@ -629,6 +773,7 @@ async def test_full_resume_paths_for_days_mismatch_keep_n_and_adopt_x():
         "destinations": ["北京", "上海", "广州"],
         "days_total": 10,
         "start_date": "2027-10-01",
+        "preferences": "经典景点",
         "days_per_city": [3, 3, 3],
         "pending": "days_mismatch",
     })
@@ -671,11 +816,14 @@ async def test_full_resume_paths_for_days_mismatch_keep_n_and_adopt_x():
     keep_need = [data for event, data in keep_ten if event == "need_input"]
     assert len(keep_need) == 1
     assert keep_need[0]["field"] == "route_days_per_city"
-    assert keep_need[0]["options"]
+    assert keep_need[0]["options"][0] == (
+        "北京 3 天 · 上海 3 天 · 广州 4 天｜均分，未参考攻略"
+    )
     assert kept_saves[-1]["pending"] == "days_per_city"
     assert kept_saves[-1]["days_per_city"] is None
     assert keep_context["route_draft"]["pending"] == "days_per_city"
-    assert keep_host.calls == []
+    assert {call["name"] for call in keep_host.calls} == {GUIDE}
+    assert len(keep_host.calls) == 3
 
     adopt_nine, adopted_saves, adopt_host, adopt_context = await run_answer(
         "按 9 天｜把总天数改成 9 天",
@@ -810,6 +958,7 @@ async def test_same_draft_asks_at_most_three_individual_missing_legs():
         "destinations": ["北京", "上海", "广州"],
         "days_total": 10,
         "start_date": "2027-10-01",
+            "preferences": "经典景点",
         "days_per_city": [3, 3, 4],
     })
     missing = query_plan(build_candidates(draft)).flights[:3]
@@ -845,6 +994,7 @@ async def test_more_than_three_missing_legs_ask_once_and_look_now_stops_question
         "destinations": ["北京", "上海", "广州"],
         "days_total": 10,
         "start_date": "2027-10-01",
+            "preferences": "经典景点",
         "days_per_city": [3, 3, 4],
     })
     group, _, saved = await _invoke_planner(host, draft)

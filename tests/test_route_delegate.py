@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from datetime import date, datetime
 from types import SimpleNamespace
@@ -189,6 +190,7 @@ class RouteHost:
                         "author": "测试作者",
                         "url": f"https://example.com/{city}",
                         "likes": 12,
+                        "tags": [f"{city}地标", "城市漫步"],
                         "snippet": "笔记摘要",
                     }],
                 },
@@ -264,14 +266,30 @@ def _constraints(**overrides) -> dict[str, Any]:
         "destinations": ["北京", "上海", "广州"],
         "days_total": 10,
         "start_date": "2027-10-01",
+        "preferences": "经典景点",
         "days_per_city": [3, 3, 4],
     }
     result.update(overrides)
     return result
 
 
-async def _plan(host: RouteHost, constraints: dict[str, Any] | None = None, **kwargs):
-    runner = AgentRunner(ScriptedLLM([]), host, AgentConfig())
+async def _plan(
+    host: RouteHost,
+    constraints: dict[str, Any] | None = None,
+    *,
+    split_llm=None,
+    **kwargs,
+):
+    runner = AgentRunner(
+        ScriptedLLM([]),
+        host,
+        AgentConfig(),
+        subagent_llms=(
+            {"route_planner": split_llm}
+            if split_llm is not None
+            else None
+        ),
+    )
     spec = DELEGATE_SPECS["route_planner"]
     context = {"user_id": "u1", "conversation_id": "c1", "today": date(2027, 9, 30)}
     return await runner._run_route_planner(
@@ -297,6 +315,7 @@ async def test_route_delegate_builds_one_complete_card_and_hides_raw_query_artif
     card = outcome.artifact.data
     assert len(card["routes"]) == 6
     assert card["request"]["days_per_city"] == {"北京": 3, "上海": 3, "广州": 4}
+    assert card["request"]["preferences"] == "经典景点"
     assert card["request"]["nights"] == 9
     assert card["stats"]["flight_queries"] == 18
     assert card["stats"]["hotel_queries"] == 11
@@ -344,6 +363,39 @@ async def test_route_delegate_builds_one_complete_card_and_hides_raw_query_artif
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("return_to_origin", "expected_end", "expected_nights"),
+    [
+        (True, "2028-01-23", 8),
+        (False, "2028-01-24", 9),
+    ],
+)
+async def test_card_end_date_always_matches_total_days_not_a_stale_draft_end(
+    return_to_origin, expected_end, expected_nights,
+):
+    constraints = {
+        "origin": "成都",
+        "destinations": ["北京", "上海"],
+        "days_total": 9,
+        "start_date": "2028-01-15",
+        "end_date": "2028-01-24",
+        "preferences": "经典景点",
+        "days_per_city": [4, 5],
+        "return_to_origin": return_to_origin,
+    }
+
+    outcome, _ = await _plan(RouteHost(), constraints)
+
+    assert outcome.artifact is not None
+    request = outcome.artifact.data["request"]
+    assert request["end_date"] == expected_end
+    assert request["nights"] == expected_nights
+    if return_to_origin:
+        routes = outcome.artifact.data["routes"]
+        assert all(route["legs"][-1]["date"] == expected_end for route in routes)
+
+
+@pytest.mark.asyncio
 async def test_tianyi_rows_use_cheapest_economy_fare_and_six_hotel_median():
     host = TianyiPriceHost()
     constraints = {
@@ -351,6 +403,7 @@ async def test_tianyi_rows_use_cheapest_economy_fare_and_six_hotel_median():
         "destinations": ["北京"],
         "days_total": 2,
         "start_date": "2027-10-01",
+        "preferences": "经典景点",
         "days_per_city": [2],
         "travelers": 2,
     }
@@ -540,7 +593,10 @@ async def test_invalid_constraint_fields_are_dropped_and_turned_into_questions(
     assert outcome.status is ToolStatus.DENIED
     assert outcome.extra["need_input"]["field"] == field
     assert outcome.artifact is None
-    assert host.calls == []
+    if field == "route_days_per_city":
+        assert [name for name, _, _ in host.calls] == [GUIDE, GUIDE, GUIDE]
+    else:
+        assert host.calls == []
     assert not any(event == "artifact" for event, _ in nested)
     if field == "route_days_per_city":
         assert outcome.extra["need_input"]["options"]
@@ -579,7 +635,7 @@ async def test_persistent_validation_failure_returns_an_error_after_one_retry(mo
 
 
 @pytest.mark.asyncio
-async def test_missing_city_split_pauses_with_concrete_options_and_no_queries():
+async def test_missing_city_split_pauses_with_guided_fallback_without_route_queries():
     host = RouteHost()
     constraints = _constraints()
     constraints.pop("days_per_city")
@@ -589,12 +645,151 @@ async def test_missing_city_split_pauses_with_concrete_options_and_no_queries():
     assert outcome.artifact is None
     assert outcome.extra["need_input"]["field"] == "route_days_per_city"
     assert outcome.extra["need_input"]["options"][0] == (
-        "北京 3 天 · 上海 3 天 · 广州 4 天"
+        "北京 3 天 · 上海 3 天 · 广州 4 天｜均分，未参考攻略"
     )
     assert outcome.extra["route_draft"]["days_per_city"] is None
     assert outcome.extra["route_draft"]["pending"] == "days_per_city"
-    assert host.calls == []
+    assert [name for name, _, _ in host.calls] == [GUIDE, GUIDE, GUIDE]
     assert not any(event == "artifact" for event, _ in nested)
+
+
+@pytest.mark.asyncio
+async def test_guide_backed_split_is_the_first_option_and_is_not_written_to_the_draft():
+    host = RouteHost()
+    constraints = _constraints()
+    constraints.pop("days_per_city")
+    split_llm = ScriptedLLM([json.dumps({
+        "days": [2, 5, 3],
+        "reasons": [" 故宫和长城集中 ", "适合多留一天", "美食与街巷丰富"],
+    }, ensure_ascii=False)])
+
+    outcome, _ = await _plan(host, constraints, split_llm=split_llm)
+
+    assert outcome.status is ToolStatus.DENIED
+    need = outcome.extra["need_input"]
+    assert need["field"] == "route_days_per_city"
+    assert need["options"] == [
+        "北京 2 天 · 上海 5 天 · 广州 3 天｜"
+        "北京：故宫和长城集中；上海：适合多留一天；广州：美食与街巷丰富",
+        "北京 3 天 · 上海 3 天 · 广州 4 天",
+        "北京 4 天 · 上海 3 天 · 广州 3 天",
+    ]
+    assert len(split_llm.calls) == 1
+    assert split_llm.calls[0]["disable_thinking"] is True
+    assert split_llm.calls[0]["response_format"] == {"type": "json_object"}
+    assert constrained_guide_calls(host) == 3
+    assert outcome.extra["route_draft"]["preferences"] == "经典景点"
+    assert outcome.extra["route_draft"]["days_per_city"] is None
+    assert outcome.extra["route_draft"]["pending"] == "days_per_city"
+
+
+def constrained_guide_calls(host: RouteHost) -> int:
+    return sum(
+        name == GUIDE and set(args) == {"city"}
+        for name, args, _ in host.calls
+    )
+
+
+def test_recommended_split_option_is_bounded_to_eighty_characters():
+    option = AgentRunner._route_split_option(
+        ["北京", "上海", "南京"],
+        [4, 2, 4],
+        ["理由" * 20, "理由" * 20, "理由" * 20],
+    )
+
+    assert len(option) == 80
+    assert option.startswith("北京 4 天 · 上海 2 天 · 南京 4 天｜北京：")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        json.dumps({"days": [3, 3, 4], "reasons": ["集中", "适中", "充分"]}),
+        json.dumps({"days": [4, 3, 3], "reasons": ["集中", "适中", "充分"]}),
+    ],
+)
+async def test_split_option_list_deduplicates_the_suggested_equal_plan(response):
+    constraints = _constraints()
+    constraints.pop("days_per_city")
+
+    outcome, _ = await _plan(
+        RouteHost(), constraints, split_llm=ScriptedLLM([response]),
+    )
+
+    options = outcome.extra["need_input"]["options"]
+    assert len(options) == 2
+    assert "｜" in options[0]
+    assert "均分" not in options[0]
+    assert len(set(option.split("｜", 1)[0] for option in options)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        json.dumps({"days": [4, 2, 3], "reasons": []}),
+        RuntimeError("split model unavailable"),
+    ],
+)
+async def test_invalid_or_failed_split_uses_equal_fallback_with_explicit_note(response):
+    constraints = _constraints()
+    constraints.pop("days_per_city")
+
+    outcome, _ = await _plan(
+        RouteHost(), constraints, split_llm=ScriptedLLM([response]),
+    )
+
+    assert outcome.extra["need_input"]["options"] == [
+        "北京 3 天 · 上海 3 天 · 广州 4 天｜均分，未参考攻略",
+        "北京 4 天 · 上海 3 天 · 广州 3 天",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("updates", "field"),
+    [
+        ({"start_date": None}, "route_start_date"),
+        ({"preferences": None}, "route_preferences"),
+    ],
+)
+async def test_non_split_questions_do_not_call_the_split_model(updates, field):
+    constraints = _constraints()
+    constraints.update(updates)
+    split_llm = ScriptedLLM(["不应调用"])
+
+    outcome, _ = await _plan(
+        RouteHost(), constraints, split_llm=split_llm,
+    )
+
+    assert outcome.extra["need_input"]["field"] == field
+    assert split_llm.calls == []
+
+
+@pytest.mark.asyncio
+async def test_missing_guide_tool_is_skipped_before_asking_for_a_split():
+    class NoGuideHost(RouteHost):
+        async def tools_for_async(self, mount, user_id=None):
+            if mount == "research":
+                return []
+            return await super().tools_for_async(mount, user_id)
+
+    host = NoGuideHost()
+    constraints = _constraints()
+    constraints.pop("days_per_city")
+    split_llm = ScriptedLLM([json.dumps({
+        "days": [4, 3, 3],
+        "reasons": ["理由一", "理由二", "理由三"],
+    }, ensure_ascii=False)])
+
+    outcome, _ = await _plan(host, constraints, split_llm=split_llm)
+
+    assert len(split_llm.calls) == 1
+    assert host.calls == []
+    assert outcome.extra["need_input"]["options"][0].startswith(
+        "北京 4 天 · 上海 3 天 · 广州 3 天｜",
+    )
 
 
 @pytest.mark.asyncio

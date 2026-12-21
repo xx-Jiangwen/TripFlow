@@ -12,8 +12,10 @@ from src.agent.route_plan import (
     RouteQueryResult,
     RouteStay,
     build_candidates,
+    check_date_answer,
     next_question,
     parse_answer,
+    parse_date_pair,
     parse_days_per_city,
     propose_splits,
     query_plan,
@@ -30,6 +32,7 @@ def _draft(**overrides) -> RouteDraft:
         "destinations": ["北京", "上海", "广州"],
         "days_total": 10,
         "start_date": date(2026, 10, 1),
+        "preferences": "经典景点",
         "days_per_city": [3, 3, 4],
     }
     values.update(overrides)
@@ -137,27 +140,58 @@ def test_next_question_order_and_messages():
     assert next_question(RouteDraft(origin="成都"), TODAY).kind == "destinations"
     too_many = RouteDraft(origin="成都", destinations=["北京", "上海", "广州", "深圳"])
     assert next_question(too_many, TODAY).kind == "too_many"
-    missing_total = next_question(
+    missing_dates = next_question(
         RouteDraft(origin="成都", destinations=["北京", "上海"]), TODAY,
     )
-    assert missing_total.kind == "days_total"
-    assert "N−1 晚" in missing_total.question
+    assert missing_dates.kind == "date_range"
+    assert missing_dates.question == "哪天出发、哪天返程？"
+    assert missing_dates.input_type == "date_range"
+    assert missing_dates.min == "2026-09-30"
+    assert missing_dates.max == "2027-09-30"
+    missing_start = next_question(
+        RouteDraft(
+            origin="成都", destinations=["北京", "上海"], days_total=5,
+        ),
+        TODAY,
+    )
+    assert missing_start.kind == "start_date"
+    assert missing_start.question == "哪天出发？"
+    assert missing_start.input_type == "date"
+    missing_end = next_question(
+        RouteDraft(
+            origin="成都",
+            destinations=["北京", "上海"],
+            start_date=date(2026, 10, 1),
+        ),
+        TODAY,
+    )
+    assert missing_end.kind == "end_date"
+    assert missing_end.question == "哪天返程？"
+    assert missing_end.input_type == "date"
     too_few = next_question(
-        RouteDraft(origin="成都", destinations=["北京", "上海"], days_total=1),
+        RouteDraft(
+            origin="成都",
+            destinations=["北京", "上海"],
+            days_total=1,
+            start_date=date(2026, 10, 1),
+        ),
         TODAY,
     )
     assert too_few.kind == "too_few_days"
-    assert next_question(
+    expired_start = next_question(
         RouteDraft(
             origin="成都", destinations=["北京", "上海"], days_total=3,
             start_date=date(2026, 9, 29),
         ),
         TODAY,
-    ).kind == "start_date"
+    )
+    assert expired_start.kind == "start_date"
+    assert expired_start.input_type == "date"
     split = next_question(
         RouteDraft(
             origin="成都", destinations=["北京", "上海", "广州"],
             days_total=10, start_date=date(2026, 10, 1),
+            preferences="经典景点",
         ),
         TODAY,
     )
@@ -175,11 +209,51 @@ def test_next_question_order_and_messages():
     assert next_question(_draft(), TODAY) is None
 
 
+def test_preferences_are_asked_before_split_and_answers_keep_the_option_label():
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海", "广州"],
+        days_total=10,
+        start_date=date(2026, 10, 1),
+    )
+    question = next_question(draft, TODAY)
+
+    assert question.kind == "preferences"
+    assert question.question == "这次更想怎么玩？"
+    assert question.input_type == "text"
+    assert question.options == [
+        "经典景点｜第一次去，标志性景点都想看",
+        "美食优先｜吃和逛并重",
+        "轻松慢游｜少赶路，多留白",
+        "人文历史｜博物馆、古迹、老街",
+        "自然风光｜山水、公园、徒步",
+        "拍照出片｜机位、观景、夜景",
+    ]
+    assert parse_answer(
+        draft.model_copy(update={"pending": "preferences"}),
+        question.options[1],
+        TODAY,
+    ) == {"preferences": "美食优先"}
+    assert parse_answer(
+        draft.model_copy(update={"pending": "preferences"}),
+        "  孩子喜欢动物，节奏慢一点  ",
+        TODAY,
+    ) == {"preferences": "孩子喜欢动物，节奏慢一点"}
+    assert parse_answer(
+        draft.model_copy(update={"pending": "preferences"}),
+        "｜只有说明",
+        TODAY,
+    ) is None
+
+    with_preference = draft.model_copy(update={"preferences": "美食优先"})
+    assert next_question(with_preference, TODAY).kind == "days_per_city"
+
+
 def test_days_and_travelers_boundaries_are_validated():
     assert next_question(
         _draft(days_total=31, days_per_city=None),
         TODAY,
-    ).kind == "days_total"
+    ).kind == "end_date"
     thirty_days = _draft(days_total=30, days_per_city=[10, 10, 10])
     assert next_question(thirty_days, TODAY) is None
     assert RouteDraft(travelers=1).travelers == 1
@@ -255,6 +329,147 @@ def test_parse_answer_covers_city_day_date_and_mismatch_choices():
         "days_per_city": None,
     }
     assert parse_answer(mismatch, "按8天", TODAY) == {"days_total": 8}
+
+
+def test_parse_end_date_and_date_range_write_end_and_total():
+    end_draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海", "广州"],
+        start_date=date(2026, 10, 1),
+        pending="end_date",
+    )
+    assert parse_answer(end_draft, "10月10日", TODAY) == {
+        "end_date": date(2026, 10, 10),
+        "days_total": 10,
+    }
+
+    range_draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海", "广州"],
+        pending="date_range",
+    )
+    assert parse_answer(range_draft, "2026-10-01 到 2026-10-10", TODAY) == {
+        "start_date": date(2026, 10, 1),
+        "end_date": date(2026, 10, 10),
+        "days_total": 10,
+    }
+    assert parse_answer(range_draft, "10月1日出发，10月10日返程", TODAY) == {
+        "start_date": date(2026, 10, 1),
+        "end_date": date(2026, 10, 10),
+        "days_total": 10,
+    }
+
+
+@pytest.mark.parametrize(
+    ("text", "start", "end", "total"),
+    [
+        ("明天到后天", date(2026, 10, 1), date(2026, 10, 2), 2),
+        ("1月15日到1月24日", date(2027, 1, 15), date(2027, 1, 24), 10),
+        (
+            "2027-01-15 至 2027-01-24",
+            date(2027, 1, 15),
+            date(2027, 1, 24),
+            10,
+        ),
+    ],
+)
+def test_date_range_answer_parses_each_side_with_relative_dates(
+    text, start, end, total,
+):
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海"],
+        pending="date_range",
+    )
+
+    assert parse_answer(draft, text, TODAY) == {
+        "start_date": start,
+        "end_date": end,
+        "days_total": total,
+    }
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("2026-10-02 至 2026-10-01", "返程日期不能早于出发日期"),
+        ("2026-10-01 至 2026-11-01", "从 2026-10-01 到 2026-11-01 是 32 天，超过了 30 天，请缩短"),
+        ("2026-10-01 至 2026-10-02", "不够每城 1 天"),
+    ],
+)
+def test_bad_date_range_is_rejected_with_actionable_feedback(text, reason):
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海", "广州"],
+        pending="date_range",
+    )
+
+    assert parse_answer(draft, text, TODAY) is None
+    checked = check_date_answer(draft, text, TODAY)
+    assert checked is not None
+    assert reason in (checked.feedback or "")
+
+
+def test_bad_end_date_and_incomplete_range_are_rejected():
+    end_draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海"],
+        start_date=date(2026, 10, 1),
+        pending="end_date",
+    )
+    assert parse_answer(end_draft, "2026-09-30", TODAY) is None
+    assert "返程日期不能早于出发日期" in (
+        check_date_answer(end_draft, "2026-09-30", TODAY).feedback or ""
+    )
+    assert parse_answer(end_draft, "2026-10-31", TODAY) is None
+    assert "超过了 30 天，请缩短" in (
+        check_date_answer(end_draft, "2026-10-31", TODAY).feedback or ""
+    )
+    range_draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海"],
+        pending="date_range",
+    )
+    assert parse_answer(range_draft, "2026-10-01", TODAY) is None
+    assert check_date_answer(range_draft, "2026-10-01", TODAY).feedback == (
+        "请同时提供出发和返程日期"
+    )
+    assert parse_answer(range_draft, "明天到再看时间", TODAY) is None
+    assert check_date_answer(range_draft, "明天到再看时间", TODAY).feedback == (
+        "请同时提供出发和返程日期"
+    )
+
+
+def test_a_range_shorter_than_the_city_count_moves_to_too_few_days():
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海", "广州"],
+        pending="date_range",
+    )
+    checked = check_date_answer(draft, "2026-10-01 至 2026-10-02", TODAY)
+
+    assert checked is not None and checked.partial is not None
+    retry = draft.model_copy(update=checked.partial)
+    question = next_question(retry, TODAY)
+
+    assert question.kind == "too_few_days"
+    assert "不够每城 1 天" in question.question
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("2026-10-01 至 2026-10-08", (date(2026, 10, 1), date(2026, 10, 8))),
+        ("10月1日去，10月8日回", (date(2026, 10, 1), date(2026, 10, 8))),
+        ("12月28日到1月3日", (date(2026, 12, 28), date(2027, 1, 3))),
+    ],
+)
+def test_parse_date_pair_preserves_text_order_and_rolls_year_forward(text, expected):
+    assert parse_date_pair(text, TODAY) == expected
+
+
+def test_parse_date_pair_requires_two_dates():
+    assert parse_date_pair("2026-10-01 出发", TODAY) is None
 
 
 def test_rank_puts_complete_routes_first_and_never_prices_missing_as_zero():

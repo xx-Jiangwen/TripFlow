@@ -15,8 +15,6 @@ const props = defineProps<{
   userEmail?: string
 }>()
 const emit = defineEmits<{
-  needInput: [value: string]
-  dismissNeedInput: []
   confirm: [approve: boolean]
   auth: [plugin: string]
   lock: [{ artifact_id: string; item_index: number }]
@@ -148,18 +146,6 @@ const confirmOptions: DecisionOption[] = [
   { value: 'approve', label: '确认执行' },
 ]
 
-function needInputOptions(options: string[]): DecisionOption[] {
-  return options.map((option) => {
-    const separator = option.indexOf('｜')
-    if (separator < 0) return { value: option, label: option }
-    return {
-      value: option,
-      label: option.slice(0, separator),
-      description: option.slice(separator + 1),
-    }
-  })
-}
-
 function confirmDetail(item: Extract<ChatItem, { kind: 'confirm' }>): string {
   const args = JSON.stringify(item.args, null, 2) || '{}'
   return `执行 ${item.plugin} · ${item.tool}\n${args}`
@@ -239,14 +225,6 @@ onUnmounted(() => resizeObserver?.disconnect())
           <div v-else-if="display.item.kind === 'notice'" class="notice-line" :class="display.item.tone">
             {{ display.item.text }}
           </div>
-          <DecisionCard
-            v-else-if="display.item.kind === 'need_input'"
-            class="decision-card"
-            :question="display.item.question"
-            :options="needInputOptions(display.item.options)"
-            @answer="emit('needInput', $event)"
-            @dismiss="emit('dismissNeedInput')"
-          />
           <DecisionCard
             v-else-if="display.item.kind === 'confirm'"
             class="decision-card"
