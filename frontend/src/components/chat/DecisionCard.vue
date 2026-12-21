@@ -2,8 +2,11 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   CornerDownLeft,
-  MessageSquare,
+  MessageCircleQuestion,
+  Pencil,
   X,
 } from '@lucide/vue'
 import type { DecisionOption } from '../../utils/questionOptions'
@@ -49,6 +52,7 @@ const rangeStart = ref('')
 const rangeEnd = ref('')
 const datePickerOpen = ref(false)
 const calendarPopover = ref<HTMLElement | null>(null)
+const collapsed = ref(false)
 
 watch(answerText, (value) => {
   selectedIndex.value = value.length ? null : recommendedSelection()
@@ -106,6 +110,11 @@ async function toggleDatePicker() {
   calendarPopover.value?.scrollIntoView?.({ block: 'nearest' })
 }
 
+function toggleCollapsed() {
+  collapsed.value = !collapsed.value
+  if (collapsed.value) datePickerOpen.value = false
+}
+
 function submit() {
   if (!canSubmit.value) return
   let value = ''
@@ -138,19 +147,37 @@ function onKeydown(event: KeyboardEvent) {
   <section class="decision-card">
     <header class="decision-header">
       <div class="decision-question">
+        <MessageCircleQuestion
+          class="decision-question-icon"
+          :size="17"
+          aria-hidden="true"
+        />
         <span>{{ question }}</span>
       </div>
-      <button
-        type="button"
-        class="decision-close"
-        aria-label="关闭"
-        @click="emit('dismiss')"
-      >
-        <X :size="17" />
-      </button>
+      <div class="decision-header-actions">
+        <button
+          type="button"
+          class="decision-collapse"
+          :aria-label="collapsed ? '展开' : '收起'"
+          :aria-expanded="!collapsed"
+          :title="collapsed ? '展开' : '收起'"
+          @click="toggleCollapsed"
+        >
+          <ChevronDown v-if="collapsed" :size="16" aria-hidden="true" />
+          <ChevronUp v-else :size="16" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          class="decision-close"
+          aria-label="关闭"
+          @click="emit('dismiss')"
+        >
+          <X :size="17" />
+        </button>
+      </div>
     </header>
 
-    <form class="decision-body" @submit.prevent="submit">
+    <form v-show="!collapsed" class="decision-body" @submit.prevent="submit">
       <pre v-if="detail" class="decision-detail">{{ detail }}</pre>
 
       <div
@@ -186,7 +213,7 @@ function onKeydown(event: KeyboardEvent) {
       </div>
 
       <label v-if="inputType === 'text' && freeText" class="answer-row">
-        <MessageSquare :size="16" aria-hidden="true" />
+        <Pencil class="decision-answer-icon" :size="15" aria-hidden="true" />
         <input
           v-model="answerText"
           type="text"
@@ -255,6 +282,13 @@ function onKeydown(event: KeyboardEvent) {
 
       <footer class="decision-footer">
         <button
+          type="button"
+          class="decision-skip"
+          @click="emit('dismiss')"
+        >
+          跳过
+        </button>
+        <button
           type="submit"
           class="decision-submit"
           :disabled="!canSubmit"
@@ -295,23 +329,39 @@ function onKeydown(event: KeyboardEvent) {
   display: flex;
   min-width: 0;
   align-items: flex-start;
+  gap: 8px;
   font-size: 14px;
   font-weight: 600;
   line-height: 1.5;
 }
 
+.decision-question-icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--app-text-secondary);
+}
+
+.decision-header-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  margin: -2px -4px 0 0;
+}
+
+.decision-collapse,
 .decision-close {
   display: grid;
   width: 26px;
   height: 26px;
   flex: none;
   place-items: center;
-  margin: -2px -4px 0 0;
   border-radius: var(--app-radius-md);
   background: transparent;
   color: var(--app-text-tertiary);
 }
 
+.decision-collapse:hover,
 .decision-close:hover {
   background: var(--app-bg-hover);
   color: var(--app-text-primary);
@@ -546,8 +596,30 @@ function onKeydown(event: KeyboardEvent) {
 .decision-footer {
   display: flex;
   flex: none;
+  align-items: center;
   justify-content: flex-end;
+  gap: 8px;
   padding-top: 12px;
+}
+
+.decision-skip {
+  display: inline-flex;
+  height: var(--app-control-h);
+  align-items: center;
+  justify-content: center;
+  padding: 0 14px;
+  border: 1px solid var(--app-border-solid);
+  border-radius: var(--app-radius-pill);
+  background: transparent;
+  color: var(--app-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.decision-skip:hover {
+  background: var(--app-bg-hover);
+  color: var(--app-text-primary);
 }
 
 .decision-submit {

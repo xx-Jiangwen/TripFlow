@@ -91,11 +91,36 @@ describe('DecisionCard inside MessageList', () => {
     expect(optionsArea.contains(submit)).toBe(false)
   })
 
-  it('renders the question title without a question-mark icon', () => {
+  it('renders the question bubble icon and header controls', () => {
     const root = mountQuestion()
+    const icon = root.querySelector('.decision-question-icon')
 
     expect(root.querySelector('.decision-question')?.textContent).toContain('这次去成都')
-    expect(root.querySelectorAll('.decision-question svg')).toHaveLength(0)
+    expect(icon).toBeTruthy()
+    expect(icon?.classList.contains('lucide-message-circle-question')).toBe(true)
+    expect(root.querySelector('button[aria-label="收起"]')).toBeTruthy()
+    expect(root.querySelector('button[aria-label="关闭"]')).toBeTruthy()
+  })
+
+  it('collapses to the header and expands the same card again', async () => {
+    const root = mountQuestion()
+    const body = root.querySelector<HTMLFormElement>('.decision-body')!
+    const collapse = root.querySelector<HTMLButtonElement>('button[aria-label="收起"]')!
+
+    expect(collapse.getAttribute('aria-expanded')).toBe('true')
+    expect(body.style.display).not.toBe('none')
+
+    collapse.click()
+    await nextTick()
+    const expand = root.querySelector<HTMLButtonElement>('button[aria-label="展开"]')!
+    expect(expand.getAttribute('aria-expanded')).toBe('false')
+    expect(body.style.display).toBe('none')
+    expect(root.querySelector('.decision-header')).toBeTruthy()
+
+    expand.click()
+    await nextTick()
+    expect(root.querySelector('button[aria-label="收起"]')?.getAttribute('aria-expanded')).toBe('true')
+    expect(body.style.display).not.toBe('none')
   })
 
   it('renders at the end of the message content and submits an option once', async () => {
@@ -124,6 +149,8 @@ describe('DecisionCard inside MessageList', () => {
     const onAnswer = vi.fn()
     const root = mountQuestion(question(), { onAnswer })
     const input = root.querySelector<HTMLInputElement>('input[placeholder="输入你的回答"]')!
+    const icon = root.querySelector('.answer-row .decision-answer-icon')
+    expect(icon?.classList.contains('lucide-pencil')).toBe(true)
 
     setInputValue(input, '  我想吃火锅  ')
     await nextTick()
@@ -281,6 +308,18 @@ describe('DecisionCard inside MessageList', () => {
 
     expect(onDismiss).toHaveBeenCalledTimes(1)
   })
+
+  it('emits dismiss from the skip button', async () => {
+    const onAnswer = vi.fn()
+    const onDismiss = vi.fn()
+    const root = mountQuestion(question(), { onAnswer, onDismiss })
+
+    root.querySelector<HTMLButtonElement>('.decision-skip')!.click()
+    await nextTick()
+
+    expect(onDismiss).toHaveBeenCalledTimes(1)
+    expect(onAnswer).not.toHaveBeenCalled()
+  })
 })
 
 describe('MessageList decision cards', () => {
@@ -306,6 +345,8 @@ describe('MessageList decision cards', () => {
     expect(options).toHaveLength(2)
     expect(root.querySelector('.answer-row')).toBeNull()
     expect(root.querySelector('.recommended')).toBeNull()
+    expect(root.querySelector('button[aria-label="收起"]')).toBeTruthy()
+    expect(root.querySelector('.decision-skip')?.textContent).toContain('跳过')
     expect(root.querySelector('.decision-detail')?.textContent)
       .toContain('执行 demo · write')
     expect(root.querySelector('.decision-detail')?.textContent).toContain('"city": "东京"')

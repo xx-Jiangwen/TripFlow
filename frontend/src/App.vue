@@ -958,6 +958,7 @@ onUnmounted(() => {
             @discard="giveUpPausedTask"
           />
           <Composer
+            v-show="!pendingQuestion"
             v-model="draft"
             :busy="chatState.busy"
             :plugins="plugins"
