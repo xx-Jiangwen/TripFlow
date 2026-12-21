@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from typing import Any
 
 # Event names, in the order a normal turn emits them.
@@ -21,6 +22,35 @@ DONE = "done"
 ERROR = "error"
 
 AgentEvent = tuple[str, dict[str, Any]]
+
+
+def normalize_need_input(data: dict[str, Any]) -> dict[str, Any]:
+    """Return the public question shape shared by streaming and persistence."""
+    payload = dict(data)
+    input_type = payload.get("input_type", "text")
+    if input_type not in {"text", "date", "date_range"}:
+        input_type = "text"
+    payload["input_type"] = input_type
+    if input_type == "text":
+        payload.pop("min", None)
+        payload.pop("max", None)
+        return payload
+
+    bounds: dict[str, date] = {}
+    for key in ("min", "max"):
+        value = payload.get(key)
+        if not isinstance(value, str):
+            raise ValueError(f"{input_type} need_input requires ISO {key}")
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError(f"{input_type} need_input requires ISO {key}") from exc
+        if parsed.isoformat() != value:
+            raise ValueError(f"{input_type} need_input requires ISO {key}")
+        bounds[key] = parsed
+    if bounds["min"] > bounds["max"]:
+        raise ValueError("need_input min cannot be after max")
+    return payload
 
 
 def sse(event: str, data: dict[str, Any]) -> str:

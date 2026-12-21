@@ -891,6 +891,7 @@ async def test_ask_conflict_question_does_not_pause_and_replace_answer_uses_no_m
         "question": "你之前记的是『上海』，这次说的是『杭州』。要改成新的，还是两条都留？",
         "options": ["改成新的", "两条都留"],
         "field": "memory",
+        "input_type": "text",
     }]
     assert _event(second, "done") == [{"reason": "completed"}]
     text = "".join(data.get("delta", "") for data in _event(second, "text_delta"))
@@ -937,6 +938,7 @@ async def test_ask_same_question_merge_archives_new_and_appends_quote_without_mo
         "question": "你之前记的是『参观博物馆』，这次说的是『逛博物馆』。是同一个意思吗？",
         "options": ["同一个意思", "两条都留"],
         "field": "memory",
+        "input_type": "text",
     }]
     new_id = _event(first, "memory_applied")[0][0]["id"]
     assert len(resolver.calls) == 1 and len(main.calls) == 1
@@ -1035,6 +1037,7 @@ async def test_resolver_paused_turn_does_not_write_memory_and_records_skip(
         "question": "换成杭州，还是另开一趟？",
         "options": ["替换", "另开"],
         "field": "topic_mode",
+        "input_type": "text",
     }]
     assert _event(events, "done") == [{"reason": "need_input"}]
     assert _event(events, "memory_applied") == []
@@ -1080,12 +1083,14 @@ async def test_memory_question_is_not_emitted_when_resolver_need_input_is_pendin
     assert _event(first, "need_input") == [{
         "question": "你想去东京还是大阪？", "options": ["东京", "大阪"],
         "field": "dest",
+        "input_type": "text",
     }]
     second = await _post("我住在杭州", "coexist-owner", cid)
     # The resolver question is not overwritten by the memory conflict.
     assert _event(second, "need_input") == [{
         "question": "你想去东京还是大阪？", "options": ["东京", "大阪"],
         "field": "dest",
+        "input_type": "text",
     }]
     assert _event(second, "done") == [{"reason": "need_input"}]
     conversation = MySQLConversationStore(api_pool)

@@ -30,6 +30,14 @@ _USER_PRICE = re.compile(
     r"\s*(?:元|块钱|块|左右|上下|吧)?"
     r"\s*$"
 )
+PREFERENCE_OPTIONS = [
+    "经典景点｜第一次去，标志性景点都想看",
+    "美食优先｜吃和逛并重",
+    "轻松慢游｜少赶路，多留白",
+    "人文历史｜博物馆、古迹、老街",
+    "自然风光｜山水、公园、徒步",
+    "拍照出片｜机位、观景、夜景",
+]
 
 
 def _city_name(value: Any) -> Any:
@@ -50,6 +58,8 @@ class RouteDraft(BaseModel):
     destinations: list[str] | None = None
     days_total: int | None = None
     start_date: date | None = None
+    end_date: date | None = None
+    preferences: str | None = None
     days_per_city: list[int] | None = None
     order: list[str] | None = None
     return_to_origin: bool = True
@@ -63,6 +73,7 @@ class RouteDraft(BaseModel):
     many_legs_asked: bool = False
     hotel_question_asked: bool = False
     suppress_missing_questions: bool = False
+    date_error: str | None = None
     notes: list[str] = Field(default_factory=list)
 
     @field_validator("origin", mode="before")
@@ -126,6 +137,16 @@ class Question(BaseModel):
     kind: str
     question: str
     options: list[str] = Field(default_factory=list)
+    input_type: Literal["text", "date", "date_range"] = "text"
+    min: str | None = None
+    max: str | None = None
+
+
+@dataclass(frozen=True)
+class DateAnswerCheck:
+    answer: dict[str, Any] | None = None
+    feedback: str | None = None
+    partial: dict[str, Any] | None = None
 
 
 class RouteLeg(BaseModel):
@@ -260,6 +281,110 @@ def _split_option(destinations: list[str], split: list[int]) -> str:
     )
 
 
+_DATE_TOKEN = re.compile(
+    r"(?<!\d)(?:"
+    r"(?P<iso_year>20\d{2})-(?P<iso_month>\d{1,2})-(?P<iso_day>\d{1,2})"
+    r"|"
+    r"(?:(?P<cn_year>20\d{2})\s*年\s*)?"
+    r"(?P<cn_month>\d{1,2})\s*月\s*(?P<cn_day>\d{1,2})\s*[日号]"
+    r")(?!\d)"
+)
+_DATE_RANGE_SEPARATOR = re.compile(
+    r"\s*(?:到|至|~|～|—|–|(?<!\d)-(?!\d))\s*"
+)
+
+
+def _yearless_date(month: int, day: int, today: date) -> date | None:
+    for year in range(today.year, today.year + 9):
+        try:
+            candidate = date(year, month, day)
+        except ValueError:
+            continue
+        if candidate >= today:
+            return candidate
+    return None
+
+
+def _parse_dates(text: str, today: date) -> list[date]:
+    parsed: list[date] = []
+    for match in _DATE_TOKEN.finditer(text or ""):
+        try:
+            if match.group("iso_year") is not None:
+                candidate = date(
+                    int(match.group("iso_year")),
+                    int(match.group("iso_month")),
+                    int(match.group("iso_day")),
+                )
+            elif match.group("cn_year") is not None:
+                candidate = date(
+                    int(match.group("cn_year")),
+                    int(match.group("cn_month")),
+                    int(match.group("cn_day")),
+                )
+            else:
+                candidate = _yearless_date(
+                    int(match.group("cn_month")),
+                    int(match.group("cn_day")),
+                    today,
+                )
+        except ValueError:
+            continue
+        if candidate is not None:
+            parsed.append(candidate)
+    return parsed
+
+
+def parse_date_pair(text: str, today: date) -> tuple[date, date] | None:
+    """Return the first two ISO or Chinese dates in textual order."""
+    parsed = _parse_dates(text, today)
+    if len(parsed) < 2:
+        return None
+    return parsed[0], parsed[1]
+
+
+def _parse_date_range_answer(text: str, today: date) -> list[date]:
+    raw = (text or "").strip()
+    for separator in _DATE_RANGE_SEPARATOR.finditer(raw):
+        left = raw[:separator.start()].strip()
+        right = raw[separator.end():].strip()
+        if not left or not right:
+            continue
+        start = parse_date_value(left, today)
+        end = parse_date_value(right, today)
+        if start is not None and end is not None:
+            return [start, end]
+        if start is not None:
+            return [start]
+        if end is not None:
+            return [end]
+    return _parse_dates(raw, today)
+
+
+def _date_question(
+    kind: str,
+    question: str,
+    today: date,
+) -> Question:
+    return Question(
+        kind=kind,
+        question=question,
+        input_type="date" if kind in {"start_date", "end_date"} else "date_range",
+        min=today.isoformat(),
+        max=(today + timedelta(days=365)).isoformat(),
+    )
+
+
+def _with_date_feedback(question: Question, draft: RouteDraft) -> Question:
+    if not draft.date_error:
+        return question
+    feedback = draft.date_error.strip().rstrip("。")
+    if question.kind == "too_few_days":
+        text = f"{feedback}。{question.question}"
+    else:
+        text = f"{question.question}{feedback}，请重新选择。"
+    return question.model_copy(update={"question": text})
+
+
 def next_question(draft: RouteDraft, today: date) -> Question | None:
     """Return the first missing or invalid route constraint in fixed priority order."""
     if not draft.origin:
@@ -273,44 +398,142 @@ def next_question(draft: RouteDraft, today: date) -> Question | None:
             question="这次先比较哪 3 个城市？（目前最多比较 3 个）",
         )
     total = draft.days_total
-    if total is None or total < 1 or total > 30:
-        return Question(
-            kind="days_total",
-            question="一共玩几天？（N 天按 N−1 晚、最后一天返程理解）",
+    valid_total = total if total is not None and 1 <= total <= 30 else None
+    valid_start = draft.start_date is not None and draft.start_date >= today
+    if not valid_start:
+        if valid_total is None:
+            return _with_date_feedback(
+                _date_question(
+                    "date_range",
+                    "哪天出发、哪天返程？",
+                    today,
+                ),
+                draft,
+            )
+        return _with_date_feedback(
+            _date_question("start_date", "哪天出发？", today),
+            draft,
         )
-    if total < len(destinations):
-        return Question(
-            kind="too_few_days",
-            question=(
-                f"只有 {total} 天，不够每个城市至少 1 天，要玩几天？"
-                "（N 天按 N−1 晚、最后一天返程理解）"
+    if valid_total is None:
+        return _with_date_feedback(
+            _date_question("end_date", "哪天返程？", today),
+            draft,
+        )
+    if valid_total < len(destinations):
+        return _with_date_feedback(
+            Question(
+                kind="too_few_days",
+                question=(
+                    f"只有 {valid_total} 天，不够每个城市至少 1 天，要玩几天？"
+                    "（N 天按 N−1 晚、最后一天返程理解）"
+                ),
             ),
+            draft,
         )
-    if draft.start_date is None or draft.start_date < today:
-        return Question(kind="start_date", question="哪天出发？")
+    if not (draft.preferences or "").strip():
+        return Question(
+            kind="preferences",
+            question="这次更想怎么玩？",
+            options=list(PREFERENCE_OPTIONS),
+            input_type="text",
+        )
     if draft.days_per_city is None:
         options = [
             _split_option(destinations, split)
-            for split in propose_splits(destinations, total)
+            for split in propose_splits(destinations, valid_total)
         ]
         return Question(
             kind="days_per_city",
             question=(
-                f"每个城市各玩几天？（共 {total} 天；"
+                f"每个城市各玩几天？（共 {valid_total} 天；"
                 "N 天按 N−1 晚、最后一天返程理解）"
             ),
             options=options,
         )
     allocated = sum(draft.days_per_city)
-    if allocated != total:
+    if allocated != valid_total:
         return Question(
             kind="days_mismatch",
-            question=f"加起来是 {allocated} 天，和你说的 {total} 天不一致，按哪个？",
+            question=f"加起来是 {allocated} 天，和你说的 {valid_total} 天不一致，按哪个？",
             options=[
-                f"按 {total} 天｜请重新分配",
+                f"按 {valid_total} 天｜请重新分配",
                 f"按 {allocated} 天｜把总天数改成 {allocated} 天",
             ],
         )
+    return None
+
+
+def _validate_date_pair(
+    start: date,
+    end: date,
+    destinations: list[str],
+    today: date,
+) -> DateAnswerCheck:
+    if end < start:
+        return DateAnswerCheck(feedback="返程日期不能早于出发日期")
+    if start < today:
+        return DateAnswerCheck(feedback="出发日期不能早于今天")
+    total = (end - start).days + 1
+    if total > 30:
+        return DateAnswerCheck(
+            feedback=(
+                f"从 {start.isoformat()} 到 {end.isoformat()} 是 {total} 天，"
+                "超过了 30 天，请缩短"
+            ),
+        )
+    if total < len(destinations):
+        feedback = (
+            f"从 {start.isoformat()} 到 {end.isoformat()} 是 {total} 天，"
+            "不够每城 1 天，请调整日期"
+        )
+        return DateAnswerCheck(
+            feedback=feedback,
+            partial={
+                "start_date": start,
+                "days_total": total,
+                "date_error": feedback,
+            },
+        )
+    return DateAnswerCheck(answer={"end_date": end, "days_total": total})
+
+
+def check_date_answer(
+    draft: RouteDraft,
+    text: str,
+    today: date,
+) -> DateAnswerCheck | None:
+    """Validate a pending date answer without applying it to the draft."""
+    kind = (draft.pending or "").removeprefix("route_")
+    raw = (text or "").strip()
+    if kind == "end_date":
+        end = parse_date_value(raw, today)
+        start = draft.start_date
+        if end is None or start is None:
+            return None
+        return _validate_date_pair(
+            start,
+            end,
+            list(draft.destinations or []),
+            today,
+        )
+    if kind == "date_range":
+        parsed = _parse_date_range_answer(raw, today)
+        if len(parsed) < 2:
+            if len(parsed) == 1:
+                return DateAnswerCheck(feedback="请同时提供出发和返程日期")
+            return None
+        checked = _validate_date_pair(
+            parsed[0],
+            parsed[1],
+            list(draft.destinations or []),
+            today,
+        )
+        if checked.answer is not None:
+            return DateAnswerCheck(answer={
+                "start_date": parsed[0],
+                **checked.answer,
+            })
+        return checked
     return None
 
 
@@ -394,6 +617,12 @@ def parse_answer(draft: RouteDraft, text: str, today: date) -> dict[str, Any] | 
     if kind == "start_date":
         parsed = parse_date_value(raw, today)
         return {"start_date": parsed} if parsed and parsed >= today else None
+    if kind in {"end_date", "date_range"}:
+        checked = check_date_answer(draft, raw, today)
+        return checked.answer if checked is not None else None
+    if kind == "preferences":
+        preference = raw.split("｜", 1)[0].strip()
+        return {"preferences": preference} if preference else None
     if kind == "days_per_city":
         parsed = parse_days_per_city(raw, draft.destinations or [])
         return {"days_per_city": parsed} if parsed is not None else None

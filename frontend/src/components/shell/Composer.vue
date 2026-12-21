@@ -2,6 +2,8 @@
 import { computed, nextTick, ref } from 'vue'
 import { ArrowUp, ChevronDown, Plug, Square } from '@lucide/vue'
 import type { QueuedMessage } from '../../stores/queue'
+import type { ChatItem } from '../../types/chat'
+import DecisionCard from '../chat/DecisionCard.vue'
 
 interface PluginChoice {
   id: string
@@ -11,6 +13,13 @@ interface PluginChoice {
   requires_auth?: boolean
 }
 
+type NeedInputQuestion = Extract<ChatItem, { kind: 'need_input' }>
+interface DecisionOption {
+  value: string
+  label: string
+  description?: string
+}
+
 const props = withDefaults(
   defineProps<{
     modelValue: string
@@ -18,12 +27,14 @@ const props = withDefaults(
     plugins?: PluginChoice[]
     queued?: QueuedMessage[]
     placeholder?: string
+    question?: NeedInputQuestion | null
   }>(),
   {
     busy: false,
     plugins: () => [],
     queued: () => [],
     placeholder: '想去哪里？告诉我日期、人数和偏好',
+    question: null,
   },
 )
 const emit = defineEmits<{
@@ -34,6 +45,8 @@ const emit = defineEmits<{
   'queue-delete': [id: string]
   'queue-pause-insert': [item: QueuedMessage]
   'queue-send-now': [item: QueuedMessage]
+  answer: [value: string]
+  dismiss: []
 }>()
 
 const input = ref<HTMLTextAreaElement | null>(null)
@@ -42,6 +55,18 @@ const editingId = ref<string | null>(null)
 const editingText = ref('')
 const enabledPlugins = computed(() => props.plugins.filter(
   (plugin) => plugin.enabled && (!plugin.requires_auth || plugin.connected),
+))
+
+const questionOptions = computed<DecisionOption[]>(() => (
+  props.question?.options.map((option) => {
+    const separator = option.indexOf('｜')
+    if (separator < 0) return { value: option, label: option }
+    return {
+      value: option,
+      label: option.slice(0, separator),
+      description: option.slice(separator + 1),
+    }
+  }) || []
 ))
 
 function resize() {
@@ -106,7 +131,7 @@ defineExpose({ focus })
 
 <template>
   <div class="composer-shell">
-    <div class="composer">
+    <div class="composer" :class="{ 'has-question': question }">
       <div v-if="queued.length" class="queued-list">
         <p>已排队 · {{ queued.length }}</p>
         <div v-for="item in queued" :key="item.id" class="queued-item">
@@ -135,6 +160,17 @@ defineExpose({ focus })
           </template>
         </div>
       </div>
+      <DecisionCard
+        v-if="question"
+        class="composer-question"
+        :question="question.question"
+        :options="questionOptions"
+        :input-type="question.inputType"
+        :min="question.min"
+        :max="question.max"
+        @answer="emit('answer', $event)"
+        @dismiss="emit('dismiss')"
+      />
       <div class="composer-box">
         <div class="input-wrap">
           <textarea
@@ -201,6 +237,21 @@ defineExpose({ focus })
   background: var(--app-bg-input-slot);
   box-shadow: var(--app-shadow-float);
   container-type: inline-size;
+}
+.composer.has-question {
+  padding: 0;
+  background: transparent;
+}
+.composer.has-question > .composer-question {
+  width: 100%;
+  border-radius: 22px 22px 0 0;
+  border-bottom-color: var(--app-border-subtle);
+  background: var(--app-bg-content);
+  box-shadow: none;
+}
+.composer.has-question > .composer-question + .composer-box {
+  border-top: 0;
+  border-radius: 0 0 22px 22px;
 }
 .queued-list {
   display: grid;

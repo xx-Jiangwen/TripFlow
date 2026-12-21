@@ -5,6 +5,7 @@ import {
   type ChatItem,
   type ChatState,
   type ConversationDetail,
+  type NeedInputType,
   type PausedTask,
   type ToolStep,
 } from '../types/chat'
@@ -19,6 +20,10 @@ function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {}
+}
+
+function needInputType(value: unknown): NeedInputType {
+  return value === 'date' || value === 'date_range' ? value : 'text'
 }
 
 export function parsePausedTask(value: unknown): PausedTask | null {
@@ -286,6 +291,9 @@ export function reduceChatEvent(
             question: String(data.question || '请补充信息'),
             options: Array.isArray(data.options) ? data.options.map(String) : [],
             field: data.field ? String(data.field) : undefined,
+            inputType: needInputType(data.input_type),
+            min: typeof data.min === 'string' ? data.min : undefined,
+            max: typeof data.max === 'string' ? data.max : undefined,
           },
         ],
       }
@@ -549,6 +557,9 @@ export function hydrateConversation(detail: ConversationDetail): ChatState {
       question: detail.pending_need_input.question || '请补充信息',
       options: detail.pending_need_input.options || [],
       field: detail.pending_need_input.slot,
+      inputType: needInputType(detail.pending_need_input.input_type),
+      min: detail.pending_need_input.min,
+      max: detail.pending_need_input.max,
     })
   }
   if (detail.pending_confirm) {

@@ -38,6 +38,7 @@ from src.agent.travel_state import (
 )
 
 from .provenance import artifact_is_stale, constraints_fingerprint
+from .events import normalize_need_input
 from .tianyi_artifact import tianyi_flight_rows, tianyi_hotel_rows
 from .turns import TaskAlreadySuspended, TaskConflict
 
@@ -704,7 +705,7 @@ class MySQLConversationStore:
                     existing = None
             if isinstance(existing, dict) and existing:
                 return False
-            payload = dict(pending)
+            payload = normalize_need_input(pending)
             payload["kind"] = "memory"
             await cur.execute(
                 "UPDATE conversations SET pending_need_input=%s "

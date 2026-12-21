@@ -62,6 +62,8 @@ export interface IntentTrace {
   [key: string]: unknown
 }
 
+export type NeedInputType = 'text' | 'date' | 'date_range'
+
 export type ChatItem =
   | { id: string; kind: 'user'; text: string; intent?: IntentTrace | null; createdAt?: string }
   | { id: string; kind: 'assistant'; text: string; agent?: string; createdAt?: string }
@@ -75,6 +77,9 @@ export type ChatItem =
       question: string
       options: string[]
       field?: string
+      inputType: NeedInputType
+      min?: string
+      max?: string
     }
   | {
       id: string
@@ -143,6 +148,9 @@ export interface ConversationDetail {
     question?: string
     options?: string[]
     slot?: string
+    input_type?: string
+    min?: string
+    max?: string
   } | null
   pending_confirm?: {
     plugin: string

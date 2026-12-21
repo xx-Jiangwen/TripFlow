@@ -52,6 +52,7 @@ import {
 import {
   emptyChatState,
   type Artifact,
+  type ChatItem,
   type ConversationDetail,
   type ConversationSummary,
 } from './types/chat'
@@ -155,6 +156,11 @@ const title = computed(() => {
 const mapPoints = computed(() => (mapArtifact.value ? artifactMapPoints(mapArtifact.value) : []))
 const mapTitle = computed(() => mapArtifact.value?.title || '地图')
 const tripHotels = computed(() => conversationHotels(chatState.value.feed))
+const pendingQuestion = computed(() => (
+  [...chatState.value.feed].reverse().find(
+    (item): item is Extract<ChatItem, { kind: 'need_input' }> => item.kind === 'need_input',
+  ) || null
+))
 
 function latestArtifact(state = chatState.value): Artifact | null {
   for (let index = state.feed.length - 1; index >= 0; index -= 1) {
@@ -885,7 +891,10 @@ onUnmounted(() => {
             :busy="chatState.busy"
             :plugins="plugins"
             :queued="queuedMessages"
+            :question="pendingQuestion"
             @send="sendMessage"
+            @answer="answerNeedInput"
+            @dismiss="dismissNeedInput"
             @stop="stopGenerating"
             @queue-edit="editQueuedMessage"
             @queue-delete="removeQueuedMessage"
@@ -903,8 +912,6 @@ onUnmounted(() => {
             :state="chatState"
             :locked="locked"
             :user-email="user?.email || ''"
-            @need-input="answerNeedInput"
-            @dismiss-need-input="dismissNeedInput"
             @confirm="answerConfirm"
             @auth="openPlugins"
             @lock="lockArtifact"
@@ -937,7 +944,10 @@ onUnmounted(() => {
             :busy="chatState.busy"
             :plugins="plugins"
             :queued="queuedMessages"
+            :question="pendingQuestion"
             @send="sendMessage"
+            @answer="answerNeedInput"
+            @dismiss="dismissNeedInput"
             @stop="stopGenerating"
             @queue-edit="editQueuedMessage"
             @queue-delete="removeQueuedMessage"

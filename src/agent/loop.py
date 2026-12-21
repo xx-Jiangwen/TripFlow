@@ -67,12 +67,15 @@ from .route_plan import (
     RouteQueryResult,
     apply_leg_overrides,
     build_candidates,
+    check_date_answer,
     next_question,
     parse_answer as parse_route_answer,
+    propose_splits,
     query_plan,
     rank,
     route_digest,
 )
+from .route_split import suggest_split
 from .route_tools import (
     classify,
     flight_args,
@@ -1321,6 +1324,7 @@ class AgentRunner:
         payload["pending_leg"] = None
         payload["pending_legs"] = []
         payload["pending_hotel_keys"] = []
+        payload["date_error"] = None
         refresh_keys = [
             list(item) for item in answer.get("refresh_keys", [])
             if isinstance(item, (list, tuple))
@@ -1353,6 +1357,25 @@ class AgentRunner:
         text = str(context.get("user_text") or "")
         answer = parse_route_answer(draft, text, _route_today(context))
         if answer is None:
+            checked = check_date_answer(draft, text, _route_today(context))
+            if checked is not None and checked.feedback:
+                retry = draft.model_copy(update={
+                    "pending": None,
+                    "date_error": checked.feedback,
+                    **(checked.partial or {}),
+                })
+                context["route_draft"] = retry.model_dump(mode="json")
+                return {
+                    "id": f"host_route_resume_{uuid.uuid4().hex[:12]}",
+                    "name": "delegate_route_planner",
+                    "arguments": json.dumps(
+                        {
+                            "request": text,
+                            "constraints": retry.model_dump(mode="json"),
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
             # A reply that is not an answer to this question starts a fresh turn.
             await self._save_route_draft(context, None)
             return None
@@ -1833,6 +1856,11 @@ class AgentRunner:
                     "question": question or "需要补充信息",
                     "options": list(need_input.get("options") or []),
                     "field": need_input.get("field"),
+                    **{
+                        key: need_input[key]
+                        for key in ("input_type", "min", "max")
+                        if key in need_input
+                    },
                 },
             )
         else:
@@ -2074,6 +2102,106 @@ class AgentRunner:
         ])
         return out, emitted
 
+    @staticmethod
+    def _route_split_option(
+        cities: list[str],
+        days: list[int],
+        reasons: list[str] | None = None,
+        *,
+        fallback: bool = False,
+    ) -> str:
+        allocation = " · ".join(
+            f"{city} {count} 天"
+            for city, count in zip(cities, days, strict=True)
+        )
+        if fallback:
+            return f"{allocation}｜均分，未参考攻略"
+        if reasons is None:
+            return allocation
+        details: list[str] = []
+        for city, reason in zip(cities, reasons, strict=True):
+            reason = reason.strip()
+            prefix = f"{city}："
+            if reason.startswith(prefix):
+                reason = reason[len(prefix):].strip()
+            if reason:
+                details.append(f"{prefix}{reason}")
+        if not details:
+            return allocation
+        return f"{allocation}｜{'；'.join(details)}"[:80]
+
+    async def _route_split_question(
+        self,
+        draft: RouteDraft,
+        question: Question,
+        context: dict[str, Any],
+    ) -> Question:
+        cities = list(draft.destinations or [])
+        guide_rows: list[dict[str, Any]] = []
+        research_entries = await self._mount_entries(
+            "research", context.get("user_id"),
+        )
+        guide_available = any(
+            str(
+                entry.get("name") or ""
+                if isinstance(entry, dict)
+                else getattr(entry, "name", entry) or ""
+            ) == _GUIDE_TOOL
+            for entry in research_entries
+        )
+        if guide_available:
+            for city in cities:
+                rows: list[dict[str, Any]] = []
+                try:
+                    outcome = await self._call_route_query(
+                        _GUIDE_TOOL,
+                        {"city": city},
+                        mount="research",
+                        context=context,
+                    )
+                    artifact = outcome.artifact
+                    data = (
+                        artifact.data
+                        if artifact is not None and isinstance(artifact.data, dict)
+                        else {}
+                    )
+                    raw_rows = data.get("guides")
+                    if isinstance(raw_rows, list):
+                        rows = [
+                            dict(row) for row in raw_rows
+                            if isinstance(row, dict)
+                        ]
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "[route] split guide query failed for %s: %s",
+                        city,
+                        type(exc).__name__,
+                    )
+                guide_rows.append({"city": city, "guides": rows})
+
+        llm = self.subagent_llms.get("route_planner") or self.llm
+        suggestion = await suggest_split(draft, guide_rows, llm)
+        proposals = propose_splits(cities, int(draft.days_total or 0))
+        if suggestion is None:
+            logger.info("[route] split suggestion unavailable; using equal fallback")
+            options = [
+                self._route_split_option(cities, split, fallback=True)
+                if index == 0
+                else self._route_split_option(cities, split)
+                for index, split in enumerate(proposals)
+            ]
+        else:
+            suggested_days, reasons = suggestion
+            options = [
+                self._route_split_option(cities, suggested_days, reasons),
+                *[
+                    self._route_split_option(cities, split)
+                    for split in proposals
+                    if split != suggested_days
+                ],
+            ]
+        return question.model_copy(update={"options": options})
+
     async def _run_route_planner(
         self,
         spec: DelegateSpec,
@@ -2155,11 +2283,13 @@ class AgentRunner:
                 and current_identity == stored_identity
             ):
                 for key in (
-                    "origin", "destinations", "days_total", "start_date",
-                    "days_per_city", "order", "return_to_origin", "travelers",
+                    "origin", "destinations", "days_total", "start_date", "end_date",
+                    "preferences", "days_per_city", "order", "return_to_origin",
+                    "travelers",
                     "leg_overrides", "pending", "pending_leg", "pending_legs",
                     "pending_hotel_keys", "asked_legs", "many_legs_asked",
                     "hotel_question_asked", "suppress_missing_questions",
+                    "date_error",
                 ):
                     if raw_constraints.get(key) is None and inherited.get(key) is not None:
                         raw_constraints[key] = copy.deepcopy(inherited[key])
@@ -2198,6 +2328,10 @@ class AgentRunner:
             ), emitted
 
         question = next_question(draft, today)
+        if question is not None and question.kind == "days_per_city":
+            question = await self._route_split_question(
+                draft, question, context,
+            )
         if question is not None:
             draft.pending = question.kind
             draft.pending_leg = None
@@ -2206,14 +2340,18 @@ class AgentRunner:
             steps[0]["desc"] = "需要补充行程信息"
             steps[0]["status"] = "done"
             publish_steps()
+            need_input = {
+                "question": question.question,
+                "options": question.options,
+                "field": f"route_{question.kind}",
+                "input_type": question.input_type,
+            }
+            if question.input_type != "text":
+                need_input.update({"min": question.min, "max": question.max})
             report = SubAgentReport(
                 status="NEED_INPUT",
                 summary=question.question,
-                need_input={
-                    "question": question.question,
-                    "options": question.options,
-                    "field": f"route_{question.kind}",
-                },
+                need_input=need_input,
             )
             out = self._delegate_outcome(report)
             out.duration_ms = _elapsed_ms(started)
@@ -2759,7 +2897,15 @@ class AgentRunner:
             "destinations": list(draft.destinations or []),
             "days_total": total_days,
             "start_date": start.isoformat(),
-            "end_date": (start + timedelta(days=max(0, total_days - 1))).isoformat(),
+            "end_date": (
+                start + timedelta(
+                    days=max(
+                        0,
+                        total_days - (1 if draft.return_to_origin else 0),
+                    ),
+                )
+            ).isoformat(),
+            "preferences": draft.preferences,
             "nights": total_days - (1 if draft.return_to_origin else 0),
             "days_per_city": dict(zip(
                 draft.destinations or [],
@@ -2827,15 +2973,19 @@ class AgentRunner:
         if ranked:
             summary += f"，当前第 1 条为 {'→'.join(ranked[0].order)}"
         if question is not None:
+            need_input = {
+                "question": question.question,
+                "options": question.options,
+                "field": f"route_{question.kind}",
+                "input_type": question.input_type,
+            }
+            if question.input_type != "text":
+                need_input.update({"min": question.min, "max": question.max})
             report = SubAgentReport(
                 status="NEED_INPUT",
                 summary=question.question,
                 artifacts=[artifact.id],
-                need_input={
-                    "question": question.question,
-                    "options": question.options,
-                    "field": f"route_{question.kind}",
-                },
+                need_input=need_input,
             )
         else:
             report = SubAgentReport(
@@ -3568,7 +3718,7 @@ class AgentRunner:
                 outcome, _, _ = results[c["id"]]
                 need = outcome.extra.get("need_input")
                 if need:
-                    immediate = (ev.NEED_INPUT, dict(need))
+                    immediate = (ev.NEED_INPUT, ev.normalize_need_input(need))
                     reason = "need_input"
                     break
                 confirm = outcome.extra.get("confirm_required")

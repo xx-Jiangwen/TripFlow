@@ -17,12 +17,18 @@ export interface DecisionOption {
 const props = withDefaults(defineProps<{
   question: string
   options: DecisionOption[]
+  inputType?: 'text' | 'date' | 'date_range'
+  min?: string
+  max?: string
   recommendedIndex?: number
   freeText?: boolean
   placeholder?: string
   detail?: string
   submitLabel?: string
 }>(), {
+  inputType: 'text',
+  min: '',
+  max: '',
   recommendedIndex: 0,
   freeText: true,
   placeholder: '输入你的回答',
@@ -43,21 +49,48 @@ function recommendedSelection(): number | null {
 const answerText = ref('')
 const selectedIndex = ref<number | null>(recommendedSelection())
 const submitted = ref(false)
+const dateValue = ref('')
+const rangeStart = ref('')
+const rangeEnd = ref('')
 
 watch(answerText, (value) => {
   selectedIndex.value = value.length ? null : recommendedSelection()
 })
 
-const canSubmit = computed(() =>
-  !submitted.value
-  && (
-    answerText.value.trim().length > 0
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
+
+function isAllowedDate(value: string): boolean {
+  if (!ISO_DATE.test(value)) return false
+  if (props.min && value < props.min) return false
+  if (props.max && value > props.max) return false
+  return true
+}
+
+const rangeStartAllowed = computed(() => isAllowedDate(rangeStart.value))
+const rangeEndAllowed = computed(() => isAllowedDate(rangeEnd.value))
+const rangeIsBackwards = computed(() => (
+  rangeStartAllowed.value
+  && rangeEndAllowed.value
+  && rangeEnd.value < rangeStart.value
+))
+const returnMin = computed(() => (
+  rangeStart.value && (!props.min || rangeStart.value > props.min)
+    ? rangeStart.value
+    : props.min || undefined
+))
+
+const canSubmit = computed(() => {
+  if (submitted.value) return false
+  if (props.inputType === 'date') return isAllowedDate(dateValue.value)
+  if (props.inputType === 'date_range') {
+    return rangeStartAllowed.value && rangeEndAllowed.value && !rangeIsBackwards.value
+  }
+  return answerText.value.trim().length > 0
     || (
       selectedIndex.value !== null
       && props.options[selectedIndex.value] !== undefined
     )
-  ),
-)
+})
 
 function choose(index: number) {
   selectedIndex.value = index
@@ -65,11 +98,18 @@ function choose(index: number) {
 
 function submit() {
   if (!canSubmit.value) return
-  const typed = answerText.value.trim()
-  const chosen = selectedIndex.value === null
-    ? ''
-    : props.options[selectedIndex.value]?.value || ''
-  const value = typed || chosen
+  let value = ''
+  if (props.inputType === 'date') {
+    value = dateValue.value
+  } else if (props.inputType === 'date_range') {
+    value = `${rangeStart.value} 至 ${rangeEnd.value}`
+  } else {
+    const typed = answerText.value.trim()
+    const chosen = selectedIndex.value === null
+      ? ''
+      : props.options[selectedIndex.value]?.value || ''
+    value = typed || chosen
+  }
   if (!value) return
   submitted.value = true
   emit('answer', value)
@@ -105,7 +145,7 @@ function onKeydown(event: KeyboardEvent) {
       <pre v-if="detail" class="decision-detail">{{ detail }}</pre>
 
       <div
-        v-if="options.length"
+        v-if="inputType === 'text' && options.length"
         class="decision-options"
         role="radiogroup"
         :aria-label="question"
@@ -136,7 +176,7 @@ function onKeydown(event: KeyboardEvent) {
         </button>
       </div>
 
-      <label v-if="freeText" class="answer-row">
+      <label v-if="inputType === 'text' && freeText" class="answer-row">
         <MessageSquare :size="16" aria-hidden="true" />
         <input
           v-model="answerText"
@@ -147,6 +187,44 @@ function onKeydown(event: KeyboardEvent) {
           @keydown="onKeydown"
         />
       </label>
+
+      <label v-else-if="inputType === 'date'" class="date-field">
+        <span>日期</span>
+        <input
+          v-model="dateValue"
+          type="date"
+          aria-label="日期"
+          :min="min || undefined"
+          :max="max || undefined"
+        />
+      </label>
+
+      <div v-else-if="inputType === 'date_range'" class="date-fields">
+        <label class="date-field">
+          <span>出发</span>
+          <input
+            v-model="rangeStart"
+            type="date"
+            aria-label="出发日期"
+            :min="min || undefined"
+            :max="max || undefined"
+          />
+        </label>
+        <label class="date-field">
+          <span>返程</span>
+          <input
+            v-model="rangeEnd"
+            type="date"
+            aria-label="返程日期"
+            :min="returnMin"
+            :max="max || undefined"
+            :aria-invalid="rangeIsBackwards"
+          />
+        </label>
+      </div>
+      <p v-if="rangeIsBackwards" class="date-error" role="alert">
+        返程日期不能早于出发日期
+      </p>
 
       <footer class="decision-footer">
         <button
@@ -365,6 +443,49 @@ function onKeydown(event: KeyboardEvent) {
   opacity: 1;
 }
 
+.date-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.date-field {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  color: var(--app-text-secondary);
+  font-size: 11px;
+}
+
+.date-field input {
+  width: 100%;
+  min-width: 0;
+  height: 42px;
+  padding: 0 11px;
+  border: 1px solid var(--app-border-subtle);
+  border-radius: var(--app-radius-xl);
+  outline: none;
+  background: color-mix(in srgb, var(--app-bg-card) 98%, var(--app-text-primary));
+  color: var(--app-text-primary);
+  font: 13px var(--app-font);
+}
+
+.date-field input:focus {
+  border-color: var(--app-border-solid);
+  background: var(--app-bg-selected);
+}
+
+.date-field input[aria-invalid="true"] {
+  border-color: var(--app-danger, #c0362c);
+}
+
+.date-error {
+  margin: 8px 0 0;
+  color: var(--app-danger, #c0362c);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .decision-footer {
   display: flex;
   justify-content: flex-end;
@@ -404,6 +525,10 @@ function onKeydown(event: KeyboardEvent) {
 
   .decision-body {
     padding: 12px;
+  }
+
+  .date-fields {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 </style>
