@@ -2,8 +2,8 @@
 
 import { createApp, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import Composer from './shell/Composer.vue'
 import MessageList from './chat/MessageList.vue'
+import decisionCardSource from './chat/DecisionCard.vue?raw'
 import { emptyChatState, type ChatItem } from '../types/chat'
 
 const mounted: Array<ReturnType<typeof createApp>> = []
@@ -26,23 +26,14 @@ function question(overrides: Partial<NeedInput> = {}): NeedInput {
   }
 }
 
-function mountComposer(
+function mountQuestion(
   prompt: NeedInput = question(),
   listeners: Record<string, (...args: never[]) => unknown> = {},
 ) {
-  const target = document.createElement('div')
-  document.body.appendChild(target)
-  const app = createApp(Composer as never, {
-    modelValue: '',
-    question: prompt,
-    ...listeners,
-  })
-  app.mount(target)
-  mounted.push(app)
-  return target
+  return mountMessageList([], { question: prompt, ...listeners })
 }
 
-function mountMessageList(feed: ChatItem[], listeners: Record<string, (...args: never[]) => unknown> = {}) {
+function mountMessageList(feed: ChatItem[], listeners: Record<string, unknown> = {}) {
   const target = document.createElement('div')
   document.body.appendChild(target)
   const app = createApp(MessageList as never, {
@@ -66,9 +57,9 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('DecisionCard inside Composer', () => {
+describe('DecisionCard inside MessageList', () => {
   it('renders numbered radio options, selects the first recommendation, and shows descriptions', () => {
-    const root = mountComposer()
+    const root = mountQuestion()
 
     const options = root.querySelectorAll<HTMLButtonElement>('[role="radio"]')
     expect(options).toHaveLength(3)
@@ -86,21 +77,34 @@ describe('DecisionCard inside Composer', () => {
       '都江堰、青城山、大熊猫基地',
       '火锅、串串、苍蝇馆子，重点找吃的',
     ])
+    const card = root.querySelector<HTMLElement>('.decision-card')!
+    const header = card.querySelector<HTMLElement>('.decision-header')!
+    const optionsArea = card.querySelector<HTMLElement>('.decision-options')!
+    const submit = card.querySelector<HTMLElement>('.decision-submit')!
+    const cardStyles = decisionCardSource.match(/\.decision-card\s*\{([^}]*)\}/)?.[1] || ''
+    const optionStyles = decisionCardSource.match(/\.decision-options\s*\{([^}]*)\}/)?.[1] || ''
+    expect(cardStyles).toContain('display: flex')
+    expect(cardStyles).toContain('max-height: var(--card-max-h, none)')
+    expect(optionStyles).toContain('min-height: 0')
+    expect(optionStyles).toContain('overflow-y: auto')
+    expect(optionsArea.contains(header)).toBe(false)
+    expect(optionsArea.contains(submit)).toBe(false)
   })
 
   it('renders the question title without a question-mark icon', () => {
-    const root = mountComposer()
+    const root = mountQuestion()
 
     expect(root.querySelector('.decision-question')?.textContent).toContain('这次去成都')
     expect(root.querySelectorAll('.decision-question svg')).toHaveLength(0)
   })
 
-  it('sits directly above the composer box and submits an option once', async () => {
+  it('renders at the end of the message content and submits an option once', async () => {
     const onAnswer = vi.fn()
-    const root = mountComposer(question(), { onAnswer })
-    const card = root.querySelector('.composer > .composer-question')
+    const root = mountQuestion(question(), { onAnswer })
+    const card = root.querySelector('.messages-inner > .composer-question')
     expect(card).toBeTruthy()
-    expect(card?.nextElementSibling?.classList.contains('composer-box')).toBe(true)
+    expect(card?.parentElement?.lastElementChild).toBe(card)
+    expect(root.querySelector('.composer')).toBeNull()
 
     const options = root.querySelectorAll<HTMLButtonElement>('[role="radio"]')
     options[1].click()
@@ -118,7 +122,7 @@ describe('DecisionCard inside Composer', () => {
 
   it('prefers trimmed free text, restores the recommendation when cleared, and supports Enter', async () => {
     const onAnswer = vi.fn()
-    const root = mountComposer(question(), { onAnswer })
+    const root = mountQuestion(question(), { onAnswer })
     const input = root.querySelector<HTMLInputElement>('input[placeholder="输入你的回答"]')!
 
     setInputValue(input, '  我想吃火锅  ')
@@ -135,7 +139,7 @@ describe('DecisionCard inside Composer', () => {
     expect(onAnswer).toHaveBeenCalledWith('我想吃火锅')
 
     const secondAnswer = vi.fn()
-    const secondRoot = mountComposer(question(), { onAnswer: secondAnswer })
+    const secondRoot = mountQuestion(question(), { onAnswer: secondAnswer })
     const secondInput = secondRoot.querySelector<HTMLInputElement>('input[placeholder="输入你的回答"]')!
     setInputValue(secondInput, 'x')
     await nextTick()
@@ -146,7 +150,7 @@ describe('DecisionCard inside Composer', () => {
 
   it('selects a bounded ISO date from the calendar and submits only after the card submit', async () => {
     const onAnswer = vi.fn()
-    const root = mountComposer(question({
+    const root = mountQuestion(question({
       question: '哪天出发？',
       options: [],
       inputType: 'date',
@@ -191,7 +195,7 @@ describe('DecisionCard inside Composer', () => {
 
   it('selects a date range in order, restarts when clicking earlier, and submits both ISO dates', async () => {
     const onAnswer = vi.fn()
-    const root = mountComposer(question({
+    const root = mountQuestion(question({
       question: '哪天出发、哪天返程？',
       options: [],
       inputType: 'date_range',
@@ -235,9 +239,42 @@ describe('DecisionCard inside Composer', () => {
     expect(onAnswer).toHaveBeenCalledWith('2026-12-24 至 2026-12-27')
   })
 
+  it('scrolls the open calendar popover into the nearest scroll viewport', async () => {
+    const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+    const scrolled: HTMLElement[] = []
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      value(this: HTMLElement) {
+        scrolled.push(this)
+      },
+    })
+    try {
+      const root = mountQuestion(question({
+        question: '哪天出发？',
+        options: [],
+        inputType: 'date',
+        min: '2026-12-21',
+        max: '2027-12-21',
+      }))
+
+      root.querySelector<HTMLButtonElement>('button[aria-label="日期"]')!.click()
+      await nextTick()
+      await nextTick()
+
+      expect(scrolled).toHaveLength(1)
+      expect(scrolled[0].classList.contains('calendar-popover')).toBe(true)
+    } finally {
+      if (original) {
+        Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', original)
+      } else {
+        delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollIntoView
+      }
+    }
+  })
+
   it('emits dismiss from the close control', async () => {
     const onDismiss = vi.fn()
-    const root = mountComposer(question(), { onDismiss })
+    const root = mountQuestion(question(), { onDismiss })
 
     root.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!.click()
     await nextTick()

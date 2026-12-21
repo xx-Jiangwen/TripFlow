@@ -1,18 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import {
   Check,
   CornerDownLeft,
   MessageSquare,
   X,
 } from '@lucide/vue'
+import type { DecisionOption } from '../../utils/questionOptions'
 import DateRangeCalendar, { type DateRangeValue } from './DateRangeCalendar.vue'
-
-export interface DecisionOption {
-  value: string
-  label: string
-  description?: string
-}
 
 const props = withDefaults(defineProps<{
   question: string
@@ -53,6 +48,7 @@ const dateValue = ref('')
 const rangeStart = ref('')
 const rangeEnd = ref('')
 const datePickerOpen = ref(false)
+const calendarPopover = ref<HTMLElement | null>(null)
 
 watch(answerText, (value) => {
   selectedIndex.value = value.length ? null : recommendedSelection()
@@ -100,6 +96,14 @@ function updateCalendarValue(value: string | DateRangeValue) {
     rangeStart.value = value.start
     rangeEnd.value = value.end
   }
+}
+
+async function toggleDatePicker() {
+  const opening = !datePickerOpen.value
+  datePickerOpen.value = opening
+  if (!opening) return
+  await nextTick()
+  calendarPopover.value?.scrollIntoView?.({ block: 'nearest' })
 }
 
 function submit() {
@@ -204,7 +208,7 @@ function onKeydown(event: KeyboardEvent) {
           aria-label="日期"
           aria-haspopup="dialog"
           :aria-expanded="datePickerOpen"
-          @click="datePickerOpen = !datePickerOpen"
+          @click="toggleDatePicker"
         >
           <span class="date-trigger-label">日期</span>
           <span :class="{ placeholder: !dateValue }">{{ dateValue || '添加日期' }}</span>
@@ -216,7 +220,7 @@ function onKeydown(event: KeyboardEvent) {
             aria-label="出发日期"
             aria-haspopup="dialog"
             :aria-expanded="datePickerOpen"
-            @click="datePickerOpen = !datePickerOpen"
+            @click="toggleDatePicker"
           >
             <span class="date-trigger-label">出发</span>
             <span :class="{ placeholder: !rangeStart }">{{ rangeStart || '添加日期' }}</span>
@@ -228,13 +232,13 @@ function onKeydown(event: KeyboardEvent) {
             aria-haspopup="dialog"
             :aria-expanded="datePickerOpen"
             :aria-invalid="rangeIsBackwards"
-            @click="datePickerOpen = !datePickerOpen"
+            @click="toggleDatePicker"
           >
             <span class="date-trigger-label">返程</span>
             <span :class="{ placeholder: !rangeEnd }">{{ rangeEnd || '添加日期' }}</span>
           </button>
         </div>
-        <div v-if="datePickerOpen" class="calendar-popover">
+        <div v-if="datePickerOpen" ref="calendarPopover" class="calendar-popover">
           <DateRangeCalendar
             :mode="inputType === 'date' ? 'single' : 'range'"
             :model-value="inputType === 'date' ? dateValue : { start: rangeStart, end: rangeEnd }"
@@ -266,6 +270,9 @@ function onKeydown(event: KeyboardEvent) {
 
 <style scoped>
 .decision-card {
+  display: flex;
+  max-height: var(--card-max-h, none);
+  flex-direction: column;
   overflow: visible;
   border: 1px solid var(--app-border);
   border-radius: var(--app-radius-2xl);
@@ -276,6 +283,7 @@ function onKeydown(event: KeyboardEvent) {
 
 .decision-header {
   display: flex;
+  flex: none;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
@@ -310,10 +318,15 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 .decision-body {
+  display: flex;
+  min-height: 0;
+  flex: 0 1 auto;
+  flex-direction: column;
   padding: 16px;
 }
 
 .decision-detail {
+  flex: none;
   max-height: 150px;
   margin: 0 0 12px;
   padding: 9px 11px;
@@ -328,7 +341,11 @@ function onKeydown(event: KeyboardEvent) {
 
 .decision-options {
   display: grid;
+  min-height: 0;
+  flex: 0 1 auto;
   gap: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .decision-option {
@@ -426,6 +443,7 @@ function onKeydown(event: KeyboardEvent) {
 
 .answer-row {
   display: flex;
+  flex: none;
   height: 44px;
   align-items: center;
   gap: 10px;
@@ -471,6 +489,7 @@ function onKeydown(event: KeyboardEvent) {
 
 .date-picker {
   position: relative;
+  flex: none;
 }
 
 .date-trigger {
@@ -517,6 +536,7 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 .date-error {
+  flex: none;
   margin: 8px 0 0;
   color: var(--app-danger, #c0362c);
   font-size: 11px;
@@ -525,6 +545,7 @@ function onKeydown(event: KeyboardEvent) {
 
 .decision-footer {
   display: flex;
+  flex: none;
   justify-content: flex-end;
   padding-top: 12px;
 }

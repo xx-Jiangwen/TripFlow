@@ -3,17 +3,24 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ChevronDown, ChevronUp, PlugZap, RotateCcw } from '@lucide/vue'
 import type { Artifact, ChatItem, ChatState } from '../../types/chat'
 import { buildMessageDisplayItems } from '../../utils/messageDisplay'
+import { parseQuestionOptions, type DecisionOption } from '../../utils/questionOptions'
 import ArtifactCard from '../cards/ArtifactCard.vue'
 import AssistantMessage from './AssistantMessage.vue'
 import DecisionCard from './DecisionCard.vue'
 import ToolSteps from './ToolSteps.vue'
 import UserBubble from './UserBubble.vue'
 
-const props = defineProps<{
+type NeedInputQuestion = Extract<ChatItem, { kind: 'need_input' }>
+
+const props = withDefaults(defineProps<{
   state: ChatState
   locked: Record<string, number>
   userEmail?: string
-}>()
+  question?: NeedInputQuestion | null
+}>(), {
+  userEmail: '',
+  question: null,
+})
 const emit = defineEmits<{
   confirm: [approve: boolean]
   auth: [plugin: string]
@@ -23,6 +30,8 @@ const emit = defineEmits<{
   refresh: [artifact: Artifact]
   undo: [memoryId: string]
   retry: [text: string]
+  answer: [value: string]
+  dismiss: []
 }>()
 const scroller = ref<HTMLElement | null>(null)
 const scrollTrack = ref<HTMLElement | null>(null)
@@ -37,6 +46,7 @@ let pinnedToBottom = true
 const scrollKeys = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ', 'Spacebar'])
 const userInitial = computed(() => (props.userEmail?.trim()[0] || 'U').toUpperCase())
 const displayItems = computed(() => buildMessageDisplayItems(props.state.feed))
+const questionOptions = computed(() => parseQuestionOptions(props.question?.options || []))
 const showThinkingBlock = computed(() => {
   if (!props.state.busy) return false
   const items = displayItems.value
@@ -73,8 +83,33 @@ watch(
   },
 )
 
+watch(
+  () => props.question?.id ?? null,
+  async (questionId) => {
+    if (!questionId) return
+    await nextTick()
+    if (!scroller.value) return
+    pinnedToBottom = true
+    scroller.value.scrollTop = scroller.value.scrollHeight
+    updateScrollMetrics()
+  },
+)
+
 function trackHeight(): number {
   return scrollTrack.value?.clientHeight || 0
+}
+
+function updateCardMaxHeight() {
+  const element = scroller.value
+  if (!element) return
+  if (element.clientHeight > 0) {
+    element.style.setProperty(
+      '--card-max-h',
+      `calc(${element.clientHeight}px - 58px)`,
+    )
+  } else {
+    element.style.removeProperty('--card-max-h')
+  }
 }
 
 function updateScrollMetrics() {
@@ -135,12 +170,6 @@ function endThumbDrag(event: PointerEvent) {
   if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId)
 }
 
-interface DecisionOption {
-  value: string
-  label: string
-  description?: string
-}
-
 const confirmOptions: DecisionOption[] = [
   { value: 'deny', label: '取消' },
   { value: 'approve', label: '确认执行' },
@@ -153,10 +182,12 @@ function confirmDetail(item: Extract<ChatItem, { kind: 'confirm' }>): string {
 
 onMounted(async () => {
   await nextTick()
+  updateCardMaxHeight()
   if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight
   updateScrollMetrics()
   if ('ResizeObserver' in window) {
     resizeObserver = new ResizeObserver(() => {
+      updateCardMaxHeight()
       if (pinnedToBottom && scroller.value) {
         scroller.value.scrollTop = scroller.value.scrollHeight
       }
@@ -251,6 +282,17 @@ onUnmounted(() => resizeObserver?.disconnect())
           <div class="thinking"><span /><span /><span /></div>
         </AssistantMessage>
         <div v-else-if="state.busy" class="thinking"><span /><span /><span /></div>
+        <DecisionCard
+          v-if="question"
+          class="composer-question"
+          :question="question.question"
+          :options="questionOptions"
+          :input-type="question.inputType"
+          :min="question.min"
+          :max="question.max"
+          @answer="emit('answer', $event)"
+          @dismiss="emit('dismiss')"
+        />
       </div>
     </div>
     <div class="scroll-rail" aria-label="对话滚动控制">
@@ -306,6 +348,7 @@ onUnmounted(() => resizeObserver?.disconnect())
 .interaction-card { margin: 2px 0 20px 34px; padding: 12px; border: 1px solid var(--app-border); border-radius: var(--app-radius-xl); background: var(--app-bg-card); }
 .interaction-card p { margin: 0; line-height: 1.6; }
 .decision-card { margin: 2px 0 20px 34px; }
+.composer-question { width: 100%; margin: 2px 0 0; }
 .auth-card > button { min-height: 30px; padding: 0 11px; border: 1px solid var(--app-border); border-radius: var(--app-radius-lg); background: var(--app-bg-card); font-size: 12px; }
 .auth-card > button:hover { background: var(--app-bg-hover); }
 .auth-card header { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; font-weight: 600; }
@@ -323,6 +366,6 @@ onUnmounted(() => resizeObserver?.disconnect())
 }
 @media (max-width: 480px) {
   .messages-inner { width: calc(100% - 20px); padding: 0 2px; }
-  .interaction-card, .decision-card, .notice-line, .intent-line { margin-left: 30px; }
+  .interaction-card, .decision-card:not(.composer-question), .notice-line, .intent-line { margin-left: 30px; }
 }
 </style>

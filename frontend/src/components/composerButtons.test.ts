@@ -60,4 +60,16 @@ describe('composer action button', () => {
     sendButtons[0].click()
     expect(onSend).toHaveBeenCalledWith('继续')
   })
+
+  it('does not render interactive question cards above the input', () => {
+    const root = mount(Composer, {
+      modelValue: '',
+      busy: false,
+      onSend: vi.fn(),
+      onStop: vi.fn(),
+    })
+
+    expect(root.querySelector('.composer-question')).toBeNull()
+    expect(root.querySelector('.decision-card')).toBeNull()
+  })
 })

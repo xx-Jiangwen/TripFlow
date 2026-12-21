@@ -3,13 +3,15 @@
 import { createApp, defineComponent, h, nextTick, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import MessageList from './chat/MessageList.vue'
-import { emptyChatState, type ChatState } from '../types/chat'
+import { emptyChatState, type ChatItem, type ChatState } from '../types/chat'
 
 const mounted: Array<ReturnType<typeof createApp>> = []
 const originalByProperty: Record<string, PropertyDescriptor | undefined> = {}
 let messagesScrollHeight = 600
+let messagesClientHeight = 300
 let scrollTopValues = new WeakMap<HTMLElement, number>()
 let observers: FakeResizeObserver[] = []
+type NeedInput = Extract<ChatItem, { kind: 'need_input' }>
 
 class FakeResizeObserver {
   targets: Element[] = []
@@ -51,6 +53,20 @@ function longState(): ChatState {
   }
 }
 
+function needInput(): NeedInput {
+  return {
+    id: 'question-1',
+    kind: 'need_input',
+    question: '这次更想怎么玩？',
+    options: [
+      '经典景点｜第一次去，标志性景点都想看',
+      '轻松慢游｜少走一些路',
+    ],
+    field: 'route_preferences',
+    inputType: 'text',
+  }
+}
+
 function fireResize() {
   const observer = observers[observers.length - 1]
   observer.callback([], observer as unknown as ResizeObserver)
@@ -58,6 +74,7 @@ function fireResize() {
 
 beforeEach(() => {
   messagesScrollHeight = 600
+  messagesClientHeight = 300
   scrollTopValues = new WeakMap()
   observers = []
   for (const property of ['scrollHeight', 'clientHeight', 'scrollTop']) {
@@ -73,7 +90,7 @@ beforeEach(() => {
   Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
     configurable: true,
     get() {
-      return this.classList?.contains('messages') ? 300 : 0
+      return this.classList?.contains('messages') ? messagesClientHeight : 0
     },
   })
   Object.defineProperty(HTMLElement.prototype, 'scrollTop', {
@@ -178,5 +195,81 @@ describe('conversation scroll pinning', () => {
     await nextTick()
 
     expect(scroller.scrollTop).toBe(900)
+  })
+
+  it('sets and refreshes the card height limit from the visible message area', async () => {
+    const root = mount(MessageList, { state: longState(), locked: {} })
+    await nextTick()
+    await nextTick()
+    const scroller = root.querySelector<HTMLElement>('.messages')!
+
+    expect(scroller.style.getPropertyValue('--card-max-h')).toBe('calc(300px - 58px)')
+
+    messagesClientHeight = 420
+    fireResize()
+    await nextTick()
+
+    expect(scroller.style.getPropertyValue('--card-max-h')).toBe('calc(420px - 58px)')
+  })
+
+  it('renders the question inside the scrolled message content and forwards its actions', async () => {
+    const onAnswer = vi.fn()
+    const onDismiss = vi.fn()
+    const root = mount(MessageList, {
+      state: longState(),
+      locked: {},
+      question: needInput(),
+      onAnswer,
+      onDismiss,
+    })
+    await nextTick()
+    const inner = root.querySelector('.messages-inner')!
+    const card = inner.querySelector('.composer-question')
+
+    expect(card).toBeTruthy()
+    expect(card?.parentElement).toBe(inner)
+    expect(inner.lastElementChild).toBe(card)
+
+    root.querySelectorAll<HTMLButtonElement>('[role="radio"]')[1].click()
+    await nextTick()
+    root.querySelector<HTMLButtonElement>('.decision-submit')!.click()
+    await nextTick()
+    expect(onAnswer).toHaveBeenCalledWith('轻松慢游｜少走一些路')
+
+    root.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!.click()
+    await nextTick()
+    expect(onDismiss).toHaveBeenCalledOnce()
+  })
+
+  it('scrolls to the bottom and refreshes the rail when a question first appears', async () => {
+    messagesScrollHeight = 300
+    const prompt = ref<NeedInput | null>(null)
+    const state = longState()
+    const wrapper = defineComponent({
+      setup() {
+        return () => h(MessageList, {
+          state,
+          locked: {},
+          question: prompt.value,
+        })
+      },
+    })
+    const root = mount(wrapper, {})
+    await nextTick()
+    await nextTick()
+    const scroller = root.querySelector<HTMLElement>('.messages')!
+    expect(root.querySelector('.composer-question')).toBeNull()
+    expect(root.querySelector('.scroll-thumb')).toBeNull()
+
+    scroller.scrollTop = 0
+    messagesScrollHeight = 900
+    prompt.value = needInput()
+    await nextTick()
+    await nextTick()
+    await nextTick()
+
+    expect(root.querySelector('.composer-question')).toBeTruthy()
+    expect(scroller.scrollTop).toBe(900)
+    expect(root.querySelector('.scroll-thumb')).toBeTruthy()
   })
 })

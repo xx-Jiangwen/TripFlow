@@ -1,11 +1,22 @@
 <script setup lang="ts">
-import { PanelRightClose } from '@lucide/vue'
+import {
+  MessageSquare,
+  PanelRightClose,
+  PanelRightOpen,
+} from '@lucide/vue'
 import type { Artifact } from '../../types/chat'
 import ArtifactCard from '../cards/ArtifactCard.vue'
 
-defineProps<{ artifact: Artifact; lockedIndex?: number }>()
+withDefaults(defineProps<{
+  artifact: Artifact
+  lockedIndex?: number
+  expanded?: boolean
+}>(), {
+  expanded: false,
+})
 const emit = defineEmits<{
   close: []
+  'toggle-expand': []
   lock: [{ artifact_id: string; item_index: number }]
   map: [artifact: Artifact]
   refresh: [artifact: Artifact]
@@ -13,16 +24,30 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <aside class="artifact-panel" aria-label="结果预览">
+  <aside class="artifact-panel" :class="{ expanded }" aria-label="结果预览">
     <header>
-      <div>
+      <div class="header-copy">
         <span>RESULT PREVIEW</span>
         <h2>{{ artifact.title }}</h2>
         <p>{{ artifact.provenance?.plugin || 'TripFlow' }} · {{ artifact.renderer }}</p>
       </div>
-      <button type="button" class="icon-button" aria-label="关闭结果预览" @click="emit('close')">
-        <PanelRightClose :size="16" />
-      </button>
+      <div class="panel-actions">
+        <button
+          type="button"
+          class="panel-expand"
+          :aria-label="expanded ? '显示对话' : '展开结果预览'"
+          :aria-expanded="expanded"
+          :title="expanded ? '显示对话' : '展开'"
+          @click="emit('toggle-expand')"
+        >
+          <MessageSquare v-if="expanded" :size="15" aria-hidden="true" />
+          <PanelRightOpen v-else :size="15" aria-hidden="true" />
+          <span>{{ expanded ? '显示对话' : '展开' }}</span>
+        </button>
+        <button type="button" class="icon-button" aria-label="关闭结果预览" @click="emit('close')">
+          <PanelRightClose :size="16" />
+        </button>
+      </div>
     </header>
     <div class="artifact-panel-body">
       <ArtifactCard
@@ -48,9 +73,13 @@ const emit = defineEmits<{
   border-left: 1px solid var(--app-border-subtle);
   background: var(--app-bg-content);
 }
+.artifact-panel.expanded { width: auto; max-width: none; flex: 1 1 0; }
 header { display: flex; flex: none; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 16px 14px 12px; border-bottom: 1px solid var(--app-border-subtle); }
-header > div { min-width: 0; }
-header span { color: var(--app-brand-deep); font-size: 9px; font-weight: 600; letter-spacing: .1em; }
+.header-copy { min-width: 0; }
+.panel-actions { display: inline-flex; flex: none; align-items: center; gap: 4px; }
+.panel-expand { display: inline-flex; min-height: 30px; align-items: center; gap: 5px; padding: 0 8px; border-radius: 9px; background: transparent; color: var(--app-text-secondary); font-size: 11px; font-weight: 550; white-space: nowrap; }
+.panel-expand:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
+.header-copy > span { color: var(--app-brand-deep); font-size: 9px; font-weight: 600; letter-spacing: .1em; }
 h2 { margin: 4px 0; overflow: hidden; font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 header p { margin: 0; overflow: hidden; color: var(--app-text-tertiary); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .artifact-panel-body { min-height: 0; flex: 1; overflow-y: auto; padding: 14px; }
@@ -60,5 +89,6 @@ header p { margin: 0; overflow: hidden; color: var(--app-text-tertiary); font-si
 .panel-artifact :deep(.flight-row), .panel-artifact :deep(.hotel-row) { padding-block: 14px; }
 @media (max-width: 860px) {
   .artifact-panel { position: fixed; z-index: 70; inset: 0; width: 100%; }
+  .panel-expand { display: none; }
 }
 </style>

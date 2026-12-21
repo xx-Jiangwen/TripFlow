@@ -151,7 +151,7 @@ watch(sidebarCollapsed, (value) => {
 watch(
   [detailArtifact, mapArtifact],
   ([artifact, map]) => {
-    if (!artifact || artifact.renderer !== 'itinerary' || map) detailExpanded.value = false
+    if (!artifact || map) detailExpanded.value = false
   },
   { immediate: true },
 )
@@ -905,10 +905,7 @@ onUnmounted(() => {
             :busy="chatState.busy"
             :plugins="plugins"
             :queued="queuedMessages"
-            :question="pendingQuestion"
             @send="sendMessage"
-            @answer="answerNeedInput"
-            @dismiss="dismissNeedInput"
             @stop="stopGenerating"
             @queue-edit="editQueuedMessage"
             @queue-delete="removeQueuedMessage"
@@ -930,7 +927,10 @@ onUnmounted(() => {
             :state="chatState"
             :locked="locked"
             :user-email="user?.email || ''"
+            :question="pendingQuestion"
             @confirm="answerConfirm"
+            @answer="answerNeedInput"
+            @dismiss="dismissNeedInput"
             @auth="openPlugins"
             @lock="lockArtifact"
             @map="openArtifactMap"
@@ -962,10 +962,7 @@ onUnmounted(() => {
             :busy="chatState.busy"
             :plugins="plugins"
             :queued="queuedMessages"
-            :question="pendingQuestion"
             @send="sendMessage"
-            @answer="answerNeedInput"
-            @dismiss="dismissNeedInput"
             @stop="stopGenerating"
             @queue-edit="editQueuedMessage"
             @queue-delete="removeQueuedMessage"
@@ -989,6 +986,8 @@ onUnmounted(() => {
           v-else-if="detailArtifact && !mapArtifact"
           :artifact="detailArtifact"
           :locked-index="locked[detailArtifact.id]"
+          :expanded="detailExpanded"
+          @toggle-expand="detailExpanded = !detailExpanded"
           @close="closeDetailPanel"
           @lock="lockArtifact"
           @map="openArtifactMap"
