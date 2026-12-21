@@ -16,6 +16,7 @@ import HotelListCard from './HotelListCard.vue'
 import ItineraryCard from './ItineraryCard.vue'
 import MarkdownCard from './MarkdownCard.vue'
 import PoiListCard from './PoiListCard.vue'
+import RouteCompareCard from './RouteCompareCard.vue'
 
 const props = defineProps<{
   artifact: Artifact
@@ -117,8 +118,9 @@ function temperatureRange(day: TianyiWeatherForecast): string {
       </div>
     </header>
     <div v-show="!collapsed" class="artifact-content">
+      <RouteCompareCard v-if="kind === 'route'" :data="artifact.data || {}" />
       <FlightListCard
-        v-if="kind === 'flight' || tianyiFlights.length"
+        v-else-if="kind === 'flight' || tianyiFlights.length"
         :flights="kind === 'flight' && Array.isArray(artifact.data?.flights) ? artifact.data.flights : tianyiFlights"
         :locked-index="lockedIndex"
         @lock="(item_index) => emit('lock', { artifact_id: artifact.id, item_index })"

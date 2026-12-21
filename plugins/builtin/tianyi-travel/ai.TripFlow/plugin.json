@@ -15,6 +15,9 @@
       "summary": "text",
       "displayName": "天翼出行 · 查机票",
       "idempotent": true,
+      "cache": {
+        "ttlS": 300
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -123,6 +126,9 @@
       "summary": "text",
       "displayName": "天翼出行 · 查火车票",
       "idempotent": true,
+      "cache": {
+        "ttlS": 300
+      },
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -199,6 +205,9 @@
       "summary": "text",
       "displayName": "天翼出行 · 查酒店",
       "idempotent": true,
+      "cache": {
+        "ttlS": 300
+      },
       "inputSchema": {
         "type": "object",
         "properties": {

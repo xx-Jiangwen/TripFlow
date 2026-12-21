@@ -25,17 +25,21 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import re
+import statistics
 import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import yaml
+from pydantic import ValidationError
 
 from src.models import TripState
 from src.plugin_host.outcome import ToolOutcome, ToolStatus, failure
@@ -56,6 +60,30 @@ from .builtin_tools import (
     memory_propose,
 )
 from .resolver import parse_date_value, parse_route
+from .route_intent import parse_request as parse_route_request
+from .route_plan import (
+    Question,
+    RouteDraft,
+    RouteQueryResult,
+    apply_leg_overrides,
+    build_candidates,
+    next_question,
+    parse_answer as parse_route_answer,
+    query_plan,
+    rank,
+    route_digest,
+)
+from .route_tools import (
+    classify,
+    flight_args,
+    flight_rows,
+    hotel_args,
+    hotel_rows,
+    resolve_capabilities,
+    tianyi_train_rows,
+    tool_plugin,
+    train_args,
+)
 from .subagents import DELEGATE_SPECS, DelegateSpec, SubAgentReport, parse_report
 from .tianyi_artifact import compact_tianyi_content, tianyi_content_key
 from .travel_state import parse_day_number
@@ -74,6 +102,50 @@ logger = logging.getLogger("tripflow")
 AGENTS_CONFIG = Path(__file__).resolve().parent.parent.parent / "config" / "agents.yaml"
 _SENTINEL = object()
 _GUIDE_TOOL = "guide_search__search_guides"
+
+
+@dataclass(frozen=True)
+class _RouteQuerySpec:
+    kind: str
+    key: tuple[str, ...]
+    tool: str
+    args: dict[str, Any]
+    source: str
+    demo: bool
+    mount: str
+    refresh: bool = False
+
+
+@dataclass(frozen=True)
+class _RoutePluginBlock:
+    status: str
+    message: str
+
+
+def _route_today(context: dict[str, Any]) -> date:
+    value = context.get("today")
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    return datetime.now(ZoneInfo("Asia/Shanghai")).date()
+
+
+def _route_price(value: Any) -> int | float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return int(number) if number.is_integer() else number
 
 
 def _guide_empty_note(city: str | None = None) -> str:
@@ -1170,6 +1242,354 @@ class AgentRunner:
             return self.host.registry.skills_for(mount)
         return []
 
+    async def _mount_entries(
+        self, mount: str, user_id: str | None = None,
+    ) -> list[Any]:
+        method = getattr(self.host, "tools_for_async", None)
+        if callable(method):
+            params = inspect.signature(method).parameters
+            if "user_id" in params or any(
+                item.kind is inspect.Parameter.VAR_KEYWORD
+                for item in params.values()
+            ):
+                return list(await method(mount, user_id=user_id))
+            return list(await method(mount))
+        method = getattr(self.host, "tools_for", None)
+        if not callable(method):
+            return []
+        params = inspect.signature(method).parameters
+        if "user_id" in params or any(
+            item.kind is inspect.Parameter.VAR_KEYWORD
+            for item in params.values()
+        ):
+            return list(method(mount, user_id=user_id))
+        return list(method(mount))
+
+    async def _call_route_query(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        mount: str,
+        context: dict[str, Any],
+        refresh: bool = False,
+    ) -> ToolOutcome:
+        """Call a dependency directly so its intermediate artifacts are not emitted."""
+        params = inspect.signature(self.host.call).parameters
+        accepts_kwargs = any(
+            item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values()
+        )
+        kwargs: dict[str, Any] = {"mount": mount}
+        for key in ("user_id", "conversation_id"):
+            if key in params or accepts_kwargs:
+                kwargs[key] = context.get(key)
+        if "refresh" in params or accepts_kwargs:
+            kwargs["refresh"] = bool(refresh)
+        return await self.host.call(name, args, **kwargs)
+
+    async def _route_prefetch_call(
+        self, context: dict[str, Any],
+    ) -> dict[str, str] | None:
+        text = context.get("user_text")
+        if not isinstance(text, str) or not text.strip():
+            return None
+        constraints = parse_route_request(text, _route_today(context))
+        if constraints is None or not constraints.get("origin"):
+            return None
+        entries = await self._mount_entries("transport", context.get("user_id"))
+        if resolve_capabilities(entries) is None:
+            return None
+        return {
+            "id": f"host_route_{uuid.uuid4().hex[:12]}",
+            "name": "delegate_route_planner",
+            "arguments": json.dumps(
+                {"request": text, "constraints": constraints},
+                ensure_ascii=False,
+            ),
+        }
+
+    @staticmethod
+    def _merge_route_answer(
+        draft: RouteDraft,
+        answer: dict[str, Any],
+    ) -> tuple[RouteDraft, list[list[str]]]:
+        payload = draft.model_dump(mode="json")
+        for field in RouteDraft.model_fields:
+            if field in answer:
+                payload[field] = copy.deepcopy(answer[field])
+        payload["pending"] = None
+        payload["pending_leg"] = None
+        payload["pending_legs"] = []
+        payload["pending_hotel_keys"] = []
+        refresh_keys = [
+            list(item) for item in answer.get("refresh_keys", [])
+            if isinstance(item, (list, tuple))
+        ]
+        return RouteDraft.model_validate(payload), refresh_keys
+
+    @staticmethod
+    async def _save_route_draft(
+        context: dict[str, Any],
+        draft: RouteDraft | None,
+    ) -> None:
+        callback = context.get("save_route_draft")
+        payload = draft.model_dump(mode="json") if draft is not None else None
+        if callable(callback):
+            await callback(copy.deepcopy(payload))
+        context["route_draft"] = copy.deepcopy(payload)
+
+    async def _route_resume_call(
+        self,
+        context: dict[str, Any],
+    ) -> dict[str, str] | None:
+        raw = context.get("route_draft")
+        if not isinstance(raw, dict) or not raw.get("pending"):
+            return None
+        try:
+            draft = RouteDraft.model_validate(raw)
+        except ValidationError:
+            await self._save_route_draft(context, None)
+            return None
+        text = str(context.get("user_text") or "")
+        answer = parse_route_answer(draft, text, _route_today(context))
+        if answer is None:
+            # A reply that is not an answer to this question starts a fresh turn.
+            await self._save_route_draft(context, None)
+            return None
+        merged, refresh_keys = self._merge_route_answer(draft, answer)
+        # The planner also inherits from context["route_draft"]. Keep that
+        # in-memory value aligned with the parsed answer; persistence remains
+        # the planner's responsibility.
+        context["route_draft"] = merged.model_dump(mode="json")
+        context["route_refresh_keys"] = refresh_keys
+        return {
+            "id": f"host_route_resume_{uuid.uuid4().hex[:12]}",
+            "name": "delegate_route_planner",
+            "arguments": json.dumps(
+                {
+                    "request": text,
+                    "constraints": merged.model_dump(mode="json"),
+                },
+                ensure_ascii=False,
+            ),
+        }
+
+    @staticmethod
+    def _route_guide_result(
+        outcome: ToolOutcome,
+        city: str,
+    ) -> dict[str, Any]:
+        artifact = outcome.artifact
+        data = artifact.data if artifact is not None and isinstance(artifact.data, dict) else {}
+        raw_notes = data.get("guides")
+        notes_source = raw_notes if isinstance(raw_notes, list) else []
+        rows = [row for row in notes_source if isinstance(row, dict)]
+        status = classify(outcome, rows)
+        snapshot_date = str(data.get("snapshot_date") or "")
+        notes: list[dict[str, Any]] = []
+        if status == "ok":
+            for row in rows:
+                url = str(row.get("url") or "")
+                if not re.match(r"^https?://", url, flags=re.IGNORECASE):
+                    url = ""
+                note: dict[str, Any] = {
+                    "title": str(row.get("title") or ""),
+                    "author": str(row.get("author") or ""),
+                    "url": url,
+                    "likes": row.get("likes") if isinstance(row.get("likes"), (int, float)) else 0,
+                    "excerpt": str(row.get("snippet") or row.get("excerpt") or ""),
+                }
+                notes.append(note)
+            if not notes:
+                status = "empty"
+        mapped_status = {
+            "ok": "ok",
+            "empty": "empty",
+            "auth": "unavailable",
+            "unavailable": "unavailable",
+        }.get(status, "error")
+        return {
+            "city": city,
+            "status": mapped_status,
+            "snapshot_date": snapshot_date,
+            "notes": notes if mapped_status == "ok" else [],
+        }
+
+    async def _perform_route_query(
+        self,
+        spec: _RouteQuerySpec,
+        context: dict[str, Any],
+        plugin_blocks: dict[str, _RoutePluginBlock],
+    ) -> Any:
+        failure_message = {
+            "empty": "未查到可用结果",
+            "error": "查询失败",
+            "timeout": "查询超时",
+            "auth": "需要先连接授权",
+        }
+        try:
+            outcome = await self._call_route_query(
+                spec.tool,
+                spec.args,
+                mount=spec.mount,
+                context=context,
+                refresh=spec.refresh,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one failed query must not lose the card
+            logger.warning("[route] %s query crashed: %s", spec.kind, type(exc).__name__)
+            if spec.kind == "guide":
+                return {
+                    "city": spec.key[0],
+                    "status": "error",
+                    "snapshot_date": "",
+                    "notes": [],
+                }
+            return RouteQueryResult(
+                status="error",
+                source=spec.source,
+                demo=spec.demo,
+                message="查询异常",
+            )
+        block: _RoutePluginBlock | None = None
+        if (
+            outcome.status is ToolStatus.NEEDS_AUTH
+            or outcome.error_code == "quota_exceeded"
+        ):
+            status = "auth" if outcome.status is ToolStatus.NEEDS_AUTH else "error"
+            default_message = "需要先连接授权" if status == "auth" else "查询额度已用完"
+            block = plugin_blocks.setdefault(
+                spec.source,
+                _RoutePluginBlock(status=status, message=str(outcome.summary or default_message)),
+            )
+        if spec.kind == "guide":
+            return self._route_guide_result(outcome, spec.key[0])
+
+        if spec.kind == "flight":
+            rows = flight_rows(outcome, spec.tool)
+        elif spec.kind == "train":
+            rows = tianyi_train_rows(outcome)
+        else:
+            rows = hotel_rows(outcome, spec.tool)
+        status = classify(outcome, rows)
+        artifact = outcome.artifact
+        provenance = artifact.provenance if artifact is not None else {}
+        demo = spec.demo or bool(provenance.get("demo"))
+        cached = bool(provenance.get("cached"))
+        source = str(provenance.get("plugin") or spec.source)
+        if status != "ok":
+            if block is not None:
+                message = block.message
+            elif status == "empty":
+                message = {
+                    "flight": "未查到航班",
+                    "train": "未查到火车",
+                    "hotel": "未查到酒店",
+                }.get(spec.kind, "未查到结果")
+            else:
+                message = failure_message.get(status, "查询失败")
+            return RouteQueryResult(
+                status=status,
+                source=source,
+                demo=demo,
+                cached=cached,
+                message=message,
+            )
+
+        if spec.kind in {"flight", "train"}:
+            priced = [
+                (price, row)
+                for row in rows
+                if isinstance(row, dict)
+                and (price := _route_price(row.get("price_cny"))) is not None
+            ]
+            if not priced:
+                return RouteQueryResult(
+                    status="empty",
+                    source=source,
+                    demo=demo,
+                    cached=cached,
+                    message=(
+                        "查询结果未提供有效火车票价"
+                        if spec.kind == "train"
+                        else "查询结果未提供有效经济舱价格"
+                    ),
+                )
+            price, row = min(priced, key=lambda item: item[0])
+            return RouteQueryResult(
+                status="ok",
+                price_cny=price,
+                carrier=str(row.get("airline") or row.get("carrier") or ""),
+                dep_time=str(row.get("depart") or row.get("dep_time") or ""),
+                arr_time=str(row.get("arrive") or row.get("arr_time") or ""),
+                dep_place=str(row.get("origin") or row.get("dep_place") or ""),
+                arr_place=str(row.get("dest") or row.get("arr_place") or ""),
+                duration_min=row.get("duration_min"),
+                url=str(row.get("link") or row.get("url") or ""),
+                source=source,
+                demo=demo,
+                cached=cached,
+            )
+
+        priced_hotels = [
+            (price, row)
+            for row in rows
+            if isinstance(row, dict)
+            and (price := _route_price(row.get("price_cny_per_night"))) is not None
+        ][:6]
+        if not priced_hotels:
+            return RouteQueryResult(
+                status="empty",
+                source=source,
+                demo=demo,
+                cached=cached,
+                message="查询结果未提供有效每晚价格",
+            )
+        median = statistics.median(price for price, _ in priced_hotels)
+        public_hotels = []
+        for _, row in priced_hotels:
+            item = {
+                "name": str(row.get("name") or ""),
+                "price_cny_per_night": _route_price(row.get("price_cny_per_night")),
+                "area": str(row.get("area") or ""),
+                "url": str(row.get("link") or row.get("url") or ""),
+            }
+            for source_key, target_key in (
+                ("rating", "rating"),
+                ("star", "star"),
+            ):
+                if row.get(source_key) is not None:
+                    item[target_key] = row[source_key]
+            public_hotels.append(item)
+        return RouteQueryResult(
+            status="ok",
+            price_cny=int(median) if float(median).is_integer() else median,
+            hotels=public_hotels,
+            source=source,
+            demo=demo,
+            cached=cached,
+        )
+
+    @staticmethod
+    def _blocked_route_result(
+        spec: _RouteQuerySpec,
+        block: _RoutePluginBlock,
+    ) -> Any:
+        if spec.kind == "guide":
+            return {
+                "city": spec.key[0],
+                "status": "unavailable" if block.status == "auth" else "error",
+                "snapshot_date": "",
+                "notes": [],
+            }
+        return RouteQueryResult(
+            status="auth" if block.status == "auth" else "error",
+            source=spec.source,
+            demo=spec.demo,
+            message=block.message,
+        )
+
     async def available_delegates(
         self, user_id: str | None = None,
     ) -> list[DelegateSpec]:
@@ -1177,6 +1597,11 @@ class AgentRunner:
         for spec in DELEGATE_SPECS.values():
             if spec.target == "trip_planner":
                 out.append(spec)
+                continue
+            if spec.target == "route_planner":
+                entries = await self._mount_entries("transport", user_id)
+                if resolve_capabilities(entries) is not None:
+                    out.append(spec)
                 continue
             if hasattr(self.host, "tools_for_async"):
                 tools = await self.host.tools_for_async(spec.target, user_id=user_id)
@@ -1190,8 +1615,15 @@ class AgentRunner:
 
     @staticmethod
     def _has_artifact_context(messages: list[dict], context: dict[str, Any]) -> bool:
+        serializable_context = {
+            key: value for key, value in context.items()
+            if not callable(value)
+        }
         try:
-            serialized = json.dumps({"messages": messages, "context": context}, ensure_ascii=False)
+            serialized = json.dumps(
+                {"messages": messages, "context": serializable_context},
+                ensure_ascii=False,
+            )
         except (TypeError, ValueError):
             return False
         return "[artifact:" in serialized or "artifact_id=" in serialized
@@ -1344,7 +1776,14 @@ class AgentRunner:
         messages = [
             {"role": "system", "content": system},
             {"role": "user", "content": json.dumps(
-                {"task": task, "context": given_context, "session_context": context},
+                {
+                    "task": task,
+                    "context": given_context,
+                    "session_context": {
+                        key: value for key, value in context.items()
+                        if not callable(value)
+                    },
+                },
                 ensure_ascii=False,
             )},
         ]
@@ -1635,6 +2074,792 @@ class AgentRunner:
         ])
         return out, emitted
 
+    async def _run_route_planner(
+        self,
+        spec: DelegateSpec,
+        args: dict[str, Any],
+        context: dict[str, Any],
+        parent_call_id: str,
+        *,
+        deadline: float | None = None,
+    ) -> tuple[ToolOutcome, list[ev.AgentEvent]]:
+        started = time.monotonic()
+        cfg = AgentConfig.load("route_planner")
+        emitted: list[ev.AgentEvent] = []
+        today = _route_today(context)
+        steps: list[dict[str, Any]] = [
+            {"step": 0, "name": "确认行程", "desc": "正在确认行程", "status": "active"},
+            {"step": 1, "name": "查询机票", "desc": "等待查询", "status": "pending"},
+            {"step": 2, "name": "查询酒店", "desc": "等待查询", "status": "pending"},
+            {"step": 3, "name": "查询攻略", "desc": "等待查询", "status": "pending"},
+            {"step": 4, "name": "汇总排序", "desc": "等待汇总", "status": "pending"},
+        ]
+        last_published: str | None = None
+
+        def publish_steps() -> None:
+            nonlocal last_published
+            snapshot = json.dumps(steps, ensure_ascii=False, sort_keys=True)
+            if snapshot == last_published:
+                return
+            last_published = snapshot
+            emitted.append((
+                ev.PROGRESS,
+                {"call_id": parent_call_id, "steps": copy.deepcopy(steps)},
+            ))
+
+        publish_steps()
+        supplied = args.get(spec.context_name)
+        if supplied is None:
+            supplied = {}
+        if not isinstance(supplied, dict):
+            return failure(
+                ToolStatus.ERROR,
+                "路线比较的 constraints 必须是对象",
+                code="bad_arguments",
+                duration_ms=_elapsed_ms(started),
+            ), emitted
+
+        raw_constraints: dict[str, Any] = {}
+        parsed = parse_route_request(str(context.get("user_text") or ""), today)
+        if isinstance(parsed, dict):
+            raw_constraints.update({
+                key: value for key, value in parsed.items() if value is not None
+            })
+        raw_constraints.update({
+            key: value
+            for key, value in supplied.items()
+            if key in RouteDraft.model_fields and value is not None
+        })
+
+        inherited = context.get("route_draft")
+        if isinstance(inherited, dict):
+            def normalized_identity(value: dict[str, Any]) -> tuple[str | None, frozenset[str]]:
+                origin = value.get("origin")
+                if isinstance(origin, str):
+                    origin = origin.strip().removesuffix("市").strip()
+                else:
+                    origin = None
+                destinations = value.get("destinations")
+                cities = frozenset(
+                    city.strip().removesuffix("市").strip()
+                    for city in destinations
+                    if isinstance(city, str) and city.strip()
+                ) if isinstance(destinations, list) else frozenset()
+                return origin, cities
+
+            current_identity = normalized_identity(raw_constraints)
+            stored_identity = normalized_identity(inherited)
+            if (
+                current_identity[0]
+                and current_identity[1]
+                and current_identity == stored_identity
+            ):
+                for key in (
+                    "origin", "destinations", "days_total", "start_date",
+                    "days_per_city", "order", "return_to_origin", "travelers",
+                    "leg_overrides", "pending", "pending_leg", "pending_legs",
+                    "pending_hotel_keys", "asked_legs", "many_legs_asked",
+                    "hotel_question_asked", "suppress_missing_questions",
+                ):
+                    if raw_constraints.get(key) is None and inherited.get(key) is not None:
+                        raw_constraints[key] = copy.deepcopy(inherited[key])
+
+        draft: RouteDraft | None = None
+        validation_error: ValidationError | None = None
+        try:
+            draft = RouteDraft.model_validate(raw_constraints)
+        except ValidationError as first_error:
+            cleaned = copy.deepcopy(raw_constraints)
+            for error in first_error.errors():
+                loc = error.get("loc") or ()
+                field = (
+                    str(loc[0])
+                    if loc and loc[0] != "__root__"
+                    else "days_per_city"
+                )
+                cleaned.pop(field, None)
+            try:
+                draft = RouteDraft.model_validate(cleaned)
+            except ValidationError as second_error:
+                validation_error = second_error
+        if draft is None:
+            steps[0]["desc"] = "行程约束不合法"
+            steps[0]["status"] = "done"
+            publish_steps()
+            logger.info(
+                "[route] invalid constraints after validation retry: %s",
+                type(validation_error).__name__,
+            )
+            return failure(
+                ToolStatus.ERROR,
+                "路线比较约束不合法，请检查出发地、目的地、日期和天数分配",
+                code="bad_arguments",
+                duration_ms=_elapsed_ms(started),
+            ), emitted
+
+        question = next_question(draft, today)
+        if question is not None:
+            draft.pending = question.kind
+            draft.pending_leg = None
+            draft.pending_legs = []
+            draft.pending_hotel_keys = []
+            steps[0]["desc"] = "需要补充行程信息"
+            steps[0]["status"] = "done"
+            publish_steps()
+            report = SubAgentReport(
+                status="NEED_INPUT",
+                summary=question.question,
+                need_input={
+                    "question": question.question,
+                    "options": question.options,
+                    "field": f"route_{question.kind}",
+                },
+            )
+            out = self._delegate_outcome(report)
+            out.duration_ms = _elapsed_ms(started)
+            out.extra["route_draft"] = draft.model_dump(mode="json")
+            await self._save_route_draft(context, draft)
+            return out, emitted
+
+        draft.pending = None
+        draft.pending_leg = None
+        draft.pending_legs = []
+        draft.pending_hotel_keys = []
+        candidates = apply_leg_overrides(
+            build_candidates(draft),
+            draft.leg_overrides,
+        )
+        if not candidates:
+            steps[0]["desc"] = "无法生成候选路线"
+            steps[0]["status"] = "done"
+            publish_steps()
+            return failure(
+                ToolStatus.ERROR,
+                "无法生成候选路线，请检查出发地、目的地和游玩顺序",
+                code="no_routes",
+                duration_ms=_elapsed_ms(started),
+            ), emitted
+        query_candidates = [candidate for candidate in candidates if not candidate.dropped]
+        plan = query_plan(query_candidates)
+        refresh_keys = {
+            tuple(item)
+            for item in context.get("route_refresh_keys", [])
+            if isinstance(item, (list, tuple))
+        }
+        transport_entries = await self._mount_entries("transport", context.get("user_id"))
+        capabilities = resolve_capabilities(transport_entries)
+        if capabilities is None:
+            steps[0]["desc"] = "没有可用的机票查询插件"
+            steps[0]["status"] = "done"
+            publish_steps()
+            return failure(
+                ToolStatus.ERROR,
+                "没有可用的机票查询插件",
+                code="no_flight_tool",
+                duration_ms=_elapsed_ms(started),
+            ), emitted
+
+        research_entries = await self._mount_entries("research", context.get("user_id"))
+        guide_available = any(
+            str(getattr(entry, "name", entry) if not isinstance(entry, dict) else entry.get("name") or "")
+            == _GUIDE_TOOL
+            for entry in research_entries
+        )
+        steps[0]["desc"] = (
+            f"已确认 {len(candidates)} 条候选路线、{draft.days_total - (1 if draft.return_to_origin else 0)} 晚"
+        )
+        steps[0]["status"] = "done"
+
+        specs: list[_RouteQuerySpec] = []
+        flight_source = tool_plugin(capabilities.flight)
+        for origin, dest, travel_date in plan.flights:
+            leg_key = f"{origin}-{dest}-{travel_date}"
+            override = (draft.leg_overrides or {}).get(leg_key)
+            if (
+                isinstance(override, dict)
+                and override.get("mode") in {"train", "user"}
+            ):
+                continue
+            specs.append(_RouteQuerySpec(
+                kind="flight",
+                key=(origin, dest, travel_date),
+                tool=capabilities.flight,
+                args=flight_args(
+                    capabilities.flight,
+                    {"origin": origin, "dest": dest, "date": travel_date},
+                ),
+                source=flight_source,
+                demo=flight_source == "flight-hotel-mock",
+                mount="transport",
+                refresh=("flight", origin, dest, travel_date) in refresh_keys,
+            ))
+
+        results: dict[Any, Any] = {}
+        if capabilities.hotel:
+            hotel_source = tool_plugin(capabilities.hotel)
+            for city, checkin, checkout in plan.hotels:
+                specs.append(_RouteQuerySpec(
+                    kind="hotel",
+                    key=(city, checkin, checkout),
+                    tool=capabilities.hotel,
+                    args=hotel_args(
+                        capabilities.hotel,
+                        {"city": city, "checkin": checkin, "checkout": checkout},
+                    ),
+                    source=hotel_source,
+                    demo=hotel_source == "flight-hotel-mock",
+                    mount="transport",
+                    refresh=("hotel", city, checkin, checkout) in refresh_keys,
+                ))
+        else:
+            for key in plan.hotels:
+                results[key] = RouteQueryResult(
+                    status="error",
+                    message="没有可用的酒店查询插件",
+                )
+
+        guide_results: dict[str, dict[str, Any]] = {
+            city: {
+                "city": city,
+                "status": "unavailable",
+                "snapshot_date": "",
+                "notes": [],
+            }
+            for city in draft.destinations
+        }
+        if guide_available:
+            for city in draft.destinations:
+                specs.append(_RouteQuerySpec(
+                    kind="guide",
+                    key=(city,),
+                    tool=_GUIDE_TOOL,
+                    args={"city": city},
+                    source="guide-search",
+                    demo=False,
+                    mount="research",
+                ))
+
+        totals = {
+            kind: sum(spec.kind == kind for spec in specs)
+            for kind in ("flight", "hotel", "guide")
+        }
+        completed = {kind: 0 for kind in totals}
+        failed = {kind: 0 for kind in totals}
+
+        def refresh_query_steps() -> None:
+            for index, kind in ((1, "flight"), (2, "hotel"), (3, "guide")):
+                total = totals[kind]
+                if kind == "hotel" and not capabilities.hotel:
+                    steps[index]["status"] = "done"
+                    steps[index]["desc"] = "无可用酒店查询插件"
+                elif total == 0:
+                    steps[index]["status"] = "done"
+                    steps[index]["desc"] = (
+                        "无可用攻略查询插件" if kind == "guide" else "无需查询"
+                    )
+                elif completed[kind] < total:
+                    steps[index]["status"] = "active"
+                    steps[index]["desc"] = f"已查 {completed[kind]}/{total}"
+                else:
+                    steps[index]["status"] = "done"
+                    desc = f"已查 {completed[kind]}/{total}"
+                    if failed[kind]:
+                        desc += f"，失败 {failed[kind]}"
+                    steps[index]["desc"] = desc
+            if steps[4]["status"] == "pending":
+                steps[4]["desc"] = "等待所有查询返回"
+
+        refresh_query_steps()
+        publish_steps()
+
+        semaphore = asyncio.Semaphore(
+            min(4, max(1, int(cfg.max_parallel_tool_calls))),
+        )
+        plugin_blocks: dict[str, _RoutePluginBlock] = {}
+
+        async def guarded(spec_item: _RouteQuerySpec) -> tuple[_RouteQuerySpec, Any]:
+            async with semaphore:
+                block = plugin_blocks.get(spec_item.source)
+                if block is not None:
+                    return spec_item, self._blocked_route_result(spec_item, block)
+                return spec_item, await self._perform_route_query(
+                    spec_item, context, plugin_blocks,
+                )
+
+        task_specs = {
+            asyncio.create_task(guarded(spec_item)): spec_item
+            for spec_item in specs
+        }
+        active = set(task_specs)
+        cutoff = started + float(cfg.turn_deadline_s)
+        if deadline is not None:
+            cutoff = min(cutoff, float(deadline))
+        processed: set[tuple[str, tuple[str, ...]]] = set()
+
+        def accept_result(spec_item: _RouteQuerySpec, result: Any) -> None:
+            marker = (spec_item.kind, spec_item.key)
+            if marker in processed:
+                return
+            processed.add(marker)
+            completed.setdefault(spec_item.kind, 0)
+            failed.setdefault(spec_item.kind, 0)
+            completed[spec_item.kind] += 1
+            status = result.get("status") if isinstance(result, dict) else getattr(result, "status", "error")
+            if status != "ok":
+                failed[spec_item.kind] += 1
+            if spec_item.kind == "guide":
+                guide_results[spec_item.key[0]] = result
+            else:
+                results[spec_item.key] = result
+
+        try:
+            while active:
+                remaining = cutoff - time.monotonic()
+                if remaining <= 0:
+                    break
+                done, active = await asyncio.wait(
+                    active,
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    break
+                for task in done:
+                    spec_item = task_specs[task]
+                    try:
+                        _, result = task.result()
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("[route] query worker failed: %s", type(exc).__name__)
+                        if spec_item.kind == "guide":
+                            result = {
+                                "city": spec_item.key[0],
+                                "status": "error",
+                                "snapshot_date": "",
+                                "notes": [],
+                            }
+                        else:
+                            result = RouteQueryResult(
+                                status="error",
+                                source=spec_item.source,
+                                demo=spec_item.demo,
+                                message="查询异常",
+                            )
+                    accept_result(spec_item, result)
+                    refresh_query_steps()
+                    publish_steps()
+        except asyncio.CancelledError:
+            for task in task_specs:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*task_specs, return_exceptions=True)
+            raise
+
+        if active:
+            for task in active:
+                task.cancel()
+            await asyncio.gather(*active, return_exceptions=True)
+            for task, spec_item in task_specs.items():
+                marker = (spec_item.kind, spec_item.key)
+                if marker in processed:
+                    continue
+                if spec_item.kind == "guide":
+                    timed_out: Any = {
+                        "city": spec_item.key[0],
+                        "status": "error",
+                        "snapshot_date": "",
+                        "notes": [],
+                    }
+                else:
+                    timed_out = RouteQueryResult(
+                        status="timeout",
+                        source=spec_item.source,
+                        demo=spec_item.demo,
+                        message="查询超时",
+                    )
+                accept_result(spec_item, timed_out)
+
+        # Missing flights may still have a usable train fallback. Query only
+        # those legs (plus legs the user explicitly chose to switch to train),
+        # after the normal flight/hotel wave so healthy routes never pay for it.
+        train_specs: list[_RouteQuerySpec] = []
+        if capabilities.train:
+            for origin, dest, travel_date in plan.flights:
+                key = (origin, dest, travel_date)
+                flight_result = results.get(key)
+                flight_status = (
+                    flight_result.get("status")
+                    if isinstance(flight_result, dict)
+                    else getattr(flight_result, "status", "empty")
+                )
+                override = (draft.leg_overrides or {}).get("-".join(key))
+                override_mode = (
+                    override.get("mode")
+                    if isinstance(override, dict)
+                    else None
+                )
+                if override_mode == "user":
+                    continue
+                wants_train = (
+                    override_mode == "train"
+                )
+                if flight_status == "ok" and not wants_train:
+                    continue
+                source = tool_plugin(capabilities.train)
+                train_specs.append(_RouteQuerySpec(
+                    kind="train",
+                    key=("train", origin, dest, travel_date),
+                    tool=capabilities.train,
+                    args=train_args(
+                        capabilities.train,
+                        {"origin": origin, "dest": dest, "date": travel_date},
+                    ),
+                    source=source,
+                    demo=source == "flight-hotel-mock",
+                    mount="transport",
+                    refresh=("train", origin, dest, travel_date) in refresh_keys,
+                ))
+        if train_specs:
+            task_specs = {
+                asyncio.create_task(guarded(spec_item)): spec_item
+                for spec_item in train_specs
+            }
+            active = set(task_specs)
+            try:
+                while active:
+                    remaining = cutoff - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    done, active = await asyncio.wait(
+                        active,
+                        timeout=remaining,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        break
+                    for task in done:
+                        spec_item = task_specs[task]
+                        try:
+                            _, result = task.result()
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "[route] train query worker failed: %s",
+                                type(exc).__name__,
+                            )
+                            result = RouteQueryResult(
+                                status="error",
+                                source=spec_item.source,
+                                demo=spec_item.demo,
+                                message="查询异常",
+                            )
+                        accept_result(spec_item, result)
+            except asyncio.CancelledError:
+                for task in task_specs:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*task_specs, return_exceptions=True)
+                raise
+            if active:
+                for task in active:
+                    task.cancel()
+                await asyncio.gather(*active, return_exceptions=True)
+                for task, spec_item in task_specs.items():
+                    if (spec_item.kind, spec_item.key) in processed:
+                        continue
+                    accept_result(spec_item, RouteQueryResult(
+                        status="timeout",
+                        source=spec_item.source,
+                        demo=spec_item.demo,
+                        message="查询超时",
+                    ))
+        refresh_query_steps()
+        steps[4]["desc"] = "正在汇总参考价并排序"
+        steps[4]["status"] = "active"
+        publish_steps()
+
+        ranked = rank(candidates, results)
+        guides = [guide_results[city] for city in draft.destinations]
+        if ranked:
+            steps[4]["desc"] = f"已汇总 {len(ranked)} 条路线，参考价已生成"
+        else:
+            steps[4]["desc"] = "没有可展示的路线"
+        steps[4]["status"] = "done"
+        publish_steps()
+
+        question: Question | None = None
+        missing_legs: dict[str, Any] = {}
+        missing_stays: dict[tuple[str, str, str], Any] = {}
+        for route in ranked:
+            for leg in route.legs:
+                if leg.status != "ok":
+                    missing_legs.setdefault(leg.key, leg)
+            for stay in route.stays:
+                if stay.nights > 0 and stay.status != "ok":
+                    missing_stays.setdefault(
+                        (stay.city, stay.checkin, stay.checkout),
+                        stay,
+                    )
+        auth_failed = any(
+            item.status == "auth"
+            for item in [*missing_legs.values(), *missing_stays.values()]
+        ) or any(
+            (
+                item.get("status")
+                if isinstance(item, dict)
+                else getattr(item, "status", None)
+            ) == "auth"
+            for item in results.values()
+        )
+
+        def route_day(value: str) -> str:
+            try:
+                parsed = date.fromisoformat(value)
+            except ValueError:
+                return value
+            return f"{parsed.month}月{parsed.day}日"
+
+        def train_description(leg: Any) -> str:
+            if not capabilities.train:
+                return ""
+            result = results.get(("train", leg.origin, leg.dest, leg.date))
+            status = (
+                result.get("status")
+                if isinstance(result, dict)
+                else getattr(result, "status", "empty")
+            )
+            price = _route_price(
+                result.get("price_cny")
+                if isinstance(result, dict)
+                else getattr(result, "price_cny", None)
+            )
+            if status != "ok" or price is None:
+                return "改用火车｜暂未查到火车"
+            duration = (
+                result.get("duration_min")
+                if isinstance(result, dict)
+                else getattr(result, "duration_min", None)
+            )
+            detail = f"¥{int(price) if float(price).is_integer() else price}"
+            if isinstance(duration, (int, float)) and duration > 0:
+                minutes = int(duration)
+                hours, rest = divmod(minutes, 60)
+                if hours and rest:
+                    detail += f" · {hours} 小时 {rest} 分钟"
+                elif hours:
+                    detail += f" · {hours} 小时"
+                else:
+                    detail += f" · {rest} 分钟"
+            return f"改用火车｜{detail}"
+
+        if not auth_failed and not draft.suppress_missing_questions:
+            keys = list(missing_legs)
+            if len(keys) > 3:
+                if not draft.many_legs_asked:
+                    draft.many_legs_asked = True
+                    draft.pending = "leg"
+                    draft.pending_leg = None
+                    draft.pending_legs = keys
+                    reasons = list(dict.fromkeys({
+                        "timeout": "超时",
+                        "error": "查询失败",
+                        "empty": "没查到",
+                    }.get(missing_legs[key].status, missing_legs[key].status) for key in keys))
+                    options = []
+                    if capabilities.train:
+                        options.append("全部改用火车｜逐段查火车")
+                    options.extend([
+                        "稍后重试｜只重查缺失的航段",
+                        "先看已有结果｜不再询问",
+                    ])
+                    question = Question(
+                        kind="leg",
+                        question=(
+                            f"有 {len(keys)} 个航段没查到"
+                            f"（原因：{'、'.join(reasons)}），要怎么处理？"
+                        ),
+                        options=options,
+                    )
+            elif keys and not draft.many_legs_asked and len(draft.asked_legs) < 3:
+                key = next(
+                    (item for item in keys if item not in draft.asked_legs),
+                    None,
+                )
+                if key is not None:
+                    leg = missing_legs[key]
+                    affected = sum(
+                        1 for route in ranked
+                        if any(item.key == key and item.status != "ok" for item in route.legs)
+                    )
+                    status = leg.status
+                    date_label = route_day(leg.date)
+                    if status == "empty":
+                        prompt = (
+                            f"{date_label} {leg.origin}→{leg.dest} 没查到航班。"
+                        )
+                        if capabilities.train:
+                            prompt += "要改用火车、放弃，还是直接输入这一段的价格？"
+                        else:
+                            prompt += "要放弃，还是直接输入这一段的价格？"
+                    else:
+                        reason = "超时" if status == "timeout" else "查询失败"
+                        prompt = (
+                            f"{date_label} {leg.origin}→{leg.dest} "
+                            f"查询失败（{reason}）。"
+                        )
+                        if capabilities.train:
+                            prompt += (
+                                "要稍后重试、改用火车、放弃，还是直接输入这一段的价格？"
+                            )
+                        else:
+                            prompt += "要稍后重试、放弃，还是直接输入这一段的价格？"
+                    options = []
+                    if status != "empty":
+                        options.append("稍后重试｜只重查这一段")
+                    if capabilities.train:
+                        options.append(train_description(leg))
+                    options.append(
+                        f"放弃含这一段的路线｜共有 {affected} 条"
+                    )
+                    draft.asked_legs.append(key)
+                    draft.pending = "leg"
+                    draft.pending_leg = key
+                    draft.pending_legs = [key]
+                    question = Question(kind="leg", question=prompt, options=options)
+
+            if question is None and missing_stays and not draft.hotel_question_asked:
+                hotel_keys = [list(key) for key in missing_stays]
+                cities = list(dict.fromkeys(key[0] for key in hotel_keys))
+                draft.hotel_question_asked = True
+                draft.pending = "hotel"
+                draft.pending_leg = None
+                draft.pending_legs = []
+                draft.pending_hotel_keys = hotel_keys
+                question = Question(
+                    kind="hotel",
+                    question=f"有 {len(cities)} 个城市的酒店没查到，要怎么处理？",
+                    options=[
+                        "稍后重试｜只重查缺失的酒店",
+                        "先看已有结果｜不再询问",
+                    ],
+                )
+        if question is None:
+            draft.pending = None
+            draft.pending_leg = None
+            draft.pending_legs = []
+            draft.pending_hotel_keys = []
+
+        start = draft.start_date
+        assert start is not None
+        total_days = int(draft.days_total or 0)
+        request_payload = {
+            "origin": draft.origin,
+            "destinations": list(draft.destinations or []),
+            "days_total": total_days,
+            "start_date": start.isoformat(),
+            "end_date": (start + timedelta(days=max(0, total_days - 1))).isoformat(),
+            "nights": total_days - (1 if draft.return_to_origin else 0),
+            "days_per_city": dict(zip(
+                draft.destinations or [],
+                draft.days_per_city or [],
+                strict=True,
+            )),
+            "return_to_origin": draft.return_to_origin,
+            "travelers": draft.travelers,
+            "rooms": math.ceil(draft.travelers / 2),
+        }
+        route_payload = [
+            item.model_dump(exclude={
+                "dropped", "travelers", "rooms", "return_to_origin",
+            })
+            for item in ranked
+        ]
+        transport_results = list(results.values())
+        failed_count = sum(
+            1 for item in transport_results
+            if item is None
+            or (item.get("status") if isinstance(item, dict) else getattr(item, "status", "")) != "ok"
+        )
+        all_specs = [*specs, *train_specs]
+        sources = list(dict.fromkeys(spec_item.source for spec_item in all_specs))
+        demo = any(spec_item.demo for spec_item in all_specs) or any(
+            bool(getattr(item, "demo", False))
+            for item in results.values()
+        )
+        data = {
+            "request": request_payload,
+            "routes": route_payload,
+            "guides": guides,
+            "stats": {
+                "flight_queries": len(plan.flights),
+                "hotel_queries": len(plan.hotels),
+                "train_queries": len(train_specs),
+                "failed": failed_count,
+                "dropped_routes": len(candidates) - len(ranked),
+                "elapsed_ms": _elapsed_ms(started),
+            },
+            "generated_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds"),
+            "notes": [
+                "价格为参考价，实时变动，以预订链接页为准。",
+                "酒店参考价取返回列表每晚价的中位数。",
+            ],
+        }
+        artifact = __import__("src.plugin_host.outcome", fromlist=["Artifact"]).Artifact(
+            id=new_artifact_id(),
+            renderer="route-compare",
+            title="多城市路线参考价",
+            data=data,
+            provenance={
+                "plugin": "route_planner",
+                "tool": "compare_routes",
+                "demo": demo,
+                "fallback": False,
+                "sources": sources,
+            },
+        )
+        digest = route_digest(draft, ranked, guides)
+        if auth_failed:
+            digest += "\n天翼出行鉴权失败，请更新天翼出行的 Key 后重试；本轮不再查询。"
+        complete = sum(1 for item in ranked if item.complete)
+        summary = f"已比较 {len(ranked)} 条路线，其中 {complete} 条价格完整"
+        if ranked:
+            summary += f"，当前第 1 条为 {'→'.join(ranked[0].order)}"
+        if question is not None:
+            report = SubAgentReport(
+                status="NEED_INPUT",
+                summary=question.question,
+                artifacts=[artifact.id],
+                need_input={
+                    "question": question.question,
+                    "options": question.options,
+                    "field": f"route_{question.kind}",
+                },
+            )
+        else:
+            report = SubAgentReport(
+                status="PARTIAL" if any(not item.complete for item in ranked) else "OK",
+                summary=summary[:500],
+                artifacts=[artifact.id],
+            )
+        out = self._delegate_outcome(report)
+        out.duration_ms = _elapsed_ms(started)
+        out.artifact = artifact
+        out.content = digest
+        out.extra["artifact_already_emitted"] = True
+        out.extra["route_draft"] = draft.model_dump(mode="json")
+        await self._save_route_draft(context, draft)
+        emitted.append((
+            ev.ARTIFACT,
+            {
+                **artifact.to_event(),
+                "call_id": parent_call_id,
+                "parent_call_id": parent_call_id,
+            },
+        ))
+        return out, emitted
+
     async def _execute(self, call: dict[str, str], blocked: dict[str, ToolOutcome],
                        empty_cache: dict[tuple[str, str], ToolOutcome],
                        blocked_plugins: dict[str, ToolOutcome],
@@ -1868,6 +3093,10 @@ class AgentRunner:
             try:
                 if spec.target == "trip_planner":
                     outcome, nested = await self._run_trip_planner(
+                        spec, args, context, call["id"], deadline=deadline,
+                    )
+                elif spec.target == "route_planner":
+                    outcome, nested = await self._run_route_planner(
                         spec, args, context, call["id"], deadline=deadline,
                     )
                 else:
@@ -2372,7 +3601,15 @@ class AgentRunner:
         try:
             step = 0
             prefetched = False
-            if (
+            prefetch_call: dict[str, str] | None = None
+            route_resume_call = (
+                await self._route_resume_call(context)
+                if self.mount == "main" and agent_name == "main"
+                else None
+            )
+            if route_resume_call is not None:
+                prefetch_call = route_resume_call
+            elif (
                 self.mount == "main"
                 and agent_name == "main"
                 and isinstance(context.get("planner_snapshot"), dict)
@@ -2382,12 +3619,15 @@ class AgentRunner:
                     "request": snapshot.get("request") or "",
                     "constraints": snapshot.get("constraints") or {},
                 }
-                planner_call = {
+                prefetch_call = {
                     "id": f"host_planner_{uuid.uuid4().hex[:12]}",
                     "name": "delegate_trip_planner",
                     "arguments": json.dumps(planner_args, ensure_ascii=False),
                 }
-                async for item in run_tool_calls([planner_call]):
+            elif self.mount == "main" and agent_name == "main":
+                prefetch_call = await self._route_prefetch_call(context)
+            if prefetch_call is not None:
+                async for item in run_tool_calls([prefetch_call]):
                     yield item
                 prefetched = True
             while immediate is None and not stop_after_batch:

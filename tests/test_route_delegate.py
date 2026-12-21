@@ -1,0 +1,805 @@
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import date, datetime
+from types import SimpleNamespace
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pytest
+from pydantic import ValidationError
+
+from src.agent import loop as loop_module
+from src.agent.loop import AgentConfig, AgentRunner
+from src.agent.route_tools import (
+    classify,
+    flight_args,
+    hotel_args,
+    resolve_capabilities,
+    tianyi_train_rows,
+    train_args,
+)
+from src.agent.subagents import DELEGATE_SPECS
+from src.agent.transcript import TurnRecorder
+from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus, failure
+from tests.agent_fakes import ScriptedLLM
+
+MOCK_FLIGHT = "flight_hotel_mock__search_flights"
+MOCK_HOTEL = "flight_hotel_mock__search_hotels"
+TIANYI_FLIGHT = "tianyi_travel__check_flight"
+TIANYI_HOTEL = "tianyi_travel__check_hotel"
+PLAN_TIANYI_FLIGHT = "tianyi-travel__check_flight"
+PLAN_MOCK_FLIGHT = "flight-hotel-mock__search_flights"
+GUIDE = "guide_search__search_guides"
+
+
+def _entry(name: str) -> SimpleNamespace:
+    plugin = name.split("__", 1)[0]
+
+    def schema() -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {"name": name, "parameters": {"type": "object"}},
+        }
+
+    return SimpleNamespace(
+        name=name,
+        plugin=plugin,
+        display_name=name,
+        spec=SimpleNamespace(idempotent=True),
+        openai_schema=schema,
+    )
+
+
+def _flight_price(origin: str, dest: str) -> int:
+    return 300 + 10 * (len(origin) + len(dest))
+
+
+def _hotel_price(city: str) -> int:
+    return {"北京": 500, "上海": 400, "广州": 300}.get(city, 350)
+
+
+class RouteHost:
+    def __init__(
+        self,
+        *,
+        flights: bool = True,
+        hotels: bool = True,
+        delay: float = 0,
+        first_plugin_failure: str | None = None,
+    ):
+        self.flights = flights
+        self.hotels = hotels
+        self.delay = delay
+        self.first_plugin_failure = first_plugin_failure
+        self._first_failure_sent = False
+        self.calls: list[tuple[str, dict[str, Any], str]] = []
+        self.active = 0
+        self.peak = 0
+        self.overrides: dict[tuple[Any, ...], ToolStatus] = {}
+        self.empty_guides: set[str] = set()
+
+    async def tools_for_async(self, mount: str, user_id: str | None = None):
+        if mount == "main":
+            return []
+        if mount == "research":
+            return [_entry(GUIDE)]
+        names = []
+        if self.flights:
+            names.append(MOCK_FLIGHT)
+        if self.hotels:
+            names.append(MOCK_HOTEL)
+        return [_entry(name) for name in names]
+
+    def entry(self, name: str):
+        return _entry(name) if "__" in name else None
+
+    async def call(self, name: str, args: dict[str, Any], *, mount: str, **kwargs):
+        self.calls.append((name, dict(args), mount))
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        try:
+            if self.delay:
+                await asyncio.sleep(self.delay)
+        finally:
+            self.active -= 1
+        if (
+            self.first_plugin_failure
+            and not self._first_failure_sent
+            and name in {MOCK_FLIGHT, MOCK_HOTEL}
+        ):
+            self._first_failure_sent = True
+            if self.first_plugin_failure == "auth":
+                return failure(ToolStatus.NEEDS_AUTH, "测试插件需要连接授权")
+            return ToolOutcome(
+                ToolStatus.ERROR,
+                "[ERROR] 今日额度已用完",
+                error_code="quota_exceeded",
+                extra={"summary": "今日额度已用完"},
+            )
+        if name == MOCK_FLIGHT:
+            key = ("flight", args.get("origin"), args.get("dest"), args.get("date"))
+            if key in self.overrides:
+                return failure(self.overrides[key], "测试机票失败")
+            price = _flight_price(args["origin"], args["dest"])
+            return ToolOutcome(
+                ToolStatus.OK,
+                "航班结果已展示",
+                artifact=Artifact(
+                    id=f"flight-{args['dest']}",
+                    renderer="flight-list",
+                    title="演示航班",
+                    data={"flights": [{
+                        "airline": "测试航空 CA100",
+                        "price_cny": price,
+                        "depart": "08:00",
+                        "arrive": "10:00",
+                        "origin": args["origin"],
+                        "dest": args["dest"],
+                        "duration_min": 120,
+                    }]},
+                    provenance={
+                        "plugin": "flight-hotel-mock",
+                        "tool": "search_flights",
+                        "demo": True,
+                    },
+                ),
+            )
+        if name == MOCK_HOTEL:
+            key = ("hotel", args.get("city"), args.get("checkin"), args.get("checkout"))
+            if key in self.overrides:
+                return failure(self.overrides[key], "测试酒店失败")
+            price = _hotel_price(args["city"])
+            return ToolOutcome(
+                ToolStatus.OK,
+                "酒店结果已展示",
+                artifact=Artifact(
+                    id=f"hotel-{args['city']}",
+                    renderer="hotel-list",
+                    title="演示酒店",
+                    data={"hotels": [{
+                        "name": f"{args['city']}测试酒店",
+                        "price_cny_per_night": price,
+                        "rating": 4.5,
+                        "area": args["city"],
+                    }]},
+                    provenance={
+                        "plugin": "flight-hotel-mock",
+                        "tool": "search_hotels",
+                        "demo": True,
+                    },
+                ),
+            )
+        city = args["city"]
+        if city in self.empty_guides:
+            return failure(ToolStatus.EMPTY, "暂无采集攻略")
+        return ToolOutcome(
+            ToolStatus.OK,
+            "攻略结果",
+            artifact=Artifact(
+                id=f"guide-{city}",
+                renderer="markdown",
+                title=f"{city}攻略",
+                data={
+                    "markdown": f"{city}攻略",
+                    "snapshot_date": "2026-10-01",
+                    "guides": [{
+                        "title": f"{city}路线笔记",
+                        "author": "测试作者",
+                        "url": f"https://example.com/{city}",
+                        "likes": 12,
+                        "snippet": "笔记摘要",
+                    }],
+                },
+                provenance={"plugin": "guide-search", "tool": "search_guides"},
+            ),
+        )
+
+
+class TianyiPriceHost(RouteHost):
+    async def tools_for_async(self, mount: str, user_id: str | None = None):
+        if mount == "transport":
+            return [_entry(TIANYI_FLIGHT), _entry(TIANYI_HOTEL)]
+        return []
+
+    async def call(self, name: str, args: dict[str, Any], *, mount: str, **kwargs):
+        self.calls.append((name, dict(args), mount))
+        if name == TIANYI_FLIGHT:
+            itineraries = []
+            for price in (520, 410, 450):
+                itineraries.append({
+                    "detailUrl": f"https://example.com/flight/{price}",
+                    "flightSegments": [{
+                        "duration": 130,
+                        "flightList": [{
+                            "carrierCode": "CA",
+                            "flightNo": "100",
+                            "takeoffTime": "2027-10-01 08:00",
+                            "arriveTime": "2027-10-01 10:10",
+                            "depAirportName": "虹桥",
+                            "depTerminal": "T2",
+                            "arrAirportName": "首都",
+                            "arrTerminal": "T3",
+                        }],
+                    }],
+                    "priceList": [{"cabinName": "经济舱", "totalSalePrice": price}],
+                })
+            return ToolOutcome(
+                ToolStatus.OK,
+                "航班",
+                artifact=Artifact(
+                    id="real-flight",
+                    renderer="markdown",
+                    title="天翼出行 · 查机票",
+                    provenance={"plugin": "tianyi-travel", "tool": "check_flight"},
+                    data={"data": {
+                        "ai_flightDate": args["date"],
+                        "carrierInfos": [{"carrierCode": "CA", "carrierShortName": "国航"}],
+                        "tripList": [{"flightItineraryList": itineraries}],
+                    }},
+                ),
+            )
+        if name == TIANYI_HOTEL:
+            return ToolOutcome(
+                ToolStatus.OK,
+                "酒店",
+                artifact=Artifact(
+                    id="real-hotel",
+                    renderer="markdown",
+                    title="天翼出行 · 查酒店",
+                    provenance={"plugin": "tianyi-travel", "tool": "check_hotel"},
+                    data={"data": {"hotelList": [
+                        {"hotelName": f"酒店{index}", "memberLowestRoomPrice": price}
+                        for index, price in enumerate((100, 200, 300, 400, 500, 600, 700))
+                    ]}},
+                ),
+            )
+        raise AssertionError(name)
+
+
+def _constraints(**overrides) -> dict[str, Any]:
+    result = {
+        "origin": "成都",
+        "destinations": ["北京", "上海", "广州"],
+        "days_total": 10,
+        "start_date": "2027-10-01",
+        "days_per_city": [3, 3, 4],
+    }
+    result.update(overrides)
+    return result
+
+
+async def _plan(host: RouteHost, constraints: dict[str, Any] | None = None, **kwargs):
+    runner = AgentRunner(ScriptedLLM([]), host, AgentConfig())
+    spec = DELEGATE_SPECS["route_planner"]
+    context = {"user_id": "u1", "conversation_id": "c1", "today": date(2027, 9, 30)}
+    return await runner._run_route_planner(
+        spec,
+        {"request": "比较路线", "constraints": constraints or _constraints()},
+        context,
+        "route-parent",
+        **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_route_delegate_builds_one_complete_card_and_hides_raw_query_artifacts():
+    host = RouteHost(delay=0.003)
+    host.empty_guides.add("广州")
+
+    outcome, nested = await _plan(host)
+
+    assert outcome.status is ToolStatus.OK
+    assert outcome.artifact is not None
+    assert outcome.artifact.renderer == "route-compare"
+    assert outcome.extra["artifact_already_emitted"] is True
+    card = outcome.artifact.data
+    assert len(card["routes"]) == 6
+    assert card["request"]["days_per_city"] == {"北京": 3, "上海": 3, "广州": 4}
+    assert card["request"]["nights"] == 9
+    assert card["stats"]["flight_queries"] == 18
+    assert card["stats"]["hotel_queries"] == 11
+    assert card["stats"]["failed"] == 0
+    assert outcome.artifact.provenance == {
+        "plugin": "route_planner",
+        "tool": "compare_routes",
+        "demo": True,
+        "fallback": False,
+        "sources": ["flight-hotel-mock", "guide-search"],
+    }
+    artifacts = [data for event, data in nested if event == "artifact"]
+    assert len(artifacts) == 1 and artifacts[0]["renderer"] == "route-compare"
+    progress = [data for event, data in nested if event == "progress"]
+    assert progress[-1]["steps"][-1]["status"] == "done"
+    assert [item["name"] for item in progress[-1]["steps"]] == [
+        "确认行程", "查询机票", "查询酒店", "查询攻略", "汇总排序",
+    ]
+    assert progress[-1]["steps"][1]["desc"].startswith("已查 18/18")
+
+    flight_calls = [call for call in host.calls if call[0] == MOCK_FLIGHT]
+    hotel_calls = [call for call in host.calls if call[0] == MOCK_HOTEL]
+    guide_calls = [call for call in host.calls if call[0] == GUIDE]
+    assert len(flight_calls) == 18
+    assert len(hotel_calls) == 11
+    assert len(guide_calls) == 3
+    assert len({tuple(sorted(args.items())) for _, args, _ in flight_calls}) == 18
+    assert len({tuple(sorted(args.items())) for _, args, _ in hotel_calls}) == 11
+    assert 2 <= host.peak <= 4
+
+    routes = card["routes"]
+    assert [route["rank"] for route in routes] == list(range(1, 7))
+    assert routes[0]["total_cny"] == min(route["total_cny"] for route in routes)
+    for route in routes:
+        flight = sum(leg["price_cny"] for leg in route["legs"])
+        hotel = sum(stay["price_cny_per_night"] * stay["nights"] for stay in route["stays"])
+        assert route["total_cny"] == flight + hotel
+        assert route["complete"] is True
+    by_city = {guide["city"]: guide for guide in card["guides"]}
+    assert by_city["北京"]["status"] == "ok"
+    assert by_city["广州"]["status"] == "empty"
+    assert "暂无采集攻略" in outcome.content
+    assert len(outcome.content) <= 1800
+    assert outcome.content.endswith("卡片已展示明细，不要逐条复述；攻略只能引用返回的笔记。")
+
+
+@pytest.mark.asyncio
+async def test_tianyi_rows_use_cheapest_economy_fare_and_six_hotel_median():
+    host = TianyiPriceHost()
+    constraints = {
+        "origin": "上海",
+        "destinations": ["北京"],
+        "days_total": 2,
+        "start_date": "2027-10-01",
+        "days_per_city": [2],
+        "travelers": 2,
+    }
+
+    outcome, _ = await _plan(host, constraints)
+
+    assert outcome.artifact is not None
+    route = outcome.artifact.data["routes"][0]
+    assert all(leg["price_cny"] == 410 for leg in route["legs"])
+    assert all(leg["duration_min"] == 130 for leg in route["legs"])
+    assert route["stays"][0]["price_cny_per_night"] == 350
+    assert len(route["stays"][0]["hotels"]) == 6
+    assert route["flight_cny"] == 410 * 2 * 2
+    assert route["hotel_cny"] == 350
+    assert route["total_cny"] == 410 * 2 * 2 + 350
+    assert {name for name, _, _ in host.calls} == {TIANYI_FLIGHT, TIANYI_HOTEL}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_status", "expected"),
+    [
+        (ToolStatus.EMPTY, "empty"),
+        (ToolStatus.ERROR, "error"),
+        (ToolStatus.TIMEOUT, "timeout"),
+        (ToolStatus.NEEDS_AUTH, "auth"),
+    ],
+)
+async def test_missing_flight_statuses_are_distinct_and_never_priced_as_zero(
+    tool_status, expected,
+):
+    host = RouteHost()
+    key = ("flight", "成都", "北京", "2027-10-01")
+    host.overrides[key] = tool_status
+
+    outcome, _ = await _plan(host)
+
+    assert outcome.artifact is not None
+    affected = [
+        route for route in outcome.artifact.data["routes"]
+        if "成都-北京-2027-10-01" in route["missing"]
+    ]
+    assert len(affected) == 2
+    for route in affected:
+        leg = next(item for item in route["legs"] if item["key"] == "成都-北京-2027-10-01")
+        assert leg["status"] == expected
+        assert leg["mode"] == "missing"
+        assert leg["price_cny"] is None
+        assert route["complete"] is False
+        assert route["total_cny"] is None
+        known = 0
+        for item in route["legs"]:
+            if item["status"] == "ok":
+                known += item["price_cny"]
+        for stay in route["stays"]:
+            if stay["status"] == "ok":
+                known += stay["price_cny_per_night"] * stay["nights"]
+        assert route["partial_cny"] == known
+    if expected == "auth":
+        assert all(not route["complete"] for route in outcome.artifact.data["routes"])
+        assert all(
+            leg["status"] in {"ok", "auth"}
+            for route in outcome.artifact.data["routes"]
+            for leg in route["legs"]
+        )
+    else:
+        assert all(
+            route["complete"]
+            for route in outcome.artifact.data["routes"]
+            if route not in affected
+        )
+    assert outcome.artifact.data["routes"][-1]["complete"] is False
+    if expected == "empty":
+        assert any(leg["message"] == "未查到航班" for route in affected for leg in route["legs"])
+    elif expected == "auth":
+        assert all(leg["message"] for route in affected for leg in route["legs"])
+    else:
+        assert any(leg["message"] in {"查询失败", "查询超时"}
+                   for route in affected for leg in route["legs"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure_kind", "expected_status", "message"),
+    [
+        ("auth", "auth", "需要连接授权"),
+        ("quota", "error", "额度已用完"),
+    ],
+)
+async def test_plugin_auth_or_quota_failure_short_circuits_remaining_queries(
+    failure_kind, expected_status, message,
+):
+    host = RouteHost(delay=0.01, first_plugin_failure=failure_kind)
+
+    outcome, _ = await _plan(host)
+
+    assert outcome.artifact is not None
+    plugin_calls = [
+        item for item in host.calls
+        if item[0] in {MOCK_FLIGHT, MOCK_HOTEL}
+    ]
+    assert 1 <= len(plugin_calls) <= 5
+    assert len(plugin_calls) < 29
+    legs = [
+        leg
+        for route in outcome.artifact.data["routes"]
+        for leg in route["legs"]
+    ]
+    assert {leg["status"] for leg in legs} <= {"ok", expected_status}
+    failed = [leg for leg in legs if leg["status"] == expected_status]
+    assert failed
+    assert all(message in leg["message"] for leg in failed)
+    hotels = [
+        stay
+        for route in outcome.artifact.data["routes"]
+        for stay in route["stays"]
+    ]
+    assert {stay["status"] for stay in hotels} == {expected_status}
+
+
+@pytest.mark.asyncio
+async def test_overall_deadline_keeps_finished_results_and_marks_the_rest_timeout():
+    host = RouteHost(delay=0.04)
+    deadline = time.monotonic() + 0.065
+
+    outcome, nested = await _plan(host, deadline=deadline)
+
+    assert outcome.artifact is not None
+    assert outcome.artifact.renderer == "route-compare"
+    messages = [
+        leg["message"]
+        for route in outcome.artifact.data["routes"]
+        for leg in route["legs"]
+    ]
+    assert "查询超时" in messages
+    assert any(event == "artifact" and data["renderer"] == "route-compare"
+               for event, data in nested)
+    assert outcome.artifact.data["stats"]["elapsed_ms"] < 2000
+
+
+@pytest.mark.asyncio
+async def test_route_delegate_reports_a_missing_flight_plugin_without_querying():
+    host = RouteHost(flights=False)
+
+    outcome, nested = await _plan(host)
+
+    assert outcome.status is ToolStatus.ERROR
+    assert "没有可用的机票查询插件" in outcome.content
+    assert outcome.artifact is None
+    assert not any(name in {MOCK_FLIGHT, MOCK_HOTEL, GUIDE} for name, _, _ in host.calls)
+    assert not any(event == "artifact" for event, _ in nested)
+
+
+@pytest.mark.asyncio
+async def test_empty_candidate_expansion_is_an_explicit_error_without_a_card(monkeypatch):
+    host = RouteHost()
+    monkeypatch.setattr(loop_module, "build_candidates", lambda draft: [])
+
+    outcome, nested = await _plan(host)
+
+    assert outcome.status is ToolStatus.ERROR
+    assert "无法生成候选路线" in outcome.content
+    assert outcome.artifact is None
+    assert host.calls == []
+    assert not any(event == "artifact" for event, _ in nested)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("updates", "field"),
+    [
+        ({"days_per_city": [3, 3]}, "route_days_per_city"),
+        ({"days_per_city": [3, 3, "4"]}, "route_days_per_city"),
+        ({"days_per_city": [3, 0, 7]}, "route_days_per_city"),
+        ({"start_date": "not-an-iso-date"}, "route_start_date"),
+    ],
+)
+async def test_invalid_constraint_fields_are_dropped_and_turned_into_questions(
+    updates, field,
+):
+    host = RouteHost()
+    constraints = _constraints()
+    constraints.update(updates)
+
+    outcome, nested = await _plan(host, constraints)
+
+    assert outcome.status is ToolStatus.DENIED
+    assert outcome.extra["need_input"]["field"] == field
+    assert outcome.artifact is None
+    assert host.calls == []
+    assert not any(event == "artifact" for event, _ in nested)
+    if field == "route_days_per_city":
+        assert outcome.extra["need_input"]["options"]
+        assert outcome.extra["route_draft"]["days_per_city"] is None
+    else:
+        assert outcome.extra["route_draft"]["start_date"] is None
+
+
+@pytest.mark.asyncio
+async def test_persistent_validation_failure_returns_an_error_after_one_retry(monkeypatch):
+    host = RouteHost()
+    attempts: list[dict[str, Any]] = []
+
+    def reject(cls, data):
+        attempts.append(data)
+        raise ValidationError.from_exception_data(
+            cls.__name__,
+            [{
+                "type": "value_error",
+                "loc": ("days_per_city",),
+                "input": data,
+                "ctx": {"error": ValueError("仍有错误")},
+            }],
+        )
+
+    monkeypatch.setattr(loop_module.RouteDraft, "model_validate", classmethod(reject))
+
+    outcome, nested = await _plan(host)
+
+    assert outcome.status is ToolStatus.ERROR
+    assert "路线比较约束不合法" in outcome.content
+    assert len(attempts) == 2
+    assert "days_per_city" not in attempts[1]
+    assert host.calls == []
+    assert not any(event == "artifact" for event, _ in nested)
+
+
+@pytest.mark.asyncio
+async def test_missing_city_split_pauses_with_concrete_options_and_no_queries():
+    host = RouteHost()
+    constraints = _constraints()
+    constraints.pop("days_per_city")
+
+    outcome, nested = await _plan(host, constraints)
+
+    assert outcome.artifact is None
+    assert outcome.extra["need_input"]["field"] == "route_days_per_city"
+    assert outcome.extra["need_input"]["options"][0] == (
+        "北京 3 天 · 上海 3 天 · 广州 4 天"
+    )
+    assert outcome.extra["route_draft"]["days_per_city"] is None
+    assert outcome.extra["route_draft"]["pending"] == "days_per_city"
+    assert host.calls == []
+    assert not any(event == "artifact" for event, _ in nested)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "北京和上海，3天时间够吗",
+        "北京和上海玩3天，哪个更值得",
+    ],
+)
+async def test_route_prefetch_does_not_trigger_without_an_origin(text):
+    host = RouteHost()
+    runner = AgentRunner(ScriptedLLM([]), host, AgentConfig())
+
+    call = await runner._route_prefetch_call({
+        "user_id": "u1",
+        "conversation_id": "c1",
+        "today": date(2027, 9, 30),
+        "user_text": text,
+    })
+
+    assert call is None
+    assert host.calls == []
+
+
+@pytest.mark.asyncio
+async def test_main_run_injects_route_delegate_once_and_asks_for_missing_date():
+    host = RouteHost()
+    llm = ScriptedLLM([])
+    runner = AgentRunner(llm, host, AgentConfig(max_steps=2))
+    recorder = TurnRecorder()
+
+    events = [event async for event in runner.run(
+        [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "我有10天假期，想去北京上海广州玩一下，成都出发"},
+        ],
+        recorder,
+        context={
+            "user_id": "u1",
+            "conversation_id": "c1",
+            "today": date(2027, 9, 30),
+            "user_text": "我有10天假期，想去北京上海广州玩一下，成都出发",
+        },
+    )]
+
+    need = [data for event, data in events if event == "need_input"]
+    assert len(need) == 1
+    assert need[0]["field"] == "route_start_date"
+    assert llm.calls == []
+    assert host.calls == []
+    calls = [row for row in recorder.rows if row["role"] == "tool"]
+    assert len(calls) == 1
+    assert calls[0]["tool_calls"]["name"] == "delegate_route_planner"
+
+
+def test_capability_selection_prefers_tianyi_and_requires_flights():
+    assert resolve_capabilities([]) is None
+    assert resolve_capabilities([MOCK_HOTEL, GUIDE]) is None
+    caps = resolve_capabilities([
+        MOCK_FLIGHT, MOCK_HOTEL, TIANYI_FLIGHT, TIANYI_HOTEL,
+        "tianyi-travel__check_train",
+    ])
+    assert caps.flight == TIANYI_FLIGHT
+    assert caps.hotel == TIANYI_HOTEL
+    assert caps.train == "tianyi-travel__check_train"
+    demo = resolve_capabilities([MOCK_FLIGHT, MOCK_HOTEL])
+    assert demo.is_demo is True
+    assert resolve_capabilities([PLAN_TIANYI_FLIGHT, PLAN_MOCK_FLIGHT]).flight == PLAN_TIANYI_FLIGHT
+    assert caps.sources == ["tianyi-travel"]
+
+
+def test_tool_argument_builders_follow_each_plugin_schema():
+    leg = {"origin": "成都", "dest": "北京", "date": "2027-10-01"}
+    stay = {"city": "北京", "checkin": "2027-10-01", "checkout": "2027-10-04"}
+    assert flight_args(TIANYI_FLIGHT, leg) == {
+        "ori_cityname": "成都", "des_cityname": "北京", "date": "2027-10-01",
+        "orderField": "amount",
+    }
+    assert flight_args(MOCK_FLIGHT, leg) == {
+        "dest": "北京", "origin": "成都", "date": "2027-10-01",
+    }
+    assert hotel_args(TIANYI_HOTEL, stay) == {
+        "cityname": "北京", "datein": "2027-10-01", "dateout": "2027-10-04",
+    }
+    assert hotel_args(MOCK_HOTEL, stay) == {
+        "city": "北京", "checkin": "2027-10-01", "checkout": "2027-10-04",
+    }
+    assert train_args("tianyi-travel__check_train", leg) == {
+        "ori_cityname": "成都",
+        "des_cityname": "北京",
+        "date": "2027-10-01",
+        "orderField": "amount",
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "rows", "expected"),
+    [
+        (ToolStatus.OK, [{"x": 1}], "ok"),
+        (ToolStatus.OK, [], "empty"),
+        (ToolStatus.EMPTY, [], "empty"),
+        (ToolStatus.ERROR, [], "error"),
+        (ToolStatus.DENIED, [], "error"),
+        (ToolStatus.SKIPPED, [], "error"),
+        (ToolStatus.TIMEOUT, [], "timeout"),
+        (ToolStatus.NEEDS_AUTH, [], "auth"),
+    ],
+)
+def test_classify_separates_empty_from_every_failure(status, rows, expected):
+    assert classify(ToolOutcome(status, ""), rows) == expected
+
+
+def test_train_rows_fall_back_to_candidate_fields_and_drop_unpriced_rows():
+    artifact = Artifact(
+        id="train",
+        renderer="markdown",
+        title="火车",
+        data={"data": {"trainList": [
+            {
+                "trainCode": "G123",
+                "depStationName": "成都东",
+                "arrStationName": "北京西",
+                "startTime": "2027-10-01 08:00:00",
+                "arriveTime": "2027-10-01 15:30:00",
+                "durationMin": 450,
+                "detailUrl": "https://example.com/g123",
+                "seatList": [
+                    {"seatName": "一等座", "price": "¥932"},
+                    {"seatName": "二等座", "price": 553},
+                ],
+            },
+            {"trainCode": "G999", "depStation": "成都东", "arrStation": "北京西"},
+        ]}},
+        provenance={"plugin": "tianyi-travel", "tool": "check_train"},
+    )
+
+    rows = tianyi_train_rows(artifact)
+
+    assert rows == [{
+        "carrier": "G123",
+        "dep_place": "成都东",
+        "arr_place": "北京西",
+        "dep_time": "08:00",
+        "arr_time": "15:30",
+        "price_cny": 553,
+        "duration_min": 450,
+        "url": "https://example.com/g123",
+    }]
+
+
+def test_train_duration_accepts_only_numeric_values_or_pure_numeric_strings():
+    rows = [
+        {
+            "trainCode": "G1",
+            "duration": "2小时15分",
+            "seatList": [{"price": 100}],
+        },
+        {
+            "trainCode": "G2",
+            "duration": "135",
+            "seatList": [{"price": 200}],
+        },
+        {
+            "trainCode": "G3",
+            "durationMin": 90,
+            "seatList": [{"price": 300}],
+        },
+    ]
+    artifact = Artifact(
+        id="train-durations",
+        renderer="markdown",
+        title="火车",
+        data={"data": {"trainList": rows}},
+        provenance={"plugin": "tianyi-travel", "tool": "check_train"},
+    )
+
+    parsed = tianyi_train_rows(artifact)
+
+    assert "duration_min" not in parsed[0]
+    assert parsed[1]["duration_min"] == 135
+    assert parsed[2]["duration_min"] == 90
+
+
+def test_route_today_fallback_uses_shanghai_time(monkeypatch):
+    captured: dict[str, Any] = {}
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            captured["tz"] = tz
+            return cls(2026, 12, 21, 0, 30, tzinfo=tz)
+
+    monkeypatch.setattr(loop_module, "datetime", FixedDateTime)
+
+    assert loop_module._route_today({}) == date(2026, 12, 21)
+    assert captured["tz"] == ZoneInfo("Asia/Shanghai")
+
+
+def test_route_delegate_description_lists_constraint_keys_and_fill_rule():
+    description = DELEGATE_SPECS["route_planner"].description
+
+    for key in (
+        "origin", "destinations", "days_total", "start_date", "days_per_city",
+        "order", "return_to_origin", "travelers",
+    ):
+        assert key in description
+    assert "缺的就不要填，宿主会问用户" in description

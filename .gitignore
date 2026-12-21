@@ -17,7 +17,11 @@ data/raw/*
 !data/raw/.gitkeep
 
 # 迁入的 XHS 数据集快照（488MB，不入库）
+data/xhs_travel_dataset
 data/xhs_travel_dataset/
+
+# 天翼真实响应录制（只用于本地开发与测试，不入库）
+data/tianyi_capture/
 
 # 评估产物：保留冻结的基线，其余每次运行结果不入库
 evals/results/*

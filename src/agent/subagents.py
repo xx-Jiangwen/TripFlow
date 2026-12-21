@@ -85,6 +85,18 @@ DELEGATE_SPECS = {
     "trip_planner": DelegateSpec("delegate_trip_planner", "trip_planner",
                                  "根据已确认的目的地、天数、偏好生成逐日行程",
                                  "request", "constraints"),
+    "route_planner": DelegateSpec(
+        "delegate_route_planner",
+        "route_planner",
+        (
+            "比较多个游玩顺序的机票与酒店参考价，返回路线对比卡片和城市攻略线索。"
+            "constraints 可用键：origin、destinations、days_total、start_date、"
+            "days_per_city、order、return_to_origin、travelers；"
+            "缺的就不要填，宿主会问用户。"
+        ),
+        "request",
+        "constraints",
+    ),
 }
 
 

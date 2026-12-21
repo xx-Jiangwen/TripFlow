@@ -25,12 +25,15 @@ import copy
 import dataclasses
 import json
 import logging
+import os
 import re
 import time
 import uuid
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -563,6 +566,64 @@ def _cached_outcome(cached: Any, cache: Any, artifact_id: str) -> ToolOutcome:
     )
 
 
+_CAPTURE_SECRET_KEY = re.compile(
+    r"(?i)^(?:authorization|proxy-authorization|api[-_]?key|cookie|"
+    r"password|passwd|secret|access[-_]?token|refresh[-_]?token|token)$",
+)
+
+
+def _capture_safe(value: Any, secrets: tuple[str, ...] = ()) -> Any:
+    """Copy capture data while removing host credentials and token-shaped text."""
+    if isinstance(value, dict):
+        return {
+            str(key): (
+                "[REDACTED]"
+                if _CAPTURE_SECRET_KEY.match(str(key))
+                else _capture_safe(item, secrets)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_capture_safe(item, secrets) for item in value]
+    if isinstance(value, str):
+        return redact_sensitive(value, secrets)
+    return value
+
+
+def _append_tianyi_capture(
+    entry: ToolEntry,
+    outcome: ToolOutcome,
+    args: Any,
+    secrets: list[str],
+    duration_ms: int,
+) -> None:
+    directory = (os.getenv("TRIPFLOW_CAPTURE_DIR") or "").strip()
+    if not directory:
+        return
+    artifact = outcome.artifact.to_event() if outcome.artifact is not None else None
+    payload = {
+        "tool": entry.name,
+        "args": _capture_safe(args, tuple(secrets)),
+        "status": outcome.status.value,
+        "error_code": outcome.error_code,
+        "content": redact_sensitive(outcome.content, secrets),
+        "artifact": _capture_safe(artifact, tuple(secrets)),
+        "duration_ms": max(0, int(duration_ms)),
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        target = Path(directory).expanduser()
+        target.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), default=str,
+        )
+        with (target / "capture.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(line + "\n")
+    except OSError as exc:
+        # Capture is diagnostic output; a disk problem must not change the tool result.
+        logger.warning("[plugins] capture write failed: %s", type(exc).__name__)
+
+
 class PluginHost:
     def __init__(self, registry: PluginRegistry, *, call_fn: CallFn | None = None,
                  auth_store: Any = None, workspace_saver: Any = None,
@@ -643,6 +704,43 @@ class PluginHost:
                    confirmed: bool = False,
                    refresh: bool = False) -> ToolOutcome:
         started = time.monotonic()
+        entry = self.registry.entries.get(name)
+        capture: dict[str, Any] | None = None
+        if (
+            entry is not None
+            and entry.plugin == "tianyi-travel"
+            and (os.getenv("TRIPFLOW_CAPTURE_DIR") or "").strip()
+        ):
+            capture = {"args": _capture_safe(copy.deepcopy(args)), "secrets": []}
+        outcome = await self._call_impl(
+            name,
+            args,
+            mount=mount,
+            artifact_id=artifact_id,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            confirmed=confirmed,
+            refresh=refresh,
+            _capture=capture,
+        )
+        if capture is not None and entry is not None:
+            _append_tianyi_capture(
+                entry,
+                outcome,
+                capture["args"],
+                capture["secrets"],
+                int((time.monotonic() - started) * 1000),
+            )
+        return outcome
+
+    async def _call_impl(self, name: str, args: Any, *, mount: str,
+                         artifact_id: str | None = None,
+                         user_id: str | None = None,
+                         conversation_id: str | None = None,
+                         confirmed: bool = False,
+                         refresh: bool = False,
+                         _capture: dict[str, Any] | None = None) -> ToolOutcome:
+        started = time.monotonic()
 
         def ms() -> int:
             return int((time.monotonic() - started) * 1000)
@@ -668,6 +766,10 @@ class PluginHost:
                         if spec.get("required", False)]
             if not credentials or any(not credentials.get(key) for key in required):
                 return failure(ToolStatus.NEEDS_AUTH, f"{entry.display_name} 需要先连接授权", code="needs_auth")
+            if _capture is not None:
+                _capture["secrets"].extend(
+                    str(value) for value in credentials.values() if value
+                )
         outgoing_args = args
         if self.argument_filter is not None and user_id and isinstance(args, dict):
             try:
@@ -686,6 +788,8 @@ class PluginHost:
             call_args.pop("timeout", None)
             if server is not None and server.auth_type == "token":
                 call_args.pop("token", None)
+        if _capture is not None:
+            _capture["args"] = copy.deepcopy(call_args)
         missing = missing_required(entry.input_schema, call_args)
         if missing:
             return _need_input_outcome(entry, missing, ms())

@@ -45,3 +45,9 @@ trip_planner:
   max_steps: 1
   disable_thinking: true
   turn_deadline_s: 420
+
+route_planner:
+  kind: host
+  description: 比较最多 3 个目的地的游玩顺序，查询机票、酒店参考价并附带城市攻略线索
+  max_parallel_tool_calls: 4
+  turn_deadline_s: 240

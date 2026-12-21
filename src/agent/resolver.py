@@ -542,6 +542,37 @@ class TurnResolver:
             # Memory questions live in the same slot but are host work.
             pending = None
         current = ctx.current_topic
+        pending_slot = str(
+            (pending or {}).get("slot") or (pending or {}).get("field") or ""
+        )
+        if pending_slot.startswith("route_"):
+            # Route answers are parsed by the route state machine from its
+            # persisted draft. The generic resolver must not reinterpret a
+            # city split such as "3 3 4" as travel-state edits or a new topic.
+            intent = TurnIntent(
+                kind="answer_pending",
+                topic_id=current.get("topic_id") if current else None,
+                trip_ref=current.get("trip_id") if current else None,
+                rewritten=message,
+                slot_answers={},
+                source="rule",
+                confidence=1.0,
+                trace={"route_pending": pending_slot},
+            )
+            await self.store.record_turn_intent(
+                user_id, conversation_id, turn_index,
+                topic_id=current.get("topic_id") if current else None,
+                trip_id=current.get("trip_id") if current else None,
+                intent=intent.model_dump(mode="json"),
+            )
+            await self.store.clear_pending_need_input(user_id, conversation_id)
+            return TurnResolution(
+                intent=intent,
+                topic=current,
+                topics=ctx.topics,
+                switched=False,
+                paused=False,
+            )
         switched = False
         planned_queries = guide_queries(message)
 

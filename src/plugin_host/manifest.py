@@ -27,7 +27,9 @@ PLUGIN_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
 MCP_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
 MANIFEST_DIRS = (".codebuddy-plugin", ".workbuddy-plugin", ".claude-plugin")
 
-RENDERERS = frozenset({"markdown", "flight-list", "hotel-list", "poi-list", "itinerary"})
+RENDERERS = frozenset({
+    "markdown", "flight-list", "hotel-list", "poi-list", "itinerary", "route-compare",
+})
 MOUNTS = frozenset({"main", "transport", "research"})
 SUMMARY_STRATEGIES = frozenset({"count", "text"})
 DEFAULT_TIMEOUT_S = 30.0

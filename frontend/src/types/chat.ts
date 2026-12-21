@@ -177,10 +177,11 @@ export function normalizeToolStatus(raw: unknown): ToolStatus {
   ) as ToolStatus
 }
 
-export function cardKindForRenderer(renderer: string): 'markdown' | 'flight' | 'hotel' | 'poi' | 'itinerary' {
+export function cardKindForRenderer(renderer: string): 'markdown' | 'flight' | 'hotel' | 'poi' | 'itinerary' | 'route' {
   if (renderer === 'flight-list') return 'flight'
   if (renderer === 'hotel-list') return 'hotel'
   if (renderer === 'poi-list') return 'poi'
   if (renderer === 'itinerary') return 'itinerary'
+  if (renderer === 'route-compare') return 'route'
   return 'markdown'
 }

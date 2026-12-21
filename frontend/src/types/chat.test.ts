@@ -8,6 +8,7 @@ describe('artifact card dispatch', () => {
     ['hotel-list', 'hotel'],
     ['poi-list', 'poi'],
     ['itinerary', 'itinerary'],
+    ['route-compare', 'route'],
     ['unknown-future-renderer', 'markdown'],
   ])('maps %s to %s', (renderer, expected) => {
     expect(cardKindForRenderer(renderer)).toBe(expected)

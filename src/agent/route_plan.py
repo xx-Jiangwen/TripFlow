@@ -1,0 +1,934 @@
+"""Pure data model and pricing helpers for multi-city route comparison."""
+
+from __future__ import annotations
+
+import copy
+import itertools
+import math
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date, timedelta
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from src.destinations import SUPPORTED_CITIES
+
+from .resolver import parse_date_value, parse_route
+from .travel_state import parse_day_number, parse_day_range_from_text
+
+RouteLookupStatus = Literal[
+    "ok", "empty", "error", "timeout", "auth", "skipped", "unavailable",
+]
+_NUMBER_TEXT = r"(?:\d+|[一二两三四五六七八九十]+)"
+_USER_PRICE = re.compile(
+    r"^\s*"
+    r"(?:(?:价格|大概|大约|约|差不多)\s*(?:是|为)?\s*)?"
+    r"[¥￥]?\s*"
+    r"(?P<amount>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"\s*(?:元|块钱|块|左右|上下|吧)?"
+    r"\s*$"
+)
+
+
+def _city_name(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    city = value.strip()
+    if city.endswith("市"):
+        city = city[:-1].strip()
+    return city
+
+
+class RouteDraft(BaseModel):
+    """Mutable-by-copy route constraints shared by the host and planner."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    origin: str | None = None
+    destinations: list[str] | None = None
+    days_total: int | None = None
+    start_date: date | None = None
+    days_per_city: list[int] | None = None
+    order: list[str] | None = None
+    return_to_origin: bool = True
+    travelers: int = Field(default=1, ge=1, le=9)
+    leg_overrides: dict[str, dict[str, Any]] | None = None
+    pending: str | None = None
+    pending_leg: str | None = None
+    pending_legs: list[str] = Field(default_factory=list)
+    pending_hotel_keys: list[list[str]] = Field(default_factory=list)
+    asked_legs: list[str] = Field(default_factory=list)
+    many_legs_asked: bool = False
+    hotel_question_asked: bool = False
+    suppress_missing_questions: bool = False
+    notes: list[str] = Field(default_factory=list)
+
+    @field_validator("origin", mode="before")
+    @classmethod
+    def _normalize_origin(cls, value: Any) -> Any:
+        return _city_name(value)
+
+    @field_validator("destinations", "order", mode="before")
+    @classmethod
+    def _normalize_city_list(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("城市列表必须是数组")
+        out: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("城市名必须是字符串")
+            city = _city_name(item)
+            if city and city not in out:
+                out.append(city)
+        return out
+
+    @field_validator("days_per_city", mode="before")
+    @classmethod
+    def _validate_days_per_city(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("每城天数必须是整数数组")
+        if any(type(item) is not int or item < 1 for item in value):
+            raise ValueError("每城天数必须是不小于 1 的整数")
+        return list(value)
+
+    @model_validator(mode="after")
+    def _normalize_and_validate_destinations(self) -> "RouteDraft":
+        destinations = list(self.destinations or [])
+        if self.origin:
+            removed = [city for city in destinations if city == self.origin]
+            destinations = [city for city in destinations if city != self.origin]
+            if removed:
+                note = f"已忽略与出发地相同的城市：{self.origin}"
+                if note not in self.notes:
+                    self.notes.append(note)
+        self.destinations = destinations if self.destinations is not None else None
+        if self.days_per_city is not None and len(self.days_per_city) != len(destinations):
+            raise ValueError("每城天数的数量必须与目的地数量一致")
+        if self.order is not None and (
+            len(self.order) != len(destinations)
+            or set(self.order) != set(destinations)
+        ):
+            invalid = "→".join(self.order) or "空"
+            self.order = None
+            note = f"已忽略无效的游玩顺序：{invalid}"
+            if note not in self.notes:
+                self.notes.append(note)
+        return self
+
+
+class Question(BaseModel):
+    kind: str
+    question: str
+    options: list[str] = Field(default_factory=list)
+
+
+class RouteLeg(BaseModel):
+    key: str
+    origin: str
+    dest: str
+    date: str
+    mode: Literal["flight", "train", "user", "missing"] = "flight"
+    status: RouteLookupStatus = "empty"
+    price_cny: int | float | None = None
+    carrier: str = ""
+    dep_time: str = ""
+    arr_time: str = ""
+    dep_place: str = ""
+    arr_place: str = ""
+    duration_min: int | float | None = None
+    url: str = ""
+    source: str = ""
+    demo: bool = False
+    cached: bool = False
+    message: str = ""
+
+
+class RouteStay(BaseModel):
+    city: str
+    checkin: str
+    checkout: str
+    nights: int
+    status: RouteLookupStatus = "empty"
+    price_cny_per_night: int | float | None = None
+    total_cny: int | float | None = None
+    hotels: list[dict[str, Any]] = Field(default_factory=list)
+    source: str = ""
+    demo: bool = False
+    cached: bool = False
+    message: str = ""
+
+
+class RouteCandidate(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    index: int
+    rank: int | None = None
+    complete: bool = False
+    order: list[str]
+    flight_cny: int | float | None = None
+    hotel_cny: int | float | None = None
+    total_cny: int | float | None = None
+    partial_cny: int | float = 0
+    legs: list[RouteLeg] = Field(default_factory=list)
+    stays: list[RouteStay] = Field(default_factory=list)
+    missing: list[str] = Field(default_factory=list)
+    travelers: int = 1
+    rooms: int = 1
+    return_to_origin: bool = True
+    dropped: bool = False
+
+
+class RouteQueryResult(BaseModel):
+    """Normalized result for one flight or hotel query."""
+
+    status: RouteLookupStatus = "ok"
+    price_cny: int | float | None = None
+    carrier: str = ""
+    dep_time: str = ""
+    arr_time: str = ""
+    dep_place: str = ""
+    arr_place: str = ""
+    duration_min: int | float | None = None
+    url: str = ""
+    hotels: list[dict[str, Any]] = Field(default_factory=list)
+    source: str = ""
+    demo: bool = False
+    cached: bool = False
+    message: str = ""
+
+
+@dataclass(frozen=True)
+class QueryPlan:
+    flights: list[tuple[str, str, str]]
+    hotels: list[tuple[str, str, str]]
+
+    @property
+    def flight_keys(self) -> list[tuple[str, str, str]]:
+        return self.flights
+
+    @property
+    def hotel_keys(self) -> list[tuple[str, str, str]]:
+        return self.hotels
+
+    @property
+    def flight_queries(self) -> list[tuple[str, str, str]]:
+        return self.flights
+
+    @property
+    def hotel_queries(self) -> list[tuple[str, str, str]]:
+        return self.hotels
+
+
+def propose_splits(destinations: list[str], days_total: int) -> list[list[int]]:
+    """Return up to three concrete allocations, keeping only distinct plans."""
+    count = len(destinations)
+    if count < 1 or days_total < count or count > 3:
+        return []
+    base, remainder = divmod(days_total, count)
+    if count == 1:
+        return [[days_total]]
+
+    plans: list[list[int]] = []
+
+    last = [base] * count
+    last[-1] += remainder
+    plans.append(last)
+
+    first = [base] * count
+    first[0] += remainder
+    plans.append(first)
+
+    spread = [base + (1 if index < remainder else 0) for index in range(count)]
+    plans.append(spread)
+
+    unique: list[list[int]] = []
+    for plan in plans:
+        if plan not in unique:
+            unique.append(plan)
+    return unique[:3]
+
+
+def _split_option(destinations: list[str], split: list[int]) -> str:
+    return " · ".join(
+        f"{city} {days} 天" for city, days in zip(destinations, split, strict=True)
+    )
+
+
+def next_question(draft: RouteDraft, today: date) -> Question | None:
+    """Return the first missing or invalid route constraint in fixed priority order."""
+    if not draft.origin:
+        return Question(kind="origin", question="从哪里出发？")
+    destinations = draft.destinations or []
+    if not destinations:
+        return Question(kind="destinations", question="想去哪些城市？")
+    if len(destinations) > 3:
+        return Question(
+            kind="too_many",
+            question="这次先比较哪 3 个城市？（目前最多比较 3 个）",
+        )
+    total = draft.days_total
+    if total is None or total < 1 or total > 30:
+        return Question(
+            kind="days_total",
+            question="一共玩几天？（N 天按 N−1 晚、最后一天返程理解）",
+        )
+    if total < len(destinations):
+        return Question(
+            kind="too_few_days",
+            question=(
+                f"只有 {total} 天，不够每个城市至少 1 天，要玩几天？"
+                "（N 天按 N−1 晚、最后一天返程理解）"
+            ),
+        )
+    if draft.start_date is None or draft.start_date < today:
+        return Question(kind="start_date", question="哪天出发？")
+    if draft.days_per_city is None:
+        options = [
+            _split_option(destinations, split)
+            for split in propose_splits(destinations, total)
+        ]
+        return Question(
+            kind="days_per_city",
+            question=(
+                f"每个城市各玩几天？（共 {total} 天；"
+                "N 天按 N−1 晚、最后一天返程理解）"
+            ),
+            options=options,
+        )
+    allocated = sum(draft.days_per_city)
+    if allocated != total:
+        return Question(
+            kind="days_mismatch",
+            question=f"加起来是 {allocated} 天，和你说的 {total} 天不一致，按哪个？",
+            options=[
+                f"按 {total} 天｜请重新分配",
+                f"按 {allocated} 天｜把总天数改成 {allocated} 天",
+            ],
+        )
+    return None
+
+
+def parse_days_per_city(text: str, destinations: list[str]) -> list[int] | None:
+    """Parse city-labelled day counts or k bare counts in destination order."""
+    raw = (text or "").strip()
+    cities = [_city_name(city) for city in destinations]
+    if not raw or not cities or any(not city for city in cities):
+        return None
+
+    labelled = True
+    by_city: dict[str, int] = {}
+    for city in cities:
+        pattern = re.compile(
+            rf"{re.escape(city)}市?\s*[：:]?\s*"
+            rf"(?:(?:停留|计划|玩|住|待|游|逛|留|去)\s*)?"
+            rf"({_NUMBER_TEXT})\s*天",
+        )
+        matches = list(pattern.finditer(raw))
+        if len(matches) != 1:
+            labelled = False
+            break
+        number = parse_day_number(matches[0].group(1))
+        if number is None:
+            labelled = False
+            break
+        by_city[city] = number
+    if labelled:
+        return [by_city[city] for city in cities]
+
+    parts = re.split(r"\s*(?:[,，、/;；]|\s)\s*", raw)
+    if len(parts) == len(cities):
+        numbers: list[int] = []
+        for part in parts:
+            token = re.sub(r"天$", "", part.strip())
+            number = parse_day_number(token)
+            if number is None:
+                numbers = []
+                break
+            numbers.append(number)
+        if numbers:
+            return numbers
+    return None
+
+
+def _answer_cities(text: str) -> tuple[str | None, list[str]]:
+    parsed = parse_route(text)
+    mentioned = [city for city in parsed.mentioned if city in SUPPORTED_CITIES]
+    if parsed.explicit_replacement and parsed.destinations:
+        destinations = [city for city in parsed.destinations if city in SUPPORTED_CITIES]
+    else:
+        destinations = [
+            city for city in mentioned
+            if parsed.origin is None or city != parsed.origin
+        ]
+    origin = parsed.origin if parsed.origin in SUPPORTED_CITIES else None
+    if origin is None and len(mentioned) == 1:
+        origin = mentioned[0]
+    return origin, list(dict.fromkeys(destinations))
+
+
+def parse_answer(draft: RouteDraft, text: str, today: date) -> dict[str, Any] | None:
+    """Parse a user's answer for the currently pending route question."""
+    kind = (draft.pending or "").removeprefix("route_")
+    raw = (text or "").strip()
+    if not kind or not raw:
+        return None
+
+    if kind == "origin":
+        origin, _ = _answer_cities(raw)
+        return {"origin": origin} if origin else None
+    if kind in {"destinations", "too_many"}:
+        _, destinations = _answer_cities(raw)
+        return {"destinations": destinations} if destinations else None
+    if kind in {"days_total", "too_few_days"}:
+        parsed = parse_day_range_from_text(raw)
+        if parsed:
+            return {"days_total": parsed[1]}
+        number = parse_day_number(raw)
+        return {"days_total": number} if number is not None else None
+    if kind == "start_date":
+        parsed = parse_date_value(raw, today)
+        return {"start_date": parsed} if parsed and parsed >= today else None
+    if kind == "days_per_city":
+        parsed = parse_days_per_city(raw, draft.destinations or [])
+        return {"days_per_city": parsed} if parsed is not None else None
+    if kind == "days_mismatch":
+        total = draft.days_total
+        allocated = sum(draft.days_per_city or [])
+        if total is None or not draft.days_per_city:
+            return None
+        match = re.search(rf"按\s*({_NUMBER_TEXT})\s*天", raw)
+        if not match:
+            return None
+        selected = parse_day_number(match.group(1))
+        if selected == total:
+            return {"days_per_city": None}
+        if selected == allocated:
+            return {"days_total": allocated}
+    if kind == "leg":
+        return _parse_leg_answer(draft, raw)
+    if kind == "hotel":
+        return _parse_hotel_answer(draft, raw)
+    return None
+
+
+def _retry_route_keys(draft: RouteDraft, leg_keys: list[str]) -> list[list[str]]:
+    """Return the exact transport query keys that a retry should bypass cache for."""
+    overrides = draft.leg_overrides or {}
+    keys: list[list[str]] = []
+    seen: set[tuple[str, ...]] = set()
+    found: set[str] = set()
+    for candidate in build_candidates(draft):
+        for leg in candidate.legs:
+            if leg.key not in leg_keys:
+                continue
+            found.add(leg.key)
+            override = overrides.get(leg.key)
+            mode = override.get("mode") if isinstance(override, Mapping) else None
+            query = ("train" if mode == "train" else "flight", leg.origin, leg.dest, leg.date)
+            if query not in seen:
+                seen.add(query)
+                keys.append(list(query))
+    for key in leg_keys:
+        if key in found:
+            continue
+        try:
+            origin, dest, travel_date = key.split("-", 2)
+        except ValueError:
+            continue
+        override = overrides.get(key)
+        mode = override.get("mode") if isinstance(override, Mapping) else None
+        query = ("train" if mode == "train" else "flight", origin, dest, travel_date)
+        if query not in seen:
+            seen.add(query)
+            keys.append(list(query))
+    return keys
+
+
+def _positive_user_price(text: str) -> int | float | None:
+    match = _USER_PRICE.fullmatch(text or "")
+    if not match:
+        return None
+    value = float(match.group("amount").replace(",", ""))
+    if not 1 <= value <= 50000:
+        return None
+    return int(value) if value.is_integer() else value
+
+
+def _parse_leg_answer(draft: RouteDraft, raw: str) -> dict[str, Any] | None:
+    if not draft.pending:
+        return None
+    bulk = draft.pending_leg is None
+    keys = list(dict.fromkeys(
+        draft.pending_legs if bulk else ([draft.pending_leg] if draft.pending_leg else [])
+    ))
+    if not keys:
+        return None
+    overrides = copy.deepcopy(draft.leg_overrides or {})
+    clear = {
+        "pending": None,
+        "pending_leg": None,
+        "pending_legs": [],
+    }
+
+    if "先看已有结果" in raw:
+        return {
+            **clear,
+            "suppress_missing_questions": True,
+        }
+
+    if "全部改用火车" in raw:
+        for key in keys:
+            overrides[key] = {"mode": "train"}
+        return {**clear, "leg_overrides": overrides}
+
+    if "稍后重试" in raw or any(word in raw for word in ("重试", "再查一次", "再查")):
+        return {
+            **clear,
+            "refresh_keys": _retry_route_keys(draft, keys),
+        }
+
+    if "改用火车" in raw:
+        overrides[keys[0]] = {"mode": "train"}
+        return {**clear, "leg_overrides": overrides}
+
+    if "放弃" in raw and not bulk:
+        overrides[keys[0]] = {"mode": "skip"}
+        return {**clear, "leg_overrides": overrides}
+
+    price = _positive_user_price(raw)
+    if price is not None and not bulk:
+        overrides[keys[0]] = {"mode": "user", "price_cny": price}
+        return {**clear, "leg_overrides": overrides}
+    return None
+
+
+def _parse_hotel_answer(draft: RouteDraft, raw: str) -> dict[str, Any] | None:
+    keys = [
+        list(item) for item in draft.pending_hotel_keys
+        if isinstance(item, list) and len(item) == 3
+    ]
+    clear = {
+        "pending": None,
+        "pending_hotel_keys": [],
+    }
+    if "先看已有结果" in raw:
+        return {**clear, "suppress_missing_questions": True}
+    if "稍后重试" in raw or any(word in raw for word in ("重试", "再查一次", "再查")):
+        return {
+            **clear,
+            "refresh_keys": [["hotel", *item] for item in keys],
+        }
+    return None
+
+
+def apply_leg_overrides(
+    candidates: list[RouteCandidate],
+    overrides: Mapping[str, Mapping[str, Any]] | None,
+) -> list[RouteCandidate]:
+    """Apply user choices to copies before any pricing or ranking happens."""
+    configured = overrides or {}
+    out: list[RouteCandidate] = []
+    for candidate in candidates:
+        item = copy.deepcopy(candidate)
+        for leg in item.legs:
+            override = configured.get(leg.key)
+            if not isinstance(override, Mapping):
+                continue
+            mode = override.get("mode")
+            if mode == "skip":
+                item.dropped = True
+            elif mode == "train":
+                leg.mode = "train"
+                leg.status = "empty"
+                leg.price_cny = None
+                leg.message = ""
+            elif mode == "user":
+                price = _amount(override.get("price_cny"))
+                if price is not None:
+                    leg.mode = "user"
+                    leg.status = "ok"
+                    leg.price_cny = price
+                    leg.source = "user"
+                    leg.demo = False
+                    leg.cached = False
+                    leg.message = "用户提供，非实时"
+        out.append(item)
+    return out
+
+
+def build_candidates(draft: RouteDraft) -> list[RouteCandidate]:
+    """Expand confirmed constraints into all requested city orders."""
+    if not (
+        draft.origin
+        and draft.destinations
+        and draft.start_date
+        and draft.days_total
+        and draft.days_per_city
+    ):
+        return []
+    day_map = dict(zip(draft.destinations, draft.days_per_city, strict=True))
+    orders = (
+        [list(draft.order)]
+        if draft.order
+        else [list(order) for order in itertools.permutations(draft.destinations)]
+    )
+    start = draft.start_date
+    rooms = math.ceil(draft.travelers / 2)
+    candidates: list[RouteCandidate] = []
+    for index, order in enumerate(orders):
+        if any(city not in day_map for city in order):
+            continue
+        elapsed = 0
+        current = draft.origin
+        legs: list[RouteLeg] = []
+        stays: list[RouteStay] = []
+        for city in order:
+            leg_date = start + timedelta(days=elapsed)
+            legs.append(RouteLeg(
+                key=f"{current}-{city}-{leg_date.isoformat()}",
+                origin=current,
+                dest=city,
+                date=leg_date.isoformat(),
+            ))
+            nights_for_city = day_map[city]
+            stays.append(RouteStay(
+                city=city,
+                checkin=leg_date.isoformat(),
+                checkout=(leg_date + timedelta(days=nights_for_city)).isoformat(),
+                nights=nights_for_city,
+            ))
+            elapsed += nights_for_city
+            current = city
+        if draft.return_to_origin:
+            return_date = start + timedelta(days=draft.days_total - 1)
+            legs.append(RouteLeg(
+                key=f"{current}-{draft.origin}-{return_date.isoformat()}",
+                origin=current,
+                dest=draft.origin,
+                date=return_date.isoformat(),
+            ))
+            last = stays[-1]
+            last.checkout = return_date.isoformat()
+            last.nights = max(0, (return_date - date.fromisoformat(last.checkin)).days)
+        candidates.append(RouteCandidate(
+            index=index,
+            order=order,
+            legs=legs,
+            stays=stays,
+            travelers=draft.travelers,
+            rooms=rooms,
+            return_to_origin=draft.return_to_origin,
+        ))
+    return candidates
+
+
+def query_plan(candidates: list[RouteCandidate]) -> QueryPlan:
+    """Collect each flight and required hotel key once, preserving first-seen order."""
+    flights: list[tuple[str, str, str]] = []
+    hotels: list[tuple[str, str, str]] = []
+    seen_flights: set[tuple[str, str, str]] = set()
+    seen_hotels: set[tuple[str, str, str]] = set()
+    for candidate in candidates:
+        for leg in candidate.legs:
+            key = (leg.origin, leg.dest, leg.date)
+            if key not in seen_flights:
+                seen_flights.add(key)
+                flights.append(key)
+        for stay in candidate.stays:
+            if stay.nights <= 0:
+                continue
+            key = (stay.city, stay.checkin, stay.checkout)
+            if key not in seen_hotels:
+                seen_hotels.add(key)
+                hotels.append(key)
+    return QueryPlan(flights=flights, hotels=hotels)
+
+
+def _value(source: Any, key: str, default: Any = None) -> Any:
+    if isinstance(source, Mapping):
+        return source.get(key, default)
+    return getattr(source, key, default)
+
+
+def _lookup(
+    results: Mapping[Any, Any],
+    key: tuple[str, str, str],
+    kind: str,
+) -> Any:
+    nested = results.get(kind)
+    if isinstance(nested, Mapping):
+        found = nested.get(key)
+        if found is not None:
+            return found
+    singular = kind[:-1] if kind.endswith("s") else kind
+    prefixed = (singular, *key)
+    if prefixed in results:
+        return results[prefixed]
+    if key in results:
+        return results[key]
+    joined = "-".join(key)
+    return results.get(joined)
+
+
+def _amount(value: Any) -> int | float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return int(number) if number.is_integer() else number
+
+
+def _money(value: float | int) -> int | float:
+    return int(value) if float(value).is_integer() else value
+
+
+def _status(result: Any) -> str:
+    if result is None:
+        return "empty"
+    if isinstance(result, (int, float)) and not isinstance(result, bool):
+        return "ok"
+    status = _value(result, "status", "ok")
+    status = str(getattr(status, "value", status) or "error").lower()
+    if status in {"ok", "empty", "error", "timeout", "auth", "skipped", "unavailable"}:
+        return status
+    return "error"
+
+
+def _message(result: Any, status: str) -> str:
+    message = str(_value(result, "message", "") or "")
+    if message:
+        return message
+    return {
+        "empty": "未查到结果",
+        "error": "查询失败",
+        "timeout": "查询超时",
+        "auth": "需要先连接授权",
+        "unavailable": "查询来源不可用",
+        "skipped": "无需查询",
+    }.get(status, "")
+
+
+def _apply_price_result(candidate: RouteCandidate, results: Mapping[Any, Any]) -> None:
+    missing: list[str] = []
+    flight_total = 0.0
+    flight_failed = False
+    hotel_total = 0.0
+    hotel_failed = False
+
+    for leg in candidate.legs:
+        if leg.mode == "user" and leg.status == "ok" and leg.price_cny is not None:
+            flight_total += float(leg.price_cny)
+            continue
+        requested_mode = "train" if leg.mode == "train" else "flight"
+        raw = _lookup(
+            results,
+            (leg.origin, leg.dest, leg.date),
+            "trains" if requested_mode == "train" else "flights",
+        )
+        status = _status(raw)
+        price = (
+            _amount(raw)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool)
+            else _amount(_value(raw, "price_cny")) if raw is not None else None
+        )
+        if status == "ok" and price is None:
+            status = "empty"
+        if status == "ok":
+            leg.mode = requested_mode
+            leg.status = "ok"
+            leg.price_cny = price
+            leg.carrier = str(_value(raw, "carrier", "") or "")
+            leg.dep_time = str(_value(raw, "dep_time", _value(raw, "depart", "")) or "")
+            leg.arr_time = str(_value(raw, "arr_time", _value(raw, "arrive", "")) or "")
+            leg.dep_place = str(_value(raw, "dep_place", _value(raw, "origin", "")) or "")
+            leg.arr_place = str(_value(raw, "arr_place", _value(raw, "dest", "")) or "")
+            leg.duration_min = _value(raw, "duration_min")
+            leg.url = str(_value(raw, "url", _value(raw, "link", "")) or "")
+            leg.source = str(_value(raw, "source", "") or "")
+            leg.demo = bool(_value(raw, "demo", False))
+            leg.cached = bool(_value(raw, "cached", False))
+            leg.message = ""
+            flight_total += float(price)
+        else:
+            leg.mode = requested_mode if requested_mode == "train" else "missing"
+            leg.status = status
+            leg.price_cny = None
+            leg.message = _message(raw, status)
+            if requested_mode == "train" and status == "empty" and not _value(raw, "message", ""):
+                leg.message = "未查到火车"
+            leg.source = str(_value(raw, "source", "") or "")
+            leg.demo = bool(_value(raw, "demo", False))
+            leg.cached = bool(_value(raw, "cached", False))
+            missing.append(leg.key)
+            flight_failed = True
+
+    for stay in candidate.stays:
+        if stay.nights <= 0:
+            stay.status = "skipped"
+            stay.price_cny_per_night = None
+            stay.total_cny = 0
+            stay.message = ""
+            continue
+        raw = _lookup(results, (stay.city, stay.checkin, stay.checkout), "hotels")
+        status = _status(raw)
+        price = (
+            _amount(raw)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool)
+            else _amount(_value(raw, "price_cny")) if raw is not None else None
+        )
+        if status == "ok" and price is None:
+            status = "empty"
+        stay.source = str(_value(raw, "source", "") or "")
+        stay.demo = bool(_value(raw, "demo", False))
+        stay.cached = bool(_value(raw, "cached", False))
+        if status == "ok":
+            stay.status = "ok"
+            stay.price_cny_per_night = price
+            stay.total_cny = _money(float(price) * stay.nights)
+            stay.hotels = copy.deepcopy(list(_value(raw, "hotels", []) or []))
+            stay.message = ""
+            hotel_total += float(price) * stay.nights
+        else:
+            stay.status = status
+            stay.price_cny_per_night = None
+            stay.total_cny = None
+            stay.hotels = []
+            stay.message = _message(raw, status)
+            hotel_failed = True
+
+    candidate.missing = missing
+    candidate.complete = not missing and not flight_failed and not hotel_failed
+    candidate.flight_cny = (
+        _money(flight_total * candidate.travelers) if candidate.complete else None
+    )
+    candidate.hotel_cny = (
+        _money(hotel_total * candidate.rooms) if candidate.complete else None
+    )
+    candidate.partial_cny = _money(
+        flight_total * candidate.travelers + hotel_total * candidate.rooms,
+    )
+    candidate.total_cny = candidate.partial_cny if candidate.complete else None
+
+
+def rank(
+    candidates: list[RouteCandidate],
+    results: Mapping[Any, Any],
+) -> list[RouteCandidate]:
+    """Price routes and put complete routes first, ordered by total reference price."""
+    priced = [copy.deepcopy(candidate) for candidate in candidates if not candidate.dropped]
+    for candidate in priced:
+        _apply_price_result(candidate, results)
+    priced.sort(key=lambda item: (
+        not item.complete,
+        float(item.total_cny) if item.complete and item.total_cny is not None else math.inf,
+        item.index,
+    ))
+    for position, candidate in enumerate(priced, start=1):
+        candidate.rank = position
+    return priced
+
+
+def _display_money(value: Any) -> str:
+    if value is None:
+        return "未提供"
+    number = float(value)
+    return str(int(number)) if number.is_integer() else f"{number:.2f}".rstrip("0").rstrip(".")
+
+
+def _clip(line: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(line) <= limit:
+        return line
+    if limit == 1:
+        return "…"
+    return line[:limit - 1] + "…"
+
+
+def route_digest(
+    draft: RouteDraft,
+    routes: list[RouteCandidate],
+    guides: list[Any],
+) -> str:
+    """Render a compact model-facing summary within the 1800-character budget."""
+    footer = "卡片已展示明细，不要逐条复述；攻略只能引用返回的笔记。"
+    route_lines: list[str] = []
+    for position, route in enumerate(routes, start=1):
+        order = "→".join(route.order)
+        if route.complete:
+            price = f"参考总价 ¥{_display_money(route.total_cny)}"
+        else:
+            price = f"不完整，已知 ¥{_display_money(route.partial_cny)}"
+        parts = []
+        for leg in route.legs:
+            if leg.status == "ok" and leg.price_cny is not None:
+                parts.append(f"{leg.origin}→{leg.dest} ¥{_display_money(leg.price_cny)}")
+            else:
+                reason = leg.message or "缺失"
+                parts.append(f"{leg.origin}→{leg.dest} 缺失（{reason}）")
+        missing = "、".join(
+            leg.key for leg in route.legs if leg.status != "ok"
+        )
+        detail = "；".join(parts)
+        if missing:
+            detail += f"；缺失段：{missing}"
+        missing_stays = [
+            f"{stay.city}（{stay.message or '未查到酒店'}）"
+            for stay in route.stays
+            if stay.nights > 0 and stay.status != "ok"
+        ]
+        if missing_stays:
+            detail += "；住宿缺失：" + "、".join(missing_stays)
+        route_lines.append(
+            f"{route.rank or position}. {order} | {price} | {detail}",
+        )
+
+    guide_lines: list[str] = []
+    guide_cities: set[str] = set()
+    for guide in guides:
+        city = str(_value(guide, "city", "") or "")
+        guide_cities.add(city)
+        status = str(_value(guide, "status", "empty") or "empty")
+        notes = list(_value(guide, "notes", []) or [])
+        if status == "ok" and notes:
+            hints = []
+            for note in notes[:3]:
+                title = str(_value(note, "title", "") or "").strip()
+                author = str(_value(note, "author", "") or "").strip()
+                hints.append(f"《{title}》{f'（{author}）' if author else ''}")
+            guide_lines.append(f"{city}攻略线索：" + "、".join(hints))
+        elif status == "empty":
+            guide_lines.append(f"{city}：暂无采集攻略")
+        else:
+            reason = {
+                "timeout": "查询超时",
+                "error": "查询失败",
+                "unavailable": "来源不可用",
+            }.get(status, "查询失败")
+            guide_lines.append(f"{city}攻略：{reason}")
+
+    for city in draft.destinations or []:
+        if city not in guide_cities:
+            guide_lines.append(f"{city}：暂无采集攻略")
+    if not guide_lines:
+        guide_lines = ["暂无采集攻略"]
+    lines = [*route_lines, *guide_lines]
+    available = 1800 - len(footer) - len(lines)
+    if available < len(lines):
+        available = len(lines)
+    budget_each = max(1, available // max(1, len(lines)))
+    rendered = [_clip(line, budget_each) for line in lines]
+    body = "\n".join(rendered)
+    if len(body) > 1800 - len(footer) - 1:
+        body = body[:max(0, 1800 - len(footer) - 1)]
+    return f"{body}\n{footer}"

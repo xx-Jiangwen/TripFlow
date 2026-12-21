@@ -96,6 +96,7 @@ class MemoryStore:
         self.conversations: dict[str, str] = {}
         self.pending_confirm: dict[str, dict[str, Any]] = {}
         self.pending_need_input: dict[str, dict[str, Any]] = {}
+        self.route_drafts: dict[str, dict[str, Any]] = {}
         self.current_trip_id: dict[str, str] = {}
         self.rows: list[dict[str, Any]] = []
         self.artifacts: list[dict[str, Any]] = []
@@ -146,6 +147,25 @@ class MemoryStore:
         if self.conversations.get(conversation_id) != user_id:
             raise NotFound("会话不存在")
         return self.pending_need_input.pop(conversation_id, None) is not None
+
+    async def get_route_draft(self, user_id, conversation_id):
+        if self.conversations.get(conversation_id) != user_id:
+            raise NotFound("会话不存在")
+        return copy.deepcopy(self.route_drafts.get(conversation_id))
+
+    async def set_route_draft(
+        self, user_id, conversation_id, draft, *, turn_index=None,
+    ):
+        if self.conversations.get(conversation_id) != user_id:
+            raise NotFound("会话不存在")
+        self.route_drafts[conversation_id] = copy.deepcopy(draft)
+
+    async def clear_route_draft(
+        self, user_id, conversation_id, *, turn_index=None,
+    ):
+        if self.conversations.get(conversation_id) != user_id:
+            raise NotFound("会话不存在")
+        self.route_drafts.pop(conversation_id, None)
 
     async def take_pending_confirm(self, user_id, call_id, conversation_id=None):
         candidates = [conversation_id] if conversation_id else list(self.conversations)

@@ -1,0 +1,981 @@
+from __future__ import annotations
+
+import copy
+import json
+from datetime import date
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+
+from src.agent.loop import AgentConfig, AgentRunner
+from src.agent.route_plan import (
+    RouteDraft,
+    build_candidates,
+    parse_answer,
+    query_plan,
+)
+from src.agent.subagents import DELEGATE_SPECS
+from src.agent.router import get_agent_runner, get_conversation_store
+from src.agent.store import MySQLConversationStore
+from src.agent.transcript import TurnRecorder
+from src.api import app
+from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus, failure
+from src.trips.errors import NotFound
+from src.trips.router import get_principal
+from tests.agent_fakes import MemoryStore, ScriptedLLM, parse_sse
+
+TODAY = date(2027, 9, 30)
+HEADERS = {"X-Requested-With": "XMLHttpRequest"}
+
+MOCK_FLIGHT = "flight_hotel_mock__search_flights"
+MOCK_HOTEL = "flight_hotel_mock__search_hotels"
+TIANYI_FLIGHT = "tianyi_travel__check_flight"
+TIANYI_HOTEL = "tianyi_travel__check_hotel"
+TIANYI_TRAIN = "tianyi_travel__check_train"
+GUIDE = "guide_search__search_guides"
+
+
+def _entry(name: str) -> SimpleNamespace:
+    plugin = name.split("__", 1)[0]
+
+    def schema() -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {"name": name, "parameters": {"type": "object"}},
+        }
+
+    return SimpleNamespace(
+        name=name,
+        plugin=plugin,
+        display_name=name,
+        spec=SimpleNamespace(idempotent=True),
+        openai_schema=schema,
+    )
+
+
+class RouteResumeHost:
+    """Cache-aware deterministic transport host used by the resume tests."""
+
+    def __init__(
+        self,
+        *,
+        real_tianyi: bool = False,
+        all_flights: ToolStatus | None = None,
+        flight_status: dict[tuple[str, str, str], ToolStatus] | None = None,
+        flight_once: dict[tuple[str, str, str], ToolStatus] | None = None,
+        hotel_status: dict[tuple[str, str, str], ToolStatus] | None = None,
+        hotel_once: dict[tuple[str, str, str], ToolStatus] | None = None,
+        train_status: ToolStatus | None = None,
+    ):
+        self.real_tianyi = real_tianyi
+        self.all_flights = all_flights
+        self.flight_status = dict(flight_status or {})
+        self.flight_once = dict(flight_once or {})
+        self.hotel_status = dict(hotel_status or {})
+        self.hotel_once = dict(hotel_once or {})
+        self.train_status = train_status
+        self.cache: dict[tuple[str, str], ToolOutcome] = {}
+        self.calls: list[dict[str, Any]] = []
+        self.effective: list[dict[str, Any]] = []
+
+    async def tools_for_async(self, mount: str, user_id: str | None = None):
+        if mount == "main":
+            return []
+        if mount == "research":
+            return [_entry(GUIDE)]
+        if mount != "transport":
+            return []
+        if self.real_tianyi:
+            return [_entry(TIANYI_FLIGHT), _entry(TIANYI_HOTEL), _entry(TIANYI_TRAIN)]
+        return [_entry(MOCK_FLIGHT), _entry(MOCK_HOTEL), _entry(TIANYI_TRAIN)]
+
+    def entry(self, name: str):
+        return _entry(name) if "__" in name else None
+
+    @staticmethod
+    def _flight_key(args: dict[str, Any]) -> tuple[str, str, str]:
+        return (
+            str(args.get("origin") or args.get("ori_cityname")),
+            str(args.get("dest") or args.get("des_cityname")),
+            str(args["date"]),
+        )
+
+    @staticmethod
+    def _hotel_key(args: dict[str, Any]) -> tuple[str, str, str]:
+        return (
+            str(args.get("city") or args.get("cityname")),
+            str(args.get("checkin") or args.get("datein")),
+            str(args.get("checkout") or args.get("dateout")),
+        )
+
+    @staticmethod
+    def _flight_price(origin: str, dest: str) -> int:
+        return 300 + 10 * (len(origin) + len(dest))
+
+    def _flight_outcome(self, args: dict[str, Any]) -> ToolOutcome:
+        key = self._flight_key(args)
+        status = self.flight_once.pop(
+            key, self.flight_status.get(key, self.all_flights),
+        )
+        if status is not None:
+            return failure(status, "机票查询失败")
+        origin, dest, travel_date = key
+        price = self._flight_price(origin, dest)
+        if self.real_tianyi:
+            itinerary = {
+                "detailUrl": f"https://example.test/flight/{price}",
+                "flightSegments": [{
+                    "duration": 120,
+                    "flightList": [{
+                        "carrierCode": "CA",
+                        "flightNo": "100",
+                        "takeoffTime": f"{travel_date} 08:00",
+                        "arriveTime": f"{travel_date} 10:00",
+                        "depAirportName": origin,
+                        "arrAirportName": dest,
+                    }],
+                }],
+                "priceList": [{"cabinName": "经济舱", "totalSalePrice": price}],
+            }
+            return ToolOutcome(
+                ToolStatus.OK,
+                "航班结果已展示",
+                artifact=Artifact(
+                    id=f"real-flight-{dest}",
+                    renderer="markdown",
+                    title="天翼出行 · 查机票",
+                    data={"data": {
+                        "ai_flightDate": travel_date,
+                        "carrierInfos": [{
+                            "carrierCode": "CA",
+                            "carrierShortName": "国航",
+                        }],
+                        "tripList": [{"flightItineraryList": [itinerary]}],
+                    }},
+                    provenance={
+                        "plugin": "tianyi-travel",
+                        "tool": "check_flight",
+                    },
+                ),
+            )
+        return ToolOutcome(
+            ToolStatus.OK,
+            "航班结果已展示",
+            artifact=Artifact(
+                id=f"mock-flight-{dest}",
+                renderer="flight-list",
+                title="演示航班",
+                data={"flights": [{
+                    "airline": "测试航空 CA100",
+                    "price_cny": price,
+                    "depart": "08:00",
+                    "arrive": "10:00",
+                    "origin": origin,
+                    "dest": dest,
+                    "duration_min": 120,
+                }]},
+                provenance={
+                    "plugin": "flight-hotel-mock",
+                    "tool": "search_flights",
+                    "demo": True,
+                },
+            ),
+        )
+
+    def _hotel_outcome(self, args: dict[str, Any]) -> ToolOutcome:
+        key = self._hotel_key(args)
+        status = self.hotel_once.pop(key, self.hotel_status.get(key))
+        if status is not None:
+            return failure(status, "酒店查询失败")
+        city = key[0]
+        price = 200
+        if self.real_tianyi:
+            return ToolOutcome(
+                ToolStatus.OK,
+                "酒店结果已展示",
+                artifact=Artifact(
+                    id=f"real-hotel-{city}",
+                    renderer="markdown",
+                    title="天翼出行 · 查酒店",
+                    data={"data": {"hotelList": [{
+                        "hotelName": f"{city}酒店",
+                        "memberLowestRoomPrice": price,
+                    }]}},
+                    provenance={
+                        "plugin": "tianyi-travel",
+                        "tool": "check_hotel",
+                    },
+                ),
+            )
+        return ToolOutcome(
+            ToolStatus.OK,
+            "酒店结果已展示",
+            artifact=Artifact(
+                id=f"mock-hotel-{city}",
+                renderer="hotel-list",
+                title="演示酒店",
+                data={"hotels": [{
+                    "name": f"{city}酒店",
+                    "price_cny_per_night": price,
+                    "rating": 4.5,
+                    "area": city,
+                }]},
+                provenance={
+                    "plugin": "flight-hotel-mock",
+                    "tool": "search_hotels",
+                    "demo": True,
+                },
+            ),
+        )
+
+    def _train_outcome(self, args: dict[str, Any]) -> ToolOutcome:
+        if self.train_status is not None:
+            return failure(self.train_status, "火车查询失败")
+        return ToolOutcome(
+            ToolStatus.OK,
+            "火车结果已展示",
+            artifact=Artifact(
+                id="train-result",
+                renderer="markdown",
+                title="天翼出行 · 查火车",
+                data={"trainList": [{
+                    "trainCode": "G123",
+                    "depStationName": args["ori_cityname"],
+                    "arrStationName": args["des_cityname"],
+                    "depTime": f"{args['date']} 08:00",
+                    "arrTime": f"{args['date']} 10:00",
+                    "durationMin": 120,
+                    "detailUrl": "https://example.test/train/G123",
+                    "seatList": [
+                        {"seatName": "一等座", "price": 932},
+                        {"seatName": "二等座", "price": 553},
+                    ],
+                }]},
+                provenance={
+                    "plugin": "tianyi-travel",
+                    "tool": "check_train",
+                },
+            ),
+        )
+
+    async def call(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        mount: str,
+        refresh: bool = False,
+        **kwargs: Any,
+    ):
+        record = {
+            "name": name,
+            "args": copy.deepcopy(args),
+            "mount": mount,
+            "refresh": bool(refresh),
+        }
+        self.calls.append(record)
+        cache_key = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
+        if not refresh and cache_key in self.cache:
+            cached = copy.deepcopy(self.cache[cache_key])
+            if cached.artifact is not None:
+                cached.artifact.provenance = {
+                    **cached.artifact.provenance,
+                    "cached": True,
+                }
+            return cached
+        self.effective.append(copy.deepcopy(record))
+        if name in {MOCK_FLIGHT, TIANYI_FLIGHT}:
+            outcome = self._flight_outcome(args)
+        elif name in {MOCK_HOTEL, TIANYI_HOTEL}:
+            outcome = self._hotel_outcome(args)
+        elif name == TIANYI_TRAIN:
+            outcome = self._train_outcome(args)
+        elif name == GUIDE:
+            city = str(args["city"])
+            outcome = ToolOutcome(
+                ToolStatus.OK,
+                "攻略结果",
+                artifact=Artifact(
+                    id=f"guide-{city}",
+                    renderer="markdown",
+                    title=f"{city}攻略",
+                    data={
+                        "snapshot_date": "2027-09-01",
+                        "guides": [{
+                            "title": f"{city}路线笔记",
+                            "author": "测试作者",
+                            "url": f"https://example.test/{city}",
+                            "likes": 12,
+                            "snippet": "笔记摘要",
+                        }],
+                    },
+                    provenance={
+                        "plugin": "guide-search",
+                        "tool": "search_guides",
+                    },
+                ),
+            )
+        else:
+            raise AssertionError(name)
+        self.cache[cache_key] = copy.deepcopy(outcome)
+        return outcome
+
+
+def _one_city_draft(**updates: Any) -> RouteDraft:
+    values = {
+        "origin": "成都",
+        "destinations": ["北京"],
+        "days_total": 2,
+        "start_date": "2027-10-01",
+        "days_per_city": [2],
+    }
+    values.update(updates)
+    return RouteDraft.model_validate(values)
+
+
+async def _invoke_planner(
+    host: RouteResumeHost,
+    draft: RouteDraft,
+    *,
+    refresh_keys: list[list[str]] | None = None,
+    user_text: str = "比较路线",
+):
+    runner = AgentRunner(ScriptedLLM([]), host, AgentConfig())
+    saved: list[dict[str, Any] | None] = []
+
+    async def save(value: dict[str, Any] | None) -> None:
+        saved.append(copy.deepcopy(value))
+
+    context = {
+        "user_id": "route-user",
+        "conversation_id": "route-conversation",
+        "today": TODAY,
+        "user_text": user_text,
+        "route_draft": draft.model_dump(mode="json"),
+        "route_refresh_keys": refresh_keys or [],
+        "save_route_draft": save,
+    }
+    outcome, nested = await runner._run_route_planner(
+        DELEGATE_SPECS["route_planner"],
+        {
+            "request": user_text,
+            "constraints": draft.model_dump(mode="json"),
+        },
+        context,
+        "route-parent",
+    )
+    return outcome, nested, saved
+
+
+async def _answer(
+    host: RouteResumeHost,
+    draft: RouteDraft,
+    text: str,
+):
+    answer = parse_answer(draft, text, TODAY)
+    assert answer is not None, text
+    merged, refresh = AgentRunner._merge_route_answer(draft, answer)
+    outcome, nested, saved = await _invoke_planner(
+        host,
+        merged,
+        refresh_keys=refresh,
+        user_text=text,
+    )
+    assert saved and saved[-1] is not None
+    return outcome, nested, RouteDraft.model_validate(saved[-1])
+
+
+def _route_leg(card: dict[str, Any], key: str) -> dict[str, Any]:
+    return next(
+        leg
+        for route in card["routes"]
+        for leg in route["legs"]
+        if leg["key"] == key
+    )
+
+
+def test_route_draft_parse_leg_answers_are_bounded_and_typed():
+    draft = _one_city_draft(
+        pending="leg",
+        pending_leg="成都-北京-2027-10-01",
+        pending_legs=["成都-北京-2027-10-01"],
+    )
+    user_price = parse_answer(draft, "¥800", TODAY)
+    assert user_price["leg_overrides"]["成都-北京-2027-10-01"] == {
+        "mode": "user",
+        "price_cny": 800,
+    }
+    assert user_price["pending"] is None
+    assert parse_answer(draft, "0", TODAY) is None
+    assert parse_answer(draft, "50001", TODAY) is None
+    retry = parse_answer(draft, "再查一次", TODAY)
+    assert retry["refresh_keys"] == [[
+        "flight", "成都", "北京", "2027-10-01",
+    ]]
+    skip = parse_answer(draft, "放弃含这一段的路线｜共有 1 条", TODAY)
+    assert skip["leg_overrides"]["成都-北京-2027-10-01"] == {"mode": "skip"}
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("800", 800),
+        ("800元", 800),
+        ("¥800", 800),
+        ("大概800", 800),
+        ("800左右", 800),
+        ("价格是800", 800),
+        ("那10月5日呢", None),
+        ("10月5号", None),
+        ("2个人", None),
+    ],
+)
+def test_user_price_requires_the_whole_text_to_be_one_price(text, expected):
+    key = "成都-北京-2027-10-01"
+    draft = _one_city_draft(
+        pending="leg",
+        pending_leg=key,
+        pending_legs=[key],
+    )
+
+    answer = parse_answer(draft, text, TODAY)
+
+    if expected is None:
+        assert answer is None
+    else:
+        assert answer["leg_overrides"][key] == {
+            "mode": "user",
+            "price_cny": expected,
+        }
+
+
+@pytest.mark.asyncio
+async def test_route_draft_memory_store_is_owner_scoped():
+    store = MemoryStore()
+    turn = await store.begin_turn("owner-a", None, "比较路线")
+    draft = {"origin": "成都", "pending": "start_date"}
+    await store.set_route_draft("owner-a", turn.conversation_id, draft)
+    assert await store.get_route_draft("owner-a", turn.conversation_id) == draft
+    with pytest.raises(NotFound):
+        await store.get_route_draft("owner-b", turn.conversation_id)
+    with pytest.raises(NotFound):
+        await store.clear_route_draft("owner-b", turn.conversation_id)
+    await store.clear_route_draft("owner-a", turn.conversation_id)
+    assert await store.get_route_draft("owner-a", turn.conversation_id) is None
+
+
+@pytest.mark.asyncio
+async def test_mysql_route_draft_round_trip_and_ownership(trip_pool):
+    store = MySQLConversationStore(trip_pool)
+    turn = await store.begin_turn("route-owner", None, "比较路线")
+    draft = {
+        "origin": "成都",
+        "destinations": ["北京", "上海"],
+        "pending": "start_date",
+    }
+    await store.set_route_draft(
+        "route-owner", turn.conversation_id, draft,
+        turn_index=turn.turn_index,
+    )
+    assert await store.get_route_draft("route-owner", turn.conversation_id) == draft
+    with pytest.raises(NotFound):
+        await store.get_route_draft("route-other", turn.conversation_id)
+    with pytest.raises(NotFound):
+        await store.clear_route_draft("route-other", turn.conversation_id)
+    await store.clear_route_draft(
+        "route-owner", turn.conversation_id,
+        turn_index=turn.turn_index,
+    )
+    assert await store.get_route_draft("route-owner", turn.conversation_id) is None
+    await store.clear_route_draft(
+        "route-owner", turn.conversation_id,
+        turn_index=turn.turn_index,
+    )
+
+
+@pytest.mark.asyncio
+async def test_api_resumes_date_and_split_then_emits_route_card():
+    store = MemoryStore()
+    host = RouteResumeHost()
+    runners = [
+        AgentRunner(ScriptedLLM([]), host, AgentConfig(max_steps=4)),
+        AgentRunner(ScriptedLLM([]), host, AgentConfig(max_steps=4)),
+        AgentRunner(ScriptedLLM(["已生成路线对比。"]), host, AgentConfig(max_steps=4)),
+    ]
+    app.dependency_overrides[get_principal] = lambda: "api-route-owner"
+    app.dependency_overrides[get_conversation_store] = lambda: store
+    app.dependency_overrides[get_agent_runner] = lambda: runners.pop(0)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            first = await client.post(
+                "/api/agent/chat",
+                json={"message": "我有10天假期，想去北京上海广州玩一下，成都出发"},
+                headers=HEADERS,
+            )
+            first_events = parse_sse(first.text)
+            sid = dict(first_events)["session"]["session_id"]
+            assert dict(first_events)["need_input"]["field"] == "route_start_date"
+            assert store.route_drafts[sid]["pending"] == "start_date"
+
+            second = await client.post(
+                "/api/agent/chat",
+                json={"session_id": sid, "message": "2027-10-01"},
+                headers=HEADERS,
+            )
+            second_events = parse_sse(second.text)
+            need = dict(second_events)["need_input"]
+            assert need["field"] == "route_days_per_city"
+            assert need["options"] == [
+                "北京 3 天 · 上海 3 天 · 广州 4 天",
+                "北京 4 天 · 上海 3 天 · 广州 3 天",
+            ]
+            assert store.route_drafts[sid]["pending"] == "days_per_city"
+
+            third = await client.post(
+                "/api/agent/chat",
+                json={"session_id": sid, "message": "3 3 4"},
+                headers=HEADERS,
+            )
+            third_events = parse_sse(third.text)
+            artifacts = [
+                data for event, data in third_events if event == "artifact"
+            ]
+            assert len(artifacts) == 1
+            assert artifacts[0]["renderer"] == "route-compare"
+            assert len(artifacts[0]["data"]["routes"]) == 6
+            assert store.route_drafts[sid]["pending"] is None
+            assert store.route_drafts[sid]["days_per_city"] == [3, 3, 4]
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_api_closing_card_clears_pending_question_and_route_draft():
+    store = MemoryStore()
+    host = RouteResumeHost()
+    runner = AgentRunner(ScriptedLLM([]), host, AgentConfig(max_steps=4))
+    app.dependency_overrides[get_principal] = lambda: "close-route-owner"
+    app.dependency_overrides[get_conversation_store] = lambda: store
+    app.dependency_overrides[get_agent_runner] = lambda: runner
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            first = await client.post(
+                "/api/agent/chat",
+                json={"message": "我有10天假期，想去北京上海广州玩一下，成都出发"},
+                headers=HEADERS,
+            )
+            sid = dict(parse_sse(first.text))["session"]["session_id"]
+            assert sid in store.pending_need_input
+            assert sid in store.route_drafts
+
+            closed = await client.delete(
+                f"/api/agent/conversations/{sid}/pending-need-input",
+                headers=HEADERS,
+            )
+            assert closed.status_code == 200
+            assert closed.json() == {"cleared": True}
+            assert sid not in store.pending_need_input
+            assert sid not in store.route_drafts
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_main_run_clears_draft_when_pending_answer_changes_topic():
+    host = RouteResumeHost()
+    runner = AgentRunner(ScriptedLLM(["那我们聊点别的。"]), host, AgentConfig())
+    saved: list[dict[str, Any] | None] = []
+    draft = _one_city_draft(pending="days_per_city")
+
+    async def save(value: dict[str, Any] | None) -> None:
+        saved.append(copy.deepcopy(value))
+
+    context = {
+        "user_id": "u1",
+        "conversation_id": "c1",
+        "today": TODAY,
+        "user_text": "算了，先不比较路线了",
+        "route_draft": draft.model_dump(mode="json"),
+        "save_route_draft": save,
+    }
+    events = [
+        event async for event in runner.run(
+            [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": context["user_text"]},
+            ],
+            TurnRecorder(),
+            context=context,
+        )
+    ]
+    assert saved == [None]
+    assert context["route_draft"] is None
+    assert host.calls == []
+    assert any(event == "done" for event, _ in events)
+
+
+@pytest.mark.asyncio
+async def test_full_resume_paths_for_days_mismatch_keep_n_and_adopt_x():
+    mismatch = RouteDraft.model_validate({
+        "origin": "成都",
+        "destinations": ["北京", "上海", "广州"],
+        "days_total": 10,
+        "start_date": "2027-10-01",
+        "days_per_city": [3, 3, 3],
+        "pending": "days_mismatch",
+    })
+
+    async def run_answer(text: str):
+        host = RouteResumeHost()
+        runner = AgentRunner(
+            ScriptedLLM(["已生成路线对比。"]),
+            host,
+            AgentConfig(max_steps=4),
+        )
+        saved: list[dict[str, Any] | None] = []
+
+        async def save(value: dict[str, Any] | None) -> None:
+            saved.append(copy.deepcopy(value))
+
+        context = {
+            "user_id": "u-mismatch",
+            "conversation_id": "c-mismatch",
+            "today": TODAY,
+            "user_text": text,
+            "route_draft": mismatch.model_dump(mode="json"),
+            "save_route_draft": save,
+        }
+        events = [
+            event async for event in runner.run(
+                [
+                    {"role": "system", "content": "s"},
+                    {"role": "user", "content": text},
+                ],
+                TurnRecorder(),
+                context=context,
+            )
+        ]
+        return events, saved, host, context
+
+    keep_ten, kept_saves, keep_host, keep_context = await run_answer(
+        "按 10 天｜请重新分配",
+    )
+    keep_need = [data for event, data in keep_ten if event == "need_input"]
+    assert len(keep_need) == 1
+    assert keep_need[0]["field"] == "route_days_per_city"
+    assert keep_need[0]["options"]
+    assert kept_saves[-1]["pending"] == "days_per_city"
+    assert kept_saves[-1]["days_per_city"] is None
+    assert keep_context["route_draft"]["pending"] == "days_per_city"
+    assert keep_host.calls == []
+
+    adopt_nine, adopted_saves, adopt_host, adopt_context = await run_answer(
+        "按 9 天｜把总天数改成 9 天",
+    )
+    artifacts = [
+        data for event, data in adopt_nine if event == "artifact"
+    ]
+    assert len(artifacts) == 1
+    assert artifacts[0]["renderer"] == "route-compare"
+    assert len(artifacts[0]["data"]["routes"]) == 6
+    assert not any(
+        event == "need_input" for event, _ in adopt_nine
+    )
+    assert adopted_saves[-1]["days_total"] == 9
+    assert adopted_saves[-1]["days_per_city"] == [3, 3, 3]
+    assert adopted_saves[-1]["pending"] is None
+    assert adopt_context["route_draft"]["pending"] is None
+    assert adopt_host.calls
+
+
+@pytest.mark.asyncio
+async def test_missing_leg_switch_to_train_recalculates_and_marks_source():
+    host = RouteResumeHost(flight_status={
+        ("成都", "北京", "2027-10-01"): ToolStatus.EMPTY,
+    })
+    initial, _, saved = await _invoke_planner(host, _one_city_draft())
+    assert initial.artifact is not None
+    assert initial.extra["need_input"]["field"] == "route_leg"
+    options = initial.extra["need_input"]["options"]
+    assert options[0] == "改用火车｜¥553 · 2 小时"
+    draft = RouteDraft.model_validate(saved[-1])
+    assert draft.pending_leg == "成都-北京-2027-10-01"
+    assert [call["args"]["ori_cityname"] for call in host.effective if call["name"] == TIANYI_TRAIN] == ["成都"]
+
+    resumed, _, final_draft = await _answer(host, draft, options[0])
+    assert resumed.artifact is not None
+    assert resumed.extra.get("need_input") is None
+    leg = _route_leg(resumed.artifact.data, "成都-北京-2027-10-01")
+    assert leg["mode"] == "train"
+    assert leg["status"] == "ok"
+    assert leg["price_cny"] == 553
+    assert leg["carrier"] == "G123"
+    assert leg["source"] == "tianyi-travel"
+    route = resumed.artifact.data["routes"][0]
+    assert route["complete"] is True
+    assert route["total_cny"] == sum(
+        item["price_cny"] for item in route["legs"]
+    ) + sum(
+        stay["total_cny"] for stay in route["stays"]
+    )
+    assert final_draft.leg_overrides["成都-北京-2027-10-01"] == {"mode": "train"}
+
+
+@pytest.mark.asyncio
+async def test_user_price_is_resolved_without_entering_transport_args_or_cache():
+    key = "成都-北京-2027-10-01"
+    host = RouteResumeHost(flight_status={
+        ("成都", "北京", "2027-10-01"): ToolStatus.EMPTY,
+    })
+    initial, _, saved = await _invoke_planner(host, _one_city_draft())
+    assert initial.extra["need_input"]["field"] == "route_leg"
+    before = len(host.effective)
+
+    resumed, _, final_draft = await _answer(
+        host, RouteDraft.model_validate(saved[-1]), "800",
+    )
+    leg = _route_leg(resumed.artifact.data, key)
+    assert leg["mode"] == "user"
+    assert leg["status"] == "ok"
+    assert leg["price_cny"] == 800
+    assert leg["source"] == "user"
+    assert leg["message"] == "用户提供，非实时"
+    assert final_draft.leg_overrides[key] == {"mode": "user", "price_cny": 800}
+    assert len(host.effective) == before
+    assert all("800" not in json.dumps(call["args"]) for call in host.calls)
+
+
+@pytest.mark.asyncio
+async def test_skip_leg_drops_every_route_containing_it():
+    host = RouteResumeHost(flight_status={
+        ("成都", "北京", "2027-10-01"): ToolStatus.EMPTY,
+    })
+    initial, _, saved = await _invoke_planner(host, _one_city_draft())
+    resumed, _, _ = await _answer(
+        host,
+        RouteDraft.model_validate(saved[-1]),
+        "放弃含这一段的路线｜共有 1 条",
+    )
+    assert resumed.artifact is not None
+    assert resumed.artifact.data["routes"] == []
+    assert resumed.artifact.data["stats"]["dropped_routes"] == 1
+    assert resumed.extra.get("need_input") is None
+
+
+@pytest.mark.asyncio
+async def test_retry_refreshes_only_the_missing_leg(monkeypatch):
+    key = ("成都", "北京", "2027-10-01")
+    host = RouteResumeHost(flight_once={key: ToolStatus.TIMEOUT})
+    initial, _, saved = await _invoke_planner(host, _one_city_draft())
+    assert initial.extra["need_input"]["field"] == "route_leg"
+    assert initial.extra["need_input"]["options"][0] == "稍后重试｜只重查这一段"
+    assert "查询失败（超时）" in initial.extra["need_input"]["question"]
+    before_effective = len(host.effective)
+    before_calls = len(host.calls)
+
+    resumed, _, _ = await _answer(
+        host,
+        RouteDraft.model_validate(saved[-1]),
+        "稍后重试｜只重查这一段",
+    )
+    second_calls = host.calls[before_calls:]
+    assert [call for call in second_calls if call["refresh"]] == [{
+        "name": MOCK_FLIGHT,
+        "args": {"dest": "北京", "origin": "成都", "date": "2027-10-01"},
+        "mount": "transport",
+        "refresh": True,
+    }]
+    new_effective = host.effective[before_effective:]
+    assert len(new_effective) == 1
+    assert new_effective[0]["args"] == {
+        "dest": "北京", "origin": "成都", "date": "2027-10-01",
+    }
+    assert resumed.artifact is not None
+    assert resumed.artifact.data["routes"][0]["complete"] is True
+    assert resumed.extra.get("need_input") is None
+
+
+@pytest.mark.asyncio
+async def test_same_draft_asks_at_most_three_individual_missing_legs():
+    draft = RouteDraft.model_validate({
+        "origin": "成都",
+        "destinations": ["北京", "上海", "广州"],
+        "days_total": 10,
+        "start_date": "2027-10-01",
+        "days_per_city": [3, 3, 4],
+    })
+    missing = query_plan(build_candidates(draft)).flights[:3]
+    host = RouteResumeHost(flight_status={
+        key: ToolStatus.TIMEOUT for key in missing
+    })
+    outcome, _, saved = await _invoke_planner(host, draft)
+    drafts = [RouteDraft.model_validate(saved[-1])]
+    asked: list[str] = []
+    for _ in range(3):
+        assert outcome.artifact is not None
+        assert outcome.extra["need_input"]["field"] == "route_leg"
+        current = drafts[-1]
+        assert current.pending_leg is not None
+        asked.append(current.pending_leg)
+        outcome, _, next_draft = await _answer(host, current, "稍后重试")
+        drafts.append(next_draft)
+
+    assert len(set(asked)) == 3
+    assert drafts[-1].asked_legs == asked
+    assert outcome.artifact is not None
+    assert outcome.extra.get("need_input") is None
+    assert any(
+        not route["complete"] for route in outcome.artifact.data["routes"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_more_than_three_missing_legs_ask_once_and_look_now_stops_questions():
+    host = RouteResumeHost(all_flights=ToolStatus.EMPTY)
+    draft = RouteDraft.model_validate({
+        "origin": "成都",
+        "destinations": ["北京", "上海", "广州"],
+        "days_total": 10,
+        "start_date": "2027-10-01",
+        "days_per_city": [3, 3, 4],
+    })
+    group, _, saved = await _invoke_planner(host, draft)
+    assert group.artifact is not None
+    need = group.extra["need_input"]
+    assert need["field"] == "route_leg"
+    assert need["question"].startswith("有 18 个航段没查到")
+    assert need["options"] == [
+        "全部改用火车｜逐段查火车",
+        "稍后重试｜只重查缺失的航段",
+        "先看已有结果｜不再询问",
+    ]
+    current = RouteDraft.model_validate(saved[-1])
+    assert current.many_legs_asked is True
+    assert len(current.pending_legs) == 18
+
+    resumed, _, final_draft = await _answer(host, current, "先看已有结果｜不再询问")
+    assert resumed.artifact is not None
+    assert resumed.extra.get("need_input") is None
+    assert final_draft.pending is None
+    assert final_draft.many_legs_asked is True
+    assert final_draft.suppress_missing_questions is True
+
+
+@pytest.mark.asyncio
+async def test_hotel_missing_retry_only_refreshes_the_missing_hotel():
+    hotel_key = ("北京", "2027-10-01", "2027-10-02")
+    host = RouteResumeHost(hotel_once={hotel_key: ToolStatus.EMPTY})
+    initial, _, saved = await _invoke_planner(host, _one_city_draft())
+    assert initial.artifact is not None
+    need = initial.extra["need_input"]
+    assert need["field"] == "route_hotel"
+    assert need["question"] == "有 1 个城市的酒店没查到，要怎么处理？"
+    assert need["options"] == [
+        "稍后重试｜只重查缺失的酒店",
+        "先看已有结果｜不再询问",
+    ]
+    before_effective = len(host.effective)
+    before_calls = len(host.calls)
+
+    resumed, _, _ = await _answer(
+        host, RouteDraft.model_validate(saved[-1]), "稍后重试",
+    )
+    second_calls = host.calls[before_calls:]
+    assert [call for call in second_calls if call["refresh"]] == [{
+        "name": MOCK_HOTEL,
+        "args": {
+            "city": "北京",
+            "checkin": "2027-10-01",
+            "checkout": "2027-10-02",
+        },
+        "mount": "transport",
+        "refresh": True,
+    }]
+    assert len(host.effective) == before_effective + 1
+    assert resumed.artifact is not None
+    assert resumed.artifact.data["routes"][0]["complete"] is True
+    assert resumed.extra.get("need_input") is None
+
+
+@pytest.mark.asyncio
+async def test_auth_failure_shows_card_without_options_or_train_queries():
+    host = RouteResumeHost(real_tianyi=True, all_flights=ToolStatus.NEEDS_AUTH)
+    outcome, _, saved = await _invoke_planner(host, _one_city_draft())
+    assert outcome.artifact is not None
+    assert outcome.extra.get("need_input") is None
+    assert "更新天翼出行的 Key" in outcome.content
+    assert saved[-1]["pending"] is None
+    assert all(
+        leg["status"] == "auth"
+        for route in outcome.artifact.data["routes"]
+        for leg in route["legs"]
+    )
+    assert not any(call["name"] == TIANYI_TRAIN for call in host.calls)
+
+
+@pytest.mark.asyncio
+async def test_resolver_keeps_route_pending_answer_out_of_topic_state(trip_pool):
+    from src.agent.resolver import TurnResolver
+    from src.agent.store import turn_index_context
+
+    store = MySQLConversationStore(trip_pool)
+    user = "route-resolver-owner"
+    first = await store.begin_turn(user, None, "比较北京上海路线")
+    topic = await store.create_topic(
+        user,
+        first.conversation_id,
+        turn_index=first.turn_index,
+        title="北京上海路线",
+        destination="上海",
+    )
+    await store.finish_turn(
+        user,
+        first.conversation_id,
+        first.turn_index,
+        [{"role": "assistant", "content": "请分配天数", "tool_calls": None}],
+        topic_id=topic["topic_id"],
+        trip_id=topic.get("trip_id"),
+    )
+    await store.set_pending_need_input(
+        user,
+        first.conversation_id,
+        {
+            "topic_id": topic["topic_id"],
+            "slot": "route_days_per_city",
+            "question": "每个城市各玩几天？",
+            "options": ["北京 5 天 · 上海 5 天"],
+        },
+        turn_index=first.turn_index,
+    )
+    before = await store.current_context(user, first.conversation_id)
+    second = await store.begin_turn(
+        user, first.conversation_id, "3 3 4",
+    )
+    llm = ScriptedLLM([])
+    with turn_index_context(second.turn_index):
+        resolved = await TurnResolver(store, llm).resolve(
+            user,
+            first.conversation_id,
+            message="3 3 4",
+            turn_index=second.turn_index,
+            history=second.history,
+        )
+    after = await store.current_context(user, first.conversation_id)
+
+    assert resolved.intent.kind == "answer_pending"
+    assert resolved.intent.rewritten == "3 3 4"
+    assert resolved.intent.slot_answers == {}
+    assert resolved.topic_id == topic["topic_id"]
+    assert resolved.switched is False
+    assert llm.calls == []
+    assert after["current_topic_id"] == before["current_topic_id"]
+    assert after["travel_state"] == before["travel_state"]
+    assert await store.get_pending_need_input(user, first.conversation_id) is None

@@ -643,9 +643,9 @@ async def get_agent_runner(
         logger.error("[agent] LLM unavailable: %s", exc)
         raise LLMUnavailable("模型服务未配置，暂时无法对话") from exc
     pool = getattr(request.app.state, "trip_pool", None)
-    host = PluginHost(
+    host = build_plugin_host(
         await get_registry_for_user(principal),
-        auth_store=AuthStore(pool),
+        pool,
         workspace_saver=partial(save_itinerary_artifact, pool=pool),
         argument_filter=memory_store.redact_plugin_arguments,
     )
@@ -658,6 +658,22 @@ async def get_agent_runner(
         artifact_lister=store.artifact_cards,
         history_searcher=history_searcher,
         memory_service=memory_store,
+    )
+
+
+def build_plugin_host(
+    registry: Any,
+    pool: Any,
+    *,
+    workspace_saver: Any = None,
+    argument_filter: Any = None,
+) -> PluginHost:
+    """Build a real plugin host with the same credential store as chat turns."""
+    return PluginHost(
+        registry,
+        auth_store=AuthStore(pool),
+        workspace_saver=workspace_saver,
+        argument_filter=argument_filter,
     )
 
 
@@ -688,11 +704,14 @@ async def dismiss_pending_need_input(
     principal: Annotated[str, Depends(get_principal)],
     store: Annotated[MySQLConversationStore, Depends(get_conversation_store)],
 ):
-    return {
-        "cleared": await store.dismiss_pending_need_input(
-            principal, conversation_id,
-        ),
-    }
+    cleared = await store.dismiss_pending_need_input(principal, conversation_id)
+    had_draft = False
+    getter = getattr(store, "get_route_draft", None)
+    clearer = getattr(store, "clear_route_draft", None)
+    if callable(getter) and callable(clearer):
+        had_draft = await getter(principal, conversation_id) is not None
+        await clearer(principal, conversation_id)
+    return {"cleared": cleared or had_draft}
 
 
 @router.patch("/conversations/{conversation_id}", dependencies=[Depends(require_csrf)])
@@ -1334,9 +1353,34 @@ async def agent_chat(
             trip_id = resolution.topic.get("trip_id")
         canonical_trip_id = current.get("current_trip_id")
         state_version = int(current.get("state_version") or 0)
+        resolver_paused = bool(resolution is not None and resolution.paused)
+        route_draft = None
+        route_getter = getattr(store, "get_route_draft", None)
+        if not resolver_paused and callable(route_getter):
+            route_draft = await route_getter(principal, cid)
+
+        async def save_route_draft(draft: dict[str, Any] | None) -> None:
+            setter = getattr(store, "set_route_draft", None)
+            clearer = getattr(store, "clear_route_draft", None)
+            if not callable(setter) or not callable(clearer):
+                return
+            kwargs = {"turn_index": tix} if isinstance(store, MySQLConversationStore) else {}
+            if draft is None:
+                await clearer(principal, cid, **kwargs)
+            else:
+                await setter(principal, cid, draft, **kwargs)
+        if (
+            route_draft is not None
+            and resolution is not None
+            and (
+                resolution.switched
+                or resolution.intent.kind in {"switch_topic", "new_topic"}
+            )
+        ):
+            await save_route_draft(None)
+            route_draft = None
 
         memory_outcome = ExplicitWriteOutcome()
-        resolver_paused = bool(resolution is not None and resolution.paused)
         if resolver_paused:
             # The paused stream only shows the resolver question. Do not write
             # explicit memories silently on a turn whose reply never runs.
@@ -1543,6 +1587,8 @@ async def agent_chat(
                     if resume_task is not None else None
                 ),
                 "planner_checkpoint": active.planner_checkpoint,
+                "route_draft": route_draft,
+                "save_route_draft": save_route_draft,
             }
 
         async def _persist_shielded(recorder_rows: list[dict[str, Any]]) -> bool:
