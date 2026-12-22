@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
+import uuid
 from datetime import date, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -332,6 +334,7 @@ def _one_city_draft(**updates: Any) -> RouteDraft:
         "start_date": "2027-10-01",
         "preferences": "经典景点",
         "days_per_city": [2],
+        "party_confirmed": True,
     }
     values.update(updates)
     return RouteDraft.model_validate(values)
@@ -805,6 +808,7 @@ async def test_api_resumes_date_and_split_then_emits_route_card():
             }, ensure_ascii=False)])},
         ),
         AgentRunner(ScriptedLLM(["已生成路线对比。"]), host, AgentConfig(max_steps=4)),
+        AgentRunner(ScriptedLLM(["已生成路线对比。"]), host, AgentConfig(max_steps=4)),
     ]
     app.dependency_overrides[get_principal] = lambda: "api-route-owner"
     app.dependency_overrides[get_conversation_store] = lambda: store
@@ -858,21 +862,40 @@ async def test_api_resumes_date_and_split_then_emits_route_card():
             assert store.route_drafts[sid]["preferences"] == "人文历史"
             assert store.route_drafts[sid]["pending"] == "days_per_city"
 
-            final = await client.post(
+            split_answer = await client.post(
                 "/api/agent/chat",
                 json={"session_id": sid, "message": "3 3 4"},
+                headers=HEADERS,
+            )
+            split_events = parse_sse(split_answer.text)
+            party = dict(split_events)["need_input"]
+            assert party["field"] == "route_party"
+            assert party["input_type"] == "party"
+            assert party["travelers"] == 1
+            assert party["room_type"] == "大床房"
+            assert party["max_travelers"] == 9
+            assert party["room_types"] == ["大床房", "双床房"]
+            assert not [data for event, data in split_events if event == "artifact"]
+            assert store.route_drafts[sid]["pending"] == "party"
+
+            final = await client.post(
+                "/api/agent/chat",
+                json={"session_id": sid, "message": "同行 1 人 · 1 间大床房"},
                 headers=HEADERS,
             )
             third_events = parse_sse(final.text)
             artifacts = [
                 data for event, data in third_events if event == "artifact"
             ]
-            assert len(artifacts) == 1
-            assert artifacts[0]["renderer"] == "route-compare"
-            assert len(artifacts[0]["data"]["routes"]) == 6
-            assert artifacts[0]["data"]["request"]["preferences"] == "人文历史"
+            assert artifacts
+            assert len({item["id"] for item in artifacts}) == 1
+            assert artifacts[-1]["renderer"] == "route-compare"
+            assert len(artifacts[-1]["data"]["routes"]) == 6
+            assert artifacts[-1]["data"]["request"]["preferences"] == "人文历史"
+            assert artifacts[-1]["data"]["request"]["travelers"] == 1
             assert store.route_drafts[sid]["pending"] is None
             assert store.route_drafts[sid]["days_per_city"] == [3, 3, 4]
+            assert store.route_drafts[sid]["party_confirmed"] is True
     finally:
         app.dependency_overrides.clear()
 
@@ -894,6 +917,7 @@ async def test_api_asks_date_range_reports_invalid_range_then_collects_dates_and
                 "reasons": ["西湖山水", "古迹集中", "城市漫游"],
             }, ensure_ascii=False)])},
         ),
+        AgentRunner(ScriptedLLM(["已生成路线对比。"]), host, AgentConfig(max_steps=4)),
         AgentRunner(ScriptedLLM(["已生成路线对比。"]), host, AgentConfig(max_steps=4)),
     ]
     app.dependency_overrides[get_principal] = lambda: "api-range-owner"
@@ -966,9 +990,19 @@ async def test_api_asks_date_range_reports_invalid_range_then_collects_dates_and
             )
             assert store.route_drafts[sid]["preferences"] == "自然风光，慢一点"
 
-            final = await client.post(
+            split_answer = await client.post(
                 "/api/agent/chat",
                 json={"session_id": sid, "message": "3 3 4"},
+                headers=HEADERS,
+            )
+            split_events = parse_sse(split_answer.text)
+            party = dict(split_events)["need_input"]
+            assert party["field"] == "route_party"
+            assert not [data for event, data in split_events if event == "artifact"]
+
+            final = await client.post(
+                "/api/agent/chat",
+                json={"session_id": sid, "message": "同行 2 人 · 1 间双床房"},
                 headers=HEADERS,
             )
             final_events = parse_sse(final.text)
@@ -978,6 +1012,8 @@ async def test_api_asks_date_range_reports_invalid_range_then_collects_dates_and
             assert artifact["renderer"] == "route-compare"
             assert artifact["data"]["request"]["end_date"] == "2027-10-10"
             assert artifact["data"]["request"]["preferences"] == "自然风光，慢一点"
+            assert artifact["data"]["request"]["travelers"] == 2
+            assert artifact["data"]["request"]["room_type"] == "双床房"
     finally:
         app.dependency_overrides.clear()
 
@@ -1059,6 +1095,7 @@ async def test_full_resume_paths_for_days_mismatch_keep_n_and_adopt_x():
         "start_date": "2027-10-01",
         "preferences": "经典景点",
         "days_per_city": [3, 3, 3],
+        "party_confirmed": True,
         "pending": "days_mismatch",
     })
 
@@ -1118,9 +1155,10 @@ async def test_full_resume_paths_for_days_mismatch_keep_n_and_adopt_x():
     artifacts = [
         data for event, data in adopt_nine if event == "artifact"
     ]
-    assert len(artifacts) == 1
-    assert artifacts[0]["renderer"] == "route-compare"
-    assert len(artifacts[0]["data"]["routes"]) == 6
+    assert artifacts
+    assert len({item["id"] for item in artifacts}) == 1
+    assert artifacts[-1]["renderer"] == "route-compare"
+    assert len(artifacts[-1]["data"]["routes"]) == 6
     assert not any(
         event == "need_input" for event, _ in adopt_nine
     )
@@ -1247,6 +1285,7 @@ async def test_same_draft_asks_at_most_three_individual_missing_legs():
         "start_date": "2027-10-01",
             "preferences": "经典景点",
         "days_per_city": [3, 3, 4],
+        "party_confirmed": True,
     })
     missing = query_plan(build_candidates(draft)).flights[:3]
     host = RouteResumeHost(flight_status={
@@ -1283,6 +1322,7 @@ async def test_more_than_three_missing_legs_ask_once_and_look_now_stops_question
         "start_date": "2027-10-01",
             "preferences": "经典景点",
         "days_per_city": [3, 3, 4],
+        "party_confirmed": True,
     })
     group, _, saved = await _invoke_planner(host, draft)
     assert group.artifact is not None
@@ -1419,3 +1459,176 @@ async def test_resolver_keeps_route_pending_answer_out_of_topic_state(trip_pool)
     assert after["current_topic_id"] == before["current_topic_id"]
     assert after["travel_state"] == before["travel_state"]
     assert await store.get_pending_need_input(user, first.conversation_id) is None
+
+@pytest.mark.asyncio
+async def test_party_confirmation_is_asked_before_any_route_query():
+    host = RouteResumeHost()
+    draft = _one_city_draft(party_confirmed=False)
+
+    outcome, _, saved = await _invoke_planner(host, draft)
+
+    assert outcome.artifact is None
+    assert outcome.extra["need_input"] == {
+        "question": "确认同行人数和房型",
+        "options": [],
+        "field": "route_party",
+        "input_type": "party",
+        "travelers": 1,
+        "room_type": "大床房",
+        "max_travelers": 9,
+        "room_types": ["大床房", "双床房"],
+    }
+    assert host.calls == []
+    assert host.effective == []
+    pending_draft = RouteDraft.model_validate(saved[-1])
+    assert pending_draft.pending == "party"
+    assert pending_draft.party_confirmed is False
+
+    resumed, _, resumed_saved = await _answer(
+        host, pending_draft, "同行 3 人 · 2 间双床房",
+    )
+
+    assert resumed.artifact is not None
+    assert resumed.extra.get("need_input") is None
+    request = resumed.artifact.data["request"]
+    assert request["travelers"] == 3
+    assert request["rooms"] == 2
+    assert request["room_type"] == "双床房"
+    assert host.calls
+    final_draft = resumed_saved
+    assert final_draft.party_confirmed is True
+    assert final_draft.pending is None
+
+
+@pytest.mark.asyncio
+async def test_party_answer_feedback_retries_and_modal_summary_confirms(monkeypatch):
+    draft = _one_city_draft(party_confirmed=False, pending="party")
+    runner = _resume_runner(monkeypatch)
+    retry_context = {
+        "today": TODAY,
+        "user_text": "不太清楚",
+        "answer_to": "route_party",
+        "route_draft": draft.model_dump(mode="json"),
+    }
+
+    retry_call = await runner._route_resume_call(retry_context)
+
+    assert retry_call is not None
+    constraints = json.loads(retry_call["arguments"])["constraints"]
+    assert constraints["pending"] is None
+    assert constraints["answer_error"] == "没认出人数和房型，请重新选择"
+    assert retry_context["route_draft"]["answer_error"] == "没认出人数和房型，请重新选择"
+
+    valid_context = {
+        "today": TODAY,
+        "user_text": "同行 4 人 · 2 间大床房",
+        "answer_to": "route_party",
+        "route_draft": draft.model_dump(mode="json"),
+    }
+
+    valid_call = await runner._route_resume_call(valid_context)
+
+    assert valid_call is not None
+    merged = json.loads(valid_call["arguments"])["constraints"]
+    assert merged["party_confirmed"] is True
+    assert merged["travelers"] == 4
+    assert merged["room_type"] == "大床房"
+    assert merged["pending"] is None
+
+
+@pytest.mark.asyncio
+async def test_route_planner_streams_artifacts_with_one_id_and_pending_placeholders():
+    host = RouteResumeHost()
+    draft = _one_city_draft()
+    runner = AgentRunner(ScriptedLLM([]), host, AgentConfig())
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def save(_value):
+        return None
+
+    context = {
+        "user_id": "route-user",
+        "conversation_id": "route-conversation",
+        "today": TODAY,
+        "user_text": "比较路线",
+        "route_draft": draft.model_dump(mode="json"),
+        "save_route_draft": save,
+        "_route_live_queue": queue,
+    }
+    outcome, nested = await runner._run_route_planner(
+        DELEGATE_SPECS["route_planner"],
+        {"request": "比较路线", "constraints": draft.model_dump(mode="json")},
+        context,
+        "route-parent",
+    )
+
+    items = []
+    while not queue.empty():
+        items.append(queue.get_nowait())
+    live_artifacts = [
+        data for kind, event, data in items
+        if kind == "live" and event == "artifact"
+    ]
+    assert len(live_artifacts) >= 2
+    assert len({item["id"] for item in live_artifacts}) == 1
+    assert live_artifacts[-1]["id"] == outcome.artifact.id
+    first = live_artifacts[0]["data"]
+    assert first["routes"]
+    assert all(route["complete"] is False for route in first["routes"])
+    assert any(
+        leg["status"] == "pending"
+        for route in first["routes"]
+        for leg in route["legs"]
+    )
+    assert any(
+        stay["status"] == "pending"
+        for route in first["routes"]
+        for stay in route["stays"]
+    )
+    final = live_artifacts[-1]["data"]
+    assert all(route["complete"] for route in final["routes"])
+    assert final["routes"][0]["total_cny"] is not None
+    assert outcome.extra.get("artifact_already_emitted") is True
+    assert nested == []
+    assert any(
+        kind == "live" and event == "progress"
+        for kind, event, _ in items
+    )
+
+    plain_outcome, plain_nested, _ = await _invoke_planner(host, draft)
+    plain_artifacts = [
+        data for event, data in plain_nested if event == "artifact"
+    ]
+    assert len(plain_artifacts) == 1
+    assert plain_artifacts[0]["id"] == plain_outcome.artifact.id
+    assert all(route["complete"] for route in plain_artifacts[0]["data"]["routes"])
+
+
+@pytest.mark.asyncio
+async def test_mysql_incremental_artifact_events_upsert_the_same_row(trip_pool):
+    store = MySQLConversationStore(trip_pool)
+    user = "route-artifact-owner"
+    turn = await store.begin_turn(user, None, "比较路线")
+    artifact = Artifact(
+        id=f"a_{uuid.uuid4().hex[:12]}",
+        renderer="route-compare",
+        title="多城市路线参考价",
+        data={"routes": [], "stats": {"flight_queries": 0}},
+        provenance={"plugin": "route_planner"},
+    )
+
+    await store.save_artifact(
+        user, turn.conversation_id, turn.turn_index, "call-1", artifact,
+    )
+    artifact.data = {"routes": [{"index": 0}], "stats": {"flight_queries": 18}}
+    artifact.title = "多城市路线参考价（完成）"
+    await store.save_artifact(
+        user, turn.conversation_id, turn.turn_index, "call-1", artifact,
+    )
+
+    stored = await store.get_artifact(user, artifact.id)
+    assert stored["title"] == "多城市路线参考价（完成）"
+    assert stored["data"] == {
+        "routes": [{"index": 0}],
+        "stats": {"flight_queries": 18},
+    }

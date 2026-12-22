@@ -238,6 +238,7 @@ async def test_route_planner_key_case_runs_entirely_from_recording(tmp_path):
         start_date=date(2027, 10, 1),
             preferences="经典景点",
         days_per_city=[3, 3, 4],
+        party_confirmed=True,
     )
     plan = query_plan(build_candidates(draft))
     records: list[dict] = []

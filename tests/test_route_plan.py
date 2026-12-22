@@ -17,6 +17,7 @@ from src.agent.route_plan import (
     parse_answer,
     parse_date_pair,
     parse_days_per_city,
+    parse_party_answer,
     propose_splits,
     query_plan,
     rank,
@@ -813,3 +814,36 @@ def test_route_digest_keeps_one_empty_guide_line_per_destination():
     assert "北京：暂无采集攻略" in digest
     assert "上海：暂无采集攻略" in digest
     assert "广州：暂无采集攻略" in digest
+
+def test_parse_party_answer_reads_modal_summary_and_free_text():
+    assert parse_party_answer("同行 3 人 · 2 间双床房") == {
+        "party_confirmed": True,
+        "travelers": 3,
+        "room_type": "双床房",
+    }
+    assert parse_party_answer("4位成人，2间大床房") == {
+        "party_confirmed": True,
+        "travelers": 4,
+        "room_type": "大床房",
+    }
+    assert parse_party_answer("三 位 成人") == {
+        "party_confirmed": True,
+        "travelers": 3,
+    }
+    assert parse_party_answer("双床房") == {
+        "party_confirmed": True,
+        "room_type": "双床房",
+    }
+    assert parse_party_answer("2") == {
+        "party_confirmed": True,
+        "travelers": 2,
+    }
+    assert parse_party_answer("10 人") is None
+    assert parse_party_answer("不知道") is None
+    draft = RouteDraft(pending="party")
+    assert parse_answer(draft, "同行 2 人 · 1 间大床房", TODAY) == {
+        "party_confirmed": True,
+        "travelers": 2,
+        "room_type": "大床房",
+    }
+    assert parse_answer(draft, "不想选", TODAY) is None

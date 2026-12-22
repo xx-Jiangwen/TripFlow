@@ -23,7 +23,23 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 function needInputType(value: unknown): NeedInputType {
-  return value === 'date' || value === 'date_range' ? value : 'text'
+  return value === 'date' || value === 'date_range' || value === 'party'
+    ? value
+    : 'text'
+}
+
+function partyFields(data: Record<string, unknown>) {
+  const travelers = typeof data.travelers === 'number' && Number.isFinite(data.travelers)
+    ? Math.min(9, Math.max(1, Math.round(data.travelers)))
+    : undefined
+  const roomType = data.room_type === '双床房'
+    ? '双床房' as const
+    : data.room_type === '大床房' ? '大床房' as const : undefined
+  const maxTravelers = typeof data.max_travelers === 'number'
+    && Number.isFinite(data.max_travelers)
+    ? Math.min(9, Math.max(1, Math.round(data.max_travelers)))
+    : undefined
+  return { travelers, roomType, maxTravelers }
 }
 
 export function parsePausedTask(value: unknown): PausedTask | null {
@@ -309,6 +325,7 @@ export function reduceChatEvent(
             inputType: needInputType(data.input_type),
             min: typeof data.min === 'string' ? data.min : undefined,
             max: typeof data.max === 'string' ? data.max : undefined,
+            ...partyFields(data),
           },
         ],
       }
@@ -575,6 +592,7 @@ export function hydrateConversation(detail: ConversationDetail): ChatState {
       inputType: needInputType(detail.pending_need_input.input_type),
       min: detail.pending_need_input.min,
       max: detail.pending_need_input.max,
+      ...partyFields(detail.pending_need_input as Record<string, unknown>),
     })
   }
   if (detail.pending_confirm) {

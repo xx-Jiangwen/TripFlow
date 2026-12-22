@@ -7,20 +7,23 @@ import {
   MessageSquare,
   PanelRightClose,
   PanelRightOpen,
+  Plane,
 } from '@lucide/vue'
 import type { Artifact } from '../../types/chat'
 import {
   dayStops,
   itinerarySegments,
   shortDate,
+  type FlightRow,
   type HotelRow,
   type MapStop,
 } from '../../utils/mapRoute'
 import { safeHref } from '../../utils/links'
+import FlightListCard from '../cards/FlightListCard.vue'
 import HotelListCard from '../cards/HotelListCard.vue'
 import TripMap from './TripMap.vue'
 
-type DetailTab = 'itinerary' | 'map' | 'hotels'
+type DetailTab = 'itinerary' | 'map' | 'flights' | 'hotels'
 
 interface ItineraryImage {
   url: string
@@ -49,9 +52,11 @@ interface ItineraryDay {
 const props = withDefaults(defineProps<{
   artifact: Artifact
   hotels: HotelRow[]
+  flights?: FlightRow[]
   initialTab?: DetailTab
   expanded?: boolean
 }>(), {
+  flights: () => [],
   initialTab: 'itinerary',
   expanded: false,
 })
@@ -60,6 +65,7 @@ const emit = defineEmits<{ close: []; 'toggle-expand': [] }>()
 const tabs = [
   { value: 'itinerary', label: '行程', icon: ClipboardList },
   { value: 'map', label: '地图', icon: MapIcon },
+  { value: 'flights', label: '机票', icon: Plane },
   { value: 'hotels', label: '酒店', icon: BedDouble },
 ] as const
 
@@ -408,6 +414,24 @@ function imageSourceLabel(image: ItineraryImage): string {
         :selected-index="selectedStop"
         @select="selectedStop = $event"
       />
+    </section>
+
+    <section
+      v-else-if="activeTab === 'flights'"
+      id="trip-panel-flights"
+      class="trip-view hotel-view"
+      role="tabpanel"
+      aria-labelledby="trip-tab-flights"
+    >
+      <div class="hotel-scroll">
+        <h2>{{ flights.length }} 个航班可查看</h2>
+        <FlightListCard
+          v-if="flights.length"
+          :flights="flights"
+          hide-lock
+        />
+        <p v-else class="empty-copy flight-empty">本轮对话还没有机票结果。</p>
+      </div>
     </section>
 
     <section

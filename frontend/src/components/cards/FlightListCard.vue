@@ -15,7 +15,9 @@ interface Flight {
   link?: string
 }
 
-const props = defineProps<{ flights: Flight[]; lockedIndex?: number }>()
+const props = withDefaults(defineProps<{ flights: Flight[]; lockedIndex?: number; hideLock?: boolean }>(), {
+  hideLock: false,
+})
 const emit = defineEmits<{ lock: [index: number] }>()
 const expanded = ref(false)
 const rows = computed(() => (expanded.value ? props.flights : props.flights.slice(0, 4)))
@@ -50,6 +52,7 @@ function duration(minutes?: number): string {
           </a>
           <span v-else class="no-link">暂无详情链接</span>
           <button
+            v-if="!hideLock"
             type="button"
             class="use-button"
             :class="{ locked: lockedIndex === index }"

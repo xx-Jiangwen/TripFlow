@@ -96,21 +96,12 @@ interface PayloadView {
 const props = defineProps<{ data: Shape }>()
 
 const emit = defineEmits<{
-  'party-edit': [{ travelers: number; room_type: string }]
   'choose-route': [{ route_index: number; order: string[] }]
 }>()
 
 const REFERENCE_NOTE = '价格为参考价，实时变动，以预订链接页为准。'
 const moneyFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 const expandedRoutes = ref<number[]>([0])
-const partyEditing = ref(false)
-const draftTravelers = ref(1)
-const draftRoomType = ref<'大床房' | '双床房'>('大床房')
-const roomTypeOptions: Array<'大床房' | '双床房'> = ['大床房', '双床房']
-
-function setDraftRoomType(type: '大床房' | '双床房') {
-  draftRoomType.value = type
-}
 
 function record(value: unknown): Shape {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Shape : {}
@@ -352,6 +343,7 @@ function statusLabel(status: string): string {
     auth: '授权失败',
     skipped: '无需查询',
     unavailable: '暂不可用',
+    pending: '查询中',
   }[status] || '结果未注明'
 }
 
@@ -381,54 +373,25 @@ function hotelFacts(hotel: HotelView): string {
 }
 
 function guideFallback(guide: GuideView): string {
+  if (guide.status === 'pending') return '攻略查询中…'
   if (guide.status === 'error') return '攻略查询失败，请稍后再试'
   if (guide.status === 'unavailable') return '攻略暂不可用'
   return '暂无采集攻略'
 }
 
 function guideStatus(guide: GuideView): string {
+  if (guide.status === 'pending') return '查询中'
   if (guide.status === 'error') return '查询失败'
   if (guide.status === 'unavailable') return '暂不可用'
   return ''
 }
 
-const currentTravelers = computed(() => payload.value.request.travelers ?? 1)
-const currentRoomType = computed<'大床房' | '双床房'>(() =>
-  payload.value.request.roomType === '双床房' ? '双床房' : '大床房',
-)
-const partyChanged = computed(() =>
-  draftTravelers.value !== currentTravelers.value
-  || draftRoomType.value !== currentRoomType.value,
-)
-const canApplyParty = computed(() =>
-  partyChanged.value
-  && Number.isInteger(draftTravelers.value)
-  && draftTravelers.value >= 1
-  && draftTravelers.value <= 9,
-)
-
-function openPartyEditor() {
-  draftTravelers.value = Math.min(9, Math.max(1, Math.round(currentTravelers.value)))
-  draftRoomType.value = currentRoomType.value
-  partyEditing.value = true
+function routePending(route: RouteView): boolean {
+  return route.legs.some((leg) => leg.status === 'pending')
+    || route.stays.some((stay) => stay.status === 'pending')
 }
 
-function cancelPartyEditor() {
-  partyEditing.value = false
-}
-
-function stepTravelers(delta: number) {
-  draftTravelers.value = Math.min(9, Math.max(1, draftTravelers.value + delta))
-}
-
-function applyPartyEdit() {
-  if (!canApplyParty.value) return
-  emit('party-edit', {
-    travelers: draftTravelers.value,
-    room_type: draftRoomType.value,
-  })
-  partyEditing.value = false
-}
+const anyPending = computed(() => payload.value.routes.some(routePending))
 
 function chooseRoute(route: RouteView, routeIndex: number) {
   emit('choose-route', { route_index: routeIndex, order: [...route.order] })
@@ -456,65 +419,14 @@ function toggleRoute(index: number) {
           <span v-if="tripDuration">{{ tripDuration }}</span>
           <span v-if="payload.request.travelers !== null">{{ payload.request.travelers }} 人</span>
           <span v-if="payload.request.rooms !== null">{{ payload.request.rooms }} 间{{ payload.request.roomType }}</span>
-          <button
-            type="button"
-            class="party-edit"
-            aria-label="修改人数和房型"
-            @click.stop="openPartyEditor"
-          >修改</button>
-        </div>
-        <div v-if="partyEditing" class="party-editor" @click.stop>
-          <div class="party-row">
-            <span class="party-label">同行人数</span>
-            <div class="party-stepper" role="group" aria-label="同行人数">
-              <button
-                type="button"
-                class="stepper-button"
-                aria-label="减少人数"
-                :disabled="draftTravelers <= 1"
-                @click="stepTravelers(-1)"
-              >−</button>
-              <span class="party-count" aria-live="polite">{{ draftTravelers }} 人</span>
-              <button
-                type="button"
-                class="stepper-button"
-                aria-label="增加人数"
-                :disabled="draftTravelers >= 9"
-                @click="stepTravelers(1)"
-              >+</button>
-            </div>
-          </div>
-          <div class="party-row">
-            <span class="party-label">房型</span>
-            <div class="room-types" role="group" aria-label="房型">
-              <button
-                v-for="type in roomTypeOptions"
-                :key="type"
-                type="button"
-                class="room-type"
-                :class="{ selected: draftRoomType === type }"
-                :aria-pressed="draftRoomType === type"
-                @click="setDraftRoomType(type)"
-              >{{ type }}</button>
-            </div>
-          </div>
-          <p class="party-hint">房型仅用于记录和后续行程，当前酒店参考价不区分房型</p>
-          <div class="party-actions">
-            <button type="button" class="party-cancel" @click="cancelPartyEditor">取消</button>
-            <button
-              type="button"
-              class="party-apply"
-              :disabled="!canApplyParty"
-              @click="applyPartyEdit"
-            >应用</button>
-          </div>
         </div>
       </div>
       <div class="summary-price">
         <span>{{ referenceTotal !== null ? '最低参考总价' : '参考总价' }}</span>
         <strong v-if="referenceTotal !== null">{{ formatMoney(referenceTotal) }}</strong>
-        <strong v-else class="no-total">暂无完整报价</strong>
+        <strong v-else class="no-total">{{ anyPending ? '查询中…' : '暂无完整报价' }}</strong>
         <small v-if="referenceTotal !== null">参考价</small>
+        <small v-else-if="anyPending">实时更新中</small>
       </div>
     </section>
 
@@ -523,6 +435,7 @@ function toggleRoute(index: number) {
         <div>
           <h4>路线方案</h4>
           <span v-if="payload.droppedRoutes">已按条件排除 {{ payload.droppedRoutes }} 条</span>
+          <span v-if="anyPending" class="pending-heading">查询中，结果实时更新</span>
         </div>
         <span>{{ payload.routes.length }} 条</span>
       </header>
@@ -558,15 +471,18 @@ function toggleRoute(index: number) {
               </span>
             </span>
             <span class="route-cost">
-              <span v-if="!route.complete" class="incomplete-badge">不完整</span>
+              <span v-if="routePending(route)" class="pending-badge">查询中</span>
+              <span v-else-if="!route.complete" class="incomplete-badge">不完整</span>
               <strong v-if="route.complete && route.totalCny !== null">{{ formatMoney(route.totalCny) }}</strong>
+              <span v-else-if="routePending(route)" class="partial-price">查询中…</span>
               <span v-else class="partial-price">总价待补全</span>
-              <small>{{ route.complete ? '参考总价' : '未计入缺失项' }}</small>
+              <small>{{ route.complete ? '参考总价' : routePending(route) ? '正在查询报价' : '未计入缺失项' }}</small>
             </span>
             <ChevronDown :size="15" class="chevron" :class="{ open: isExpanded(routeIndex) }" />
           </button>
           <div class="route-select-row">
-            <span v-if="!route.complete" class="incomplete-note">不完整</span>
+            <span v-if="routePending(route)" class="pending-note">查询中，可稍候查看完整价格</span>
+            <span v-else-if="!route.complete" class="incomplete-note">不完整</span>
             <button
               type="button"
               class="choose-route"
@@ -587,7 +503,7 @@ function toggleRoute(index: number) {
                   v-for="(leg, legIndex) in route.legs"
                   :key="legIndex"
                   class="leg-row"
-                  :class="{ issue: leg.status !== 'ok' }"
+                  :class="{ issue: leg.status !== 'ok' && leg.status !== 'pending', pending: leg.status === 'pending' }"
                 >
                   <div class="leg-overview">
                     <div class="leg-title">
@@ -650,7 +566,7 @@ function toggleRoute(index: number) {
                   v-for="(stay, stayIndex) in route.stays"
                   :key="stayIndex"
                   class="stay-row"
-                  :class="{ issue: stay.status !== 'ok' && stay.status !== 'skipped' }"
+                  :class="{ issue: stay.status !== 'ok' && stay.status !== 'skipped' && stay.status !== 'pending', pending: stay.status === 'pending' }"
                 >
                   <header class="stay-header">
                     <div class="stay-title">
@@ -676,6 +592,9 @@ function toggleRoute(index: number) {
                   </header>
 
                   <p v-if="stay.status === 'skipped'" class="stay-message">无需查询住宿。</p>
+                  <p v-else-if="stay.status === 'pending'" class="stay-message pending-message">
+                    正在查询酒店报价…
+                  </p>
                   <p v-else-if="stay.status !== 'ok'" class="stay-message issue-message">
                     {{ failureDetail(stay.status, stay.message) || '住宿报价未能取得，未计入总价。' }}
                   </p>
@@ -723,7 +642,7 @@ function toggleRoute(index: number) {
               <strong>{{ guide.city || '城市未注明' }}</strong>
               <span v-if="guide.snapshotDate">采集于 {{ fullDate(guide.snapshotDate) }}</span>
             </div>
-            <span v-if="guideStatus(guide)" class="guide-status">{{ guideStatus(guide) }}</span>
+            <span v-if="guideStatus(guide)" class="guide-status" :class="{ pending: guide.status === 'pending' }">{{ guideStatus(guide) }}</span>
           </header>
           <ul v-if="guide.notes.length" class="note-list">
             <li v-for="(note, noteIndex) in guide.notes" :key="noteIndex">
@@ -835,6 +754,9 @@ function toggleRoute(index: number) {
 .route-cost strong { font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .route-cost small { color: var(--app-text-tertiary); font-size: 9px; white-space: nowrap; }
 .incomplete-badge { padding: 1px 6px; border-radius: var(--app-radius-pill); background: color-mix(in srgb, var(--app-warning) 13%, var(--app-bg-card)); color: var(--app-warning); font-size: 9px; font-weight: 700; }
+.pending-badge { padding: 1px 6px; border-radius: var(--app-radius-pill); background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 9px; font-weight: 700; }
+.pending-heading { color: var(--app-brand-deep) !important; }
+.pending-note { color: var(--app-brand-deep); font-size: 9.5px; font-weight: 600; }
 .partial-price { color: var(--app-text-secondary); font-size: 10px; white-space: nowrap; }
 .chevron { color: var(--app-text-tertiary); transition: transform var(--app-dur-fast) var(--app-ease); }
 .chevron.open { transform: rotate(180deg); }
@@ -849,6 +771,7 @@ function toggleRoute(index: number) {
 .leg-list, .hotel-list, .note-list { margin: 0; padding: 0; list-style: none; }
 .leg-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: start; padding: 9px 0; border-top: 1px solid var(--app-border-subtle); }
 .leg-row.issue { background: linear-gradient(90deg, color-mix(in srgb, var(--app-warning) 5%, transparent), transparent 70%); }
+.leg-row.pending { background: linear-gradient(90deg, color-mix(in srgb, var(--app-brand-soft) 45%, transparent), transparent 75%); }
 .leg-overview { min-width: 0; }
 .leg-title { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .leg-title time { color: var(--app-text-tertiary); font: 10px/1.5 var(--app-font-mono); }
@@ -858,12 +781,14 @@ function toggleRoute(index: number) {
 .mark.user { background: var(--app-demo-soft); color: var(--app-demo); }
 .status-badge { padding: 1px 6px; border-radius: var(--app-radius-pill); font-size: 9px; font-weight: 700; white-space: nowrap; }
 .status-empty, .status-skipped, .status-unknown { background: var(--app-bg-hover); color: var(--app-text-secondary); }
+.status-pending { background: var(--app-brand-soft); color: var(--app-brand-deep); }
 .status-error, .status-timeout, .status-auth, .status-unavailable { background: color-mix(in srgb, var(--app-warning) 13%, var(--app-bg-card)); color: var(--app-warning); }
 .status-auth { background: color-mix(in srgb, var(--app-error) 10%, var(--app-bg-card)); color: var(--app-error); }
 .leg-carrier { margin-top: 3px; color: var(--app-text-secondary); font-size: 10.5px; }
 .leg-schedule { display: flex; gap: 4px 8px; margin-top: 4px; flex-wrap: wrap; color: var(--app-text-tertiary); font-size: 10px; }
 .leg-schedule strong { color: var(--app-text-secondary); font: 600 10.5px/1.5 var(--app-font-mono); font-variant-numeric: tabular-nums; }
 .leg-message, .stay-message { margin: 5px 0 0; padding: 5px 7px; border-radius: var(--app-radius-lg); background: color-mix(in srgb, var(--app-warning) 7%, transparent); color: var(--app-text-secondary); font-size: 10px; line-height: 1.45; }
+.pending-message { background: color-mix(in srgb, var(--app-brand-soft) 40%, transparent); color: var(--app-brand-deep); }
 .leg-message.user-note { background: var(--app-demo-soft); color: var(--app-demo); }
 .leg-actions { display: grid; min-width: 64px; justify-items: end; gap: 5px; }
 .item-price { font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -874,6 +799,7 @@ function toggleRoute(index: number) {
 .stay-list { display: grid; gap: 7px; }
 .stay-row { padding: 9px; border: 1px solid var(--app-border-subtle); border-radius: var(--app-radius-lg); }
 .stay-row.issue { border-color: color-mix(in srgb, var(--app-warning) 24%, var(--app-border-subtle)); }
+.stay-row.pending { border-color: color-mix(in srgb, var(--app-brand) 24%, var(--app-border-subtle)); }
 .stay-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 9px; }
 .stay-title { display: flex; align-items: baseline; gap: 4px 7px; flex-wrap: wrap; }
 .stay-title strong { font-size: 11.5px; }
@@ -897,6 +823,7 @@ function toggleRoute(index: number) {
 .guide-card > header strong { font-size: 11px; }
 .guide-card > header span { color: var(--app-text-tertiary); font-size: 9px; }
 .guide-card .guide-status { flex: none; color: var(--app-warning); }
+.guide-card .guide-status.pending { color: var(--app-brand-deep); }
 .note-list { margin-top: 7px; }
 .note-list li { display: grid; gap: 2px; padding: 6px 0 0; border-top: 1px solid var(--app-border-subtle); }
 .note-list a, .note-list strong { align-items: flex-start; overflow-wrap: anywhere; font-size: 10.5px; font-weight: 600; line-height: 1.4; }

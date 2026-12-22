@@ -194,10 +194,15 @@ class MemoryStore:
         if self.fail_on == "artifact":
             from src.agent.store import SessionStoreUnavailable
             raise SessionStoreUnavailable("会话存储暂不可用，请稍后重试")
-        self.artifacts.append({"id": artifact.id, "conversation_id": conversation_id, "user_id": user_id,
-                               "turn_index": turn_index, "tool_call_id": tool_call_id,
-                               "renderer": artifact.renderer, "title": artifact.title,
-                               "data": artifact.data, "provenance": artifact.provenance})
+        row = {"id": artifact.id, "conversation_id": conversation_id, "user_id": user_id,
+               "turn_index": turn_index, "tool_call_id": tool_call_id,
+               "renderer": artifact.renderer, "title": artifact.title,
+               "data": artifact.data, "provenance": artifact.provenance}
+        for index, existing in enumerate(self.artifacts):
+            if existing.get("id") == artifact.id:
+                self.artifacts[index] = row
+                return
+        self.artifacts.append(row)
 
     async def get_artifact_for_conversation(self, user_id, conversation_id, artifact_id):
         if self.conversations.get(conversation_id) != user_id:

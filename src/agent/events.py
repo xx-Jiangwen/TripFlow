@@ -28,12 +28,28 @@ def normalize_need_input(data: dict[str, Any]) -> dict[str, Any]:
     """Return the public question shape shared by streaming and persistence."""
     payload = dict(data)
     input_type = payload.get("input_type", "text")
-    if input_type not in {"text", "date", "date_range"}:
+    if input_type not in {"text", "date", "date_range", "party"}:
         input_type = "text"
     payload["input_type"] = input_type
     if input_type == "text":
         payload.pop("min", None)
         payload.pop("max", None)
+        for key in ("travelers", "room_type", "max_travelers", "room_types"):
+            payload.pop(key, None)
+        return payload
+    if input_type == "party":
+        payload.pop("min", None)
+        payload.pop("max", None)
+        travelers = payload.get("travelers")
+        if isinstance(travelers, bool) or not isinstance(travelers, int):
+            travelers = 1
+        payload["travelers"] = max(1, min(9, travelers))
+        room_type = payload.get("room_type")
+        if room_type not in {"大床房", "双床房"}:
+            room_type = "大床房"
+        payload["room_type"] = room_type
+        payload["max_travelers"] = 9
+        payload["room_types"] = ["大床房", "双床房"]
         return payload
 
     bounds: dict[str, date] = {}

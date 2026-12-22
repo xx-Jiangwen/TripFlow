@@ -56,3 +56,45 @@ def test_unknown_need_input_type_falls_back_to_text():
         "question": "补充信息",
         "input_type": "unsupported",
     })["input_type"] == "text"
+
+
+def test_party_need_input_normalizes_travelers_and_room_type():
+    normalized = normalize_need_input({
+        "question": "确认同行人数和房型",
+        "options": [],
+        "field": "route_party",
+        "input_type": "party",
+        "travelers": 12,
+        "room_type": "套房",
+        "min": "2026-01-01",
+        "max": "2026-02-01",
+    })
+    assert normalized == {
+        "question": "确认同行人数和房型",
+        "options": [],
+        "field": "route_party",
+        "input_type": "party",
+        "travelers": 9,
+        "room_type": "大床房",
+        "max_travelers": 9,
+        "room_types": ["大床房", "双床房"],
+    }
+    defaults = normalize_need_input({
+        "question": "确认同行人数和房型",
+        "input_type": "party",
+        "travelers": "bad",
+        "room_type": "双床房",
+    })
+    assert defaults["travelers"] == 1
+    assert defaults["room_type"] == "双床房"
+    assert normalize_need_input({
+        "question": "想怎么玩？",
+        "input_type": "text",
+        "travelers": 2,
+        "room_type": "大床房",
+        "max_travelers": 9,
+        "room_types": ["大床房"],
+    }) == {
+        "question": "想怎么玩？",
+        "input_type": "text",
+    }

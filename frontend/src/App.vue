@@ -4,6 +4,7 @@ import { ApiError, apiFetch, apiRequest } from './api/client'
 import { parseSSEData, readSSE } from './api/sse'
 import MessageList from './components/chat/MessageList.vue'
 import PausedTaskCard from './components/chat/PausedTaskCard.vue'
+import PartyConfirmModal from './components/chat/PartyConfirmModal.vue'
 import QuestionDock from './components/chat/QuestionDock.vue'
 import ArtifactPanel from './components/panels/ArtifactPanel.vue'
 import MapPanel from './components/panels/MapPanel.vue'
@@ -57,11 +58,11 @@ import {
   type ConversationSummary,
 } from './types/chat'
 import { artifactMapPoints } from './utils/map'
-import { conversationHotels } from './utils/mapRoute'
+import { conversationFlights, conversationHotels } from './utils/mapRoute'
 import { buildNeedInputAnswer } from './utils/needInputAnswer'
 
 type View = 'home' | 'conversation' | 'preferences' | 'trips'
-type DetailTab = 'itinerary' | 'map' | 'hotels'
+type DetailTab = 'itinerary' | 'map' | 'flights' | 'hotels'
 interface User { user_id: string; email: string }
 interface PluginChoice {
   id: string
@@ -166,11 +167,19 @@ const title = computed(() => {
 const mapPoints = computed(() => (mapArtifact.value ? artifactMapPoints(mapArtifact.value) : []))
 const mapTitle = computed(() => mapArtifact.value?.title || '地图')
 const tripHotels = computed(() => conversationHotels(chatState.value.feed))
+const tripFlights = computed(() => conversationFlights(chatState.value.feed))
 const pendingQuestion = computed(() => (
   [...chatState.value.feed].reverse().find(
     (item): item is Extract<ChatItem, { kind: 'need_input' }> => item.kind === 'need_input',
   ) || null
 ))
+const partyQuestion = computed(() => {
+  const question = pendingQuestion.value
+  if (!question) return null
+  return question.inputType === 'party' || question.field === 'route_party'
+    ? question
+    : null
+})
 
 function latestArtifact(state = chatState.value): Artifact | null {
   for (let index = state.feed.length - 1; index >= 0; index -= 1) {
@@ -996,9 +1005,17 @@ onUnmounted(() => {
             @discard="giveUpPausedTask"
           />
           <QuestionDock
-            v-if="pendingQuestion"
+            v-if="pendingQuestion && !partyQuestion"
             :key="pendingQuestion.id"
             :question="pendingQuestion"
+            @answer="answerNeedInput"
+            @dismiss="dismissNeedInput"
+          />
+          <PartyConfirmModal
+            v-if="partyQuestion"
+            :key="partyQuestion.id"
+            :question="partyQuestion"
+            :busy="chatState.busy"
             @answer="answerNeedInput"
             @dismiss="dismissNeedInput"
           />
@@ -1023,6 +1040,7 @@ onUnmounted(() => {
           :key="detailPanelKey"
           :artifact="detailArtifact"
           :hotels="tripHotels"
+          :flights="tripFlights"
           :initial-tab="detailTab"
           :expanded="detailExpanded"
           @toggle-expand="detailExpanded = !detailExpanded"

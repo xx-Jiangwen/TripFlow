@@ -123,7 +123,6 @@ function temperatureRange(day: TianyiWeatherForecast): string {
       <RouteCompareCard
         v-if="kind === 'route'"
         :data="artifact.data || {}"
-        @party-edit="(value) => emit('party', { artifact_id: artifact.id, ...value })"
         @choose-route="(value) => emit('route-choice', { artifact_id: artifact.id, ...value })"
       />
       <FlightListCard

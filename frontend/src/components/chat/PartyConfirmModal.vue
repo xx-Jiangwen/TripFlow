@@ -1,0 +1,289 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+
+type RoomType = '大床房' | '双床房'
+
+interface PartyQuestion {
+  id: string
+  question: string
+  travelers?: number
+  roomType?: string
+  maxTravelers?: number
+}
+
+const props = withDefaults(defineProps<{
+  question: PartyQuestion
+  busy?: boolean
+}>(), {
+  busy: false,
+})
+
+const emit = defineEmits<{
+  answer: [value: string]
+  dismiss: []
+}>()
+
+const roomTypeOptions: RoomType[] = ['大床房', '双床房']
+const travelers = ref(1)
+const roomType = ref<RoomType>('大床房')
+const confirmButton = ref<HTMLButtonElement | null>(null)
+
+const maxTravelers = computed(() => {
+  const value = Math.round(Number(props.question.maxTravelers ?? 9))
+  return Number.isFinite(value) ? Math.min(9, Math.max(1, value)) : 9
+})
+const rooms = computed(() => Math.ceil(travelers.value / 2))
+const summary = computed(() =>
+  `同行 ${travelers.value} 人 · ${rooms.value} 间${roomType.value}`,
+)
+const feedback = computed(() => {
+  const text = (props.question.question || '').trim()
+  return text && text !== '确认同行人数和房型' ? text : ''
+})
+
+function clampTravelers(value: unknown): number {
+  const number = Math.round(Number(value ?? 1))
+  return Number.isFinite(number)
+    ? Math.min(maxTravelers.value, Math.max(1, number))
+    : 1
+}
+
+function reset() {
+  travelers.value = clampTravelers(props.question.travelers)
+  roomType.value = props.question.roomType === '双床房' ? '双床房' : '大床房'
+}
+
+function stepTravelers(delta: number) {
+  travelers.value = Math.min(
+    maxTravelers.value,
+    Math.max(1, travelers.value + delta),
+  )
+}
+
+function setRoomType(type: RoomType) {
+  roomType.value = type
+}
+
+function confirm() {
+  if (props.busy) return
+  emit('answer', summary.value)
+}
+
+function dismiss() {
+  if (props.busy) return
+  emit('dismiss')
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    dismiss()
+  }
+}
+
+watch(() => props.question.id, () => {
+  reset()
+  nextTick(() => confirmButton.value?.focus())
+})
+
+onMounted(() => {
+  reset()
+  window.addEventListener('keydown', onKeydown)
+  nextTick(() => confirmButton.value?.focus())
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown)
+})
+</script>
+
+<template>
+  <Teleport to="body">
+    <div
+      class="party-modal-backdrop"
+      role="presentation"
+      @click.self="dismiss"
+    >
+      <section
+        class="party-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="party-modal-title"
+      >
+        <header class="party-modal-header">
+          <span class="party-eyebrow">出发前确认</span>
+          <h2 id="party-modal-title">同行人数和房型</h2>
+          <p v-if="feedback" class="party-feedback" role="alert">{{ feedback }}</p>
+        </header>
+
+        <div class="party-modal-body">
+          <div class="party-field">
+            <div class="party-field-head">
+              <span class="party-label">同行人数</span>
+              <span class="party-value" aria-live="polite">{{ travelers }} 人</span>
+            </div>
+            <div class="party-stepper" role="group" aria-label="同行人数">
+              <button
+                type="button"
+                class="stepper-button"
+                aria-label="减少人数"
+                :disabled="travelers <= 1 || busy"
+                @click="stepTravelers(-1)"
+              >−</button>
+              <div class="party-dots" aria-hidden="true">
+                <span
+                  v-for="index in maxTravelers"
+                  :key="index"
+                  class="party-dot"
+                  :class="{ active: index <= travelers }"
+                />
+              </div>
+              <button
+                type="button"
+                class="stepper-button"
+                aria-label="增加人数"
+                :disabled="travelers >= maxTravelers || busy"
+                @click="stepTravelers(1)"
+              >+</button>
+            </div>
+          </div>
+
+          <div class="party-field">
+            <span class="party-label">房型</span>
+            <div class="room-types" role="group" aria-label="房型">
+              <button
+                v-for="type in roomTypeOptions"
+                :key="type"
+                type="button"
+                class="room-type"
+                :class="{ selected: roomType === type }"
+                :aria-pressed="roomType === type"
+                :disabled="busy"
+                @click="setRoomType(type)"
+              >{{ type }}</button>
+            </div>
+          </div>
+
+          <p class="party-hint">
+            房型仅用于记录和后续行程，当前酒店参考价不区分房型；每 2 人按 1 间计算。
+          </p>
+          <p class="party-summary">{{ summary }}</p>
+        </div>
+
+        <footer class="party-modal-actions">
+          <button
+            type="button"
+            class="party-cancel"
+            :disabled="busy"
+            @click="dismiss"
+          >取消</button>
+          <button
+            ref="confirmButton"
+            type="button"
+            class="party-confirm"
+            :disabled="busy"
+            @click="confirm"
+          >确认并查询方案</button>
+        </footer>
+      </section>
+    </div>
+  </Teleport>
+</template>
+
+<style scoped>
+.party-modal-backdrop {
+  position: fixed;
+  z-index: 120;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--app-text-primary) 28%, transparent);
+  backdrop-filter: blur(2px);
+}
+.party-modal {
+  width: min(420px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  padding: 20px;
+  border: 1px solid var(--app-border);
+  border-radius: var(--app-radius-xl);
+  background: var(--app-bg-card);
+  box-shadow: var(--app-shadow-md, 0 20px 50px rgb(0 0 0 / 18%));
+  color: var(--app-text-primary);
+}
+.party-modal-header { display: grid; gap: 4px; }
+.party-eyebrow { color: var(--app-brand-deep); font-size: 11px; font-weight: 700; letter-spacing: .08em; }
+.party-modal-header h2 { margin: 0; font-size: 19px; font-weight: 650; }
+.party-feedback {
+  margin: 6px 0 0;
+  padding: 7px 9px;
+  border-radius: var(--app-radius-lg);
+  background: color-mix(in srgb, var(--app-warning) 12%, var(--app-bg-card));
+  color: var(--app-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.party-modal-body { display: grid; gap: 14px; margin-top: 16px; }
+.party-field { display: grid; gap: 7px; }
+.party-field-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.party-label { color: var(--app-text-secondary); font-size: 12px; font-weight: 600; }
+.party-value { font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.party-stepper { display: flex; align-items: center; gap: 10px; }
+.stepper-button {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  place-items: center;
+  border: 1px solid var(--app-border);
+  border-radius: 10px;
+  background: var(--app-bg-card);
+  color: var(--app-text-primary);
+  font-size: 18px;
+  line-height: 1;
+}
+.stepper-button:disabled { opacity: .4; cursor: not-allowed; }
+.party-dots { display: flex; flex: 1; gap: 5px; justify-content: center; }
+.party-dot { width: 100%; max-width: 24px; height: 6px; border-radius: 999px; background: var(--app-bg-hover); }
+.party-dot.active { background: var(--app-brand); }
+.room-types { display: flex; gap: 8px; }
+.room-type {
+  flex: 1;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--app-border);
+  border-radius: var(--app-radius-pill);
+  background: var(--app-bg-card);
+  color: var(--app-text-secondary);
+  font-size: 13px;
+  font-weight: 550;
+}
+.room-type.selected { border-color: var(--app-brand); background: var(--app-brand-soft); color: var(--app-brand-deep); font-weight: 650; }
+.room-type:disabled { opacity: .55; cursor: not-allowed; }
+.party-hint { margin: 0; color: var(--app-text-tertiary); font-size: 11px; line-height: 1.55; }
+.party-summary {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--app-radius-lg);
+  background: var(--app-bg-hover);
+  color: var(--app-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.party-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.party-cancel, .party-confirm {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: var(--app-radius-pill);
+  font-size: 13px;
+  font-weight: 600;
+}
+.party-cancel { border: 1px solid var(--app-border); background: var(--app-bg-card); color: var(--app-text-secondary); }
+.party-confirm { border: 0; background: var(--app-brand); color: var(--app-text-inverse); }
+.party-cancel:disabled, .party-confirm:disabled { opacity: .5; cursor: not-allowed; }
+@media (max-width: 520px) {
+  .party-modal-backdrop { padding: 14px; }
+  .party-modal { padding: 16px; }
+}
+</style>

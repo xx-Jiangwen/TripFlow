@@ -70,8 +70,7 @@ describe('ArtifactPanel', () => {
     expect(expanded.getAttribute('title')).toBe('显示对话')
   })
 
-  it('forwards party and route-choice events with the panel artifact id', async () => {
-    const onParty = vi.fn()
+  it('forwards route-choice events with the panel artifact id', async () => {
     const onRouteChoice = vi.fn()
     const artifact: Artifact = {
       id: 'preview-route',
@@ -104,24 +103,9 @@ describe('ArtifactPanel', () => {
       },
       provenance: { plugin: 'route_planner' },
     }
-    const root = mount({ artifact }, { onParty, onRouteChoice })
+    const root = mount({ artifact }, { onRouteChoice })
 
-    root.querySelector<HTMLButtonElement>('.party-edit')!.click()
-    await nextTick()
-    root.querySelector<HTMLButtonElement>('button[aria-label="增加人数"]')!.click()
-    await nextTick()
-    const twin = Array.from(root.querySelectorAll<HTMLButtonElement>('.room-type'))
-      .find((button) => button.textContent?.trim() === '双床房')!
-    twin.click()
-    await nextTick()
-    root.querySelector<HTMLButtonElement>('.party-apply')!.click()
-    await nextTick()
-    expect(onParty).toHaveBeenCalledWith({
-      artifact_id: 'preview-route',
-      travelers: 2,
-      room_type: '双床房',
-    })
-
+    expect(root.querySelector('.party-edit')).toBeNull()
     root.querySelector<HTMLButtonElement>('.choose-route')!.click()
     await nextTick()
     expect(onRouteChoice).toHaveBeenCalledWith({

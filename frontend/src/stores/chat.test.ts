@@ -498,6 +498,47 @@ describe('conversation hydration', () => {
       min: '2026-12-21',
       max: '2027-12-21',
     })
+
+    const party = hydrateConversation({
+      id: 'c-party',
+      title: '人数房型',
+      messages: [],
+      topics: [],
+      pending_need_input: {
+        question: '确认同行人数和房型',
+        options: [],
+        slot: 'route_party',
+        input_type: 'party',
+        travelers: 2,
+        room_type: '双床房',
+        max_travelers: 9,
+      },
+    })
+    expect(party.feed.find((item) => item.kind === 'need_input')).toMatchObject({
+      inputType: 'party',
+      field: 'route_party',
+      travelers: 2,
+      roomType: '双床房',
+      maxTravelers: 9,
+    })
+
+    const streamedParty = reduceChatEvent(emptyChatState(), 'need_input', {
+      question: '确认同行人数和房型',
+      options: [],
+      field: 'route_party',
+      input_type: 'party',
+      travelers: 3,
+      room_type: '大床房',
+      max_travelers: 9,
+    })
+    expect(streamedParty.feed[0]).toMatchObject({
+      kind: 'need_input',
+      inputType: 'party',
+      field: 'route_party',
+      travelers: 3,
+      roomType: '大床房',
+      maxTravelers: 9,
+    })
   })
 
   it('merges multiple assistant rows from the same persisted turn', () => {

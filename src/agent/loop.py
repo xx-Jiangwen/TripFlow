@@ -32,6 +32,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -42,7 +43,7 @@ import yaml
 from pydantic import ValidationError
 
 from src.models import TripState
-from src.plugin_host.outcome import ToolOutcome, ToolStatus, failure
+from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus, failure
 from src.plugin_host.registry import SkillEntry
 from src.plugin_host.runtime import new_artifact_id
 from src.plugin_host.tool_router import bm25_rank, get_default_tool_router
@@ -112,6 +113,9 @@ from .transcript import (
 )
 
 logger = logging.getLogger("tripflow")
+_ROUTE_LIVE_QUEUE: ContextVar[asyncio.Queue[tuple[Any, ...]] | None] = ContextVar(
+    "route_live_queue", default=None,
+)
 
 AGENTS_CONFIG = Path(__file__).resolve().parent.parent.parent / "config" / "agents.yaml"
 _SENTINEL = object()
@@ -1462,6 +1466,7 @@ class AgentRunner:
             "days_mismatch": "没认出要按几天分配，请点上面的选项",
             "leg": "没认出这条要怎么处理，请点上面的选项",
             "hotel": "没认出这条要怎么处理，请点上面的选项",
+            "party": "没认出人数和房型，请重新选择",
             "preferences": "没认出这个偏好，请点上面的选项或直接输入想法",
         }.get(pending)
 
@@ -2070,7 +2075,12 @@ class AgentRunner:
             status = ToolStatus.OK
         extra: dict[str, Any] = {"summary": report.summary[:200], "report": report.model_dump()}
         if report.need_input is not None:
-            extra["need_input"] = report.need_input.model_dump(exclude_none=True)
+            exclude = None
+            if report.need_input.input_type != "party":
+                exclude = {"travelers", "room_type", "max_travelers", "room_types"}
+            extra["need_input"] = report.need_input.model_dump(
+                exclude_none=True, exclude=exclude,
+            )
         return ToolOutcome(status=status, content=report.model_content(), extra=extra)
 
     async def _run_trip_planner(
@@ -2727,6 +2737,17 @@ class AgentRunner:
         started = time.monotonic()
         cfg = AgentConfig.load("route_planner")
         emitted: list[ev.AgentEvent] = []
+        live_queue = context.get("_route_live_queue")
+        if live_queue is None:
+            live_queue = _ROUTE_LIVE_QUEUE.get()
+        streaming = isinstance(live_queue, asyncio.Queue)
+
+        def emit_event(event: str, data: dict[str, Any]) -> None:
+            if streaming:
+                live_queue.put_nowait(("live", event, data))
+            else:
+                emitted.append((event, data))
+
         today = _route_today(context)
         answer_feedback = str(context.pop("route_answer_feedback", "") or "").strip()
         steps: list[dict[str, Any]] = [
@@ -2744,10 +2765,10 @@ class AgentRunner:
             if snapshot == last_published:
                 return
             last_published = snapshot
-            emitted.append((
+            emit_event(
                 ev.PROGRESS,
                 {"call_id": parent_call_id, "steps": copy.deepcopy(steps)},
-            ))
+            )
 
         publish_steps()
         supplied = args.get(spec.context_name)
@@ -2799,7 +2820,7 @@ class AgentRunner:
                 for key in (
                     "origin", "destinations", "days_total", "start_date", "end_date",
                     "preferences", "days_per_city", "order", "return_to_origin",
-                    "travelers",
+                    "travelers", "room_type", "party_confirmed",
                     "leg_overrides", "pending", "pending_leg", "pending_legs",
                     "pending_hotel_keys", "asked_legs", "many_legs_asked",
                     "hotel_question_asked", "suppress_missing_questions",
@@ -2846,6 +2867,12 @@ class AgentRunner:
             question = await self._route_split_question(
                 draft, question, context,
             )
+        if question is None and not draft.party_confirmed:
+            question = with_route_feedback(Question(
+                kind="party",
+                question="确认同行人数和房型",
+                input_type="party",
+            ), draft)
         if question is not None:
             draft.pending = question.kind
             draft.pending_leg = None
@@ -2860,8 +2887,15 @@ class AgentRunner:
                 "field": f"route_{question.kind}",
                 "input_type": question.input_type,
             }
-            if question.input_type != "text":
+            if question.input_type in {"date", "date_range"}:
                 need_input.update({"min": question.min, "max": question.max})
+            elif question.input_type == "party":
+                need_input.update({
+                    "travelers": draft.travelers,
+                    "room_type": draft.room_type,
+                    "max_travelers": 9,
+                    "room_types": ["大床房", "双床房"],
+                })
             report = SubAgentReport(
                 status="NEED_INPUT",
                 summary=question.question,
@@ -3026,12 +3060,170 @@ class AgentRunner:
         refresh_query_steps()
         publish_steps()
 
+        def marker_for(spec_item: _RouteQuerySpec) -> tuple[str, ...] | None:
+            if spec_item.kind == "flight":
+                return ("flight", *spec_item.key)
+            if spec_item.kind == "hotel":
+                return ("hotel", *spec_item.key)
+            if spec_item.kind == "train":
+                return tuple(spec_item.key)
+            return None
+
+        pending_markers: set[tuple[str, ...]] = {
+            marker
+            for marker in (marker_for(item) for item in specs)
+            if marker is not None
+        }
+        pending_guides: set[str] = {
+            spec_item.key[0] for spec_item in specs if spec_item.kind == "guide"
+        }
+        for city in pending_guides:
+            guide_results[city] = {
+                "city": city,
+                "status": "pending",
+                "snapshot_date": "",
+                "notes": [],
+            }
+        train_specs: list[_RouteQuerySpec] = []
+        rate_limited_queries = False
+        start = draft.start_date
+        assert start is not None
+        total_days = int(draft.days_total or 0)
+        request_payload = {
+            "origin": draft.origin,
+            "destinations": list(draft.destinations or []),
+            "days_total": total_days,
+            "start_date": start.isoformat(),
+            "end_date": draft_end_date(
+                start, total_days, draft.return_to_origin,
+            ).isoformat(),
+            "preferences": draft.preferences,
+            "nights": total_days - (1 if draft.return_to_origin else 0),
+            "days_per_city": dict(zip(
+                draft.destinations or [],
+                draft.days_per_city or [],
+                strict=True,
+            )),
+            "return_to_origin": draft.return_to_origin,
+            "travelers": draft.travelers,
+            "rooms": math.ceil(draft.travelers / 2),
+            "room_type": draft.room_type,
+        }
+
+        def route_notes_for(*, auth_failed: bool = False) -> list[str]:
+            notes = [
+                "价格为参考价，实时变动，以预订链接页为准。",
+                "酒店参考价取返回列表每晚价的中位数。",
+            ]
+            if auth_failed:
+                notes.append("天翼出行鉴权失败，请更新天翼出行的 Key 后重试。")
+            if rate_limited_queries:
+                notes.append(ROUTE_RATE_LIMIT_MESSAGE + "。")
+            return notes
+
+        def route_provenance() -> dict[str, Any]:
+            all_specs_now = [*specs, *train_specs]
+            sources_now = list(dict.fromkeys(
+                spec_item.source for spec_item in all_specs_now
+            ))
+            demo_now = any(
+                spec_item.demo for spec_item in all_specs_now
+            ) or any(
+                bool(getattr(item, "demo", False))
+                for item in results.values()
+            )
+            return {
+                "plugin": "route_planner",
+                "tool": "compare_routes",
+                "demo": demo_now,
+                "fallback": False,
+                "sources": sources_now,
+            }
+
+        def build_route_data(
+            ranked_now: list[RouteCandidate],
+            guides_now: list[dict[str, Any]],
+            *,
+            auth_failed: bool = False,
+        ) -> dict[str, Any]:
+            route_payload_now = [
+                item.model_dump(exclude={
+                    "dropped", "travelers", "rooms", "room_type",
+                    "return_to_origin",
+                })
+                for item in ranked_now
+            ]
+            failed_now = sum(
+                1 for item in results.values()
+                if item is None
+                or (
+                    item.get("status")
+                    if isinstance(item, dict)
+                    else getattr(item, "status", "")
+                ) != "ok"
+            )
+            return {
+                "request": request_payload,
+                "routes": route_payload_now,
+                "guides": guides_now,
+                "stats": {
+                    "flight_queries": len(plan.flights),
+                    "hotel_queries": len(plan.hotels),
+                    "train_queries": len(train_specs),
+                    "failed": failed_now,
+                    "dropped_routes": len(candidates) - len(ranked_now),
+                    "elapsed_ms": _elapsed_ms(started),
+                },
+                "generated_at": datetime.now(
+                    ZoneInfo("Asia/Shanghai"),
+                ).isoformat(timespec="seconds"),
+                "notes": route_notes_for(auth_failed=auth_failed),
+            }
+
+        artifact = Artifact(
+            id=new_artifact_id(),
+            renderer="route-compare",
+            title="多城市路线参考价",
+            data={},
+            provenance=route_provenance(),
+        )
+
+        last_stream_snapshot = 0.0
+
+        def emit_stream_snapshot(*, force: bool = False) -> None:
+            nonlocal last_stream_snapshot
+            if not streaming:
+                return
+            now = time.monotonic()
+            if (
+                not force
+                and last_stream_snapshot
+                and now - last_stream_snapshot < 0.35
+            ):
+                return
+            last_stream_snapshot = now
+            partial_ranked = rank(
+                candidates, results, pending=pending_markers,
+            )
+            partial_guides = [
+                guide_results[city] for city in draft.destinations
+            ]
+            artifact.data = build_route_data(partial_ranked, partial_guides)
+            artifact.provenance = route_provenance()
+            emit_event(ev.ARTIFACT, {
+                **artifact.to_event(),
+                "call_id": parent_call_id,
+                "parent_call_id": parent_call_id,
+            })
+
+        if streaming:
+            emit_stream_snapshot(force=True)
+
         semaphore = asyncio.Semaphore(
             min(4, max(1, int(cfg.max_parallel_tool_calls))),
         )
         plugin_blocks: dict[str, _RoutePluginBlock] = {}
         plugin_schedules: dict[str, _RoutePluginSchedule] = {}
-        rate_limited_queries = False
 
         def schedule_for(source: str) -> _RoutePluginSchedule:
             schedule = plugin_schedules.get(source)
@@ -3080,6 +3272,9 @@ class AgentRunner:
             if marker in processed:
                 return
             processed.add(marker)
+            pending_marker = marker_for(spec_item)
+            if pending_marker is not None:
+                pending_markers.discard(pending_marker)
             completed.setdefault(spec_item.kind, 0)
             failed.setdefault(spec_item.kind, 0)
             completed[spec_item.kind] += 1
@@ -3087,6 +3282,7 @@ class AgentRunner:
             if status != "ok":
                 failed[spec_item.kind] += 1
             if spec_item.kind == "guide":
+                pending_guides.discard(spec_item.key[0])
                 guide_results[spec_item.key[0]] = result
             else:
                 results[spec_item.key] = result
@@ -3128,6 +3324,8 @@ class AgentRunner:
                     accept_result(spec_item, result)
                     refresh_query_steps()
                     publish_steps()
+                if streaming and done:
+                    emit_stream_snapshot()
         except asyncio.CancelledError:
             for task in task_specs:
                 if not task.done():
@@ -3162,7 +3360,7 @@ class AgentRunner:
         # Missing flights may still have a usable train fallback. Query only
         # those legs (plus legs the user explicitly chose to switch to train),
         # after the normal flight/hotel wave so healthy routes never pay for it.
-        train_specs: list[_RouteQuerySpec] = []
+        train_specs = []
         if capabilities.train:
             for origin, dest, travel_date in plan.flights:
                 key = (origin, dest, travel_date)
@@ -3200,6 +3398,12 @@ class AgentRunner:
                     refresh=("train", origin, dest, travel_date) in refresh_keys,
                 ))
         if train_specs:
+            pending_markers.update({
+                marker
+                for marker in (marker_for(item) for item in train_specs)
+                if marker is not None
+            })
+            emit_stream_snapshot(force=True)
             task_specs = {
                 asyncio.create_task(guarded(spec_item)): spec_item
                 for spec_item in train_specs
@@ -3235,6 +3439,8 @@ class AgentRunner:
                                 message="查询异常",
                             )
                         accept_result(spec_item, result)
+                    if streaming and done:
+                        emit_stream_snapshot()
             except asyncio.CancelledError:
                 for task in task_specs:
                     if not task.done():
@@ -3433,84 +3639,10 @@ class AgentRunner:
             draft.pending_legs = []
             draft.pending_hotel_keys = []
 
-        start = draft.start_date
-        assert start is not None
-        total_days = int(draft.days_total or 0)
-        request_payload = {
-            "origin": draft.origin,
-            "destinations": list(draft.destinations or []),
-            "days_total": total_days,
-            "start_date": start.isoformat(),
-            "end_date": draft_end_date(
-                start, total_days, draft.return_to_origin,
-            ).isoformat(),
-            "preferences": draft.preferences,
-            "nights": total_days - (1 if draft.return_to_origin else 0),
-            "days_per_city": dict(zip(
-                draft.destinations or [],
-                draft.days_per_city or [],
-                strict=True,
-            )),
-            "return_to_origin": draft.return_to_origin,
-            "travelers": draft.travelers,
-            "rooms": math.ceil(draft.travelers / 2),
-            "room_type": draft.room_type,
-        }
-        route_payload = [
-            item.model_dump(exclude={
-                "dropped", "travelers", "rooms", "room_type",
-                "return_to_origin",
-            })
-            for item in ranked
-        ]
-        transport_results = list(results.values())
-        failed_count = sum(
-            1 for item in transport_results
-            if item is None
-            or (item.get("status") if isinstance(item, dict) else getattr(item, "status", "")) != "ok"
+        artifact.data = build_route_data(
+            ranked, guides, auth_failed=auth_failed,
         )
-        all_specs = [*specs, *train_specs]
-        sources = list(dict.fromkeys(spec_item.source for spec_item in all_specs))
-        demo = any(spec_item.demo for spec_item in all_specs) or any(
-            bool(getattr(item, "demo", False))
-            for item in results.values()
-        )
-        route_notes = [
-            "价格为参考价，实时变动，以预订链接页为准。",
-            "酒店参考价取返回列表每晚价的中位数。",
-        ]
-        if auth_failed:
-            route_notes.append("天翼出行鉴权失败，请更新天翼出行的 Key 后重试。")
-        if rate_limited_queries:
-            route_notes.append(ROUTE_RATE_LIMIT_MESSAGE + "。")
-        data = {
-            "request": request_payload,
-            "routes": route_payload,
-            "guides": guides,
-            "stats": {
-                "flight_queries": len(plan.flights),
-                "hotel_queries": len(plan.hotels),
-                "train_queries": len(train_specs),
-                "failed": failed_count,
-                "dropped_routes": len(candidates) - len(ranked),
-                "elapsed_ms": _elapsed_ms(started),
-            },
-            "generated_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds"),
-            "notes": route_notes,
-        }
-        artifact = __import__("src.plugin_host.outcome", fromlist=["Artifact"]).Artifact(
-            id=new_artifact_id(),
-            renderer="route-compare",
-            title="多城市路线参考价",
-            data=data,
-            provenance={
-                "plugin": "route_planner",
-                "tool": "compare_routes",
-                "demo": demo,
-                "fallback": False,
-                "sources": sources,
-            },
-        )
+        artifact.provenance = route_provenance()
         digest = route_digest(draft, ranked, guides)
         if auth_failed:
             digest += "\n天翼出行鉴权失败，请更新天翼出行的 Key 后重试；本轮不再查询。"
@@ -3531,7 +3663,7 @@ class AgentRunner:
                 "field": f"route_{question.kind}",
                 "input_type": question.input_type,
             }
-            if question.input_type != "text":
+            if question.input_type in {"date", "date_range"}:
                 need_input.update({"min": question.min, "max": question.max})
             report = SubAgentReport(
                 status="NEED_INPUT",
@@ -3558,14 +3690,14 @@ class AgentRunner:
         if answer_feedback:
             out.extra["answer_feedback"] = answer_feedback
         await self._save_route_draft(context, draft)
-        emitted.append((
+        emit_event(
             ev.ARTIFACT,
             {
                 **artifact.to_event(),
                 "call_id": parent_call_id,
                 "parent_call_id": parent_call_id,
             },
-        ))
+        )
         return out, emitted
 
     async def _execute(self, call: dict[str, str], blocked: dict[str, ToolOutcome],
@@ -4163,10 +4295,17 @@ class AgentRunner:
                     "args_preview": json.dumps(redacted_args, ensure_ascii=False)[:200],
                 }
 
+            stream_queue: asyncio.Queue[tuple[Any, ...]] = asyncio.Queue()
+
             async def run_one(c: dict[str, str]):
                 async with sem:
                     started = time.monotonic()
                     remaining = max(0.0, deadline - time.monotonic())
+                    token = (
+                        _ROUTE_LIVE_QUEUE.set(stream_queue)
+                        if c["name"] == "delegate_route_planner"
+                        else None
+                    )
                     try:
                         result = await asyncio.wait_for(
                             self._execute(
@@ -4186,6 +4325,9 @@ class AgentRunner:
                             True,
                             [],
                         )
+                    finally:
+                        if token is not None:
+                            _ROUTE_LIVE_QUEUE.reset(token)
                     trace = get_current_trace()
                     if trace is not None:
                         trace.record_tool(
@@ -4196,15 +4338,41 @@ class AgentRunner:
                         )
                     return c, *result
 
-            tasks = [asyncio.create_task(run_one(c)) for c in normalized]
+            async def run_one_queued(c: dict[str, str]) -> None:
+                try:
+                    stream_queue.put_nowait(("done", await run_one(c)))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    stream_queue.put_nowait(("error", exc))
+
+            tasks = [asyncio.create_task(run_one_queued(c)) for c in normalized]
             results: dict[str, tuple[ToolOutcome, Any, str]] = {}
             recorded_groups: dict[int, list[dict[str, Any]]] = {}
             call_indices = {
                 c["id"]: index for index, c in enumerate(normalized)
             }
             try:
-                for future in asyncio.as_completed(tasks):
-                    c, outcome, args, _, nested = await future
+                pending_tasks = len(tasks)
+                while pending_tasks:
+                    item = await stream_queue.get()
+                    if item[0] == "live":
+                        _, live_event, live_data = item
+                        if live_event == ev.ARTIFACT:
+                            self._remember_artifact(live_data)
+                            live_artifact_id = live_data.get("id")
+                            if (
+                                live_artifact_id
+                                and live_artifact_id not in self._artifact_ids
+                            ):
+                                self._artifact_ids.append(live_artifact_id)
+                        yield live_event, live_data
+                        continue
+                    if item[0] == "error":
+                        raise item[1]
+                    pending_tasks -= 1
+                    _, payload = item
+                    c, outcome, args, _, nested = payload
                     group_start = len(recorder.rows)
                     if outcome.artifact is not None:
                         self._remember_artifact(outcome.artifact)

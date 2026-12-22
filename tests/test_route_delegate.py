@@ -294,6 +294,7 @@ def _constraints(**overrides) -> dict[str, Any]:
         "start_date": "2027-10-01",
         "preferences": "经典景点",
         "days_per_city": [3, 3, 4],
+        "party_confirmed": True,
     }
     result.update(overrides)
     return result
@@ -409,6 +410,7 @@ async def test_card_end_date_always_matches_total_days_not_a_stale_draft_end(
         "preferences": "经典景点",
         "days_per_city": [4, 5],
         "return_to_origin": return_to_origin,
+        "party_confirmed": True,
     }
 
     outcome, _ = await _plan(RouteHost(), constraints)
@@ -433,6 +435,7 @@ async def test_tianyi_rows_use_cheapest_economy_fare_and_six_hotel_median():
         "preferences": "经典景点",
         "days_per_city": [2],
         "travelers": 2,
+        "party_confirmed": True,
     }
 
     outcome, _ = await _plan(host, constraints)

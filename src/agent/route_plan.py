@@ -20,6 +20,7 @@ from .travel_state import parse_day_number, parse_day_range_from_text
 
 RouteLookupStatus = Literal[
     "ok", "empty", "error", "timeout", "auth", "skipped", "unavailable",
+    "pending",
 ]
 _NUMBER_TEXT = r"(?:\d+|[一二两三四五六七八九十]+)"
 _USER_PRICE = re.compile(
@@ -72,6 +73,7 @@ class RouteDraft(BaseModel):
     return_to_origin: bool = True
     travelers: int = Field(default=1, ge=1, le=9)
     room_type: RoomType = "大床房"
+    party_confirmed: bool = False
     leg_overrides: dict[str, dict[str, Any]] | None = None
     pending: str | None = None
     pending_leg: str | None = None
@@ -150,7 +152,7 @@ class Question(BaseModel):
     kind: str
     question: str
     options: list[str] = Field(default_factory=list)
-    input_type: Literal["text", "date", "date_range"] = "text"
+    input_type: Literal["text", "date", "date_range", "party"] = "text"
     min: str | None = None
     max: str | None = None
 
@@ -679,6 +681,41 @@ def _answer_cities(text: str) -> tuple[str | None, list[str]]:
     return origin, list(dict.fromkeys(destinations))
 
 
+def parse_party_answer(text: str) -> dict[str, Any] | None:
+    """Parse travelers and room type from the confirmation modal or free text."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    # Drop the room count (「1 间大床房」) so it is never mistaken for people.
+    cleaned = re.sub(r"\d+\s*间\s*(?:大床房|双床房)?", " ", raw)
+    room_type: RoomType | None = None
+    if "双床" in raw:
+        room_type = "双床房"
+    elif "大床" in raw:
+        room_type = "大床房"
+    travelers: int | None = None
+    match = re.search(
+        r"(\d+|[一二两三四五六七八九])\s*(?:位|个)?\s*(?:人|成人|游客)",
+        cleaned,
+    )
+    if match:
+        number = parse_day_number(match.group(1))
+        if number is not None and 1 <= number <= 9:
+            travelers = number
+    elif re.fullmatch(r"\d+", cleaned.strip()):
+        number = int(cleaned.strip())
+        if 1 <= number <= 9:
+            travelers = number
+    if travelers is None and room_type is None:
+        return None
+    answer: dict[str, Any] = {"party_confirmed": True}
+    if travelers is not None:
+        answer["travelers"] = travelers
+    if room_type is not None:
+        answer["room_type"] = room_type
+    return answer
+
+
 def parse_answer(draft: RouteDraft, text: str, today: date) -> dict[str, Any] | None:
     """Parse a user's answer for the currently pending route question."""
     kind = (draft.pending or "").removeprefix("route_")
@@ -728,6 +765,8 @@ def parse_answer(draft: RouteDraft, text: str, today: date) -> dict[str, Any] | 
         return _parse_leg_answer(draft, raw)
     if kind == "hotel":
         return _parse_hotel_answer(draft, raw)
+    if kind == "party":
+        return parse_party_answer(raw)
     return None
 
 
@@ -1014,7 +1053,10 @@ def _status(result: Any) -> str:
         return "ok"
     status = _value(result, "status", "ok")
     status = str(getattr(status, "value", status) or "error").lower()
-    if status in {"ok", "empty", "error", "timeout", "auth", "skipped", "unavailable"}:
+    if status in {
+        "ok", "empty", "error", "timeout", "auth", "skipped",
+        "unavailable", "pending",
+    }:
         return status
     return "error"
 
@@ -1030,10 +1072,16 @@ def _message(result: Any, status: str) -> str:
         "auth": "需要先连接授权",
         "unavailable": "查询来源不可用",
         "skipped": "无需查询",
+        "pending": "查询中",
     }.get(status, "")
 
 
-def _apply_price_result(candidate: RouteCandidate, results: Mapping[Any, Any]) -> None:
+def _apply_price_result(
+    candidate: RouteCandidate,
+    results: Mapping[Any, Any],
+    pending: set[tuple[str, ...]] | None = None,
+) -> None:
+    pending = pending or set()
     missing: list[str] = []
     flight_total = 0.0
     flight_failed = False
@@ -1058,6 +1106,15 @@ def _apply_price_result(candidate: RouteCandidate, results: Mapping[Any, Any]) -
         )
         if status == "ok" and price is None:
             status = "empty"
+        if raw is None and (
+            (requested_mode == "train" and (
+                "train", leg.origin, leg.dest, leg.date,
+            ) in pending)
+            or (requested_mode == "flight" and (
+                "flight", leg.origin, leg.dest, leg.date,
+            ) in pending)
+        ):
+            status = "pending"
         if status == "ok":
             leg.mode = requested_mode
             leg.status = "ok"
@@ -1074,6 +1131,15 @@ def _apply_price_result(candidate: RouteCandidate, results: Mapping[Any, Any]) -
             leg.cached = bool(_value(raw, "cached", False))
             leg.message = ""
             flight_total += float(price)
+        elif status == "pending":
+            leg.mode = requested_mode
+            leg.status = "pending"
+            leg.price_cny = None
+            leg.message = "查询中"
+            leg.source = ""
+            leg.demo = False
+            leg.cached = False
+            flight_failed = True
         else:
             leg.mode = requested_mode if requested_mode == "train" else "missing"
             leg.status = status
@@ -1103,6 +1169,10 @@ def _apply_price_result(candidate: RouteCandidate, results: Mapping[Any, Any]) -
         )
         if status == "ok" and price is None:
             status = "empty"
+        if raw is None and (
+            "hotel", stay.city, stay.checkin, stay.checkout,
+        ) in pending:
+            status = "pending"
         stay.source = str(_value(raw, "source", "") or "")
         stay.demo = bool(_value(raw, "demo", False))
         stay.cached = bool(_value(raw, "cached", False))
@@ -1113,6 +1183,13 @@ def _apply_price_result(candidate: RouteCandidate, results: Mapping[Any, Any]) -
             stay.hotels = copy.deepcopy(list(_value(raw, "hotels", []) or []))
             stay.message = ""
             hotel_total += float(price) * stay.nights
+        elif status == "pending":
+            stay.status = "pending"
+            stay.price_cny_per_night = None
+            stay.total_cny = None
+            stay.hotels = []
+            stay.message = "查询中"
+            hotel_failed = True
         else:
             stay.status = status
             stay.price_cny_per_night = None
@@ -1138,11 +1215,13 @@ def _apply_price_result(candidate: RouteCandidate, results: Mapping[Any, Any]) -
 def rank(
     candidates: list[RouteCandidate],
     results: Mapping[Any, Any],
+    *,
+    pending: set[tuple[str, ...]] | None = None,
 ) -> list[RouteCandidate]:
     """Price routes and put complete routes first, ordered by total reference price."""
     priced = [copy.deepcopy(candidate) for candidate in candidates if not candidate.dropped]
     for candidate in priced:
-        _apply_price_result(candidate, results)
+        _apply_price_result(candidate, results, pending)
     priced.sort(key=lambda item: (
         not item.complete,
         float(item.total_cny) if item.complete and item.total_cny is not None else math.inf,

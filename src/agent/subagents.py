@@ -14,9 +14,13 @@ class NeedInput(BaseModel):
     question: str = Field(min_length=1, max_length=500)
     options: list[str] = Field(default_factory=list)
     field: str | None = None
-    input_type: Literal["text", "date", "date_range"] = "text"
+    input_type: Literal["text", "date", "date_range", "party"] = "text"
     min: str | None = None
     max: str | None = None
+    travelers: int | None = Field(default=None, ge=1, le=9)
+    room_type: Literal["大床房", "双床房"] | None = None
+    max_travelers: int | None = Field(default=None, ge=1, le=9)
+    room_types: list[str] = Field(default_factory=list)
 
 
 class SubAgentReport(BaseModel):

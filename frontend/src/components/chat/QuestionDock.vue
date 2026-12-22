@@ -15,6 +15,9 @@ const emit = defineEmits<{
 }>()
 
 const options = computed(() => parseQuestionOptions(props.question.options || []))
+const decisionInputType = computed(() =>
+  props.question.inputType === 'party' ? 'text' : props.question.inputType,
+)
 </script>
 
 <template>
@@ -24,7 +27,7 @@ const options = computed(() => parseQuestionOptions(props.question.options || []
       class="docked-question-card"
       :question="question.question"
       :options="options"
-      :input-type="question.inputType"
+      :input-type="decisionInputType"
       :min="question.min"
       :max="question.max"
       @answer="emit('answer', $event)"

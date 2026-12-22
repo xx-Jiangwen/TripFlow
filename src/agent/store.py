@@ -604,7 +604,10 @@ class MySQLConversationStore:
             await self._fence(cur, user_id, conversation_id, turn_index)
             await cur.execute(
                 "INSERT INTO artifacts (id, conversation_id, user_id, turn_index, tool_call_id, renderer, title, "
-                "data, provenance) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                "data, provenance) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON DUPLICATE KEY UPDATE data=VALUES(data), title=VALUES(title), "
+                "renderer=VALUES(renderer), provenance=VALUES(provenance), "
+                "tool_call_id=VALUES(tool_call_id)",
                 (artifact.id, conversation_id, user_id, turn_index, tool_call_id, artifact.renderer,
                  artifact.title[:255], _dumps(artifact.data), _dumps(artifact.provenance)))
 

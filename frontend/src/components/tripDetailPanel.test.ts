@@ -132,11 +132,11 @@ afterEach(async () => {
 })
 
 describe('TripDetailPanel', () => {
-  it('renders three tabs, defaults to itinerary, and switches the visible tab panel', async () => {
+  it('renders four tabs, defaults to itinerary, and switches the visible tab panel', async () => {
     const root = mount()
     const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
 
-    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual(['行程', '地图', '酒店'])
+    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual(['行程', '地图', '机票', '酒店'])
     expect(tabs[0].getAttribute('aria-selected')).toBe('true')
     expect(root.querySelector('#trip-panel-itinerary h2')?.textContent).toBe('成都慢游行程')
 
@@ -148,6 +148,13 @@ describe('TripDetailPanel', () => {
     tabs[2].click()
     await nextTick()
     expect(tabs[2].getAttribute('aria-selected')).toBe('true')
+    expect(root.querySelector('#trip-panel-flights')).toBeTruthy()
+    expect(root.querySelector('#trip-panel-flights h2')?.textContent).toBe('0 个航班可查看')
+    expect(root.querySelector('.flight-empty')?.textContent).toBe('本轮对话还没有机票结果。')
+
+    tabs[3].click()
+    await nextTick()
+    expect(tabs[3].getAttribute('aria-selected')).toBe('true')
     expect(root.querySelector('#trip-panel-hotels')).toBeTruthy()
     expect(root.querySelector('#trip-panel-itinerary')).toBeNull()
   })
@@ -167,6 +174,33 @@ describe('TripDetailPanel', () => {
     expect(root.querySelector('.trip-heading')).toBeNull()
     expect(root.querySelector('.day-chips')).toBeNull()
     expect(root.querySelectorAll('.hotel-row')).toHaveLength(2)
+  })
+
+  it('shows collected flights with a count heading and no lock actions in the flights tab', async () => {
+    const root = mount({
+      flights: [{
+        airline: '中国国航 CA1234',
+        depart: '08:00',
+        arrive: '10:50',
+        duration_min: 170,
+        price_cny: 760,
+        origin: '成都',
+        dest: '北京',
+        date: '2026-12-23',
+        link: 'https://example.test/flight/1',
+      }],
+    })
+
+    buttonByText(root, '机票').click()
+    await nextTick()
+
+    expect(root.querySelector('#trip-panel-flights h2')?.textContent).toBe('1 个航班可查看')
+    expect(root.querySelectorAll('.flight-row')).toHaveLength(1)
+    expect(root.textContent).toContain('中国国航 CA1234')
+    expect(root.textContent).toContain('08:00')
+    expect(root.textContent).toContain('¥760')
+    expect(root.querySelector('.use-button')).toBeNull()
+    expect(root.querySelector('.flight-empty')).toBeNull()
   })
 
   it('renders one chip per day and marks the clicked day as selected', async () => {

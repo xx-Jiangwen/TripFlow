@@ -1,5 +1,5 @@
 import type { Artifact, ChatItem } from '../types/chat'
-import { tianyiHotelRows } from './tianyiArtifact'
+import { tianyiFlightRows, tianyiHotelRows } from './tianyiArtifact'
 
 export interface MapStop {
   index: number
@@ -37,6 +37,18 @@ export interface HotelRow {
   image?: string
   summary?: string
   tags?: string[]
+}
+
+export interface FlightRow {
+  airline?: string
+  depart?: string
+  arrive?: string
+  duration_min?: number
+  price_cny?: number
+  origin?: string
+  dest?: string
+  date?: string
+  link?: string
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -162,6 +174,55 @@ export function arrowPoints(
   })
 }
 
+function routeCompareHotelRows(artifact: Artifact): HotelRow[] {
+  if (artifact.renderer !== 'route-compare') return []
+  const data = record(artifact.data)
+  const routes = Array.isArray(data?.routes) ? data.routes : []
+  const hotels: HotelRow[] = []
+  for (const routeValue of routes) {
+    const route = record(routeValue)
+    const stays = Array.isArray(route?.stays) ? route.stays : []
+    for (const stayValue of stays) {
+      const stay = record(stayValue)
+      if (!stay || !Array.isArray(stay.hotels)) continue
+      const city = typeof stay.city === 'string' ? stay.city.trim() : ''
+      const checkin = typeof stay.checkin === 'string' ? stay.checkin.trim() : ''
+      const checkout = typeof stay.checkout === 'string' ? stay.checkout.trim() : ''
+      const staySummary = city && checkin && checkout
+        ? `${city} · ${checkin} 至 ${checkout}`
+        : city
+      for (const rowValue of stay.hotels) {
+        const row = record(rowValue)
+        if (!row) continue
+        const name = typeof row.name === 'string' ? row.name.trim() : ''
+        const link = typeof row.url === 'string' && row.url.trim()
+          ? row.url.trim()
+          : typeof row.link === 'string' ? row.link.trim() : ''
+        if (!name && !link) continue
+        const area = typeof row.area === 'string' ? row.area.trim() : ''
+        hotels.push({
+          name,
+          link,
+          area: area || city,
+          rating: typeof row.rating === 'number' && Number.isFinite(row.rating)
+            ? row.rating
+            : undefined,
+          star: typeof row.star === 'number' && Number.isFinite(row.star)
+            ? row.star
+            : undefined,
+          price_cny_per_night:
+            typeof row.price_cny_per_night === 'number'
+            && Number.isFinite(row.price_cny_per_night)
+              ? row.price_cny_per_night
+              : undefined,
+          summary: staySummary || undefined,
+        })
+      }
+    }
+  }
+  return hotels
+}
+
 function hotelRows(artifact: Artifact): HotelRow[] {
   const data = record(artifact.data)
   if (artifact.renderer === 'hotel-list' && Array.isArray(data?.hotels)) {
@@ -169,6 +230,7 @@ function hotelRows(artifact: Artifact): HotelRow[] {
       .map(record)
       .filter((row): row is Record<string, unknown> => row !== null) as HotelRow[]
   }
+  if (artifact.renderer === 'route-compare') return routeCompareHotelRows(artifact)
   return tianyiHotelRows(artifact)
 }
 
@@ -176,6 +238,84 @@ function artifactFromItem(item: ChatItem): Artifact | null {
   if (item.kind === 'artifact') return item.artifact
   if (item.kind === 'tool') return item.step.artifact || null
   return null
+}
+
+function flightRows(artifact: Artifact): FlightRow[] {
+  const data = record(artifact.data)
+  if (artifact.renderer === 'flight-list' && Array.isArray(data?.flights)) {
+    return data.flights
+      .map(record)
+      .filter((row): row is Record<string, unknown> => row !== null) as FlightRow[]
+  }
+  if (artifact.renderer === 'route-compare') {
+    const routes = Array.isArray(data?.routes) ? data.routes : []
+    const flights: FlightRow[] = []
+    for (const routeValue of routes) {
+      const route = record(routeValue)
+      const legs = Array.isArray(route?.legs) ? route.legs : []
+      for (const legValue of legs) {
+        const leg = record(legValue)
+        if (!leg) continue
+        const status = typeof leg.status === 'string' ? leg.status.toLowerCase() : ''
+        const mode = typeof leg.mode === 'string' ? leg.mode.toLowerCase() : ''
+        if (status !== 'ok' || mode === 'user' || mode === 'missing') continue
+        const origin = typeof leg.origin === 'string' ? leg.origin.trim() : ''
+        const dest = typeof leg.dest === 'string' ? leg.dest.trim() : ''
+        const depTime = typeof leg.dep_time === 'string' ? leg.dep_time.trim() : ''
+        const arrTime = typeof leg.arr_time === 'string' ? leg.arr_time.trim() : ''
+        const date = typeof leg.date === 'string' ? leg.date.trim() : ''
+        const price = typeof leg.price_cny === 'number' && Number.isFinite(leg.price_cny)
+          ? leg.price_cny
+          : undefined
+        const link = typeof leg.url === 'string' && leg.url.trim()
+          ? leg.url.trim()
+          : typeof leg.link === 'string' ? leg.link.trim() : ''
+        if (!origin && !dest && !depTime && !arrTime) continue
+        const carrier = typeof leg.carrier === 'string' ? leg.carrier.trim() : ''
+        flights.push({
+          airline: mode === 'train'
+            ? `火车${carrier ? ` · ${carrier}` : ''}`
+            : carrier || '航班',
+          depart: depTime,
+          arrive: arrTime,
+          duration_min: typeof leg.duration_min === 'number'
+            && Number.isFinite(leg.duration_min)
+            ? leg.duration_min
+            : undefined,
+          price_cny: price,
+          origin: typeof leg.dep_place === 'string' && leg.dep_place.trim()
+            ? leg.dep_place.trim()
+            : origin,
+          dest: typeof leg.arr_place === 'string' && leg.arr_place.trim()
+            ? leg.arr_place.trim()
+            : dest,
+          date,
+          link: link || undefined,
+        })
+      }
+    }
+    return flights
+  }
+  return tianyiFlightRows(artifact)
+}
+
+export function conversationFlights(feed: ChatItem[]): FlightRow[] {
+  const flights: FlightRow[] = []
+  const seen = new Set<string>()
+  for (const item of feed) {
+    const artifact = artifactFromItem(item)
+    if (!artifact) continue
+    for (const flight of flightRows(artifact)) {
+      const key = [
+        flight.origin, flight.dest, flight.date, flight.airline,
+        flight.depart, flight.arrive, flight.price_cny,
+      ].map((value) => value ?? '').join('\u0000')
+      if (seen.has(key)) continue
+      seen.add(key)
+      flights.push(flight)
+    }
+  }
+  return flights
 }
 
 export function conversationHotels(feed: ChatItem[]): HotelRow[] {

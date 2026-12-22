@@ -45,13 +45,6 @@ function mountRouteCard(
   return target
 }
 
-function roomTypeButton(root: ParentNode, label: string): HTMLButtonElement {
-  const button = Array.from(root.querySelectorAll<HTMLButtonElement>('.room-type'))
-    .find((item) => item.textContent?.trim() === label)
-  if (!button) throw new Error(`找不到房型按钮：${label}`)
-  return button
-}
-
 function flightLeg(
   date: string,
   origin: string,
@@ -237,7 +230,8 @@ describe('route compare card', () => {
     expect(text).toContain('10 天 9 晚')
     expect(text).toContain('1 人')
     expect(text).toContain('1 间大床房')
-    expect(root.querySelector('button[aria-label="修改人数和房型"]')).toBeTruthy()
+    expect(root.querySelector('button[aria-label="修改人数和房型"]')).toBeNull()
+    expect(root.querySelector('.party-edit')).toBeNull()
     expect(text).toContain('最低参考总价')
     expect(text).toContain('¥7,220')
     expect(text).toContain('中国国航 CA1234')
@@ -404,23 +398,9 @@ describe('route compare card', () => {
     expect(text).toContain('未注明')
   })
 
-  it('emits party-edit and choose-route directly from RouteCompareCard', async () => {
-    const onPartyEdit = vi.fn()
+  it('emits choose-route directly from RouteCompareCard', async () => {
     const onChooseRoute = vi.fn()
-    const root = mountRouteCard(completeData(), { onPartyEdit, onChooseRoute })
-
-    root.querySelector<HTMLButtonElement>('.party-edit')!.click()
-    await nextTick()
-    root.querySelector<HTMLButtonElement>('button[aria-label="增加人数"]')!.click()
-    await nextTick()
-    roomTypeButton(root, '双床房').click()
-    await nextTick()
-    const apply = root.querySelector<HTMLButtonElement>('.party-apply')!
-    expect(apply.disabled).toBe(false)
-    apply.click()
-    await nextTick()
-    expect(onPartyEdit).toHaveBeenCalledWith({ travelers: 2, room_type: '双床房' })
-    expect(root.querySelector('.party-editor')).toBeNull()
+    const root = mountRouteCard(completeData(), { onChooseRoute })
 
     root.querySelector<HTMLButtonElement>('.choose-route')!.click()
     await nextTick()
@@ -430,77 +410,53 @@ describe('route compare card', () => {
     })
   })
 
-  it('opens the inline party editor, cancels without emitting, and applies through ArtifactCard with artifact_id', async () => {
-    const onParty = vi.fn()
-    const root = mountArtifact(completeData(), false, { onParty })
-
-    root.querySelector<HTMLButtonElement>('button[aria-label="修改人数和房型"]')!.click()
-    await nextTick()
-    expect(root.querySelector('.party-editor')).toBeTruthy()
-    expect(root.querySelector('.party-hint')?.textContent)
-      .toBe('房型仅用于记录和后续行程，当前酒店参考价不区分房型')
-    expect(root.querySelector('.party-count')?.textContent).toBe('1 人')
-    expect(root.querySelector<HTMLButtonElement>('.party-apply')!.disabled).toBe(true)
-    expect(roomTypeButton(root, '大床房').getAttribute('aria-pressed')).toBe('true')
-    expect(roomTypeButton(root, '双床房').getAttribute('aria-pressed')).toBe('false')
-
-    root.querySelector<HTMLButtonElement>('.party-cancel')!.click()
-    await nextTick()
-    expect(root.querySelector('.party-editor')).toBeNull()
-    expect(onParty).not.toHaveBeenCalled()
-
-    root.querySelector<HTMLButtonElement>('.party-edit')!.click()
-    await nextTick()
-    root.querySelector<HTMLButtonElement>('button[aria-label="增加人数"]')!.click()
-    await nextTick()
-    roomTypeButton(root, '双床房').click()
-    await nextTick()
-    expect(roomTypeButton(root, '双床房').getAttribute('aria-pressed')).toBe('true')
-    expect(root.querySelector<HTMLButtonElement>('.party-apply')!.disabled).toBe(false)
-    root.querySelector<HTMLButtonElement>('.party-apply')!.click()
-    await nextTick()
-
-    expect(onParty).toHaveBeenCalledOnce()
-    expect(onParty).toHaveBeenCalledWith({
-      artifact_id: 'route-card',
-      travelers: 2,
-      room_type: '双床房',
+  it('renders pending placeholders while route prices are still streaming in', () => {
+    const data = completeData()
+    const route = data.routes[0]
+    route.complete = false
+    route.total_cny = null
+    route.flight_cny = null
+    route.hotel_cny = null
+    route.partial_cny = null
+    route.missing = []
+    Object.assign(route.legs[0], {
+      mode: 'flight',
+      status: 'pending',
+      price_cny: null,
+      carrier: '',
+      dep_time: '',
+      arr_time: '',
+      dep_place: '',
+      arr_place: '',
+      duration_min: null,
+      url: '',
+      message: '查询中',
     })
-    expect(root.querySelector('.party-editor')).toBeNull()
-  })
+    Object.assign(route.stays[0], {
+      status: 'pending',
+      price_cny_per_night: null,
+      total_cny: null,
+      hotels: [],
+      message: '查询中',
+    })
+    data.guides[0].status = 'pending'
+    data.guides[0].notes = []
+    data.guides[1].status = 'pending'
 
-  it('bounds the traveler stepper between 1 and 9 and requires a change to apply', async () => {
-    const onParty = vi.fn()
-    const root = mountArtifact(completeData(), false, { onParty })
-    const open = async () => {
-      root.querySelector<HTMLButtonElement>('.party-edit')!.click()
-      await nextTick()
-    }
-    const stepper = (label: string) =>
-      root.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!
-    await open()
-    expect(stepper('减少人数').disabled).toBe(true)
-    for (let index = 0; index < 12; index += 1) {
-      stepper('增加人数').click()
-      await nextTick()
-    }
-    expect(root.querySelector('.party-count')?.textContent).toBe('9 人')
-    expect(stepper('增加人数').disabled).toBe(true)
-    expect(stepper('减少人数').disabled).toBe(false)
+    const root = mountArtifact(data)
+    const text = root.textContent || ''
 
-    root.querySelector<HTMLButtonElement>('.party-cancel')!.click()
-    await nextTick()
-    await open()
-    expect(root.querySelector('.party-count')?.textContent).toBe('1 人')
-    expect(root.querySelector<HTMLButtonElement>('.party-apply')!.disabled).toBe(true)
-
-    roomTypeButton(root, '双床房').click()
-    await nextTick()
-    expect(root.querySelector<HTMLButtonElement>('.party-apply')!.disabled).toBe(false)
-    roomTypeButton(root, '大床房').click()
-    await nextTick()
-    expect(root.querySelector<HTMLButtonElement>('.party-apply')!.disabled).toBe(true)
-    expect(onParty).not.toHaveBeenCalled()
+    expect(root.querySelector('.pending-badge')?.textContent?.trim()).toBe('查询中')
+    expect(text).toContain('查询中，结果实时更新')
+    expect(text).toContain('实时更新中')
+    expect(root.querySelector('.leg-row.pending')).toBeTruthy()
+    expect(root.querySelector('.leg-row.pending .status-pending')?.textContent?.trim())
+      .toBe('查询中')
+    expect(root.querySelector('.leg-row.issue')).toBeNull()
+    expect(text).toContain('正在查询酒店报价…')
+    expect(root.querySelector('.stay-row.pending')).toBeTruthy()
+    expect(root.querySelector('.guide-status.pending')?.textContent?.trim()).toBe('查询中')
+    expect(text).toContain('攻略查询中…')
   })
 
   it('renders a choose button for every route and emits without toggling route details', async () => {

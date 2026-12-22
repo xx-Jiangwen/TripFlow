@@ -242,6 +242,7 @@ async def test_real_session_merged_draft_artifact_request_end_date_matches_draft
         "return_to_origin": True,
         "travelers": 1,
         "room_type": "大床房",
+        "party_confirmed": True,
         "pending": "days_mismatch",
     })
     answer = parse_answer(draft, "按 10 天｜把总天数改成 10 天", TODAY)
@@ -758,6 +759,7 @@ async def test_route_artifact_request_uses_single_date_formula_and_party_fields(
         "return_to_origin": True,
         "travelers": 3,
         "room_type": "双床房",
+        "party_confirmed": True,
     }
     outcome, _ = await _plan(RouteHost(), constraints)
     assert outcome.artifact is not None

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { Artifact, ChatItem } from '../types/chat'
 import {
   arrowPoints,
+  conversationFlights,
   conversationHotels,
   dayStops,
   itinerarySegments,
@@ -211,5 +212,251 @@ describe('conversationHotels', () => {
       ['滨江酒店', 'https://example.test/regular-2'],
       ['天府酒店', 'https://example.test/tianyi'],
     ])
+  })
+
+  it('collects hotels from route-compare stays, falls back to the city area, and dedupes across routes', () => {
+    const routeCard = artifact('route-card', 'route-compare', {
+      routes: [
+        {
+          stays: [{
+            city: '北京',
+            checkin: '2026-12-23',
+            checkout: '2026-12-26',
+            status: 'ok',
+            hotels: [
+              {
+                name: '北京酒店 1',
+                area: '东城区',
+                rating: 4.6,
+                star: 4,
+                price_cny_per_night: 420,
+                url: 'https://example.test/hotel/1',
+              },
+              { name: '北京酒店 2', link: 'https://example.test/hotel/2' },
+            ],
+          }],
+        },
+        {
+          stays: [{
+            city: '北京',
+            checkin: '2026-12-23',
+            checkout: '2026-12-26',
+            status: 'ok',
+            hotels: [{
+              name: '北京酒店 1',
+              area: '东城区',
+              rating: 4.6,
+              star: 4,
+              price_cny_per_night: 420,
+              url: 'https://example.test/hotel/1',
+            }],
+          }],
+        },
+        {
+          stays: [{
+            city: '上海',
+            checkin: '2026-12-26',
+            checkout: '2026-12-28',
+            status: 'pending',
+            hotels: [],
+          }],
+        },
+      ],
+    })
+    const feed: ChatItem[] = [
+      { id: 'one', kind: 'artifact', artifact: routeCard },
+    ]
+
+    const rows = conversationHotels(feed)
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toEqual({
+      name: '北京酒店 1',
+      link: 'https://example.test/hotel/1',
+      area: '东城区',
+      rating: 4.6,
+      star: 4,
+      price_cny_per_night: 420,
+      summary: '北京 · 2026-12-23 至 2026-12-26',
+    })
+    expect(rows[1]).toMatchObject({
+      name: '北京酒店 2',
+      link: 'https://example.test/hotel/2',
+      area: '北京',
+      summary: '北京 · 2026-12-23 至 2026-12-26',
+    })
+  })
+})
+
+describe('conversationFlights', () => {
+  function artifact(
+    id: string,
+    renderer: string,
+    data: Record<string, unknown>,
+    plugin = 'demo',
+  ): Artifact {
+    return { id, renderer, title: id, data, provenance: { plugin } }
+  }
+
+  it('collects flight-list, route-compare flights and train fallbacks, and Tianyi rows without duplicates', () => {
+    const listed = artifact('flights', 'flight-list', {
+      flights: [
+        {
+          airline: '中国国航 CA1234',
+          depart: '08:00',
+          arrive: '10:50',
+          duration_min: 170,
+          price_cny: 760,
+          origin: '成都',
+          dest: '北京',
+          date: '2026-12-23',
+          link: 'https://example.test/flight/1',
+        },
+        {
+          airline: '中国国航 CA1234',
+          depart: '08:00',
+          arrive: '10:50',
+          duration_min: 170,
+          price_cny: 760,
+          origin: '成都',
+          dest: '北京',
+          date: '2026-12-23',
+          link: 'https://example.test/flight/1',
+        },
+      ],
+    })
+    const routeCard = artifact('route-card', 'route-compare', {
+      routes: [
+        {
+          legs: [
+            {
+              origin: '成都',
+              dest: '北京',
+              date: '2026-12-23',
+              mode: 'flight',
+              status: 'ok',
+              price_cny: 760,
+              carrier: '中国国航 CA1234',
+              dep_time: '08:00',
+              arr_time: '10:50',
+              dep_place: '双流T2',
+              arr_place: '首都T3',
+              duration_min: 170,
+              url: 'https://example.test/flight/1',
+            },
+            {
+              origin: '北京',
+              dest: '上海',
+              date: '2026-12-26',
+              mode: 'train',
+              status: 'ok',
+              price_cny: 553,
+              carrier: 'G123',
+              dep_time: '09:00',
+              arr_time: '11:20',
+              dep_place: '北京南',
+              arr_place: '上海虹桥',
+              duration_min: 140,
+              url: 'https://example.test/train/G123',
+            },
+            {
+              origin: '上海',
+              dest: '广州',
+              date: '2026-12-28',
+              mode: 'flight',
+              status: 'pending',
+              price_cny: null,
+              carrier: '',
+              dep_time: '',
+              arr_time: '',
+              dep_place: '',
+              arr_place: '',
+            },
+            {
+              origin: '广州',
+              dest: '成都',
+              date: '2026-12-30',
+              mode: 'user',
+              status: 'ok',
+              price_cny: 800,
+              carrier: '',
+              dep_time: '',
+              arr_time: '',
+              dep_place: '',
+              arr_place: '',
+            },
+          ],
+        },
+        {
+          legs: [{
+            origin: '成都',
+            dest: '北京',
+            date: '2026-12-23',
+            mode: 'flight',
+            status: 'ok',
+            price_cny: 760,
+            carrier: '中国国航 CA1234',
+            dep_time: '08:00',
+            arr_time: '10:50',
+            dep_place: '双流T2',
+            arr_place: '首都T3',
+            duration_min: 170,
+            url: 'https://example.test/flight/1',
+          }],
+        },
+      ],
+    })
+    const tianyi = artifact('tianyi-flight', 'markdown', {
+      data: {
+        carrierInfos: [{ carrierCode: 'CA', carrierShortName: '中国国航' }],
+        tripList: [{
+          flightItineraryList: [{
+            flightSegments: [{
+              duration: 170,
+              flightList: [{
+                carrierCode: 'CA',
+                flightNo: '1234',
+                takeoffTime: '2026-12-23 08:00:00',
+                arriveTime: '2026-12-23 10:50:00',
+                depAirportName: '双流',
+                depTerminal: 'T2',
+                arrAirportName: '首都',
+                arrTerminal: 'T3',
+              }],
+            }],
+            priceList: [{ cabinName: '经济舱', totalSalePrice: 680 }],
+            detailUrl: 'https://example.test/tianyi-flight',
+          }],
+        }],
+      },
+    }, 'tianyi-travel')
+    const feed: ChatItem[] = [
+      { id: 'one', kind: 'artifact', artifact: listed },
+      { id: 'two', kind: 'artifact', artifact: routeCard },
+      { id: 'three', kind: 'artifact', artifact: tianyi },
+    ]
+
+    const flights = conversationFlights(feed)
+    expect(flights.map((flight) => [
+      flight.airline, flight.date, flight.origin, flight.dest,
+      flight.depart, flight.arrive, flight.price_cny, flight.link,
+    ])).toEqual([
+      [
+        '中国国航 CA1234', '2026-12-23', '成都', '北京',
+        '08:00', '10:50', 760, 'https://example.test/flight/1',
+      ],
+      [
+        '中国国航 CA1234', '2026-12-23', '双流T2', '首都T3',
+        '08:00', '10:50', 760, 'https://example.test/flight/1',
+      ],
+      [
+        '火车 · G123', '2026-12-26', '北京南', '上海虹桥',
+        '09:00', '11:20', 553, 'https://example.test/train/G123',
+      ],
+      [
+        '中国国航 CA1234', '2026-12-23', '双流T2', '首都T3',
+        '08:00', '10:50', 680, 'https://example.test/tianyi-flight',
+      ],
+    ])
+    expect(flights.map((flight) => flight.duration_min)).toEqual([170, 170, 140, 170])
   })
 })

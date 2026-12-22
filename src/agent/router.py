@@ -2141,7 +2141,10 @@ async def agent_chat(
                                 "options": data.get("options") or [],
                                 "input_type": data["input_type"],
                             }
-                            for key in ("min", "max"):
+                            for key in (
+                                "min", "max", "travelers", "room_type",
+                                "max_travelers", "room_types",
+                            ):
                                 if key in data:
                                     pending[key] = data[key]
                             if isinstance(store, MySQLConversationStore):
