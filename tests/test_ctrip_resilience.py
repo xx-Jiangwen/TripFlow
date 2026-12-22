@@ -6,7 +6,9 @@ import asyncio
 import copy
 import json
 import logging
+import re
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -43,6 +45,7 @@ class _FlakyMiddleware:
         self.forced_status: int | None = None
         self.forced_body = b""
         self.forced_headers: list[tuple[bytes, bytes]] = []
+        self.method_failures: dict[str, int] = {}
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -84,6 +87,18 @@ class _FlakyMiddleware:
                 "status": 401,
                 "headers": [
                     (b"content-type", b"text/plain"),
+                    (b"content-length", str(len(payload)).encode()),
+                ],
+            })
+            await send({"type": "http.response.body", "body": payload})
+            return
+        if method in self.method_failures:
+            payload = b"method rejected for credential good-secret"
+            await send({
+                "type": "http.response.start",
+                "status": self.method_failures[method],
+                "headers": [
+                    (b"content-type", b"text/plain; charset=utf-8"),
                     (b"content-length", str(len(payload)).encode()),
                 ],
             })
@@ -134,6 +149,10 @@ async def flaky_wendao(monkeypatch):
             return '{"error":"upstream failed token=top-secret-value"}'
         if query == "auth_error":
             return '{"error":"令牌无效，请重新授权"}'
+        if query == "rate_limit_json":
+            return '{"error":"该密钥请求过于频繁，请稍后再试"}'
+        if query == "quota_exceeded":
+            return '{"error":"quota exceeded"}'
         if query == "empty":
             return ""
         return ZERO_WIDTH_MARKDOWN
@@ -260,6 +279,117 @@ async def test_hung_initialize_retries_on_fresh_connection(
 
 
 @pytest.mark.asyncio
+async def test_remote_call_logs_handshake_and_call_timing_without_credentials(
+    flaky_wendao, tmp_path, caplog,
+):
+    url, _middleware, _tool_calls = flaky_wendao
+    caplog.set_level(logging.INFO)
+    folder = _remote_plugin(tmp_path, url, token_auth=True)
+    registry = await PluginRegistry([folder.parent]).load()
+
+    outcome = await PluginHost(
+        registry,
+        auth_store=_FakeAuthStore("good-secret"),
+    ).call(
+        "ctrip_wendao__search_info",
+        {"query": "上海去东京"},
+        mount="transport",
+        user_id="timing-success",
+    )
+
+    assert outcome.status is ToolStatus.OK
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if "[plugins] search_info remote timing:" in record.getMessage()
+    ]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\[plugins\] search_info remote timing: "
+        r"handshake=\d+ms call=\d+ms total=\d+ms",
+        lines[0],
+    )
+    assert "good-secret" not in lines[0]
+    assert "stage=" not in lines[0]
+    assert "status=" not in lines[0]
+
+
+@pytest.mark.asyncio
+async def test_remote_timing_marks_handshake_failures_with_http_status(
+    flaky_wendao, tmp_path, caplog,
+):
+    url, middleware, _tool_calls = flaky_wendao
+    middleware.forced_status = 401
+    middleware.forced_body = b"unauthorized credential good-secret"
+    caplog.set_level(logging.INFO)
+    folder = _remote_plugin(tmp_path, url, token_auth=True)
+    registry = await PluginRegistry([folder.parent]).load()
+
+    outcome = await PluginHost(
+        registry,
+        auth_store=_FakeAuthStore("good-secret"),
+    ).call(
+        "ctrip_wendao__search_info",
+        {"query": "上海去东京"},
+        mount="transport",
+        user_id="timing-handshake",
+    )
+
+    assert outcome.status is ToolStatus.NEEDS_AUTH
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if "[plugins] search_info remote timing:" in record.getMessage()
+    ]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\[plugins\] search_info remote timing: "
+        r"handshake=\d+ms call=\d+ms total=\d+ms "
+        r"stage=handshake status=401",
+        lines[0],
+    )
+    assert "good-secret" not in lines[0]
+    assert "good-secret" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_remote_timing_marks_call_failures_after_handshake(
+    flaky_wendao, tmp_path, caplog,
+):
+    url, middleware, _tool_calls = flaky_wendao
+    middleware.method_failures["tools/call"] = 401
+    caplog.set_level(logging.INFO)
+    folder = _remote_plugin(tmp_path, url, token_auth=True)
+    registry = await PluginRegistry([folder.parent]).load()
+
+    outcome = await PluginHost(
+        registry,
+        auth_store=_FakeAuthStore("good-secret"),
+    ).call(
+        "ctrip_wendao__search_info",
+        {"query": "上海去东京"},
+        mount="transport",
+        user_id="timing-call",
+    )
+
+    assert outcome.status is ToolStatus.NEEDS_AUTH
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if "[plugins] search_info remote timing:" in record.getMessage()
+    ]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\[plugins\] search_info remote timing: "
+        r"handshake=\d+ms call=\d+ms total=\d+ms "
+        r"stage=call status=401",
+        lines[0],
+    )
+    assert "good-secret" not in lines[0]
+    assert "good-secret" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_all_attempts_timeout_returns_visible_timeout(flaky_wendao, tmp_path):
     url, middleware, tool_calls = flaky_wendao
     middleware.hang_remaining = 100
@@ -315,6 +445,38 @@ async def test_401_is_needs_auth_and_never_retried(flaky_wendao, tmp_path):
     assert "wrong-secret" not in outcome.summary
     assert len(middleware.requests) == 1
     assert middleware.requests[0]["authorization"] == "Bearer wrong-secret"
+
+
+@pytest.mark.asyncio
+async def test_401_with_rate_limit_body_is_rate_limited(
+    flaky_wendao, tmp_path,
+):
+    url, middleware, _tool_calls = flaky_wendao
+    middleware.forced_status = 401
+    middleware.forced_body = json.dumps(
+        {"detail": "该密钥请求过于频繁，请稍后再试"},
+        ensure_ascii=False,
+    ).encode()
+    folder = _remote_plugin(tmp_path, url, token_auth=True)
+    registry = await PluginRegistry([folder.parent]).load()
+
+    outcome = await PluginHost(
+        registry,
+        auth_store=_FakeAuthStore("good-secret"),
+    ).call(
+        "ctrip_wendao__search_info",
+        {"query": "上海去东京"},
+        mount="transport",
+        user_id="u401-rate",
+    )
+
+    assert outcome.status is ToolStatus.ERROR
+    assert outcome.error_code == "rate_limited"
+    assert "请求太频繁，请稍后重试" in outcome.summary
+    assert "上游返回 401" in outcome.summary
+    assert "授权已失效" not in outcome.summary
+    assert "不要重试" in outcome.content
+    assert middleware.requests[0]["authorization"] == "Bearer good-secret"
 
 
 @pytest.mark.asyncio
@@ -434,6 +596,74 @@ async def test_json_auth_error_maps_to_needs_auth(flaky_wendao, tmp_path):
     assert outcome.error_code == "needs_auth"
     assert outcome.artifact is None
     assert tool_calls == ["auth_error"]
+
+
+@pytest.mark.asyncio
+async def test_structured_tool_error_with_rate_limit_features_is_rate_limited(
+    flaky_wendao, tmp_path,
+):
+    url, _middleware, tool_calls = flaky_wendao
+    folder = _remote_plugin(tmp_path, url, idempotent=True)
+    registry = await PluginRegistry([folder.parent]).load()
+
+    outcome = await PluginHost(registry).call(
+        "ctrip_wendao__search_info",
+        {"query": "rate_limit_json"},
+        mount="transport",
+    )
+
+    assert outcome.status is ToolStatus.ERROR
+    assert outcome.error_code == "rate_limited"
+    assert "请求太频繁，请稍后重试" in outcome.summary
+    assert "不要重试" in outcome.content
+    assert tool_calls == ["rate_limit_json"]
+
+
+@pytest.mark.asyncio
+async def test_structured_tool_error_with_quota_overlap_remains_quota_exceeded(
+    flaky_wendao, tmp_path,
+):
+    url, _middleware, tool_calls = flaky_wendao
+    folder = _remote_plugin(tmp_path, url, idempotent=True)
+    registry = await PluginRegistry([folder.parent]).load()
+
+    outcome = await PluginHost(registry).call(
+        "ctrip_wendao__search_info",
+        {"query": "quota_exceeded"},
+        mount="transport",
+    )
+
+    assert outcome.status is ToolStatus.ERROR
+    assert outcome.error_code == "quota_exceeded"
+    assert "今日额度已用完" in outcome.summary
+    assert "请求太频繁" not in outcome.summary
+    assert tool_calls == ["quota_exceeded"]
+
+
+@pytest.mark.asyncio
+async def test_raw_tool_error_with_rate_limit_features_is_rate_limited():
+    async def rate_limited_tool(_server, _tool, _args):
+        return SimpleNamespace(
+            is_error=True,
+            content=[SimpleNamespace(text="该密钥请求过于频繁，请稍后再试")],
+        )
+
+    registry = await PluginRegistry().load()
+    outcome = await PluginHost(
+        registry,
+        call_fn=rate_limited_tool,
+        auth_store=_FakeAuthStore("good-secret"),
+    ).call(
+        "ctrip_wendao__search_info",
+        {"query": "上海去东京"},
+        mount="transport",
+        user_id="u-tool-rate",
+    )
+
+    assert outcome.status is ToolStatus.ERROR
+    assert outcome.error_code == "rate_limited"
+    assert "请求太频繁，请稍后重试" in outcome.summary
+    assert "不要重试" in outcome.content
 
 
 @pytest.mark.asyncio

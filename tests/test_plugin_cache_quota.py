@@ -54,6 +54,13 @@ def _quota():
     )
 
 
+def _quota_overlap():
+    return SimpleNamespace(
+        is_error=True,
+        content=[SimpleNamespace(text="quota exceeded")],
+    )
+
+
 async def _platform_host(clock: _Clock, call_fn, *, max_entries: int = 200):
     registry = await PluginRegistry().load()
     cache = ToolResultCache(
@@ -223,6 +230,33 @@ async def test_quota_error_short_circuits_for_30_minutes_then_success_clears():
     assert calls == 2
     assert quota.get("quota-user", "ctrip-wendao") is None
 
+
+@pytest.mark.asyncio
+async def test_quota_text_takes_precedence_over_rate_limit_markers_and_short_circuits():
+    clock = _Clock()
+    calls = 0
+
+    async def remote(_server, _tool, _args):
+        nonlocal calls
+        calls += 1
+        return _quota_overlap()
+
+    host, _cache, quota = await _platform_host(clock, remote)
+    args = {"query": "上海去东京"}
+    first = await host.call(
+        "ctrip_wendao__search_info", args, mount="transport", user_id="overlap-user",
+    )
+    second = await host.call(
+        "ctrip_wendao__search_info", args, mount="transport", user_id="overlap-user",
+    )
+
+    assert first.status is ToolStatus.ERROR
+    assert first.error_code == "quota_exceeded"
+    assert "今日额度已用完" in first.summary
+    assert second.error_code == "quota_exceeded"
+    assert second.extra["quota_short_circuit"] is True
+    assert calls == 1
+    assert quota.get("overlap-user", "ctrip-wendao") is not None
 
 @pytest.mark.asyncio
 async def test_loop_guard_serializes_same_plugin_and_short_circuits_second_quota_call():

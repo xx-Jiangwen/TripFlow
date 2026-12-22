@@ -39,6 +39,17 @@ QUOTA_MARKERS = (
     "daily limit", "limit exceeded", "quota", "rate limit",
     "额度", "次数", "限流",
 )
+RATE_LIMIT_ERROR_MARKERS = (
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "频繁",
+    "限流",
+    "并发",
+    "quota",
+    "访问过快",
+    "请求过多",
+)
 
 
 class ToolStatus(StrEnum):
@@ -126,6 +137,26 @@ def is_auth_error(message: str) -> bool:
 def is_quota_error(message: str) -> bool:
     lowered = message.casefold()
     return any(marker.casefold() in lowered for marker in QUOTA_MARKERS)
+
+
+def is_rate_limit_error(message: str) -> bool:
+    lowered = str(message or "").casefold()
+    return any(marker.casefold() in lowered for marker in RATE_LIMIT_ERROR_MARKERS)
+
+
+def rate_limit_failure(
+    message: str = "请求太频繁，请稍后重试",
+    *,
+    duration_ms: int = 0,
+) -> ToolOutcome:
+    outcome = failure(
+        ToolStatus.ERROR,
+        message,
+        code="rate_limited",
+        duration_ms=duration_ms,
+    )
+    outcome.content += " 不要重试。"
+    return outcome
 
 
 def quota_failure(
@@ -261,6 +292,8 @@ def normalize(result: Any, *, plugin: str, tool: str, display_name: str, spec: T
                 display_name, message,
                 sensitive_values=sensitive_values, duration_ms=duration_ms,
             )
+        if not is_auth_error(message) and is_rate_limit_error(message):
+            return rate_limit_failure(duration_ms=duration_ms)
         status = ToolStatus.NEEDS_AUTH if is_auth_error(message) else ToolStatus.ERROR
         return failure(
             status,

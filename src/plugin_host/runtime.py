@@ -44,9 +44,11 @@ from .outcome import (
     ToolStatus,
     failure,
     is_auth_error,
+    is_rate_limit_error,
     is_quota_error,
     normalize,
     quota_failure,
+    rate_limit_failure,
     redact_sensitive,
 )
 from .registry import PluginRegistry, SkillEntry, ToolEntry
@@ -162,22 +164,32 @@ def _find_remote_http_error(exc: BaseException) -> RemoteHTTPError | None:
     return None
 
 
-_RATE_LIMIT_RESPONSE_MARKERS = (
-    "rate limit",
-    "rate_limit",
-    "too many requests",
-    "频繁",
-    "限流",
-    "并发",
-    "quota",
-    "访问过快",
-    "请求过多",
-)
+def _timing_ms(started: float) -> int:
+    return max(0, int(round((time.monotonic() - started) * 1000)))
 
 
-def _is_rate_limit_response(detail: str) -> bool:
-    lowered = detail.casefold()
-    return any(marker in lowered for marker in _RATE_LIMIT_RESPONSE_MARKERS)
+def _log_remote_timing(
+    tool: str,
+    handshake_ms: int,
+    call_ms: int,
+    total_ms: int,
+    *,
+    stage: str | None = None,
+    status: int | None = None,
+) -> None:
+    suffix = ""
+    if stage is not None:
+        suffix += f" stage={stage}"
+    if status is not None:
+        suffix += f" status={status}"
+    logger.info(
+        "[plugins] %s remote timing: handshake=%dms call=%dms total=%dms%s",
+        tool,
+        handshake_ms,
+        call_ms,
+        total_ms,
+        suffix,
+    )
 
 
 class DirectRPCProtocolError(Exception):
@@ -222,28 +234,61 @@ async def _remote_session_call(server: RemoteServer, tool: str, args: dict) -> A
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
 
-    await validate_remote_url(server.url)
-    async with contextlib.AsyncExitStack() as stack:
-        async def check_status(response) -> None:
-            if response.status_code >= 400:
-                raise await _response_http_error(
-                    response,
-                    _header_sensitive_values(server.headers),
-                )
+    started = time.monotonic()
+    stage = "handshake"
+    handshake_ms = 0
+    call_ms = 0
+    call_started: float | None = None
+    try:
+        await validate_remote_url(server.url)
+        async with contextlib.AsyncExitStack() as stack:
+            async def check_status(response) -> None:
+                if response.status_code >= 400:
+                    raise await _response_http_error(
+                        response,
+                        _header_sensitive_values(server.headers),
+                    )
 
-        client = await stack.enter_async_context(secure_http_client(
-            headers=server.headers,
-            max_redirects=plugin_settings().max_redirects,
-        ))
-        client.event_hooks["response"].append(check_status)
-        streams = await stack.enter_async_context(
-            streamable_http_client(server.url, http_client=client)
+            client = await stack.enter_async_context(secure_http_client(
+                headers=server.headers,
+                max_redirects=plugin_settings().max_redirects,
+            ))
+            client.event_hooks["response"].append(check_status)
+            streams = await stack.enter_async_context(
+                streamable_http_client(server.url, http_client=client)
+            )
+            session = await stack.enter_async_context(ClientSession(streams[0], streams[1]))
+            await session.initialize()
+            handshake_ms = _timing_ms(started)
+            stage = "call"
+            call_started = time.monotonic()
+            if tool == "__tools__":
+                result = await session.list_tools()
+            else:
+                result = await session.call_tool(tool, args)
+        call_ms = _timing_ms(call_started)
+        _log_remote_timing(
+            tool,
+            handshake_ms,
+            call_ms,
+            _timing_ms(started),
         )
-        session = await stack.enter_async_context(ClientSession(streams[0], streams[1]))
-        await session.initialize()
-        if tool == "__tools__":
-            return await session.list_tools()
-        return await session.call_tool(tool, args)
+        return result
+    except BaseException as exc:
+        if stage == "handshake":
+            handshake_ms = _timing_ms(started)
+        elif call_started is not None:
+            call_ms = _timing_ms(call_started)
+        http_error = _find_remote_http_error(exc)
+        _log_remote_timing(
+            tool,
+            handshake_ms,
+            call_ms,
+            _timing_ms(started),
+            stage=stage,
+            status=http_error.status_code if http_error is not None else None,
+        )
+        raise
 
 
 async def _remote_with_attempts(
@@ -1031,16 +1076,13 @@ class PluginHost:
                 if excerpt:
                     diagnostic += f"：{excerpt}"
                 limited = status_code == 429 or (
-                    status_code == 403 and _is_rate_limit_response(excerpt)
+                    status_code in (401, 403) and is_rate_limit_error(excerpt)
                 )
                 if limited:
-                    out = failure(
-                        ToolStatus.ERROR,
+                    out = rate_limit_failure(
                         f"请求太频繁，请稍后重试（{diagnostic}）",
-                        code="rate_limited",
                         duration_ms=ms(),
                     )
-                    out.content += " 不要重试。"
                 elif status_code in (401, 403):
                     out = failure(
                         ToolStatus.NEEDS_AUTH,
@@ -1077,6 +1119,8 @@ class PluginHost:
                 if user_id:
                     self.quota_store.remember(user_id, entry.plugin, outcome)
                 return outcome
+            if not is_auth_error(detail) and is_rate_limit_error(detail):
+                return rate_limit_failure(duration_ms=ms())
             status = ToolStatus.NEEDS_AUTH if is_auth_error(detail) else ToolStatus.ERROR
             return failure(
                 status,
