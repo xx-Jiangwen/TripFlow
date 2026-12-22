@@ -75,18 +75,25 @@ def test_party_need_input_normalizes_travelers_and_room_type():
         "field": "route_party",
         "input_type": "party",
         "travelers": 9,
-        "room_type": "大床房",
+        "room_type": "套房",
         "max_travelers": 9,
-        "room_types": ["大床房", "双床房"],
+        "room_types": ["大床房", "双床房", "家庭房", "三人间", "套房"],
     }
     defaults = normalize_need_input({
         "question": "确认同行人数和房型",
         "input_type": "party",
         "travelers": "bad",
-        "room_type": "双床房",
+        "room_type": "亲子房",
     })
     assert defaults["travelers"] == 1
-    assert defaults["room_type"] == "双床房"
+    assert defaults["room_type"] == "亲子房"
+    blank = normalize_need_input({
+        "question": "确认同行人数和房型",
+        "input_type": "party",
+        "travelers": 2,
+        "room_type": "  ",
+    })
+    assert blank["room_type"] == "大床房"
     assert normalize_need_input({
         "question": "想怎么玩？",
         "input_type": "text",

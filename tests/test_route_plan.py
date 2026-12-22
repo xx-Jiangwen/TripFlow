@@ -780,6 +780,35 @@ def test_rank_complete_price_ordering_missing_last_and_ties_use_index():
     assert ordered[-1].partial_cny == 300
 
 
+def test_rank_keeps_index_order_and_withholds_labels_while_queries_are_pending():
+    cheap = RouteCandidate(
+        index=2,
+        order=["北京"],
+        legs=[RouteLeg(key="a", origin="成都", dest="北京", date="2026-10-01")],
+    )
+    expensive = RouteCandidate(
+        index=1,
+        order=["北京"],
+        legs=[RouteLeg(key="b", origin="成都", dest="北京", date="2026-10-02")],
+    )
+    results = {
+        ("成都", "北京", "2026-10-01"): RouteQueryResult(price_cny=500),
+        ("成都", "北京", "2026-10-02"): RouteQueryResult(price_cny=900),
+    }
+
+    final = rank([cheap, expensive], results)
+    assert [route.index for route in final] == [2, 1]
+    assert [route.rank for route in final] == [1, 2]
+
+    pending = rank(
+        [cheap, expensive],
+        results,
+        pending={("flight", "成都", "北京", "2026-10-02")},
+    )
+    assert [route.index for route in pending] == [1, 2]
+    assert [route.rank for route in pending] == [None, None]
+
+
 def test_route_digest_lists_every_route_and_guide_within_limit():
     routes = build_candidates(_draft(order=["北京", "上海", "广州"]))
     results = {
@@ -833,6 +862,16 @@ def test_parse_party_answer_reads_modal_summary_and_free_text():
     assert parse_party_answer("双床房") == {
         "party_confirmed": True,
         "room_type": "双床房",
+    }
+    assert parse_party_answer("同行 2 人 · 1 间亲子房") == {
+        "party_confirmed": True,
+        "travelers": 2,
+        "room_type": "亲子房",
+    }
+    assert parse_party_answer("2人，榻榻米房") == {
+        "party_confirmed": True,
+        "travelers": 2,
+        "room_type": "榻榻米房",
     }
     assert parse_party_answer("2") == {
         "party_confirmed": True,

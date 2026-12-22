@@ -1,8 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 
-type RoomType = '大床房' | '双床房'
-
 interface PartyQuestion {
   id: string
   question: string
@@ -23,9 +21,11 @@ const emit = defineEmits<{
   dismiss: []
 }>()
 
-const roomTypeOptions: RoomType[] = ['大床房', '双床房']
+const CUSTOM_ROOM_TYPE = '__custom__'
+const roomTypeOptions = ['大床房', '双床房', '家庭房', '三人间', '套房']
 const travelers = ref(1)
-const roomType = ref<RoomType>('大床房')
+const roomTypeChoice = ref('大床房')
+const customRoomType = ref('')
 const confirmButton = ref<HTMLButtonElement | null>(null)
 
 const maxTravelers = computed(() => {
@@ -33,8 +33,14 @@ const maxTravelers = computed(() => {
   return Number.isFinite(value) ? Math.min(9, Math.max(1, value)) : 9
 })
 const rooms = computed(() => Math.ceil(travelers.value / 2))
+const resolvedRoomType = computed(() => {
+  if (roomTypeChoice.value === CUSTOM_ROOM_TYPE) {
+    return customRoomType.value.trim().slice(0, 20)
+  }
+  return roomTypeChoice.value
+})
 const summary = computed(() =>
-  `同行 ${travelers.value} 人 · ${rooms.value} 间${roomType.value}`,
+  `同行 ${travelers.value} 人 · ${rooms.value} 间${resolvedRoomType.value}`,
 )
 const feedback = computed(() => {
   const text = (props.question.question || '').trim()
@@ -50,7 +56,14 @@ function clampTravelers(value: unknown): number {
 
 function reset() {
   travelers.value = clampTravelers(props.question.travelers)
-  roomType.value = props.question.roomType === '双床房' ? '双床房' : '大床房'
+  const initial = (props.question.roomType || '').trim().slice(0, 20)
+  if (initial && !roomTypeOptions.includes(initial)) {
+    roomTypeChoice.value = CUSTOM_ROOM_TYPE
+    customRoomType.value = initial
+  } else {
+    roomTypeChoice.value = initial || '大床房'
+    customRoomType.value = ''
+  }
 }
 
 function stepTravelers(delta: number) {
@@ -60,12 +73,8 @@ function stepTravelers(delta: number) {
   )
 }
 
-function setRoomType(type: RoomType) {
-  roomType.value = type
-}
-
 function confirm() {
-  if (props.busy) return
+  if (props.busy || !resolvedRoomType.value) return
   emit('answer', summary.value)
 }
 
@@ -149,19 +158,27 @@ onUnmounted(() => {
           </div>
 
           <div class="party-field">
-            <span class="party-label">房型</span>
-            <div class="room-types" role="group" aria-label="房型">
-              <button
-                v-for="type in roomTypeOptions"
-                :key="type"
-                type="button"
-                class="room-type"
-                :class="{ selected: roomType === type }"
-                :aria-pressed="roomType === type"
-                :disabled="busy"
-                @click="setRoomType(type)"
-              >{{ type }}</button>
-            </div>
+            <label class="party-label" for="party-room-type">房型</label>
+            <select
+              id="party-room-type"
+              v-model="roomTypeChoice"
+              class="room-type-select"
+              aria-label="房型"
+              :disabled="busy"
+            >
+              <option v-for="type in roomTypeOptions" :key="type" :value="type">{{ type }}</option>
+              <option :value="CUSTOM_ROOM_TYPE">其他（自行输入）</option>
+            </select>
+            <input
+              v-if="roomTypeChoice === CUSTOM_ROOM_TYPE"
+              v-model="customRoomType"
+              class="room-type-custom"
+              type="text"
+              aria-label="自定义房型"
+              placeholder="例如：亲子房、榻榻米房"
+              maxlength="20"
+              :disabled="busy"
+            />
           </div>
 
           <p class="party-hint">
@@ -181,7 +198,7 @@ onUnmounted(() => {
             ref="confirmButton"
             type="button"
             class="party-confirm"
-            :disabled="busy"
+            :disabled="busy || !resolvedRoomType"
             @click="confirm"
           >确认并查询方案</button>
         </footer>
@@ -247,20 +264,18 @@ onUnmounted(() => {
 .party-dots { display: flex; flex: 1; gap: 5px; justify-content: center; }
 .party-dot { width: 100%; max-width: 24px; height: 6px; border-radius: 999px; background: var(--app-bg-hover); }
 .party-dot.active { background: var(--app-brand); }
-.room-types { display: flex; gap: 8px; }
-.room-type {
-  flex: 1;
+.room-type-select, .room-type-custom {
+  width: 100%;
   min-height: 36px;
-  padding: 6px 12px;
+  padding: 6px 10px;
   border: 1px solid var(--app-border);
-  border-radius: var(--app-radius-pill);
+  border-radius: var(--app-radius-lg);
   background: var(--app-bg-card);
-  color: var(--app-text-secondary);
+  color: var(--app-text-primary);
   font-size: 13px;
-  font-weight: 550;
 }
-.room-type.selected { border-color: var(--app-brand); background: var(--app-brand-soft); color: var(--app-brand-deep); font-weight: 650; }
-.room-type:disabled { opacity: .55; cursor: not-allowed; }
+.room-type-select:focus, .room-type-custom:focus { border-color: var(--app-brand); outline: none; }
+.room-type-select:disabled, .room-type-custom:disabled { opacity: .55; cursor: not-allowed; }
 .party-hint { margin: 0; color: var(--app-text-tertiary); font-size: 11px; line-height: 1.55; }
 .party-summary {
   margin: 0;

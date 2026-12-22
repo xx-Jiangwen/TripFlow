@@ -173,6 +173,9 @@ describe('route card actions in App', () => {
 
     const target = await mountApp(fetchMock)
     expect(target.querySelector('.party-edit')).toBeNull()
+    expect(target.querySelector('.messages .artifact-card')).toBeNull()
+    expect(target.querySelector('.messages .route-compare')).toBeNull()
+    expect(target.querySelector('aside.artifact-panel .route-compare')).toBeTruthy()
     target.querySelector<HTMLButtonElement>('.choose-route')!.click()
     await flush()
 
@@ -216,9 +219,9 @@ describe('route card actions in App', () => {
 
     document.querySelector<HTMLButtonElement>('button[aria-label="增加人数"]')!.click()
     await flush()
-    const twin = Array.from(document.querySelectorAll<HTMLButtonElement>('.room-type'))
-      .find((button) => button.textContent?.trim() === '双床房')!
-    twin.click()
+    const roomSelect = document.querySelector<HTMLSelectElement>('.room-type-select')!
+    roomSelect.value = '双床房'
+    roomSelect.dispatchEvent(new Event('change', { bubbles: true }))
     await flush()
     expect(document.querySelector('.party-summary')?.textContent).toBe('同行 2 人 · 1 间双床房')
     document.querySelector<HTMLButtonElement>('.party-confirm')!.click()

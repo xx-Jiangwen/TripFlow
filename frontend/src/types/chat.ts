@@ -81,7 +81,7 @@ export type ChatItem =
       min?: string
       max?: string
       travelers?: number
-      roomType?: '大床房' | '双床房'
+      roomType?: string
       maxTravelers?: number
     }
   | {

@@ -32,9 +32,8 @@ function partyFields(data: Record<string, unknown>) {
   const travelers = typeof data.travelers === 'number' && Number.isFinite(data.travelers)
     ? Math.min(9, Math.max(1, Math.round(data.travelers)))
     : undefined
-  const roomType = data.room_type === '双床房'
-    ? '双床房' as const
-    : data.room_type === '大床房' ? '大床房' as const : undefined
+  const rawRoomType = typeof data.room_type === 'string' ? data.room_type.trim() : ''
+  const roomType = rawRoomType ? rawRoomType.slice(0, 20) : undefined
   const maxTravelers = typeof data.max_travelers === 'number'
     && Number.isFinite(data.max_travelers)
     ? Math.min(9, Math.max(1, Math.round(data.max_travelers)))

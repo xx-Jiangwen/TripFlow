@@ -23,6 +23,9 @@ ERROR = "error"
 
 AgentEvent = tuple[str, dict[str, Any]]
 
+ROOM_TYPE_OPTIONS = ["大床房", "双床房", "家庭房", "三人间", "套房"]
+ROOM_TYPE_MAX_LENGTH = 20
+
 
 def normalize_need_input(data: dict[str, Any]) -> dict[str, Any]:
     """Return the public question shape shared by streaming and persistence."""
@@ -45,11 +48,11 @@ def normalize_need_input(data: dict[str, Any]) -> dict[str, Any]:
             travelers = 1
         payload["travelers"] = max(1, min(9, travelers))
         room_type = payload.get("room_type")
-        if room_type not in {"大床房", "双床房"}:
+        if not isinstance(room_type, str) or not room_type.strip():
             room_type = "大床房"
-        payload["room_type"] = room_type
+        payload["room_type"] = room_type.strip()[:ROOM_TYPE_MAX_LENGTH]
         payload["max_travelers"] = 9
-        payload["room_types"] = ["大床房", "双床房"]
+        payload["room_types"] = list(ROOM_TYPE_OPTIONS)
         return payload
 
     bounds: dict[str, date] = {}

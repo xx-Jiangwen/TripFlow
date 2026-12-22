@@ -2894,7 +2894,7 @@ class AgentRunner:
                     "travelers": draft.travelers,
                     "room_type": draft.room_type,
                     "max_travelers": 9,
-                    "room_types": ["大床房", "双床房"],
+                    "room_types": list(ev.ROOM_TYPE_OPTIONS),
                 })
             report = SubAgentReport(
                 status="NEED_INPUT",
@@ -3324,8 +3324,11 @@ class AgentRunner:
                     accept_result(spec_item, result)
                     refresh_query_steps()
                     publish_steps()
+                guide_updated = any(
+                    task_specs[task].kind == "guide" for task in done
+                ) if done else False
                 if streaming and done:
-                    emit_stream_snapshot()
+                    emit_stream_snapshot(force=guide_updated)
         except asyncio.CancelledError:
             for task in task_specs:
                 if not task.done():

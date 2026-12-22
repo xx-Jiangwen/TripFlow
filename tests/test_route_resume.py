@@ -874,7 +874,7 @@ async def test_api_resumes_date_and_split_then_emits_route_card():
             assert party["travelers"] == 1
             assert party["room_type"] == "大床房"
             assert party["max_travelers"] == 9
-            assert party["room_types"] == ["大床房", "双床房"]
+            assert party["room_types"] == ["大床房", "双床房", "家庭房", "三人间", "套房"]
             assert not [data for event, data in split_events if event == "artifact"]
             assert store.route_drafts[sid]["pending"] == "party"
 
@@ -1476,7 +1476,7 @@ async def test_party_confirmation_is_asked_before_any_route_query():
         "travelers": 1,
         "room_type": "大床房",
         "max_travelers": 9,
-        "room_types": ["大床房", "双床房"],
+        "room_types": ["大床房", "双床房", "家庭房", "三人间", "套房"],
     }
     assert host.calls == []
     assert host.effective == []

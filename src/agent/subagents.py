@@ -18,7 +18,7 @@ class NeedInput(BaseModel):
     min: str | None = None
     max: str | None = None
     travelers: int | None = Field(default=None, ge=1, le=9)
-    room_type: Literal["大床房", "双床房"] | None = None
+    room_type: str | None = Field(default=None, max_length=20)
     max_travelers: int | None = Field(default=None, ge=1, le=9)
     room_types: list[str] = Field(default_factory=list)
 

@@ -410,28 +410,17 @@ describe('route compare card', () => {
     })
   })
 
-  it('renders pending placeholders while route prices are still streaming in', () => {
+  it('renders skeleton placeholders for pending routes and guides without per-item pending rows', () => {
     const data = completeData()
     const route = data.routes[0]
+    route.rank = null
     route.complete = false
     route.total_cny = null
     route.flight_cny = null
     route.hotel_cny = null
     route.partial_cny = null
     route.missing = []
-    Object.assign(route.legs[0], {
-      mode: 'flight',
-      status: 'pending',
-      price_cny: null,
-      carrier: '',
-      dep_time: '',
-      arr_time: '',
-      dep_place: '',
-      arr_place: '',
-      duration_min: null,
-      url: '',
-      message: '查询中',
-    })
+    Object.assign(route.legs[0], { status: 'pending', price_cny: null, message: '查询中' })
     Object.assign(route.stays[0], {
       status: 'pending',
       price_cny_per_night: null,
@@ -446,17 +435,73 @@ describe('route compare card', () => {
     const root = mountArtifact(data)
     const text = root.textContent || ''
 
-    expect(root.querySelector('.pending-badge')?.textContent?.trim()).toBe('查询中')
-    expect(text).toContain('查询中，结果实时更新')
-    expect(text).toContain('实时更新中')
-    expect(root.querySelector('.leg-row.pending')).toBeTruthy()
-    expect(root.querySelector('.leg-row.pending .status-pending')?.textContent?.trim())
-      .toBe('查询中')
-    expect(root.querySelector('.leg-row.issue')).toBeNull()
-    expect(text).toContain('正在查询酒店报价…')
-    expect(root.querySelector('.stay-row.pending')).toBeTruthy()
-    expect(root.querySelector('.guide-status.pending')?.textContent?.trim()).toBe('查询中')
-    expect(text).toContain('攻略查询中…')
+    expect(root.querySelectorAll('.route-item.placeholder')).toHaveLength(1)
+    expect(root.querySelector('.route-placeholder')).toBeTruthy()
+    expect(root.querySelector('.route-placeholder .rank.placeholder')).toBeTruthy()
+    expect(root.querySelector('.route-placeholder .skeleton-bar')).toBeTruthy()
+    expect(text).toContain('北京 → 上海 → 广州')
+    expect(text).toContain('价格计算中')
+    expect(root.querySelector('.leg-row')).toBeNull()
+    expect(root.querySelector('.stay-row')).toBeNull()
+    expect(root.querySelector('.choose-route')).toBeNull()
+    expect(root.querySelector('.cheapest-tag')).toBeNull()
+    expect(root.querySelector('.tag-skeleton')).toBeNull()
+    expect(text).not.toContain('查询中')
+    expect(text).not.toContain('待补全')
+    expect(text).not.toContain('查询失败')
+    expect(root.querySelector('.guide-card.placeholder')).toBeTruthy()
+    expect(root.querySelector('.guide-card.placeholder .skeleton-bar')).toBeTruthy()
+    expect(text).not.toContain('攻略查询中')
+  })
+
+  it('withholds ranking labels while another route is still pending', () => {
+    const data = completeData()
+    const second = JSON.parse(JSON.stringify(data.routes[0]))
+    second.index = 1
+    second.rank = null
+    second.complete = false
+    second.order = ['上海', '北京', '广州']
+    second.total_cny = null
+    second.flight_cny = null
+    second.hotel_cny = null
+    second.partial_cny = null
+    Object.assign(second.legs[0], { status: 'pending', price_cny: null, message: '查询中' })
+    data.routes[0].rank = null
+    data.routes.push(second)
+
+    const root = mountArtifact(data)
+    const text = root.textContent || ''
+
+    expect(root.querySelectorAll('.route-item.placeholder')).toHaveLength(1)
+    expect(root.querySelectorAll('.route-toggle')).toHaveLength(1)
+    expect(root.querySelector('.route-toggle .rank.placeholder')).toBeTruthy()
+    expect(root.querySelector('.tag-skeleton')).toBeTruthy()
+    expect(root.querySelector('.cheapest-tag')).toBeNull()
+    expect(text).not.toContain('最低价组合')
+    expect(text).not.toContain('最低参考总价')
+    expect(text).toContain('价格计算中')
+  })
+
+  it('labels only the cheapest complete route after every route query finishes', () => {
+    const data = completeData()
+    const second = JSON.parse(JSON.stringify(data.routes[0]))
+    second.index = 1
+    second.rank = 2
+    second.order = ['上海', '北京', '广州']
+    second.total_cny = 8000
+    second.partial_cny = 8000
+    data.routes.push(second)
+
+    const root = mountArtifact(data)
+    const items = root.querySelectorAll('.route-item')
+
+    expect(items).toHaveLength(2)
+    expect(root.querySelector('.route-item.placeholder')).toBeNull()
+    expect(root.querySelectorAll('.cheapest-tag')).toHaveLength(1)
+    expect(root.querySelector('.cheapest-tag')?.textContent?.trim()).toBe('最低价组合')
+    expect(items[0].querySelector('.rank')?.classList.contains('cheapest')).toBe(true)
+    expect(items[1].querySelector('.rank')?.textContent?.trim()).toBe('2')
+    expect(root.textContent).toContain('最低参考总价')
   })
 
   it('renders a choose button for every route and emits without toggling route details', async () => {

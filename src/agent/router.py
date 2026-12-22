@@ -27,7 +27,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from src.plugin_host.auth import AuthStore
 from src.plugin_host.outcome import Artifact, ToolStatus, failure
@@ -174,7 +174,15 @@ class PartyEditAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
     artifact_id: str = Field(min_length=1, max_length=128)
     travelers: int = Field(ge=1, le=9)
-    room_type: Literal["大床房", "双床房"]
+    room_type: str = Field(min_length=1, max_length=20)
+
+    @field_validator("room_type")
+    @classmethod
+    def _clean_room_type(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("房型不能为空")
+        return cleaned
 
 
 class RouteChoiceAction(BaseModel):
@@ -303,8 +311,9 @@ def _prepare_route_choice(
     if origin is not None and not isinstance(origin, str):
         raise RouteChoiceInvalid("路线卡片的出发地格式不正确")
     room_type = request.get("room_type")
-    if room_type not in ("大床房", "双床房"):
+    if not isinstance(room_type, str) or not room_type.strip():
         room_type = "大床房"
+    room_type = room_type.strip()[:20]
 
     constraints: dict[str, Any] = {
         "origin": _action_city(origin) or None,

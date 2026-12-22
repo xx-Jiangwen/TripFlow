@@ -2,7 +2,6 @@
 import { computed, ref } from 'vue'
 import { ChevronRight, CircleAlert, CircleCheck, Clock3, LoaderCircle, ShieldAlert } from '@lucide/vue'
 import type { Artifact, ToolStep } from '../../types/chat'
-import ArtifactCard from '../cards/ArtifactCard.vue'
 
 const props = defineProps<{
   step: ToolStep
@@ -38,10 +37,10 @@ const statusLabel: Record<string, string> = {
       type="button"
       class="tool-line"
       :aria-expanded="expanded"
-      :disabled="!step.argsPreview && !step.summary && !step.artifact && !children.length"
+      :disabled="!step.argsPreview && !step.summary && !children.length"
       @click="expanded = !expanded"
     >
-      <ChevronRight v-if="step.argsPreview || step.summary || step.artifact || children.length" :size="13" class="chevron" :class="{ open: expanded }" />
+      <ChevronRight v-if="step.argsPreview || step.summary || children.length" :size="13" class="chevron" :class="{ open: expanded }" />
       <span v-else class="chevron-spacer" />
       <LoaderCircle v-if="step.status === 'RUNNING'" :size="14" class="spin" />
       <CircleCheck v-else-if="step.status === 'OK'" :size="14" />
@@ -53,10 +52,6 @@ const statusLabel: Record<string, string> = {
       <span class="tool-status">{{ quota ? '额度用完' : statusLabel[step.status] || step.status }}</span>
       <span v-if="step.durationMs != null" class="duration">{{ step.durationMs }} ms</span>
     </button>
-    <div v-if="step.status === 'RUNNING' && step.progress.length" class="progress-line">
-      <span class="progress-fill" />
-      <small>{{ step.progress[step.progress.length - 1] }}</small>
-    </div>
     <div v-if="expanded" class="tool-detail">
       <code v-if="step.argsPreview">{{ step.argsPreview }}</code>
       <p v-if="step.summary">{{ step.summary }}</p>
@@ -68,18 +63,6 @@ const statusLabel: Record<string, string> = {
         :step="child"
         :children-by-parent="childrenByParent"
         :locked="locked"
-        @lock="emit('lock', $event)"
-        @party="emit('party', $event)"
-        @route-choice="emit('route-choice', $event)"
-        @map="emit('map', $event)"
-        @open="emit('open', $event)"
-        @refresh="emit('refresh', $event)"
-      />
-    </div>
-    <div v-if="step.artifact" class="artifact-wrap">
-      <ArtifactCard
-        :artifact="step.artifact"
-        :locked-index="locked[step.artifact.id]"
         @lock="emit('lock', $event)"
         @party="emit('party', $event)"
         @route-choice="emit('route-choice', $event)"
@@ -112,11 +95,6 @@ const statusLabel: Record<string, string> = {
 .tool-detail { margin: 3px 0 7px 25px; color: var(--app-text-tertiary); font-size: 11px; }
 .tool-detail code { display: block; max-height: 100px; padding: 7px 8px; overflow: auto; border-radius: var(--app-radius-lg); background: var(--app-bg-hover); font: 11px/1.5 var(--app-font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-detail p { margin: 5px 0 0; line-height: 1.55; }
-.progress-line { position: relative; height: 14px; margin: 1px 0 5px 25px; border-top: 1px solid var(--app-border-subtle); }
-.progress-fill { position: absolute; top: -1px; left: 0; width: 34%; height: 1px; background: var(--app-brand); animation: progress 1.3s var(--app-ease) infinite; }
-.progress-line small { display: block; padding-top: 3px; color: var(--app-text-tertiary); font-size: 10px; }
 .child-tools { margin-left: 20px; padding-left: 10px; border-left: 1px solid var(--app-border-subtle); }
-.artifact-wrap { margin-left: 23px; }
 @keyframes spin { to { transform: rotate(360deg); } }
-@keyframes progress { 0% { transform: translateX(-100%); } 100% { transform: translateX(300%); } }
 </style>

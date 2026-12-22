@@ -539,6 +539,24 @@ describe('conversation hydration', () => {
       roomType: '大床房',
       maxTravelers: 9,
     })
+
+    const customParty = reduceChatEvent(emptyChatState(), 'need_input', {
+      question: '确认同行人数和房型',
+      options: [],
+      field: 'route_party',
+      input_type: 'party',
+      travelers: 2,
+      room_type: '亲子房',
+      max_travelers: 9,
+    })
+    expect(customParty.feed[0]).toMatchObject({
+      kind: 'need_input',
+      inputType: 'party',
+      field: 'route_party',
+      travelers: 2,
+      roomType: '亲子房',
+      maxTravelers: 9,
+    })
   })
 
   it('merges multiple assistant rows from the same persisted turn', () => {

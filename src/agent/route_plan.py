@@ -31,7 +31,8 @@ _USER_PRICE = re.compile(
     r"\s*(?:元|块钱|块|左右|上下|吧)?"
     r"\s*$"
 )
-RoomType = Literal["大床房", "双床房"]
+ROOM_TYPE_MAX_LENGTH = 20
+RoomType = str
 
 def draft_end_date(start: date, days_total: int, return_to_origin: bool) -> date:
     """Single source of truth for a draft's inclusive end date."""
@@ -72,7 +73,7 @@ class RouteDraft(BaseModel):
     order: list[str] | None = None
     return_to_origin: bool = True
     travelers: int = Field(default=1, ge=1, le=9)
-    room_type: RoomType = "大床房"
+    room_type: str = Field(default="大床房", min_length=1, max_length=ROOM_TYPE_MAX_LENGTH)
     party_confirmed: bool = False
     leg_overrides: dict[str, dict[str, Any]] | None = None
     pending: str | None = None
@@ -91,6 +92,20 @@ class RouteDraft(BaseModel):
     @classmethod
     def _normalize_origin(cls, value: Any) -> Any:
         return _city_name(value)
+
+    @field_validator("room_type", mode="before")
+    @classmethod
+    def _normalize_room_type(cls, value: Any) -> Any:
+        if value is None:
+            return "大床房"
+        if not isinstance(value, str):
+            raise ValueError("房型必须是字符串")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("房型不能为空")
+        if len(cleaned) > ROOM_TYPE_MAX_LENGTH:
+            raise ValueError(f"房型不能超过 {ROOM_TYPE_MAX_LENGTH} 个字符")
+        return cleaned
 
     @field_validator("destinations", "order", mode="before")
     @classmethod
@@ -216,7 +231,7 @@ class RouteCandidate(BaseModel):
     missing: list[str] = Field(default_factory=list)
     travelers: int = 1
     rooms: int = 1
-    room_type: RoomType = "大床房"
+    room_type: str = "大床房"
     return_to_origin: bool = True
     dropped: bool = False
 
@@ -686,13 +701,39 @@ def parse_party_answer(text: str) -> dict[str, Any] | None:
     raw = (text or "").strip()
     if not raw:
         return None
+    # Capture any room type from 「1 间<房型>」 before dropping the count.
+    room_type: str | None = None
+    room_match = re.search(r"\d+\s*间\s*(?P<room>[^\s·,，。;；]+)", raw)
+    if room_match:
+        candidate = room_match.group("room").strip()
+        if candidate and candidate != "间":
+            room_type = candidate[:ROOM_TYPE_MAX_LENGTH]
     # Drop the room count (「1 间大床房」) so it is never mistaken for people.
-    cleaned = re.sub(r"\d+\s*间\s*(?:大床房|双床房)?", " ", raw)
-    room_type: RoomType | None = None
-    if "双床" in raw:
-        room_type = "双床房"
-    elif "大床" in raw:
-        room_type = "大床房"
+    cleaned = re.sub(r"\d+\s*间\s*[^\s·,，。;；]*", " ", raw)
+    if room_type is None:
+        if "双床" in raw:
+            room_type = "双床房"
+        elif "大床" in raw:
+            room_type = "大床房"
+        else:
+            residual = re.sub(
+                r"(?:\d+|[一二两三四五六七八九])\s*(?:位|个)?\s*(?:人|成人|游客)",
+                " ",
+                cleaned,
+            )
+            residual = re.sub(
+                r"同行|一共|总共|请|帮我|预订|订房|住|酒店|房间|房型",
+                " ",
+                residual,
+            )
+            residual = re.sub(r"[\s·,，。;；、:：!?！？]+", "", residual)
+            if (
+                residual
+                and len(residual) <= ROOM_TYPE_MAX_LENGTH
+                and re.search(r"[\u4e00-\u9fa5A-Za-z]", residual)
+                and re.search(r"房|床|套|别墅|公寓|间|舱|榻|居", residual)
+            ):
+                room_type = residual
     travelers: int | None = None
     match = re.search(
         r"(\d+|[一二两三四五六七八九])\s*(?:位|个)?\s*(?:人|成人|游客)",
@@ -1222,6 +1263,13 @@ def rank(
     priced = [copy.deepcopy(candidate) for candidate in candidates if not candidate.dropped]
     for candidate in priced:
         _apply_price_result(candidate, results, pending)
+    if pending:
+        # While lookups are still in flight keep the placeholder order stable
+        # and withhold ranking labels until every query has returned.
+        priced.sort(key=lambda item: item.index)
+        for candidate in priced:
+            candidate.rank = None
+        return priced
     priced.sort(key=lambda item: (
         not item.complete,
         float(item.total_cny) if item.complete and item.total_cny is not None else math.inf,

@@ -34,8 +34,8 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
-describe('tool progress line', () => {
-  it('hides stale progress after the step has finished', () => {
+describe('tool node without progress bar', () => {
+  it('hides progress after the step has finished', () => {
     const root = mount(ToolNode, {
       step: step('OK'),
       childrenByParent: {},
@@ -43,18 +43,20 @@ describe('tool progress line', () => {
     })
 
     expect(root.querySelector('.progress-line')).toBeNull()
+    expect(root.querySelector('.progress-fill')).toBeNull()
     expect(root.textContent).not.toContain('Synthesizing daily itinerary')
   })
 
-  it('keeps the animated progress line visible while running', () => {
+  it('does not render a progress bar while the step is running', () => {
     const root = mount(ToolNode, {
       step: step('RUNNING'),
       childrenByParent: {},
       locked: {},
     })
 
-    expect(root.querySelectorAll('.progress-line')).toHaveLength(1)
-    expect(root.querySelector('.progress-fill')).toBeTruthy()
-    expect(root.textContent).toContain('Synthesizing daily itinerary...')
+    expect(root.querySelector('.progress-line')).toBeNull()
+    expect(root.querySelector('.progress-fill')).toBeNull()
+    expect(root.textContent).not.toContain('Synthesizing daily itinerary')
+    expect(root.textContent).toContain('行程规划')
   })
 })

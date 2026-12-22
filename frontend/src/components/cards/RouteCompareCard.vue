@@ -343,7 +343,6 @@ function statusLabel(status: string): string {
     auth: '授权失败',
     skipped: '无需查询',
     unavailable: '暂不可用',
-    pending: '查询中',
   }[status] || '结果未注明'
 }
 
@@ -373,14 +372,12 @@ function hotelFacts(hotel: HotelView): string {
 }
 
 function guideFallback(guide: GuideView): string {
-  if (guide.status === 'pending') return '攻略查询中…'
   if (guide.status === 'error') return '攻略查询失败，请稍后再试'
   if (guide.status === 'unavailable') return '攻略暂不可用'
   return '暂无采集攻略'
 }
 
 function guideStatus(guide: GuideView): string {
-  if (guide.status === 'pending') return '查询中'
   if (guide.status === 'error') return '查询失败'
   if (guide.status === 'unavailable') return '暂不可用'
   return ''
@@ -392,6 +389,10 @@ function routePending(route: RouteView): boolean {
 }
 
 const anyPending = computed(() => payload.value.routes.some(routePending))
+
+function isCheapest(route: RouteView): boolean {
+  return !anyPending.value && route.complete && route.rank === 1
+}
 
 function chooseRoute(route: RouteView, routeIndex: number) {
   emit('choose-route', { route_index: routeIndex, order: [...route.order] })
@@ -422,11 +423,14 @@ function toggleRoute(index: number) {
         </div>
       </div>
       <div class="summary-price">
-        <span>{{ referenceTotal !== null ? '最低参考总价' : '参考总价' }}</span>
-        <strong v-if="referenceTotal !== null">{{ formatMoney(referenceTotal) }}</strong>
-        <strong v-else class="no-total">{{ anyPending ? '查询中…' : '暂无完整报价' }}</strong>
-        <small v-if="referenceTotal !== null">参考价</small>
-        <small v-else-if="anyPending">实时更新中</small>
+        <span>{{ !anyPending && referenceTotal !== null ? '最低参考总价' : '参考总价' }}</span>
+        <strong v-if="!anyPending && referenceTotal !== null">{{ formatMoney(referenceTotal) }}</strong>
+        <strong v-else-if="anyPending" class="skeleton-total" aria-label="价格计算中">
+          <span class="skeleton-bar wide" aria-hidden="true" />
+        </strong>
+        <strong v-else class="no-total">暂无完整报价</strong>
+        <small v-if="!anyPending && referenceTotal !== null">参考价</small>
+        <small v-else-if="anyPending">价格计算中</small>
       </div>
     </section>
 
@@ -435,7 +439,9 @@ function toggleRoute(index: number) {
         <div>
           <h4>路线方案</h4>
           <span v-if="payload.droppedRoutes">已按条件排除 {{ payload.droppedRoutes }} 条</span>
-          <span v-if="anyPending" class="pending-heading">查询中，结果实时更新</span>
+          <span v-if="anyPending" class="pending-heading">
+            <span class="skeleton-dot" aria-hidden="true" />价格计算中
+          </span>
         </div>
         <span>{{ payload.routes.length }} 条</span>
       </header>
@@ -447,51 +453,74 @@ function toggleRoute(index: number) {
           v-for="(route, routeIndex) in payload.routes"
           :key="routeIndex"
           class="route-item"
-          :class="{ incomplete: !route.complete }"
+          :class="{ incomplete: !routePending(route) && !route.complete, placeholder: routePending(route) }"
         >
-          <button
-            type="button"
-            class="route-toggle"
-            :aria-expanded="isExpanded(routeIndex)"
-            @click="toggleRoute(routeIndex)"
+          <div
+            v-if="routePending(route)"
+            class="route-placeholder"
+            role="status"
+            aria-label="价格计算中"
           >
-            <span class="rank" aria-hidden="true">{{ route.rank ?? routeIndex + 1 }}</span>
-            <span class="route-summary-copy">
+            <span class="rank placeholder" aria-hidden="true" />
+            <div class="placeholder-copy">
               <span class="route-order">{{ routeOrder(route.order) }}</span>
-              <span
-                v-if="route.complete && (route.flightCny !== null || route.hotelCny !== null)"
-                class="route-breakdown"
-              >
-                <template v-if="route.flightCny !== null">交通 {{ formatMoney(route.flightCny) }}</template>
-                <template v-if="route.flightCny !== null && route.hotelCny !== null"> · </template>
-                <template v-if="route.hotelCny !== null">住宿 {{ formatMoney(route.hotelCny) }}</template>
-              </span>
-              <span v-else-if="!route.complete && route.partialCny !== null" class="route-breakdown">
-                已知部分参考价 {{ formatMoney(route.partialCny) }}
-              </span>
-            </span>
-            <span class="route-cost">
-              <span v-if="routePending(route)" class="pending-badge">查询中</span>
-              <span v-else-if="!route.complete" class="incomplete-badge">不完整</span>
-              <strong v-if="route.complete && route.totalCny !== null">{{ formatMoney(route.totalCny) }}</strong>
-              <span v-else-if="routePending(route)" class="partial-price">查询中…</span>
-              <span v-else class="partial-price">总价待补全</span>
-              <small>{{ route.complete ? '参考总价' : routePending(route) ? '正在查询报价' : '未计入缺失项' }}</small>
-            </span>
-            <ChevronDown :size="15" class="chevron" :class="{ open: isExpanded(routeIndex) }" />
-          </button>
-          <div class="route-select-row">
-            <span v-if="routePending(route)" class="pending-note">查询中，可稍候查看完整价格</span>
-            <span v-else-if="!route.complete" class="incomplete-note">不完整</span>
+              <span class="skeleton-bar wide" aria-hidden="true" />
+              <span class="skeleton-bar narrow" aria-hidden="true" />
+            </div>
+            <div class="placeholder-cost" aria-hidden="true">
+              <span class="skeleton-bar price" />
+              <span class="skeleton-bar tag" />
+            </div>
+          </div>
+          <template v-else>
             <button
               type="button"
-              class="choose-route"
-              :aria-label="`用这个方案做行程：${routeOrder(route.order)}`"
-              @click.stop="chooseRoute(route, routeIndex)"
-            >用这个方案做行程</button>
-          </div>
+              class="route-toggle"
+              :aria-expanded="isExpanded(routeIndex)"
+              @click="toggleRoute(routeIndex)"
+            >
+              <span v-if="anyPending" class="rank placeholder" aria-hidden="true" />
+              <span
+                v-else
+                class="rank"
+                :class="{ cheapest: isCheapest(route) }"
+                aria-hidden="true"
+              >{{ route.rank ?? routeIndex + 1 }}</span>
+              <span class="route-summary-copy">
+                <span class="route-order">{{ routeOrder(route.order) }}</span>
+                <span
+                  v-if="route.complete && (route.flightCny !== null || route.hotelCny !== null)"
+                  class="route-breakdown"
+                >
+                  <template v-if="route.flightCny !== null">交通 {{ formatMoney(route.flightCny) }}</template>
+                  <template v-if="route.flightCny !== null && route.hotelCny !== null"> · </template>
+                  <template v-if="route.hotelCny !== null">住宿 {{ formatMoney(route.hotelCny) }}</template>
+                </span>
+                <span v-else-if="!route.complete && route.partialCny !== null" class="route-breakdown">
+                  已知部分参考价 {{ formatMoney(route.partialCny) }}
+                </span>
+              </span>
+              <span class="route-cost">
+                <span v-if="anyPending" class="tag-skeleton" aria-hidden="true" />
+                <span v-else-if="isCheapest(route)" class="cheapest-tag">最低价组合</span>
+                <span v-else-if="!route.complete" class="incomplete-badge">不完整</span>
+                <strong v-if="route.complete && route.totalCny !== null">{{ formatMoney(route.totalCny) }}</strong>
+                <span v-else class="partial-price">总价待补全</span>
+                <small>{{ route.complete ? '参考总价' : '未计入缺失项' }}</small>
+              </span>
+              <ChevronDown :size="15" class="chevron" :class="{ open: isExpanded(routeIndex) }" />
+            </button>
+            <div class="route-select-row">
+              <span v-if="!route.complete" class="incomplete-note">不完整</span>
+              <button
+                type="button"
+                class="choose-route"
+                :aria-label="`用这个方案做行程：${routeOrder(route.order)}`"
+                @click.stop="chooseRoute(route, routeIndex)"
+              >用这个方案做行程</button>
+            </div>
 
-          <div v-if="isExpanded(routeIndex)" class="route-details">
+            <div v-if="isExpanded(routeIndex)" class="route-details">
             <section class="detail-block">
               <header class="detail-heading">
                 <h5>交通</h5>
@@ -592,9 +621,6 @@ function toggleRoute(index: number) {
                   </header>
 
                   <p v-if="stay.status === 'skipped'" class="stay-message">无需查询住宿。</p>
-                  <p v-else-if="stay.status === 'pending'" class="stay-message pending-message">
-                    正在查询酒店报价…
-                  </p>
                   <p v-else-if="stay.status !== 'ok'" class="stay-message issue-message">
                     {{ failureDetail(stay.status, stay.message) || '住宿报价未能取得，未计入总价。' }}
                   </p>
@@ -621,7 +647,8 @@ function toggleRoute(index: number) {
                 </article>
               </div>
             </section>
-          </div>
+            </div>
+          </template>
         </article>
       </div>
     </section>
@@ -636,32 +663,51 @@ function toggleRoute(index: number) {
       </header>
       <p v-if="!payload.guides.length" class="empty-copy">暂无采集攻略。</p>
       <div v-else class="guide-grid">
-        <article v-for="(guide, guideIndex) in payload.guides" :key="guideIndex" class="guide-card">
-          <header>
-            <div>
-              <strong>{{ guide.city || '城市未注明' }}</strong>
-              <span v-if="guide.snapshotDate">采集于 {{ fullDate(guide.snapshotDate) }}</span>
+        <article
+          v-for="(guide, guideIndex) in payload.guides"
+          :key="guideIndex"
+          class="guide-card"
+          :class="{ placeholder: guide.status === 'pending' }"
+        >
+          <template v-if="guide.status === 'pending'">
+            <header>
+              <div>
+                <strong>{{ guide.city || '城市未注明' }}</strong>
+              </div>
+            </header>
+            <div class="guide-skeleton" role="status" aria-label="攻略加载中">
+              <span class="skeleton-bar wide" aria-hidden="true" />
+              <span class="skeleton-bar wide" aria-hidden="true" />
+              <span class="skeleton-bar narrow" aria-hidden="true" />
             </div>
-            <span v-if="guideStatus(guide)" class="guide-status" :class="{ pending: guide.status === 'pending' }">{{ guideStatus(guide) }}</span>
-          </header>
-          <ul v-if="guide.notes.length" class="note-list">
-            <li v-for="(note, noteIndex) in guide.notes" :key="noteIndex">
-              <a
-                v-if="safeHref(note.url)"
-                :href="safeHref(note.url)!"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                <span>{{ note.title || '未命名攻略' }}</span>
-                <ExternalLink :size="11" />
-              </a>
-              <strong v-else>{{ note.title || '未命名攻略' }}</strong>
-              <small>
-                {{ note.author || '作者未注明' }}<template v-if="note.likes !== null"> · {{ note.likes }} 赞</template>
-              </small>
-            </li>
-          </ul>
-          <p v-else class="guide-empty">{{ guideFallback(guide) }}</p>
+          </template>
+          <template v-else>
+            <header>
+              <div>
+                <strong>{{ guide.city || '城市未注明' }}</strong>
+                <span v-if="guide.snapshotDate">采集于 {{ fullDate(guide.snapshotDate) }}</span>
+              </div>
+              <span v-if="guideStatus(guide)" class="guide-status">{{ guideStatus(guide) }}</span>
+            </header>
+            <ul v-if="guide.notes.length" class="note-list">
+              <li v-for="(note, noteIndex) in guide.notes" :key="noteIndex">
+                <a
+                  v-if="safeHref(note.url)"
+                  :href="safeHref(note.url)!"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <span>{{ note.title || '未命名攻略' }}</span>
+                  <ExternalLink :size="11" />
+                </a>
+                <strong v-else>{{ note.title || '未命名攻略' }}</strong>
+                <small>
+                  {{ note.author || '作者未注明' }}<template v-if="note.likes !== null"> · {{ note.likes }} 赞</template>
+                </small>
+              </li>
+            </ul>
+            <p v-else class="guide-empty">{{ guideFallback(guide) }}</p>
+          </template>
         </article>
       </div>
     </section>
@@ -747,6 +793,30 @@ function toggleRoute(index: number) {
 }
 .route-toggle:hover { background: var(--app-bg-hover); }
 .rank { display: grid; width: 25px; height: 25px; place-items: center; border-radius: 50%; background: var(--app-brand-soft); color: var(--app-brand-deep); font: 700 11px/1 var(--app-font-mono); }
+.rank.cheapest { background: var(--app-brand); color: var(--app-text-inverse); }
+.rank.placeholder, .tag-skeleton, .skeleton-dot, .skeleton-bar {
+  background: linear-gradient(90deg, var(--app-bg-hover) 25%, color-mix(in srgb, var(--app-bg-hover) 55%, var(--app-bg-card)) 37%, var(--app-bg-hover) 63%);
+  background-size: 400% 100%;
+  animation: skeleton-shimmer 1.4s ease infinite;
+}
+.rank.placeholder { background-color: transparent; }
+.tag-skeleton { display: block; width: 42px; height: 10px; border-radius: 999px; }
+.skeleton-dot { display: inline-block; width: 6px; height: 6px; margin-right: 4px; border-radius: 50%; vertical-align: middle; }
+.skeleton-bar { display: block; height: 9px; border-radius: 999px; }
+.skeleton-bar.wide { width: 100%; }
+.skeleton-bar.narrow { width: 58%; }
+.skeleton-bar.price { width: 62px; height: 14px; }
+.skeleton-bar.tag { width: 44px; height: 9px; }
+.route-item.placeholder { border-style: dashed; }
+.route-placeholder { display: grid; grid-template-columns: 27px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 10px; }
+.placeholder-copy { display: grid; min-width: 0; gap: 6px; }
+.placeholder-copy .route-order { color: var(--app-text-secondary); }
+.placeholder-cost { display: grid; justify-items: end; gap: 5px; }
+.summary-price .skeleton-total { display: flex; justify-content: flex-end; }
+.skeleton-total .skeleton-bar { width: 88px; height: 18px; }
+.cheapest-tag { padding: 1px 6px; border-radius: var(--app-radius-pill); background: var(--app-brand); color: var(--app-text-inverse); font-size: 9px; font-weight: 700; white-space: nowrap; }
+.guide-skeleton { display: grid; gap: 6px; margin-top: 8px; }
+@keyframes skeleton-shimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
 .route-summary-copy { display: grid; min-width: 0; gap: 3px; }
 .route-order { overflow-wrap: anywhere; font-size: 12px; font-weight: 650; line-height: 1.45; }
 .route-breakdown { color: var(--app-text-tertiary); font-size: 9.5px; }
@@ -755,7 +825,7 @@ function toggleRoute(index: number) {
 .route-cost small { color: var(--app-text-tertiary); font-size: 9px; white-space: nowrap; }
 .incomplete-badge { padding: 1px 6px; border-radius: var(--app-radius-pill); background: color-mix(in srgb, var(--app-warning) 13%, var(--app-bg-card)); color: var(--app-warning); font-size: 9px; font-weight: 700; }
 .pending-badge { padding: 1px 6px; border-radius: var(--app-radius-pill); background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 9px; font-weight: 700; }
-.pending-heading { color: var(--app-brand-deep) !important; }
+.pending-heading { display: inline-flex; align-items: center; color: var(--app-brand-deep) !important; }
 .pending-note { color: var(--app-brand-deep); font-size: 9.5px; font-weight: 600; }
 .partial-price { color: var(--app-text-secondary); font-size: 10px; white-space: nowrap; }
 .chevron { color: var(--app-text-tertiary); transition: transform var(--app-dur-fast) var(--app-ease); }

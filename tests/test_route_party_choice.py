@@ -181,10 +181,18 @@ def route_harness():
 def test_room_type_defaults_and_validation():
     assert RouteDraft().room_type == "大床房"
     assert RouteDraft(room_type="双床房").room_type == "双床房"
+    assert RouteDraft(room_type=" 亲子房 ").room_type == "亲子房"
+    assert RouteDraft(room_type="套房").room_type == "套房"
     from pydantic import ValidationError
 
     with pytest.raises(ValidationError):
-        RouteDraft(room_type="套房")
+        RouteDraft(room_type="")
+    with pytest.raises(ValidationError):
+        RouteDraft(room_type="   ")
+    with pytest.raises(ValidationError):
+        RouteDraft(room_type="房" * 21)
+    with pytest.raises(ValidationError):
+        RouteDraft(room_type=123)
     candidate = build_candidates(RouteDraft(
         origin="成都",
         destinations=["北京", "上海"],
@@ -194,9 +202,9 @@ def test_room_type_defaults_and_validation():
         days_per_city=[2, 3],
         return_to_origin=True,
         travelers=3,
-        room_type="双床房",
+        room_type="亲子房",
     ))[0]
-    assert candidate.room_type == "双床房"
+    assert candidate.room_type == "亲子房"
     assert candidate.rooms == 2
 
 
@@ -439,7 +447,8 @@ async def test_party_action_rejects_bad_artifact_and_payload(route_harness):
         for body in (
             {"session_id": "s-route", "party": {"artifact_id": "card-route", "travelers": 0, "room_type": "大床房"}},
             {"session_id": "s-route", "party": {"artifact_id": "card-route", "travelers": 10, "room_type": "大床房"}},
-            {"session_id": "s-route", "party": {"artifact_id": "card-route", "travelers": 2, "room_type": "套房"}},
+            {"session_id": "s-route", "party": {"artifact_id": "card-route", "travelers": 2, "room_type": ""}},
+            {"session_id": "s-route", "party": {"artifact_id": "card-route", "travelers": 2, "room_type": "房" * 21}},
             {"party": {"artifact_id": "card-route", "travelers": 2, "room_type": "双床房"}},
         ):
             resp = await h.post(body)
@@ -770,6 +779,29 @@ async def test_route_artifact_request_uses_single_date_formula_and_party_fields(
     assert request["rooms"] == 2
     assert request["room_type"] == "双床房"
     assert all("room_type" not in route for route in data["routes"])
+
+
+@pytest.mark.asyncio
+async def test_party_action_accepts_custom_room_type(route_harness):
+    async with route_harness() as h:
+        seed_conversation(h.store)
+        resp = await h.post({
+            "session_id": "s-route",
+            "party": {
+                "artifact_id": "card-route",
+                "travelers": 2,
+                "room_type": "亲子房",
+            },
+        })
+        assert resp.status_code == 200
+        events = parse_sse(resp.text)
+        artifact = next(d for e, d in events if e == "artifact")
+        assert artifact["data"]["request"]["room_type"] == "亲子房"
+        assert artifact["data"]["request"]["travelers"] == 2
+        assert [d for e, d in events if e == "text_delta"] == [{
+            "agent": "host",
+            "delta": "已更新为 2 人 · 1 间亲子房，参考价已重新计算。",
+        }]
 
 
 @pytest.mark.asyncio

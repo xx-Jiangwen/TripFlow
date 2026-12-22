@@ -4,7 +4,6 @@ import { PlugZap, RotateCcw } from '@lucide/vue'
 import type { Artifact, ChatItem, ChatState } from '../../types/chat'
 import { buildMessageDisplayItems } from '../../utils/messageDisplay'
 import type { DecisionOption } from '../../utils/questionOptions'
-import ArtifactCard from '../cards/ArtifactCard.vue'
 import AssistantMessage from './AssistantMessage.vue'
 import DecisionCard from './DecisionCard.vue'
 import ToolSteps from './ToolSteps.vue'
@@ -153,18 +152,6 @@ onUnmounted(() => resizeObserver?.disconnect())
             :created-at="display.item.createdAt"
           />
           <div v-else-if="display.item.kind === 'intent'" class="intent-line">{{ display.item.text }}</div>
-          <ArtifactCard
-            v-else-if="display.item.kind === 'artifact'"
-            class="standalone-card"
-            :artifact="display.item.artifact"
-            :locked-index="locked[display.item.artifact.id]"
-            @lock="emit('lock', $event)"
-            @party="emit('party', $event)"
-            @route-choice="emit('route-choice', $event)"
-            @map="emit('map', $event)"
-            @open="emit('open', $event)"
-            @refresh="emit('refresh', $event)"
-          />
           <div v-else-if="display.item.kind === 'notice'" class="notice-line" :class="display.item.tone">
             {{ display.item.text }}
           </div>
@@ -213,7 +200,6 @@ onUnmounted(() => resizeObserver?.disconnect())
 .messages-inner { width: min(var(--app-content-max), calc(100% - 48px)); margin: 0 auto; padding: 0 18px; }
 .intent-line { margin: -14px 0 20px 34px; color: var(--app-text-tertiary); font-size: 11px; }
 .intent-line::before { content: ""; display: inline-block; width: 18px; margin-right: 7px; border-top: 1px solid var(--app-border-solid); vertical-align: middle; }
-.standalone-card { margin: 0 0 16px 34px; }
 .notice-line { margin: 0 0 18px 34px; color: var(--app-text-tertiary); font-size: 12px; }
 .notice-line.error { color: var(--app-error); }
 .notice-line.success { color: var(--app-brand-deep); }
