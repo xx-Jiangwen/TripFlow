@@ -209,11 +209,24 @@ describe('conversation scroll pinning', () => {
     const firefoxOnly = messageListSource.match(
       /@supports not selector\(::-webkit-scrollbar\)\s*\{\s*\.messages\s*\{([^}]*)\}\s*\}/,
     )?.[1] || ''
+    const webkitRules = Array.from(
+      messageListSource.matchAll(/\.messages::-webkit-scrollbar[^{]*\{([^}]*)\}/g),
+      (match) => match[1],
+    ).join('\n')
 
     expect(baseRule).not.toContain('scrollbar-width')
     expect(baseRule).not.toContain('scrollbar-color')
     expect(firefoxOnly).toContain('scrollbar-width: thin')
-    expect(firefoxOnly).toContain('scrollbar-color:')
+    expect(firefoxOnly).toContain('scrollbar-color: var(--app-scrollbar-thumb) transparent')
+    expect(webkitRules).toContain('width: 12px')
+    expect(webkitRules).toContain('border: 2px solid transparent')
+    expect(webkitRules).toContain('background: var(--app-scrollbar-thumb)')
+    expect(webkitRules).toContain('background: var(--app-scrollbar-thumb-hover)')
+    expect(webkitRules).toContain('background-clip: content-box')
+    for (const styles of [baseRule, firefoxOnly, webkitRules]) {
+      expect(styles).not.toContain('--app-info')
+      expect(styles).not.toContain('color-mix')
+    }
   })
 
   it('sets and refreshes the card height limit from the visible message area', async () => {

@@ -226,12 +226,12 @@ onUnmounted(() => resizeObserver?.disconnect())
 .messages-viewport { position: relative; display: flex; width: 100%; height: 100%; min-height: 0; overflow: hidden; }
 .messages { width: 100%; height: 100%; min-height: 0; flex: 1; overflow-y: scroll; padding: 34px 0 24px; overscroll-behavior: contain; outline: none; }
 @supports not selector(::-webkit-scrollbar) {
-  .messages { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--app-info) 28%, var(--app-bg-content)) transparent; }
+  .messages { scrollbar-width: thin; scrollbar-color: var(--app-scrollbar-thumb) transparent; }
 }
-.messages::-webkit-scrollbar { width: 14px; }
+.messages::-webkit-scrollbar { width: 12px; }
 .messages::-webkit-scrollbar-track { background: transparent; }
-.messages::-webkit-scrollbar-thumb { border-radius: 999px; background: color-mix(in srgb, var(--app-info) 28%, var(--app-bg-content)); }
-.messages::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--app-info) 45%, var(--app-bg-content)); }
+.messages::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 999px; background: var(--app-scrollbar-thumb); background-clip: content-box; }
+.messages::-webkit-scrollbar-thumb:hover { background: var(--app-scrollbar-thumb-hover); background-clip: content-box; }
 .messages:focus-visible { outline: 1px solid var(--app-border-solid); outline-offset: -4px; }
 .messages-inner { width: min(var(--app-content-max), calc(100% - 48px)); margin: 0 auto; padding: 0 18px; }
 .intent-line { margin: -14px 0 20px 34px; color: var(--app-text-tertiary); font-size: 11px; }

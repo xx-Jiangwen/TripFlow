@@ -26,6 +26,8 @@
   --app-border-subtle: #ebebeb;
   --app-border-solid: #dedede;
   --app-focus-ring: 0 0 0 2px rgba(26, 121, 255, 0.1);
+  --app-scrollbar-thumb: rgba(100, 100, 100, 0.35);
+  --app-scrollbar-thumb-hover: rgba(100, 100, 100, 0.55);
 
   --app-brand: #00c29a;
   --app-brand-hover: #40d1b3;
@@ -85,6 +87,8 @@
   --app-border: rgba(255, 255, 255, 0.14);
   --app-border-subtle: rgba(255, 255, 255, 0.08);
   --app-border-solid: rgba(255, 255, 255, 0.18);
+  --app-scrollbar-thumb: rgba(100, 100, 100, 0.35);
+  --app-scrollbar-thumb-hover: rgba(100, 100, 100, 0.55);
   --app-brand: #4cf0ce;
   --app-brand-hover: #22cba8;
   --app-brand-deep: #7cf0d8;
@@ -148,12 +152,12 @@ a {
 ::-webkit-scrollbar-thumb {
   border: 3px solid transparent;
   border-radius: var(--app-radius-pill);
-  background: rgba(100, 100, 100, 0.35);
+  background: var(--app-scrollbar-thumb);
   background-clip: content-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 100, 100, 0.55);
+  background: var(--app-scrollbar-thumb-hover);
   background-clip: content-box;
 }
 
