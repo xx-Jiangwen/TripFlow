@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -32,7 +33,7 @@ def _nested_guides(row: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return [row]
 
 
-def _city_clue(guide_rows: Any, city: str) -> str:
+def _city_groups(guide_rows: Any, city: str) -> list[Mapping[str, Any]]:
     groups: list[Mapping[str, Any]] = []
     if isinstance(guide_rows, Mapping) and not isinstance(guide_rows, list):
         direct = guide_rows.get(city)
@@ -50,7 +51,121 @@ def _city_clue(guide_rows: Any, city: str) -> str:
             if str(item.get("city") or "").strip() != city:
                 continue
             groups.extend(_nested_guides(item))
+    return groups
 
+
+def _city_snapshot_date(guide_rows: Any, city: str) -> str:
+    if isinstance(guide_rows, Mapping) and not isinstance(guide_rows, list):
+        direct = guide_rows.get(city)
+        if isinstance(direct, Mapping):
+            return str(direct.get("snapshot_date") or "").strip()[:20]
+        if isinstance(direct, list):
+            for item in direct:
+                if isinstance(item, Mapping) and item.get("snapshot_date"):
+                    return str(item.get("snapshot_date") or "").strip()[:20]
+        return ""
+    for item in _guide_rows(guide_rows):
+        if str(item.get("city") or "").strip() == city:
+            value = str(item.get("snapshot_date") or "").strip()
+            if value:
+                return value[:20]
+    return ""
+
+
+def _note_source(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    title = str(row.get("title") or "").strip()[:200]
+    author = str(row.get("author") or "").strip()[:100]
+    url = str(row.get("url") or row.get("link") or "").strip()
+    if url and not re.match(r"^https?://", url, flags=re.IGNORECASE):
+        url = ""
+    likes_raw = row.get("likes")
+    likes = (
+        int(likes_raw)
+        if isinstance(likes_raw, (int, float)) and not isinstance(likes_raw, bool)
+        else 0
+    )
+    excerpt = str(row.get("snippet") or row.get("excerpt") or "").strip()[:300]
+    if not (title or author or url or excerpt):
+        return None
+    return {
+        "title": title,
+        "author": author,
+        "url": url[:1000],
+        "likes": likes,
+        "excerpt": excerpt,
+    }
+
+
+def _reason_overlap(reason: str, note: Mapping[str, Any]) -> int:
+    reason_clean = re.sub(r"\s+", "", reason)
+    if len(reason_clean) < 1:
+        return 0
+    tags_raw = note.get("tags")
+    tags = (
+        " ".join(str(tag) for tag in tags_raw if str(tag).strip())
+        if isinstance(tags_raw, list)
+        else str(tags_raw or "")
+    )
+    text = " ".join([
+        str(note.get("title") or ""),
+        str(note.get("snippet") or note.get("excerpt") or ""),
+        tags,
+    ])
+    text_clean = re.sub(r"\s+", "", text)
+    if not text_clean:
+        return 0
+    if len(reason_clean) == 1:
+        return int(reason_clean in text_clean)
+    grams = {
+        reason_clean[index:index + 2]
+        for index in range(len(reason_clean) - 1)
+    }
+    return sum(1 for gram in grams if gram in text_clean)
+
+
+def build_option_sources(
+    cities: list[str],
+    reasons: list[str] | None,
+    guide_rows: Any,
+    *,
+    max_notes_per_city: int = 3,
+) -> list[dict[str, Any]]:
+    """Return per-city guide sources backing one split option's reasons."""
+    if not reasons:
+        return []
+    groups: list[dict[str, Any]] = []
+    for city, raw_reason in zip(cities, reasons):
+        reason = str(raw_reason or "").strip()[:200]
+        if not reason:
+            continue
+        rows = _city_groups(guide_rows, city)
+        notes: list[tuple[int, dict[str, Any]]] = []
+        seen: set[tuple[str, str]] = set()
+        for row in rows:
+            source = _note_source(row)
+            if source is None:
+                continue
+            key = source["url"] or source["title"]
+            if key in seen:
+                continue
+            seen.add(key)
+            notes.append((_reason_overlap(reason, row), source))
+        if not notes:
+            continue
+        notes.sort(
+            key=lambda item: (-item[0], -item[1]["likes"], item[1]["title"]),
+        )
+        groups.append({
+            "city": city,
+            "reason": reason,
+            "snapshot_date": _city_snapshot_date(guide_rows, city),
+            "notes": [source for _, source in notes[:max_notes_per_city]],
+        })
+    return groups
+
+
+def _city_clue(guide_rows: Any, city: str) -> str:
+    groups = _city_groups(guide_rows, city)
     clues: list[str] = []
     for group in groups:
         tags_raw = group.get("tags")

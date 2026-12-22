@@ -6,7 +6,7 @@ import json
 import pytest
 
 from src.agent.route_plan import RouteDraft
-from src.agent.route_split import REQUEST_TIMEOUT_S, suggest_splits
+from src.agent.route_split import REQUEST_TIMEOUT_S, build_option_sources, suggest_splits
 from src.llm import LLMResponse
 
 
@@ -225,3 +225,66 @@ async def test_suggest_splits_timeout_falls_back_to_none(monkeypatch):
 
     assert await suggest_splits(_draft(), [], llm) is None
     assert len(llm.calls) == 1
+
+
+def test_build_option_sources_matches_reason_to_city_guides_and_limits_notes():
+    guide_rows = [{
+        "city": "北京",
+        "snapshot_date": "2026-12-01",
+        "guides": [
+            {
+                "title": "美食笔记",
+                "snippet": "火锅和烤鸭",
+                "likes": 99,
+                "url": "https://example.test/food",
+            },
+            {
+                "title": "长城故宫攻略",
+                "snippet": "故宫和长城集中，适合慢逛",
+                "likes": 10,
+                "url": "https://example.test/history",
+            },
+            {
+                "title": "无效链接",
+                "snippet": "故宫",
+                "likes": 5,
+                "url": "javascript:alert(1)",
+            },
+            {
+                "title": "重复笔记",
+                "snippet": "故宫",
+                "likes": 1,
+                "url": "https://example.test/history",
+            },
+        ],
+    }]
+
+    sources = build_option_sources(
+        ["北京", "上海"],
+        ["故宫和长城集中", ""],
+        guide_rows,
+        max_notes_per_city=2,
+    )
+
+    assert sources == [{
+        "city": "北京",
+        "reason": "故宫和长城集中",
+        "snapshot_date": "2026-12-01",
+        "notes": [
+            {
+                "title": "长城故宫攻略",
+                "author": "",
+                "url": "https://example.test/history",
+                "likes": 10,
+                "excerpt": "故宫和长城集中，适合慢逛",
+            },
+            {
+                "title": "无效链接",
+                "author": "",
+                "url": "",
+                "likes": 5,
+                "excerpt": "故宫",
+            },
+        ],
+    }]
+    assert build_option_sources(["北京"], None, guide_rows) == []

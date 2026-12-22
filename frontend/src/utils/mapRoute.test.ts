@@ -5,6 +5,9 @@ import {
   conversationFlights,
   conversationHotels,
   dayStops,
+  groupFlightRows,
+  groupHotelRows,
+  itemTypeLabel,
   itinerarySegments,
   screenAngle,
   shortDate,
@@ -273,17 +276,187 @@ describe('conversationHotels', () => {
       name: '北京酒店 1',
       link: 'https://example.test/hotel/1',
       area: '东城区',
+      city: '北京',
+      checkin: '2026-12-23',
+      checkout: '2026-12-26',
+      stayKey: '北京|2026-12-23|2026-12-26',
       rating: 4.6,
       star: 4,
       price_cny_per_night: 420,
-      summary: '北京 · 2026-12-23 至 2026-12-26',
     })
     expect(rows[1]).toMatchObject({
       name: '北京酒店 2',
       link: 'https://example.test/hotel/2',
       area: '北京',
-      summary: '北京 · 2026-12-23 至 2026-12-26',
+      city: '北京',
+      checkin: '2026-12-23',
+      checkout: '2026-12-26',
+      stayKey: '北京|2026-12-23|2026-12-26',
     })
+  })
+})
+
+describe('itemTypeLabel', () => {
+  it('maps itinerary item types to readable Chinese labels and hides unknown English values', () => {
+    expect(itemTypeLabel('poi')).toBe('景点')
+    expect(itemTypeLabel('transport')).toBe('交通')
+    expect(itemTypeLabel('meal')).toBe('餐饮')
+    expect(itemTypeLabel('stay')).toBe('住宿')
+    expect(itemTypeLabel('景点')).toBe('景点')
+    expect(itemTypeLabel('custom')).toBe('')
+    expect(itemTypeLabel(undefined)).toBe('')
+  })
+})
+
+describe('conversationFlightGroups', () => {
+  function artifact(id: string, renderer: string, data: Record<string, unknown>): Artifact {
+    return { id, renderer, title: id, data, provenance: { plugin: 'demo' } }
+  }
+
+  function leg(origin: string, dest: string, date: string, key: string, placeFrom: string, placeTo: string) {
+    return {
+      key,
+      origin,
+      dest,
+      date,
+      mode: 'flight',
+      status: 'ok',
+      price_cny: 700,
+      carrier: '测试航空 CA100',
+      dep_time: '08:00',
+      arr_time: '10:30',
+      dep_place: placeFrom,
+      arr_place: placeTo,
+      duration_min: 150,
+      url: 'https://example.test/flight',
+    }
+  }
+
+  it('keeps only the selected route legs and groups them by segment when an itinerary exists', () => {
+    const routeCard = artifact('route-card', 'route-compare', {
+      request: { origin: '成都', destinations: ['北京', '上海'], start_date: '2026-12-23', days_total: 5 },
+      routes: [
+        {
+          index: 0,
+          order: ['北京', '上海'],
+          legs: [
+            leg('成都', '北京', '2026-12-23', '成都-北京-2026-12-23', '双流T2', '首都T3'),
+            leg('北京', '上海', '2026-12-27', '北京-上海-2026-12-27', '首都T2', '虹桥T2'),
+          ],
+          stays: [],
+        },
+        {
+          index: 1,
+          order: ['上海', '北京'],
+          legs: [
+            leg('成都', '上海', '2026-12-23', '成都-上海-2026-12-23', '双流T2', '虹桥T2'),
+            leg('上海', '北京', '2026-12-27', '上海-北京-2026-12-27', '浦东T2', '首都T3'),
+          ],
+          stays: [],
+        },
+      ],
+    })
+    const itinerary = artifact('trip', 'itinerary', {
+      days: [
+        { city: '上海', date: '2026-12-23' },
+        { city: '上海', date: '2026-12-24' },
+        { city: '北京', date: '2026-12-27' },
+      ],
+    })
+    const feed: ChatItem[] = [
+      { id: 'one', kind: 'artifact', artifact: routeCard },
+      { id: 'two', kind: 'artifact', artifact: itinerary },
+    ]
+
+    const rows = conversationFlights(feed)
+    expect(rows.map((row) => [row.fromCity, row.toCity, row.date])).toEqual([
+      ['成都', '上海', '2026-12-23'],
+      ['上海', '北京', '2026-12-27'],
+    ])
+    expect(groupFlightRows(rows).map((group) => [group.label, group.date])).toEqual([
+      ['成都 → 上海', '2026-12-23'],
+      ['上海 → 北京', '2026-12-27'],
+    ])
+  })
+
+  it('groups mixed flight rows by segment and date when no route is selected yet', () => {
+    const rows = [
+      { airline: 'A', origin: '天府T2', dest: '首都T3', date: '2026-12-23', fromCity: '成都', toCity: '北京' },
+      { airline: 'B', origin: '天府T2', dest: '首都T3', date: '2026-12-23', fromCity: '成都', toCity: '北京' },
+      { airline: 'C', origin: '虹桥T2', dest: '首都T3', date: '2026-12-27', fromCity: '上海', toCity: '北京' },
+    ]
+    const groups = groupFlightRows(rows)
+    expect(groups.map((group) => [group.label, group.date, group.flights.length])).toEqual([
+      ['成都 → 北京', '2026-12-23', 2],
+      ['上海 → 北京', '2026-12-27', 1],
+    ])
+  })
+})
+
+describe('conversationHotelGroups', () => {
+  function artifact(id: string, renderer: string, data: Record<string, unknown>): Artifact {
+    return { id, renderer, title: id, data, provenance: { plugin: 'demo' } }
+  }
+
+  it('keeps selected route stays, normalizes city names, and groups hotels by city and stay dates', () => {
+    const routeCard = artifact('route-card', 'route-compare', {
+      request: { origin: '成都', destinations: ['北京', '上海'], start_date: '2026-12-23', days_total: 5 },
+      routes: [
+        {
+          index: 0,
+          order: ['北京', '上海'],
+          legs: [],
+          stays: [{
+            city: '北京',
+            checkin: '2026-12-23',
+            checkout: '2026-12-26',
+            hotels: [{ name: '北京旧酒店', price_cny_per_night: 400, url: 'https://example.test/old' }],
+          }],
+        },
+        {
+          index: 1,
+          order: ['上海', '北京'],
+          legs: [],
+          stays: [
+            {
+              city: '上海市',
+              checkin: '2026-12-23',
+              checkout: '2026-12-25',
+              hotels: [
+                { name: '上海酒店 1', price_cny_per_night: 300, url: 'https://example.test/sh1' },
+                { name: '上海酒店 2', price_cny_per_night: 320, url: 'https://example.test/sh2' },
+              ],
+            },
+            {
+              city: '北京市',
+              checkin: '2026-12-25',
+              checkout: '2026-12-28',
+              hotels: [{ name: '北京酒店 1', price_cny_per_night: 420, url: 'https://example.test/bj1' }],
+            },
+          ],
+        },
+      ],
+    })
+    const itinerary = artifact('trip', 'itinerary', {
+      days: [
+        { city: '上海', date: '2026-12-23' },
+        { city: '北京', date: '2026-12-25' },
+      ],
+    })
+    const feed: ChatItem[] = [
+      { id: 'one', kind: 'artifact', artifact: routeCard },
+      { id: 'two', kind: 'artifact', artifact: itinerary },
+    ]
+
+    const rows = conversationHotels(feed)
+    expect(rows.map((hotel) => hotel.name)).toEqual([
+      '上海酒店 1', '上海酒店 2', '北京酒店 1',
+    ])
+    const groups = groupHotelRows(rows)
+    expect(groups.map((group) => [group.city, group.checkin, group.checkout, group.hotels.length])).toEqual([
+      ['上海', '2026-12-23', '2026-12-25', 2],
+      ['北京', '2026-12-25', '2026-12-28', 1],
+    ])
   })
 })
 

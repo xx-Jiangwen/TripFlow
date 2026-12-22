@@ -37,6 +37,10 @@ export interface HotelRow {
   image?: string
   summary?: string
   tags?: string[]
+  city?: string
+  checkin?: string
+  checkout?: string
+  stayKey?: string
 }
 
 export interface FlightRow {
@@ -49,6 +53,192 @@ export interface FlightRow {
   dest?: string
   date?: string
   link?: string
+  fromCity?: string
+  toCity?: string
+  legKey?: string
+}
+
+export interface FlightGroup {
+  key: string
+  label: string
+  fromCity: string
+  toCity: string
+  date?: string
+  flights: FlightRow[]
+}
+
+export interface HotelGroup {
+  key: string
+  city: string
+  checkin?: string
+  checkout?: string
+  hotels: HotelRow[]
+}
+
+const ITEM_TYPE_LABELS: Record<string, string> = {
+  poi: '景点',
+  transport: '交通',
+  meal: '餐饮',
+  stay: '住宿',
+  note: '备注',
+}
+
+export function itemTypeLabel(value: unknown): string {
+  const raw = typeof value === 'string' ? value.trim() : ''
+  if (!raw) return ''
+  const mapped = ITEM_TYPE_LABELS[raw.toLowerCase()]
+  if (mapped) return mapped
+  return /[\u4e00-\u9fff]/.test(raw) ? raw : ''
+}
+
+function cleanText(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function normalizeCity(value: unknown): string {
+  const raw = cleanText(value)
+  if (!raw) return ''
+  return raw.endsWith('市') ? raw.slice(0, -1).trim() : raw
+}
+
+function placeKey(value: string): string {
+  return value.replace(/\s+/g, '').toUpperCase()
+}
+
+function airportBase(value: string): string {
+  return value.replace(/(?:T\d+|航站楼|机场|站)$/i, '').trim()
+}
+
+function routePlaceAliases(feed: ChatItem[]): Map<string, string> {
+  const aliases = new Map<string, string>()
+  const add = (place: unknown, city: unknown) => {
+    const target = normalizeCity(city)
+    const raw = cleanText(place)
+    if (!target || !raw) return
+    for (const variant of [raw, airportBase(raw)]) {
+      const key = placeKey(variant)
+      if (key && !aliases.has(key)) aliases.set(key, target)
+    }
+    const cityKey = placeKey(target)
+    if (cityKey && !aliases.has(cityKey)) aliases.set(cityKey, target)
+  }
+  for (const item of feed) {
+    const artifact = artifactFromItem(item)
+    if (!artifact || artifact.renderer !== 'route-compare') continue
+    const data = record(artifact.data)
+    const routes = Array.isArray(data?.routes) ? data.routes : []
+    for (const routeValue of routes) {
+      const route = record(routeValue)
+      const legs = Array.isArray(route?.legs) ? route.legs : []
+      for (const legValue of legs) {
+        const leg = record(legValue)
+        if (!leg) continue
+        add(leg.origin, leg.origin)
+        add(leg.dest, leg.dest)
+        add(leg.dep_place, leg.origin)
+        add(leg.arr_place, leg.dest)
+      }
+    }
+  }
+  return aliases
+}
+
+function resolveCity(value: unknown, aliases: Map<string, string>): string {
+  const raw = cleanText(value)
+  if (!raw) return ''
+  for (const variant of [raw, airportBase(raw)]) {
+    const hit = aliases.get(placeKey(variant))
+    if (hit) return hit
+  }
+  return normalizeCity(raw)
+}
+
+interface RouteLegFocus {
+  key: string
+  origin: string
+  dest: string
+  date: string
+}
+
+interface RouteStayFocus {
+  city: string
+  checkin: string
+  checkout: string
+}
+
+interface RouteFocus {
+  order: string[]
+  legs: RouteLegFocus[]
+  stays: RouteStayFocus[]
+}
+
+function itineraryCityOrder(artifact: Artifact): string[] {
+  if (artifact.renderer !== 'itinerary') return []
+  const data = record(artifact.data)
+  const inner = record(data?.itinerary)
+  const days = Array.isArray(data?.days)
+    ? data.days
+    : Array.isArray(inner?.days) ? inner.days : []
+  const order: string[] = []
+  for (const dayValue of days) {
+    const day = record(dayValue)
+    const city = normalizeCity(day?.city)
+    if (city && order[order.length - 1] !== city) order.push(city)
+  }
+  return order
+}
+
+function findRouteFocus(feed: ChatItem[]): RouteFocus | null {
+  let order: string[] = []
+  for (let index = feed.length - 1; index >= 0; index -= 1) {
+    const artifact = artifactFromItem(feed[index])
+    if (!artifact || artifact.renderer !== 'itinerary') continue
+    order = itineraryCityOrder(artifact)
+    break
+  }
+  if (order.length < 2) return null
+  for (let index = feed.length - 1; index >= 0; index -= 1) {
+    const artifact = artifactFromItem(feed[index])
+    if (!artifact || artifact.renderer !== 'route-compare') continue
+    const data = record(artifact.data)
+    const routes = Array.isArray(data?.routes) ? data.routes : []
+    for (const routeValue of routes) {
+      const route = record(routeValue)
+      const routeOrder = Array.isArray(route?.order)
+        ? route.order.map((city) => normalizeCity(city)).filter(Boolean)
+        : []
+      if (routeOrder.join('→') !== order.join('→')) continue
+      const legs: RouteLegFocus[] = []
+      for (const legValue of Array.isArray(route?.legs) ? route.legs : []) {
+        const leg = record(legValue)
+        if (!leg) continue
+        const origin = normalizeCity(leg.origin)
+        const dest = normalizeCity(leg.dest)
+        if (!origin || !dest) continue
+        legs.push({
+          key: cleanText(leg.key),
+          origin,
+          dest,
+          date: cleanText(leg.date),
+        })
+      }
+      const stays: RouteStayFocus[] = []
+      for (const stayValue of Array.isArray(route?.stays) ? route.stays : []) {
+        const stay = record(stayValue)
+        if (!stay) continue
+        const city = normalizeCity(stay.city)
+        if (!city) continue
+        stays.push({
+          city,
+          checkin: cleanText(stay.checkin),
+          checkout: cleanText(stay.checkout),
+        })
+      }
+      if (!legs.length && !stays.length) continue
+      return { order, legs, stays }
+    }
+  }
+  return null
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -83,13 +273,13 @@ export function dayStops(
       || Math.abs(lat) > 90
       || Math.abs(lng) > 180
     ) continue
-    const detail = item.type || item.notes
+    const detail = itemTypeLabel(item.type) || cleanText(item.notes)
     stops.push({
       index: stops.length + 1,
       name: String(item.name || item.title || ''),
       lat,
       lng,
-      detail: detail ? String(detail) : undefined,
+      detail: detail || undefined,
     })
   }
   return stops
@@ -185,11 +375,11 @@ function routeCompareHotelRows(artifact: Artifact): HotelRow[] {
     for (const stayValue of stays) {
       const stay = record(stayValue)
       if (!stay || !Array.isArray(stay.hotels)) continue
-      const city = typeof stay.city === 'string' ? stay.city.trim() : ''
-      const checkin = typeof stay.checkin === 'string' ? stay.checkin.trim() : ''
-      const checkout = typeof stay.checkout === 'string' ? stay.checkout.trim() : ''
-      const staySummary = city && checkin && checkout
-        ? `${city} · ${checkin} 至 ${checkout}`
+      const city = normalizeCity(stay.city)
+      const checkin = cleanText(stay.checkin)
+      const checkout = cleanText(stay.checkout)
+      const stayKey = city && checkin && checkout
+        ? `${city}|${checkin}|${checkout}`
         : city
       for (const rowValue of stay.hotels) {
         const row = record(rowValue)
@@ -204,6 +394,10 @@ function routeCompareHotelRows(artifact: Artifact): HotelRow[] {
           name,
           link,
           area: area || city,
+          city: city || undefined,
+          checkin: checkin || undefined,
+          checkout: checkout || undefined,
+          stayKey: stayKey || undefined,
           rating: typeof row.rating === 'number' && Number.isFinite(row.rating)
             ? row.rating
             : undefined,
@@ -215,7 +409,6 @@ function routeCompareHotelRows(artifact: Artifact): HotelRow[] {
             && Number.isFinite(row.price_cny_per_night)
               ? row.price_cny_per_night
               : undefined,
-          summary: staySummary || undefined,
         })
       }
     }
@@ -228,7 +421,13 @@ function hotelRows(artifact: Artifact): HotelRow[] {
   if (artifact.renderer === 'hotel-list' && Array.isArray(data?.hotels)) {
     return data.hotels
       .map(record)
-      .filter((row): row is Record<string, unknown> => row !== null) as HotelRow[]
+      .filter((row): row is Record<string, unknown> => row !== null)
+      .map((row) => ({
+        ...(row as HotelRow),
+        city: normalizeCity(row.city ?? row.cityName ?? row.city_name) || undefined,
+        checkin: cleanText(row.checkin ?? row.check_in) || undefined,
+        checkout: cleanText(row.checkout ?? row.check_out) || undefined,
+      }))
   }
   if (artifact.renderer === 'route-compare') return routeCompareHotelRows(artifact)
   return tianyiHotelRows(artifact)
@@ -245,7 +444,13 @@ function flightRows(artifact: Artifact): FlightRow[] {
   if (artifact.renderer === 'flight-list' && Array.isArray(data?.flights)) {
     return data.flights
       .map(record)
-      .filter((row): row is Record<string, unknown> => row !== null) as FlightRow[]
+      .filter((row): row is Record<string, unknown> => row !== null)
+      .map((row) => ({
+        ...(row as FlightRow),
+        fromCity: normalizeCity(row.from_city ?? row.fromCity) || undefined,
+        toCity: normalizeCity(row.to_city ?? row.toCity) || undefined,
+        legKey: cleanText(row.leg_key ?? row.legKey) || undefined,
+      }))
   }
   if (artifact.renderer === 'route-compare') {
     const routes = Array.isArray(data?.routes) ? data.routes : []
@@ -291,12 +496,41 @@ function flightRows(artifact: Artifact): FlightRow[] {
             : dest,
           date,
           link: link || undefined,
+          fromCity: normalizeCity(origin) || undefined,
+          toCity: normalizeCity(dest) || undefined,
+          legKey: cleanText(leg.key) || undefined,
         })
       }
     }
     return flights
   }
   return tianyiFlightRows(artifact)
+}
+
+function knownCities(feed: ChatItem[]): string[] {
+  const cities: string[] = []
+  const add = (value: unknown) => {
+    const city = normalizeCity(value)
+    if (city && city !== '出发地' && !cities.includes(city)) cities.push(city)
+  }
+  for (const item of feed) {
+    const artifact = artifactFromItem(item)
+    if (!artifact) continue
+    if (artifact.renderer === 'route-compare') {
+      const data = record(artifact.data)
+      const request = record(data?.request)
+      add(request?.origin)
+      if (Array.isArray(request?.destinations)) request.destinations.forEach(add)
+      const routes = Array.isArray(data?.routes) ? data.routes : []
+      for (const routeValue of routes) {
+        const route = record(routeValue)
+        if (Array.isArray(route?.order)) route.order.forEach(add)
+      }
+    } else if (artifact.renderer === 'itinerary') {
+      itineraryCityOrder(artifact).forEach(add)
+    }
+  }
+  return cities
 }
 
 export function conversationFlights(feed: ChatItem[]): FlightRow[] {
@@ -315,7 +549,56 @@ export function conversationFlights(feed: ChatItem[]): FlightRow[] {
       flights.push(flight)
     }
   }
-  return flights
+  const aliases = routePlaceAliases(feed)
+  const resolved = flights.map((flight) => ({
+    ...flight,
+    fromCity: resolveCity(flight.fromCity || flight.origin, aliases) || undefined,
+    toCity: resolveCity(flight.toCity || flight.dest, aliases) || undefined,
+  }))
+  const focus = findRouteFocus(feed)
+  if (!focus || !focus.legs.length) return resolved
+  const ordered: FlightRow[] = []
+  const used = new Set<number>()
+  for (const leg of focus.legs) {
+    for (let index = 0; index < resolved.length; index += 1) {
+      if (used.has(index)) continue
+      const row = resolved[index]
+      const from = resolveCity(row.fromCity || row.origin, aliases)
+      const to = resolveCity(row.toCity || row.dest, aliases)
+      if (from !== leg.origin || to !== leg.dest) continue
+      if (row.date && leg.date && row.date !== leg.date) continue
+      used.add(index)
+      ordered.push({ ...row, fromCity: leg.origin, toCity: leg.dest })
+    }
+  }
+  return ordered.length ? ordered : resolved
+}
+
+export function groupFlightRows(rows: readonly FlightRow[]): FlightGroup[] {
+  const groups: FlightGroup[] = []
+  const byKey = new Map<string, FlightGroup>()
+  for (const row of rows) {
+    const fromCity = normalizeCity(row.fromCity) || normalizeCity(row.origin)
+    const toCity = normalizeCity(row.toCity) || normalizeCity(row.dest)
+    const date = cleanText(row.date)
+    const hasRoute = Boolean(fromCity && toCity)
+    const key = hasRoute ? `${fromCity}→${toCity}@${date}` : `other@${date}`
+    let group = byKey.get(key)
+    if (!group) {
+      group = {
+        key,
+        fromCity,
+        toCity,
+        date: date || undefined,
+        label: hasRoute ? `${fromCity} → ${toCity}` : '航班',
+        flights: [],
+      }
+      byKey.set(key, group)
+      groups.push(group)
+    }
+    group.flights.push(row)
+  }
+  return groups
 }
 
 export function conversationHotels(feed: ChatItem[]): HotelRow[] {
@@ -334,5 +617,66 @@ export function conversationHotels(feed: ChatItem[]): HotelRow[] {
       hotels.push(hotel)
     }
   }
-  return hotels
+  const cities = knownCities(feed)
+  const withCity = hotels.map((hotel) => {
+    const direct = normalizeCity(hotel.city)
+    if (direct) return { ...hotel, city: direct }
+    const haystack = `${hotel.area || ''} ${hotel.name || ''}`
+    const matched = cities.find((city) => city && haystack.includes(city))
+    return matched ? { ...hotel, city: matched } : hotel
+  })
+  const focus = findRouteFocus(feed)
+  if (!focus || !focus.stays.length) return withCity
+  const ordered: HotelRow[] = []
+  const used = new Set<number>()
+  for (const stay of focus.stays) {
+    const stayKey = stay.city && stay.checkin && stay.checkout
+      ? `${stay.city}|${stay.checkin}|${stay.checkout}`
+      : stay.city
+    for (let index = 0; index < withCity.length; index += 1) {
+      if (used.has(index)) continue
+      const hotel = withCity[index]
+      const key = hotel.stayKey || hotel.city || ''
+      const matchesStay = key === stayKey
+        || (
+          hotel.city === stay.city
+          && (!hotel.checkin || hotel.checkin === stay.checkin)
+          && (!hotel.checkout || hotel.checkout === stay.checkout)
+        )
+      if (!matchesStay) continue
+      used.add(index)
+      ordered.push({
+        ...hotel,
+        city: stay.city,
+        checkin: hotel.checkin || stay.checkin || undefined,
+        checkout: hotel.checkout || stay.checkout || undefined,
+      })
+    }
+  }
+  return ordered.length ? ordered : withCity
+}
+
+export function groupHotelRows(rows: readonly HotelRow[]): HotelGroup[] {
+  const groups: HotelGroup[] = []
+  const byKey = new Map<string, HotelGroup>()
+  for (const hotel of rows) {
+    const city = normalizeCity(hotel.city)
+    const checkin = cleanText(hotel.checkin)
+    const checkout = cleanText(hotel.checkout)
+    const key = `${city}|${checkin}|${checkout}`
+    let group = byKey.get(key)
+    if (!group) {
+      group = {
+        key,
+        city,
+        checkin: checkin || undefined,
+        checkout: checkout || undefined,
+        hotels: [],
+      }
+      byKey.set(key, group)
+      groups.push(group)
+    }
+    group.hotels.push(hotel)
+  }
+  return groups
 }

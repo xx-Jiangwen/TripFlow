@@ -2153,6 +2153,7 @@ async def agent_chat(
                             for key in (
                                 "min", "max", "travelers", "room_type",
                                 "max_travelers", "room_types",
+                                "option_sources",
                             ):
                                 if key in data:
                                     pending[key] = data[key]

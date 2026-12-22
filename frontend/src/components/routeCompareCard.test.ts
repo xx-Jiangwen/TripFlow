@@ -435,6 +435,7 @@ describe('route compare card', () => {
     const root = mountArtifact(data)
     const text = root.textContent || ''
 
+    expect(root.querySelector('.trip-summary')).toBeNull()
     expect(root.querySelectorAll('.route-item.placeholder')).toHaveLength(1)
     expect(root.querySelector('.route-placeholder')).toBeTruthy()
     expect(root.querySelector('.route-placeholder .rank.placeholder')).toBeTruthy()
@@ -474,6 +475,7 @@ describe('route compare card', () => {
 
     expect(root.querySelectorAll('.route-item.placeholder')).toHaveLength(1)
     expect(root.querySelectorAll('.route-toggle')).toHaveLength(1)
+    expect(root.querySelector('.trip-summary')).toBeNull()
     expect(root.querySelector('.route-toggle .rank.placeholder')).toBeTruthy()
     expect(root.querySelector('.tag-skeleton')).toBeTruthy()
     expect(root.querySelector('.cheapest-tag')).toBeNull()
@@ -502,6 +504,23 @@ describe('route compare card', () => {
     expect(items[0].querySelector('.rank')?.classList.contains('cheapest')).toBe(true)
     expect(items[1].querySelector('.rank')?.textContent?.trim()).toBe('2')
     expect(root.textContent).toContain('最低参考总价')
+  })
+
+  it('shows an unordered scope summary when several route orders are compared', () => {
+    const data = completeData()
+    const second = JSON.parse(JSON.stringify(data.routes[0]))
+    second.index = 1
+    second.rank = 2
+    second.order = ['上海', '北京', '广州']
+    second.total_cny = 8000
+    second.partial_cny = 8000
+    data.routes.push(second)
+
+    const root = mountArtifact(data)
+    const summary = root.querySelector('.trip-summary')!
+    expect(summary.textContent).toContain('行程范围')
+    expect(summary.textContent).toContain('成都往返 · 北京 / 上海 / 广州')
+    expect(summary.textContent).not.toContain('成都 → 北京 → 上海 → 广州 → 成都')
   })
 
   it('renders a choose button for every route and emits without toggling route details', async () => {

@@ -8,6 +8,7 @@ import PartyConfirmModal from './components/chat/PartyConfirmModal.vue'
 import QuestionDock from './components/chat/QuestionDock.vue'
 import ArtifactPanel from './components/panels/ArtifactPanel.vue'
 import MapPanel from './components/panels/MapPanel.vue'
+import OptionSourcePanel from './components/panels/OptionSourcePanel.vue'
 import PluginPanel from './components/panels/PluginPanel.vue'
 import PreferencesPanel from './components/panels/PreferencesPanel.vue'
 import TripDetailPanel from './components/panels/TripDetailPanel.vue'
@@ -180,6 +181,20 @@ const partyQuestion = computed(() => {
     ? question
     : null
 })
+const optionSourceQuestion = computed(() => {
+  const question = pendingQuestion.value
+  if (!question || question.inputType === 'party') return null
+  return question.optionSources?.length ? question : null
+})
+const sourceOptionIndex = ref<number | null>(0)
+
+watch(
+  () => optionSourceQuestion.value?.id ?? null,
+  () => {
+    sourceOptionIndex.value = 0
+    if (optionSourceQuestion.value) detailExpanded.value = false
+  },
+)
 
 function latestArtifact(state = chatState.value): Artifact | null {
   for (let index = state.feed.length - 1; index >= 0; index -= 1) {
@@ -639,7 +654,6 @@ async function answerNeedInput(value: string) {
 }
 
 async function dismissNeedInput() {
-  if (chatState.value.busy) return
   chatState.value = {
     ...chatState.value,
     feed: chatState.value.feed.filter((item) => item.kind !== 'need_input'),
@@ -1010,6 +1024,7 @@ onUnmounted(() => {
             :question="pendingQuestion"
             @answer="answerNeedInput"
             @dismiss="dismissNeedInput"
+            @select-option="sourceOptionIndex = $event"
           />
           <PartyConfirmModal
             v-if="partyQuestion"
@@ -1035,8 +1050,14 @@ onUnmounted(() => {
         </div>
         <div v-else-if="view === 'preferences'" class="page-shell"><PreferencesPanel /></div>
         <div v-else class="page-shell"><TripsPanel /></div>
+        <OptionSourcePanel
+          v-if="optionSourceQuestion && !mapArtifact"
+          :key="optionSourceQuestion.id"
+          :question="optionSourceQuestion"
+          :selected-index="sourceOptionIndex"
+        />
         <TripDetailPanel
-          v-if="detailArtifact && !mapArtifact && detailArtifact.renderer === 'itinerary'"
+          v-else-if="detailArtifact && !mapArtifact && detailArtifact.renderer === 'itinerary'"
           :key="detailPanelKey"
           :artifact="detailArtifact"
           :hotels="tripHotels"

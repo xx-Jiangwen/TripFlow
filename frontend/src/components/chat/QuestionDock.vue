@@ -12,6 +12,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   answer: [value: string]
   dismiss: []
+  'select-option': [index: number | null]
 }>()
 
 const options = computed(() => parseQuestionOptions(props.question.options || []))
@@ -32,6 +33,7 @@ const decisionInputType = computed(() =>
       :max="question.max"
       @answer="emit('answer', $event)"
       @dismiss="emit('dismiss')"
+      @select-option="emit('select-option', $event)"
     />
     <p class="question-disclaimer">内容由 AI 生成，请核实重要信息</p>
   </div>

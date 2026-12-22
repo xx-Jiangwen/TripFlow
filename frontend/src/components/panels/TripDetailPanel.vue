@@ -12,9 +12,14 @@ import {
 import type { Artifact } from '../../types/chat'
 import {
   dayStops,
+  groupFlightRows,
+  groupHotelRows,
+  itemTypeLabel,
   itinerarySegments,
   shortDate,
+  type FlightGroup,
   type FlightRow,
+  type HotelGroup,
   type HotelRow,
   type MapStop,
 } from '../../utils/mapRoute'
@@ -74,6 +79,20 @@ const selectedDay = ref(0)
 const selectedStop = ref<number | null>(null)
 const dayElements = ref<HTMLElement[]>([])
 const failedImages = ref<string[]>([])
+
+interface ImagePreview {
+  url: string
+  title: string
+  subtitle: string
+  x: number
+  y: number
+  width: number
+}
+
+const preview = ref<ImagePreview | null>(null)
+
+const flightGroups = computed<FlightGroup[]>(() => groupFlightRows(props.flights))
+const hotelGroups = computed<HotelGroup[]>(() => groupHotelRows(props.hotels))
 
 function object(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -197,6 +216,10 @@ function itemTitle(item: ItineraryItem): string {
   return item.name || item.title || '行程项目'
 }
 
+function itemTypeText(item: ItineraryItem): string {
+  return itemTypeLabel(item.type)
+}
+
 function dayLabel(dayIndex: number, day: ItineraryDay): string {
   const rawDate = typeof day.date === 'string' ? day.date.trim() : ''
   const label = `第 ${dayIndex + 1} 天`
@@ -219,6 +242,45 @@ function markImageFailed(url: string) {
 
 function imageSourceLabel(image: ItineraryImage): string {
   return image.source || image.source_url || ''
+}
+
+function groupDateLabel(value?: string): string {
+  if (!value) return ''
+  return shortDate(value) || value
+}
+
+function stayDateLabel(group: HotelGroup): string {
+  if (group.checkin && group.checkout) return `${group.checkin} 至 ${group.checkout}`
+  return group.checkin || group.checkout || ''
+}
+
+function showImagePreview(
+  event: MouseEvent | FocusEvent,
+  image: ItineraryImage,
+  itemName: string,
+) {
+  const target = event.currentTarget as HTMLElement | null
+  const rect = target?.getBoundingClientRect?.()
+  const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1024
+  const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 768
+  const width = Math.min(260, Math.max(200, viewportWidth - 32))
+  const left = Math.max(12, Math.min(rect?.left ?? 12, viewportWidth - width - 12))
+  const estimatedHeight = 190
+  const top = rect && rect.top > estimatedHeight + 16
+    ? rect.top - estimatedHeight - 10
+    : Math.min((rect?.bottom ?? 20) + 10, Math.max(12, viewportHeight - estimatedHeight - 12))
+  preview.value = {
+    url: image.url,
+    title: image.alt?.trim() || itemName || imageSourceLabel(image) || '配图',
+    subtitle: '点击查看图片和详情',
+    x: left,
+    y: top,
+    width,
+  }
+}
+
+function hideImagePreview() {
+  preview.value = null
 }
 </script>
 
@@ -309,7 +371,7 @@ function imageSourceLabel(image: ItineraryImage): string {
           <span v-if="shortDate(day.date)" class="day-chip-date">{{ shortDate(day.date) }}</span>
         </button>
       </div>
-      <div class="itinerary-scroll">
+      <div class="itinerary-scroll" @scroll="hideImagePreview">
         <article
           v-for="(day, dayIndex) in days"
           :key="dayIndex"
@@ -326,7 +388,7 @@ function imageSourceLabel(image: ItineraryImage): string {
             <li v-for="(item, itemIndex) in day.items" :key="itemIndex">
               <div class="item-heading">
                 <strong>{{ item.time || '—' }} · {{ itemTitle(item) }}</strong>
-                <span v-if="item.type" class="item-type">{{ item.type }}</span>
+                <span v-if="itemTypeText(item)" class="item-type">{{ itemTypeText(item) }}</span>
               </div>
               <p v-if="item.notes" class="item-notes">{{ item.notes }}</p>
               <p v-if="item.description" class="stop-desc">{{ item.description }}</p>
@@ -353,6 +415,10 @@ function imageSourceLabel(image: ItineraryImage): string {
                       :href="safeHref(image.source_url)!"
                       target="_blank"
                       rel="noopener noreferrer"
+                      @mouseenter="showImagePreview($event, image, itemTitle(item))"
+                      @mouseleave="hideImagePreview"
+                      @focus="showImagePreview($event, image, itemTitle(item))"
+                      @blur="hideImagePreview"
                     >{{ imageSourceLabel(image) }}</a>
                     <span v-else>{{ imageSourceLabel(image) }}</span>
                   </p>
@@ -425,11 +491,23 @@ function imageSourceLabel(image: ItineraryImage): string {
     >
       <div class="hotel-scroll">
         <h2>{{ flights.length }} 个航班可查看</h2>
-        <FlightListCard
-          v-if="flights.length"
-          :flights="flights"
-          hide-lock
-        />
+        <template v-if="flights.length">
+          <section
+            v-for="group in flightGroups"
+            :key="group.key"
+            class="result-group flight-group"
+          >
+            <header class="result-group-header">
+              <strong>{{ group.label }}</strong>
+              <span v-if="group.date" class="result-group-date">{{ groupDateLabel(group.date) }}</span>
+              <small>{{ group.flights.length }} 个航班</small>
+            </header>
+            <FlightListCard
+              :flights="group.flights"
+              hide-lock
+            />
+          </section>
+        </template>
         <p v-else class="empty-copy flight-empty">本轮对话还没有机票结果。</p>
       </div>
     </section>
@@ -443,15 +521,44 @@ function imageSourceLabel(image: ItineraryImage): string {
     >
       <div class="hotel-scroll">
         <h2>{{ hotels.length }} 家酒店可探索</h2>
-        <HotelListCard
-          v-if="hotels.length"
-          :hotels="hotels"
-          hide-lock
-        />
+        <template v-if="hotels.length">
+          <section
+            v-for="group in hotelGroups"
+            :key="group.key"
+            class="result-group hotel-group"
+          >
+            <header
+              v-if="group.city || group.checkin || group.checkout || hotelGroups.length > 1"
+              class="result-group-header"
+            >
+              <strong>{{ group.city || '酒店列表' }}</strong>
+              <span v-if="stayDateLabel(group)" class="result-group-date">{{ stayDateLabel(group) }}</span>
+              <small>{{ group.hotels.length }} 家酒店</small>
+            </header>
+            <HotelListCard
+              :hotels="group.hotels"
+              hide-lock
+            />
+          </section>
+        </template>
         <p v-else class="empty-copy hotel-empty">本轮对话还没有酒店结果。</p>
       </div>
     </section>
   </aside>
+  <Teleport to="body">
+    <div
+      v-if="preview"
+      class="image-preview-popover"
+      role="tooltip"
+      :style="{ left: `${preview.x}px`, top: `${preview.y}px`, width: `${preview.width}px` }"
+    >
+      <img :src="preview.url" :alt="preview.title" />
+      <div class="image-preview-copy">
+        <strong>{{ preview.title }}</strong>
+        <span>{{ preview.subtitle }}</span>
+      </div>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -498,23 +605,28 @@ function imageSourceLabel(image: ItineraryImage): string {
 .itinerary-day:first-child { border-top: 0; }
 .itinerary-day > header { display: flex; align-items: center; gap: 11px; flex-wrap: wrap; margin-bottom: 13px; }
 .day-badge { display: grid; width: 48px; height: 48px; flex: none; place-items: center; border: 1px solid color-mix(in srgb, var(--app-info) 22%, var(--app-border)); border-radius: 50%; background: color-mix(in srgb, var(--app-info) 9%, var(--app-bg-card)); color: var(--app-info); font-size: 10px; font-weight: 700; letter-spacing: -.02em; }
-.day-city { color: var(--app-info); font-size: 11px; font-weight: 600; }
-.day-date { color: var(--app-text-tertiary); font-size: 11px; font-variant-numeric: tabular-nums; }
-.itinerary-day > header strong { color: var(--app-text-primary); font-size: 14px; font-weight: 650; }
+.day-city { color: var(--app-info); font-size: 12px; font-weight: 600; }
+.day-date { color: var(--app-text-tertiary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.itinerary-day > header strong { color: var(--app-text-primary); font-size: 15px; font-weight: 650; }
 .itinerary-day ol { display: grid; gap: 13px; margin: 0; padding: 0 0 0 24px; list-style: none; }
 .itinerary-day li { position: relative; padding-left: 13px; }
 .itinerary-day li::before { position: absolute; top: 7px; left: 0; width: 5px; height: 5px; border-radius: 50%; background: var(--app-info); content: ""; }
 .item-heading { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; line-height: 1.55; }
-.item-heading strong { font-size: 12.5px; font-weight: 650; }
-.item-type { padding: 1px 6px; border-radius: 5px; background: var(--app-bg-hover); color: var(--app-text-secondary); font-size: 9.5px; }
-.item-notes { margin: 3px 0 0; color: var(--app-text-tertiary); font-size: 11px; line-height: 1.55; }
-.stop-desc { margin: 4px 0 0; color: var(--app-text-secondary); font-size: 11.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
-.stop-images { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 7px; max-width: 360px; }
-.stop-image-card { display: grid; min-width: 0; gap: 3px; }
-.stop-image { display: block; width: 100%; height: auto; aspect-ratio: 4 / 3; border-radius: 10px; background: var(--app-bg-hover); object-fit: cover; }
-.image-source { margin: 0; color: var(--app-text-tertiary); font-size: 9.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.item-heading strong { font-size: 13.5px; font-weight: 650; }
+.item-type { padding: 2px 8px; border-radius: 6px; background: var(--app-bg-hover); color: var(--app-text-secondary); font-size: 10.5px; font-weight: 550; line-height: 1.45; }
+.item-notes { margin: 4px 0 0; color: var(--app-text-tertiary); font-size: 12px; line-height: 1.6; }
+.stop-desc { margin: 5px 0 0; color: var(--app-text-secondary); font-size: 13px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+.stop-images { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 9px; max-width: 440px; }
+.stop-image-card { display: grid; min-width: 0; gap: 5px; }
+.stop-image { display: block; width: 100%; height: auto; aspect-ratio: 4 / 3; border-radius: 11px; background: var(--app-bg-hover); object-fit: cover; }
+.image-source { margin: 0; color: var(--app-text-tertiary); font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .image-source a { color: var(--app-link); text-decoration: none; }
-.image-source a:hover { text-decoration: underline; }
+.image-source a:hover, .image-source a:focus-visible { text-decoration: underline; }
+.image-preview-popover { position: fixed; z-index: 900; overflow: hidden; border: 1px solid var(--app-border); border-radius: 14px; background: var(--app-bg-card); box-shadow: var(--app-shadow-md); pointer-events: none; }
+.image-preview-popover img { display: block; width: 100%; height: 132px; background: var(--app-bg-hover); object-fit: cover; }
+.image-preview-copy { display: grid; gap: 3px; padding: 10px 12px 11px; }
+.image-preview-copy strong { overflow: hidden; color: var(--app-text-primary); font-size: 13px; font-weight: 650; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+.image-preview-copy span { color: var(--app-text-tertiary); font-size: 11px; line-height: 1.4; }
 @media (max-width: 560px) {
   .stop-images { max-width: none; }
 }
@@ -530,6 +642,11 @@ function imageSourceLabel(image: ItineraryImage): string {
 .hotel-view { overflow-y: auto; }
 .hotel-scroll { padding: 10px 18px 24px; }
 .hotel-scroll h2 { margin-bottom: 12px; }
+.result-group + .result-group { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--app-border-subtle); }
+.result-group-header { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.result-group-header strong { color: var(--app-text-primary); font-size: 14px; font-weight: 650; }
+.result-group-date { color: var(--app-text-secondary); font-size: 11.5px; }
+.result-group-header small { margin-left: auto; color: var(--app-text-tertiary); font-size: 11px; }
 .hotel-empty { padding: 30px 0; }
 @media (max-width: 860px) {
   .trip-detail-panel { position: fixed; z-index: 70; inset: 0; width: 100%; }

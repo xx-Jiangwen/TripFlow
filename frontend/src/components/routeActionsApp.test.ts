@@ -219,9 +219,9 @@ describe('route card actions in App', () => {
 
     document.querySelector<HTMLButtonElement>('button[aria-label="增加人数"]')!.click()
     await flush()
-    const roomSelect = document.querySelector<HTMLSelectElement>('.room-type-select')!
-    roomSelect.value = '双床房'
-    roomSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    const roomInput = document.querySelector<HTMLInputElement>('.room-type-input')!
+    roomInput.value = '双床房'
+    roomInput.dispatchEvent(new Event('input', { bubbles: true }))
     await flush()
     expect(document.querySelector('.party-summary')?.textContent).toBe('同行 2 人 · 1 间双床房')
     document.querySelector<HTMLButtonElement>('.party-confirm')!.click()
@@ -266,6 +266,66 @@ describe('route card actions in App', () => {
     expect(document.querySelector('.party-modal')).toBeNull()
   })
 
+  it('shows guide sources for the selected question option in the right panel', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const detail = conversationDetail({
+      pending_need_input: {
+        question: '每个城市各玩几天？',
+        options: [
+          '北京 5 天 · 上海 1 天 · 广州 3 天｜北京：慢逛五天；上海：一天走完；广州：三日路线',
+          '北京 4 天 · 上海 2 天 · 广州 3 天｜北京：经典集中；上海：两天打卡；广州：三日路线',
+        ],
+        slot: 'route_days_per_city',
+        input_type: 'text',
+        option_sources: [
+          [{
+            city: '北京',
+            reason: '慢逛五天',
+            snapshot_date: '2026-12-01',
+            notes: [{
+              title: '北京五日慢游笔记',
+              author: '作者甲',
+              url: 'https://example.test/guide-bj',
+              likes: 88,
+              excerpt: '慢逛胡同与公园',
+            }],
+          }],
+          [{
+            city: '上海',
+            reason: '两天打卡',
+            snapshot_date: '2026-12-01',
+            notes: [{
+              title: '上海两日经典路线',
+              author: '作者乙',
+              url: 'https://example.test/guide-sh',
+              likes: 42,
+              excerpt: '外滩与武康路',
+            }],
+          }],
+        ],
+      },
+    })
+    const fetchMock = baseFetch(chatBodies, detail, () => sseResponse([
+      { event: 'done', data: { reason: 'completed' } },
+    ]))
+
+    const target = await mountApp(fetchMock)
+    expect(target.querySelector('.question-dock [role="radio"]')).toBeTruthy()
+    const panel = target.querySelector('.option-source-panel')
+    expect(panel).toBeTruthy()
+    expect(panel!.textContent).toContain('北京五日慢游笔记')
+    expect(panel!.textContent).toContain('慢逛五天')
+    expect(panel!.textContent).not.toContain('上海两日经典路线')
+
+    const options = target.querySelectorAll<HTMLButtonElement>('.question-dock [role="radio"]')
+    options[1].click()
+    await flush()
+    const updated = target.querySelector('.option-source-panel')!
+    expect(updated.textContent).toContain('上海两日经典路线')
+    expect(updated.textContent).toContain('两天打卡')
+    expect(updated.textContent).not.toContain('北京五日慢游笔记')
+  })
+
   it('ignores route actions while a turn is busy', async () => {
     const chatBodies: Array<Record<string, unknown>> = []
     let releaseChat: ((value: Response) => void) | null = null
@@ -299,5 +359,68 @@ describe('route card actions in App', () => {
     await flush()
     expect(chatBodies).toHaveLength(1)
     expect(target.textContent).toContain('已按你选择的路线生成逐日行程。')
+  })
+
+  it('closes the pending question card from the close button', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    let deletes = 0
+    const detail = conversationDetail({
+      pending_need_input: {
+        question: '每个城市各玩几天？',
+        options: ['北京 5 天', '上海 2 天'],
+        slot: 'route_days_per_city',
+        input_type: 'text',
+      },
+    })
+    const fetchMock = baseFetch(chatBodies, detail, () => sseResponse([
+      { event: 'done', data: { reason: 'completed' } },
+    ]), () => { deletes += 1 })
+
+    const target = await mountApp(fetchMock)
+    expect(target.querySelector('.question-dock .decision-card')).toBeTruthy()
+    target.querySelector<HTMLButtonElement>('.decision-close')!.click()
+    await flush()
+
+    expect(target.querySelector('.question-dock .decision-card')).toBeNull()
+    expect(deletes).toBe(1)
+    expect(chatBodies).toHaveLength(0)
+  })
+
+  it('dismisses the question card with skip even while a turn is busy', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    let deletes = 0
+    let releaseChat: ((value: Response) => void) | null = null
+    const detail = conversationDetail({
+      pending_need_input: {
+        question: '每个城市各玩几天？',
+        options: ['北京 5 天', '上海 2 天'],
+        slot: 'route_days_per_city',
+        input_type: 'text',
+      },
+    })
+    const fetchMock = baseFetch(chatBodies, detail, () => new Promise<Response>((resolve) => {
+      releaseChat = resolve
+    }), () => { deletes += 1 })
+
+    const target = await mountApp(fetchMock)
+    expect(target.querySelector('.question-dock .decision-card')).toBeTruthy()
+    target.querySelector<HTMLButtonElement>('.choose-route')!.click()
+    await flush()
+    expect(chatBodies).toHaveLength(1)
+
+    target.querySelector<HTMLButtonElement>('.decision-skip')!.click()
+    await flush()
+
+    expect(target.querySelector('.question-dock .decision-card')).toBeNull()
+    expect(deletes).toBe(1)
+    expect(chatBodies).toHaveLength(1)
+
+    const release = releaseChat as ((value: Response) => void) | null
+    expect(release).not.toBeNull()
+    release!(sseResponse([
+      { event: 'session', data: { session_id: 'c-route' } },
+      { event: 'done', data: { reason: 'completed' } },
+    ]))
+    await flush()
   })
 })

@@ -234,6 +234,16 @@ const referenceTotal = computed<number | null>(() => {
 
 const journeySummary = computed(() => {
   const request = payload.value.request
+  const routes = payload.value.routes
+  if (routes.length === 1 && routes[0].order.length) {
+    const cities = [request.origin, ...routes[0].order].filter(Boolean)
+    if (request.returnToOrigin && request.origin) cities.push(request.origin)
+    return cities.length ? cities.join(' → ') : '路线待确认'
+  }
+  if (request.origin && request.destinations.length) {
+    const scope = request.returnToOrigin ? `${request.origin}往返` : `${request.origin}出发`
+    return `${scope} · ${request.destinations.join(' / ')}`
+  }
   const cities = [request.origin, ...request.destinations].filter(Boolean)
   if (request.returnToOrigin && request.origin && request.destinations.length) cities.push(request.origin)
   return cities.length ? cities.join(' → ') : '路线待确认'
@@ -411,9 +421,9 @@ function toggleRoute(index: number) {
 
 <template>
   <div class="route-compare">
-    <section class="trip-summary">
+    <section v-if="!anyPending" class="trip-summary">
       <div class="summary-copy">
-        <span class="eyebrow">行程摘要</span>
+        <span class="eyebrow">{{ payload.routes.length > 1 ? '行程范围' : '行程摘要' }}</span>
         <strong>{{ journeySummary }}</strong>
         <div class="summary-meta">
           <span>{{ dateRange(payload.request.startDate, payload.request.endDate) }}</span>
@@ -839,7 +849,8 @@ function toggleRoute(index: number) {
 .detail-heading { padding-bottom: 6px; }
 .detail-heading h5 { font-size: 11px; }
 .leg-list, .hotel-list, .note-list { margin: 0; padding: 0; list-style: none; }
-.leg-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: start; padding: 9px 0; border-top: 1px solid var(--app-border-subtle); }
+.leg-list { display: grid; gap: 7px; }
+.leg-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: start; padding: 9px; border: 1px solid var(--app-border-subtle); border-radius: var(--app-radius-lg); }
 .leg-row.issue { background: linear-gradient(90deg, color-mix(in srgb, var(--app-warning) 5%, transparent), transparent 70%); }
 .leg-row.pending { background: linear-gradient(90deg, color-mix(in srgb, var(--app-brand-soft) 45%, transparent), transparent 75%); }
 .leg-overview { min-width: 0; }

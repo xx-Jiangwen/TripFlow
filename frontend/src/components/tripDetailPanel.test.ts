@@ -583,4 +583,181 @@ describe('TripDetailPanel', () => {
     expect(root.querySelectorAll('.stop-image')).toHaveLength(0)
     expect(root.querySelectorAll('.stop-image-card')).toHaveLength(2)
   })
+
+  it('renders item type tags in Chinese and hides unknown English types', () => {
+    const artifact: Artifact = {
+      id: 'trip-types',
+      renderer: 'itinerary',
+      title: '交通与景点',
+      provenance: { plugin: 'trip_planner' },
+      data: {
+        days: [{
+          city: '北京',
+          theme: '市内移动',
+          items: [
+            { time: '09:00', name: '地铁', type: 'transport' },
+            { time: '10:00', name: '故宫', type: 'poi' },
+            { time: '12:00', name: '午餐', type: 'meal' },
+            { time: '13:00', name: '未知类型', type: 'mystery-kind' },
+          ],
+        }],
+      },
+    }
+    const root = mount({ artifact })
+
+    expect(Array.from(root.querySelectorAll('.item-type')).map((tag) => tag.textContent))
+      .toEqual(['交通', '景点', '餐饮'])
+    expect(root.innerHTML).not.toContain('transport')
+    expect(root.innerHTML).not.toContain('mystery-kind')
+  })
+
+  it('groups flights by route leg and date in the flights tab', async () => {
+    const flight = (
+      origin: string,
+      dest: string,
+      date: string,
+      airline: string,
+      price: number,
+    ) => ({
+      airline,
+      depart: '08:00',
+      arrive: '10:00',
+      duration_min: 120,
+      price_cny: price,
+      origin,
+      dest,
+      date,
+      link: 'https://example.test/flight',
+    })
+    const root = mount({
+      flights: [
+        {
+          ...flight('成都', '北京', '2026-12-23', '中国国航 CA1234', 760),
+          fromCity: '成都',
+          toCity: '北京',
+        },
+        {
+          ...flight('成都', '北京', '2026-12-23', '四川航空 3U8888', 820),
+          fromCity: '成都',
+          toCity: '北京',
+        },
+        {
+          ...flight('北京', '上海', '2026-12-26', '中国国航 CA5678', 980),
+          fromCity: '北京',
+          toCity: '上海',
+        },
+      ],
+    })
+
+    buttonByText(root, '机票').click()
+    await nextTick()
+
+    expect(root.querySelector('#trip-panel-flights h2')?.textContent).toBe('3 个航班可查看')
+    const groups = Array.from(root.querySelectorAll('.flight-group'))
+    expect(groups).toHaveLength(2)
+    expect(groups.map((group) => group.querySelector('.result-group-header strong')?.textContent))
+      .toEqual(['成都 → 北京', '北京 → 上海'])
+    expect(groups.map((group) => group.querySelector('.result-group-date')?.textContent))
+      .toEqual(['12-23', '12-26'])
+    expect(groups.map((group) => group.querySelector('.result-group-header small')?.textContent))
+      .toEqual(['2 个航班', '1 个航班'])
+    expect(root.querySelectorAll('.flight-row')).toHaveLength(3)
+  })
+
+  it('groups hotels by normalized city and stay dates in the hotels tab', async () => {
+    const root = mount({
+      hotels: [
+        {
+          name: '广州塔酒店',
+          city: '广州市',
+          checkin: '2026-12-22',
+          checkout: '2026-12-25',
+          tags: [],
+        },
+        {
+          name: '珠江酒店',
+          city: '广州',
+          checkin: '2026-12-22',
+          checkout: '2026-12-25',
+          tags: [],
+        },
+        {
+          name: '外滩酒店',
+          city: '上海市',
+          checkin: '2026-12-25',
+          checkout: '2026-12-27',
+          tags: [],
+        },
+      ],
+    })
+
+    buttonByText(root, '酒店').click()
+    await nextTick()
+
+    expect(root.querySelector('#trip-panel-hotels h2')?.textContent).toBe('3 家酒店可探索')
+    const groups = Array.from(root.querySelectorAll('.hotel-group'))
+    expect(groups).toHaveLength(2)
+    expect(groups.map((group) => group.querySelector('.result-group-header strong')?.textContent))
+      .toEqual(['广州', '上海'])
+    expect(groups.map((group) => group.querySelector('.result-group-date')?.textContent))
+      .toEqual(['2026-12-22 至 2026-12-25', '2026-12-25 至 2026-12-27'])
+    expect(groups.map((group) => group.querySelector('.result-group-header small')?.textContent))
+      .toEqual(['2 家酒店', '1 家酒店'])
+    expect(root.querySelectorAll('.hotel-row')).toHaveLength(3)
+  })
+
+  it('shows a teleported image preview on source link hover and hides it on leave', async () => {
+    const artifact: Artifact = {
+      id: 'trip-preview',
+      renderer: 'itinerary',
+      title: '图片预览',
+      provenance: { plugin: 'trip_planner' },
+      data: {
+        days: [{
+          city: '北京',
+          theme: '皇城',
+          items: [{
+            time: '09:00',
+            name: '北海公园',
+            type: 'poi',
+            images: [{
+              url: '/api/knowledge/xhs-image?path=beihai.webp',
+              alt: '北海公园白塔',
+              source: '小红书《北海公园攻略》',
+              source_url: 'https://www.xiaohongshu.com/explore/beihai',
+            }],
+          }],
+        }],
+      },
+    }
+    const root = mount({ artifact })
+    const link = root.querySelector<HTMLAnchorElement>('.image-source a')!
+    expect(link).toBeTruthy()
+    expect(document.querySelector('.image-preview-popover')).toBeNull()
+
+    link.dispatchEvent(new Event('mouseenter'))
+    await nextTick()
+
+    const popover = document.querySelector<HTMLElement>('.image-preview-popover')
+    expect(popover).toBeTruthy()
+    expect(popover!.getAttribute('role')).toBe('tooltip')
+    const image = popover!.querySelector<HTMLImageElement>('img')
+    expect(image?.getAttribute('src')).toBe('/api/knowledge/xhs-image?path=beihai.webp')
+    expect(image?.getAttribute('alt')).toBe('北海公园白塔')
+    expect(popover!.querySelector('.image-preview-copy strong')?.textContent).toBe('北海公园白塔')
+    expect(popover!.querySelector('.image-preview-copy span')?.textContent)
+      .toBe('点击查看图片和详情')
+    expect(link.getAttribute('href')).toBe('https://www.xiaohongshu.com/explore/beihai')
+
+    link.dispatchEvent(new Event('mouseleave'))
+    await nextTick()
+    expect(document.querySelector('.image-preview-popover')).toBeNull()
+
+    link.dispatchEvent(new Event('focus'))
+    await nextTick()
+    expect(document.querySelector('.image-preview-popover')).toBeTruthy()
+    root.querySelector<HTMLElement>('.itinerary-scroll')!.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(document.querySelector('.image-preview-popover')).toBeNull()
+  })
 })

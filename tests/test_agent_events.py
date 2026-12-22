@@ -105,3 +105,72 @@ def test_party_need_input_normalizes_travelers_and_room_type():
         "question": "想怎么玩？",
         "input_type": "text",
     }
+
+
+def test_text_need_input_keeps_sanitized_option_sources():
+    normalized = normalize_need_input({
+        "question": "每个城市各玩几天？",
+        "options": ["北京 5 天｜慢逛"],
+        "field": "route_days_per_city",
+        "input_type": "text",
+        "travelers": 2,
+        "option_sources": [[
+            {
+                "city": "北京",
+                "reason": "慢逛五天",
+                "snapshot_date": "2026-12-01",
+                "notes": [
+                    {
+                        "title": "北京笔记",
+                        "author": "作者甲",
+                        "url": "javascript:alert(1)",
+                        "likes": 12,
+                        "excerpt": "摘要",
+                    },
+                    {
+                        "title": "无链接笔记",
+                        "author": "",
+                        "url": "https://example.test/bj",
+                        "likes": True,
+                        "excerpt": "",
+                    },
+                ],
+            },
+            {"city": "上海", "reason": "", "notes": []},
+        ], []],
+    })
+    assert normalized == {
+        "question": "每个城市各玩几天？",
+        "options": ["北京 5 天｜慢逛"],
+        "field": "route_days_per_city",
+        "input_type": "text",
+        "option_sources": [[
+            {
+                "city": "北京",
+                "reason": "慢逛五天",
+                "snapshot_date": "2026-12-01",
+                "notes": [
+                    {
+                        "title": "北京笔记",
+                        "author": "作者甲",
+                        "url": "",
+                        "likes": 12,
+                        "excerpt": "摘要",
+                    },
+                    {
+                        "title": "无链接笔记",
+                        "author": "",
+                        "url": "https://example.test/bj",
+                        "likes": 0,
+                        "excerpt": "",
+                    },
+                ],
+            },
+        ], []],
+    }
+    party = normalize_need_input({
+        "question": "确认同行人数和房型",
+        "input_type": "party",
+        "option_sources": [[{"city": "北京", "notes": [{"title": "x"}]}]],
+    })
+    assert "option_sources" not in party

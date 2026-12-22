@@ -6,6 +6,8 @@ import {
   type ChatState,
   type ConversationDetail,
   type NeedInputType,
+  type OptionSourceGroup,
+  type OptionSourceNote,
   type PausedTask,
   type ToolStep,
 } from '../types/chat'
@@ -14,6 +16,43 @@ let sequence = 0
 function itemId(prefix: string): string {
   sequence += 1
   return `${prefix}-${Date.now()}-${sequence}`
+}
+
+export function parseOptionSources(value: unknown): OptionSourceGroup[][] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const options = value.map((rawOption) => {
+    if (!Array.isArray(rawOption)) return []
+    const groups: OptionSourceGroup[] = []
+    for (const rawGroup of rawOption) {
+      if (!rawGroup || typeof rawGroup !== 'object' || Array.isArray(rawGroup)) continue
+      const group = rawGroup as Record<string, unknown>
+      const notes: OptionSourceNote[] = []
+      if (Array.isArray(group.notes)) {
+        for (const rawNote of group.notes) {
+          if (!rawNote || typeof rawNote !== 'object' || Array.isArray(rawNote)) continue
+          const note = rawNote as Record<string, unknown>
+          const title = typeof note.title === 'string' ? note.title.trim() : ''
+          const author = typeof note.author === 'string' ? note.author.trim() : ''
+          const url = typeof note.url === 'string' ? note.url.trim() : ''
+          const excerpt = typeof note.excerpt === 'string' ? note.excerpt.trim() : ''
+          const likes = typeof note.likes === 'number' && Number.isFinite(note.likes)
+            ? note.likes
+            : null
+          if (!title && !author && !url && !excerpt) continue
+          notes.push({ title, author, url, likes, excerpt })
+        }
+      }
+      if (!notes.length) continue
+      groups.push({
+        city: typeof group.city === 'string' ? group.city.trim() : '',
+        reason: typeof group.reason === 'string' ? group.reason.trim() : '',
+        snapshotDate: typeof group.snapshot_date === 'string' ? group.snapshot_date.trim() : '',
+        notes,
+      })
+    }
+    return groups
+  })
+  return options.some((groups) => groups.length) ? options : undefined
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -310,7 +349,8 @@ export function reduceChatEvent(
       next = { ...next, feed: dedupeArtifactCards(next.feed) }
       break
     }
-    case 'need_input':
+    case 'need_input': {
+      const optionSources = parseOptionSources(data.option_sources)
       next = {
         ...next,
         feed: [
@@ -325,10 +365,12 @@ export function reduceChatEvent(
             min: typeof data.min === 'string' ? data.min : undefined,
             max: typeof data.max === 'string' ? data.max : undefined,
             ...partyFields(data),
+            ...(optionSources ? { optionSources } : {}),
           },
         ],
       }
       break
+    }
     case 'memory_applied': {
       const entries = Array.isArray(payload) ? payload : []
       const feed = [...state.feed]
@@ -582,6 +624,8 @@ export function hydrateConversation(detail: ConversationDetail): ChatState {
     }
   }
   if (detail.pending_need_input) {
+    const pendingRaw = detail.pending_need_input as Record<string, unknown>
+    const optionSources = parseOptionSources(pendingRaw.option_sources)
     feed.push({
       id: itemId('need-input'),
       kind: 'need_input',
@@ -591,7 +635,8 @@ export function hydrateConversation(detail: ConversationDetail): ChatState {
       inputType: needInputType(detail.pending_need_input.input_type),
       min: detail.pending_need_input.min,
       max: detail.pending_need_input.max,
-      ...partyFields(detail.pending_need_input as Record<string, unknown>),
+      ...partyFields(pendingRaw),
+      ...(optionSources ? { optionSources } : {}),
     })
   }
   if (detail.pending_confirm) {

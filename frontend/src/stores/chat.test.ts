@@ -540,6 +540,40 @@ describe('conversation hydration', () => {
       maxTravelers: 9,
     })
 
+    const sourced = reduceChatEvent(emptyChatState(), 'need_input', {
+      question: '每个城市各玩几天？',
+      options: ['北京 5 天 · 上海 1 天 · 广州 3 天｜依据'],
+      field: 'route_days_per_city',
+      input_type: 'text',
+      option_sources: [[{
+        city: '北京',
+        reason: '慢逛五天',
+        snapshot_date: '2026-12-01',
+        notes: [{
+          title: '北京笔记',
+          author: '作者甲',
+          url: 'https://example.test/bj',
+          likes: 12,
+          excerpt: '摘要',
+        }],
+      }]],
+    })
+    expect(sourced.feed[0]).toMatchObject({
+      kind: 'need_input',
+      optionSources: [[{
+        city: '北京',
+        reason: '慢逛五天',
+        snapshotDate: '2026-12-01',
+        notes: [{
+          title: '北京笔记',
+          author: '作者甲',
+          url: 'https://example.test/bj',
+          likes: 12,
+          excerpt: '摘要',
+        }],
+      }]],
+    })
+
     const customParty = reduceChatEvent(emptyChatState(), 'need_input', {
       question: '确认同行人数和房型',
       options: [],
@@ -556,6 +590,34 @@ describe('conversation hydration', () => {
       travelers: 2,
       roomType: '亲子房',
       maxTravelers: 9,
+    })
+
+    const hydratedSourced = hydrateConversation({
+      id: 'c-sources',
+      title: '天数依据',
+      messages: [],
+      topics: [],
+      pending_need_input: {
+        question: '每个城市各玩几天？',
+        options: ['北京 5 天 · 上海 1 天 · 广州 3 天｜依据'],
+        slot: 'route_days_per_city',
+        input_type: 'text',
+        option_sources: [[{
+          city: '北京',
+          reason: '慢逛五天',
+          snapshot_date: '2026-12-01',
+          notes: [{ title: '北京笔记', author: '作者甲', url: '', likes: 3, excerpt: '' }],
+        }]],
+      },
+    })
+    expect(hydratedSourced.feed.find((item) => item.kind === 'need_input')).toMatchObject({
+      kind: 'need_input',
+      optionSources: [[{
+        city: '北京',
+        reason: '慢逛五天',
+        snapshotDate: '2026-12-01',
+        notes: [{ title: '北京笔记', author: '作者甲', url: '', likes: 3, excerpt: '' }],
+      }]],
     })
   })
 

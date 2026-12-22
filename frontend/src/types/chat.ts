@@ -30,6 +30,21 @@ export interface Artifact {
   turn_index?: number
 }
 
+export interface OptionSourceNote {
+  title: string
+  author: string
+  url: string
+  likes: number | null
+  excerpt: string
+}
+
+export interface OptionSourceGroup {
+  city: string
+  reason: string
+  snapshotDate: string
+  notes: OptionSourceNote[]
+}
+
 export interface PausedTask {
   task_id: string
   origin_text: string
@@ -83,6 +98,7 @@ export type ChatItem =
       travelers?: number
       roomType?: string
       maxTravelers?: number
+      optionSources?: OptionSourceGroup[][]
     }
   | {
       id: string
@@ -157,6 +173,7 @@ export interface ConversationDetail {
     travelers?: number
     room_type?: string
     max_travelers?: number
+    option_sources?: unknown
   } | null
   pending_confirm?: {
     plugin: string

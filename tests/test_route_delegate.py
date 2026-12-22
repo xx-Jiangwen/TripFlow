@@ -808,6 +808,22 @@ async def test_guide_backed_split_is_the_first_option_and_is_not_written_to_the_
         "北京 4 天 · 上海 3 天 · 广州 3 天｜"
         "按城市均分，多出的 1 天给第一个城市",
     ]
+    sources = need["option_sources"]
+    assert len(sources) == len(need["options"])
+    assert [group["city"] for group in sources[0]] == ["北京", "上海", "广州"]
+    assert [group["reason"] for group in sources[0]] == [
+        "故宫和长城集中", "适合多留一天", "美食与街巷丰富",
+    ]
+    assert sources[0][0]["snapshot_date"] == "2026-10-01"
+    assert sources[0][0]["notes"] == [{
+        "title": "北京路线笔记",
+        "author": "测试作者",
+        "url": "https://example.com/北京",
+        "likes": 12,
+        "excerpt": "笔记摘要",
+    }]
+    assert sources[1] == []
+    assert sources[2] == []
     assert len(split_llm.calls) == 1
     assert split_llm.calls[0]["disable_thinking"] is True
     assert split_llm.calls[0]["response_format"] == {"type": "json_object"}

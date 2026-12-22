@@ -139,7 +139,8 @@ describe('DecisionCard inside MessageList', () => {
 
   it('renders in the dock and submits an option once', async () => {
     const onAnswer = vi.fn()
-    const root = mountQuestion(question(), { onAnswer })
+    const onSelectOption = vi.fn()
+    const root = mountQuestion(question(), { onAnswer, onSelectOption })
     const card = root.querySelector('.question-dock > .docked-question-card')
     expect(card).toBeTruthy()
     expect(root.querySelector('.composer')).toBeNull()
@@ -147,6 +148,7 @@ describe('DecisionCard inside MessageList', () => {
     const options = root.querySelectorAll<HTMLButtonElement>('[role="radio"]')
     options[1].click()
     await nextTick()
+    expect(onSelectOption).toHaveBeenCalledWith(1)
     expect(onAnswer).not.toHaveBeenCalled()
 
     const submit = root.querySelector<HTMLButtonElement>('.decision-submit')!

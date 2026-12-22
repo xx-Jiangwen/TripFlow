@@ -29,12 +29,23 @@ function buttonByLabel(label: string): HTMLButtonElement {
   return button
 }
 
-function selectRoomType(value: string): HTMLSelectElement {
-  const select = document.querySelector<HTMLSelectElement>('.room-type-select')
-  if (!select) throw new Error('找不到房型下拉框')
-  select.value = value
-  select.dispatchEvent(new Event('change', { bubbles: true }))
-  return select
+function roomTypeInput(): HTMLInputElement {
+  const input = document.querySelector<HTMLInputElement>('.room-type-input')
+  if (!input) throw new Error('找不到房型输入框')
+  return input
+}
+
+function typeRoomType(value: string) {
+  const input = roomTypeInput()
+  input.value = value
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+function roomTypeOption(label: string): HTMLButtonElement {
+  const button = Array.from(document.querySelectorAll<HTMLButtonElement>('.room-type-option'))
+    .find((item) => item.textContent?.trim() === label)
+  if (!button) throw new Error(`找不到房型选项：${label}`)
+  return button
 }
 
 afterEach(() => {
@@ -44,7 +55,7 @@ afterEach(() => {
 })
 
 describe('PartyConfirmModal', () => {
-  it('renders as a modal dialog, bounds travelers, selects a room type from the dropdown, and emits the confirmation summary', async () => {
+  it('renders as a modal dialog, bounds travelers, combines typing with a room type dropdown, and emits the confirmation summary', async () => {
     const onAnswer = vi.fn()
     const onDismiss = vi.fn()
     mountModal(
@@ -69,11 +80,18 @@ describe('PartyConfirmModal', () => {
     expect(document.querySelector('.party-summary')?.textContent).toBe('同行 1 人 · 1 间大床房')
     expect(buttonByLabel('减少人数').disabled).toBe(true)
 
-    const select = document.querySelector<HTMLSelectElement>('.room-type-select')!
-    expect(select.value).toBe('大床房')
-    expect(Array.from(select.options).map((option) => option.textContent?.trim()))
-      .toEqual(['大床房', '双床房', '家庭房', '三人间', '套房', '其他（自行输入）'])
-    expect(document.querySelector('.room-type-custom')).toBeNull()
+    const input = roomTypeInput()
+    expect(input.value).toBe('大床房')
+    expect(input.getAttribute('role')).toBe('combobox')
+    expect(document.querySelector('.room-type-options')).toBeNull()
+
+    input.dispatchEvent(new Event('focus'))
+    await nextTick()
+    expect(document.querySelector('.room-type-options')).toBeTruthy()
+    expect(Array.from(document.querySelectorAll('.room-type-option')).map(
+      (option) => option.textContent?.trim(),
+    )).toEqual(['大床房', '双床房', '家庭房', '三人间', '套房'])
+    expect(roomTypeOption('大床房').getAttribute('aria-selected')).toBe('true')
 
     for (let index = 0; index < 12; index += 1) {
       buttonByLabel('增加人数').click()
@@ -84,9 +102,10 @@ describe('PartyConfirmModal', () => {
     expect(buttonByLabel('减少人数').disabled).toBe(false)
     expect(document.querySelector('.party-summary')?.textContent).toBe('同行 9 人 · 5 间大床房')
 
-    selectRoomType('双床房')
+    roomTypeOption('双床房').click()
     await nextTick()
-    expect(document.querySelector<HTMLSelectElement>('.room-type-select')!.value).toBe('双床房')
+    expect(roomTypeInput().value).toBe('双床房')
+    expect(document.querySelector('.room-type-options')).toBeNull()
     expect(document.querySelector('.party-summary')?.textContent).toBe('同行 9 人 · 5 间双床房')
 
     document.querySelector<HTMLButtonElement>('.party-confirm')!.click()
@@ -96,7 +115,7 @@ describe('PartyConfirmModal', () => {
     expect(onDismiss).not.toHaveBeenCalled()
   })
 
-  it('allows entering a custom room type and prefills unknown initial room types', async () => {
+  it('accepts typed custom room types directly and prefills unknown initial room types', async () => {
     const onAnswer = vi.fn()
     mountModal(
       {
@@ -111,16 +130,14 @@ describe('PartyConfirmModal', () => {
     )
     await nextTick()
 
-    selectRoomType('__custom__')
+    typeRoomType('')
     await nextTick()
-    const input = document.querySelector<HTMLInputElement>('.room-type-custom')
-    expect(input).toBeTruthy()
     expect(document.querySelector('.party-summary')?.textContent).toBe('同行 2 人 · 1 间')
     expect(document.querySelector<HTMLButtonElement>('.party-confirm')!.disabled).toBe(true)
 
-    input!.value = '亲子房'
-    input!.dispatchEvent(new Event('input', { bubbles: true }))
+    typeRoomType('亲子房')
     await nextTick()
+    expect(roomTypeInput().value).toBe('亲子房')
     expect(document.querySelector('.party-summary')?.textContent).toBe('同行 2 人 · 1 间亲子房')
     expect(document.querySelector<HTMLButtonElement>('.party-confirm')!.disabled).toBe(false)
 
@@ -138,8 +155,7 @@ describe('PartyConfirmModal', () => {
       maxTravelers: 9,
     })
     await nextTick()
-    expect(document.querySelector<HTMLSelectElement>('.room-type-select')!.value).toBe('__custom__')
-    expect(document.querySelector<HTMLInputElement>('.room-type-custom')!.value).toBe('榻榻米房')
+    expect(roomTypeInput().value).toBe('榻榻米房')
     expect(document.querySelector('.party-summary')?.textContent).toBe('同行 2 人 · 1 间榻榻米房')
   })
 
@@ -161,7 +177,7 @@ describe('PartyConfirmModal', () => {
     expect(document.querySelector('.party-feedback')?.textContent)
       .toBe('没认出人数和房型，请重新选择')
     expect(document.querySelector('.party-value')?.textContent).toBe('2 人')
-    expect(document.querySelector<HTMLSelectElement>('.room-type-select')!.value).toBe('双床房')
+    expect(roomTypeInput().value).toBe('双床房')
     expect(document.querySelector('.party-summary')?.textContent).toBe('同行 2 人 · 1 间双床房')
 
     document.querySelector<HTMLButtonElement>('.party-cancel')!.click()
@@ -195,7 +211,8 @@ describe('PartyConfirmModal', () => {
 
     expect(buttonByLabel('减少人数').disabled).toBe(true)
     expect(buttonByLabel('增加人数').disabled).toBe(true)
-    expect(document.querySelector<HTMLSelectElement>('.room-type-select')!.disabled).toBe(true)
+    expect(roomTypeInput().disabled).toBe(true)
+    expect(document.querySelector<HTMLButtonElement>('.room-type-toggle')!.disabled).toBe(true)
     expect(document.querySelector<HTMLButtonElement>('.party-cancel')!.disabled).toBe(true)
     expect(document.querySelector<HTMLButtonElement>('.party-confirm')!.disabled).toBe(true)
 

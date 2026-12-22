@@ -36,6 +36,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   answer: [value: string]
   dismiss: []
+  'select-option': [index: number | null]
 }>()
 
 function recommendedSelection(): number | null {
@@ -96,6 +97,7 @@ const canSubmit = computed(() => {
 function choose(index: number) {
   answerText.value = ''
   selectedIndex.value = index
+  emit('select-option', index)
 }
 
 function onAnswerInput(event: Event) {
@@ -107,8 +109,10 @@ function onAnswerInput(event: Event) {
     rangeStart.value = ''
     rangeEnd.value = ''
     datePickerOpen.value = false
+    emit('select-option', null)
   } else {
     selectedIndex.value = recommendedSelection()
+    emit('select-option', selectedIndex.value)
   }
 }
 

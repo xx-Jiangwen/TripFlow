@@ -87,7 +87,7 @@ from .route_plan import (
     route_digest,
     with_route_feedback,
 )
-from .route_split import suggest_splits
+from .route_split import build_option_sources, suggest_splits
 from .route_tools import (
     classify,
     flight_args,
@@ -2688,7 +2688,11 @@ class AgentRunner:
                         city,
                         type(exc).__name__,
                     )
-                guide_rows.append({"city": city, "guides": rows})
+                guide_rows.append({
+                    "city": city,
+                    "guides": rows,
+                    "snapshot_date": str(data.get("snapshot_date") or ""),
+                })
 
         guides_available = any(row.get("guides") for row in guide_rows)
         llm = self.subagent_llms.get("route_planner") or self.llm
@@ -2698,6 +2702,7 @@ class AgentRunner:
             logger.info("[route] split suggestions unavailable; using deterministic plans")
 
         options: list[str] = []
+        option_sources: list[list[dict[str, Any]]] = []
         seen: set[tuple[int, ...]] = set()
 
         def add_option(
@@ -2718,12 +2723,16 @@ class AgentRunner:
                 ),
                 guide_note="" if guides_available else "未参考攻略",
             ))
+            option_sources.append(build_option_sources(cities, reasons, guide_rows))
 
         for suggested_days, reasons in suggestions or []:
             add_option(suggested_days, reasons)
         for split in proposals:
             add_option(split, None)
-        return question.model_copy(update={"options": options})
+        update: dict[str, Any] = {"options": options}
+        if any(option_sources):
+            update["option_sources"] = option_sources
+        return question.model_copy(update=update)
 
     async def _run_route_planner(
         self,
@@ -2887,6 +2896,8 @@ class AgentRunner:
                 "field": f"route_{question.kind}",
                 "input_type": question.input_type,
             }
+            if question.option_sources:
+                need_input["option_sources"] = question.option_sources
             if question.input_type in {"date", "date_range"}:
                 need_input.update({"min": question.min, "max": question.max})
             elif question.input_type == "party":

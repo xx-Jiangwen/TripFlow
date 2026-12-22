@@ -170,6 +170,7 @@ class Question(BaseModel):
     input_type: Literal["text", "date", "date_range", "party"] = "text"
     min: str | None = None
     max: str | None = None
+    option_sources: list[list[dict[str, Any]]] | None = None
 
 
 @dataclass(frozen=True)

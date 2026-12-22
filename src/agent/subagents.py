@@ -21,6 +21,7 @@ class NeedInput(BaseModel):
     room_type: str | None = Field(default=None, max_length=20)
     max_travelers: int | None = Field(default=None, ge=1, le=9)
     room_types: list[str] = Field(default_factory=list)
+    option_sources: list[list[dict[str, Any]]] | None = None
 
 
 class SubAgentReport(BaseModel):
