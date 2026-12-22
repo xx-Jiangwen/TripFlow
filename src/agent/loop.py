@@ -77,12 +77,14 @@ from .route_plan import (
     build_candidates,
     check_date_answer,
     draft_end_date,
+    invalid_date_token_feedback,
     next_question,
     parse_answer as parse_route_answer,
     propose_splits,
     query_plan,
     rank,
     route_digest,
+    with_route_feedback,
 )
 from .route_split import suggest_splits
 from .route_tools import (
@@ -1387,6 +1389,7 @@ class AgentRunner:
         payload["pending_legs"] = []
         payload["pending_hotel_keys"] = []
         payload["date_error"] = None
+        payload["answer_error"] = None
         refresh_keys = [
             list(item) for item in answer.get("refresh_keys", [])
             if isinstance(item, (list, tuple))
@@ -1408,6 +1411,8 @@ class AgentRunner:
     def _route_date_retry_feedback(
         draft: RouteDraft,
         answer_to: Any,
+        text: str = "",
+        today: date | None = None,
     ) -> str | None:
         if not isinstance(answer_to, str) or not answer_to:
             return None
@@ -1415,6 +1420,32 @@ class AgentRunner:
         target = answer_to.removeprefix("route_")
         if target != pending:
             return None
+        if pending in {"date_range", "start_date", "end_date"}:
+            invalid = invalid_date_token_feedback(text, today or _route_today({}))
+            if invalid:
+                return invalid
+        if pending == "origin" or pending in {"destinations", "too_many"}:
+            role = "出发地" if pending == "origin" else "目的地"
+            parsed = parse_route(text)
+            raw = text.strip()
+            if pending == "origin":
+                raw = re.sub(r"^(?:我)?(?:从|由|在)?", "", raw)
+                raw = re.sub(r"(?:出发|走|吧|呢|啊|的)+$", "", raw).strip()
+            else:
+                raw = re.sub(r"^(?:我)?(?:想)?(?:去|到|往|目的地(?:是)?)?", "", raw)
+                raw = re.sub(r"(?:吧|呢|啊|玩|旅游|旅行)+$", "", raw).strip()
+            if (
+                raw
+                and raw not in parsed.mentioned
+                and raw.endswith("市")
+                and re.fullmatch(r"[\u4e00-\u9fff]{2,12}", raw)
+            ):
+                return f"暂不支持「{raw}」作为{role}，请换一个城市"
+            if pending == "origin":
+                return "没认出出发城市，请直接输入城市名"
+            if parsed.mentioned:
+                return "没认出目的地，请直接输入城市名"
+            return "没认出目的地城市，请直接输入城市名"
         return {
             "date_range": (
                 "没认出出发和返程日期，请按「1月10日出发，1月15日返程」"
@@ -1422,6 +1453,16 @@ class AgentRunner:
             ),
             "start_date": "没认出出发日期，请按「1月10日」输入或用日历选择",
             "end_date": "没认出返程日期，请按「1月15日」输入或用日历选择",
+            "days_total": "没认出要玩几天，请直接告诉我天数，例如「5 天」",
+            "too_few_days": "没认出要玩几天，请直接告诉我天数，例如「5 天」",
+            "days_per_city": (
+                "没认出每个城市各玩几天，请点上面的选项，"
+                "或按「北京 3 天｜上海 2 天」输入"
+            ),
+            "days_mismatch": "没认出要按几天分配，请点上面的选项",
+            "leg": "没认出这条要怎么处理，请点上面的选项",
+            "hotel": "没认出这条要怎么处理，请点上面的选项",
+            "preferences": "没认出这个偏好，请点上面的选项或直接输入想法",
         }.get(pending)
 
     async def _route_resume_call(
@@ -1437,22 +1478,39 @@ class AgentRunner:
             await self._save_route_draft(context, None)
             return None
         text = str(context.get("user_text") or "")
+        today = _route_today(context)
+        context.pop("route_answer_feedback", None)
         answer = parse_route_answer(draft, text, _route_today(context))
         if answer is None:
-            checked = check_date_answer(draft, text, _route_today(context))
+            checked = check_date_answer(draft, text, today)
             feedback = checked.feedback if checked is not None else None
+            error_field = "date_error"
             if feedback is None:
                 feedback = self._route_date_retry_feedback(
                     draft,
                     context.get("answer_to"),
+                    text,
+                    today,
+                )
+                pending = (draft.pending or "").removeprefix("route_")
+                error_field = (
+                    "date_error"
+                    if pending in {"date_range", "start_date", "end_date"}
+                    else "answer_error"
                 )
             if feedback:
-                retry = draft.model_validate(draft.model_copy(update={
+                updates: dict[str, Any] = {
                     "pending": None,
-                    "date_error": feedback,
+                    "date_error": None,
+                    "answer_error": None,
                     **((checked.partial if checked is not None else None) or {}),
-                }).model_dump(mode="json"))
+                }
+                updates[error_field] = feedback
+                retry = draft.model_validate(
+                    draft.model_copy(update=updates).model_dump(mode="json")
+                )
                 context["route_draft"] = retry.model_dump(mode="json")
+                context["route_answer_feedback"] = feedback
                 return {
                     "id": f"host_route_resume_{uuid.uuid4().hex[:12]}",
                     "name": "delegate_route_planner",
@@ -2670,6 +2728,7 @@ class AgentRunner:
         cfg = AgentConfig.load("route_planner")
         emitted: list[ev.AgentEvent] = []
         today = _route_today(context)
+        answer_feedback = str(context.pop("route_answer_feedback", "") or "").strip()
         steps: list[dict[str, Any]] = [
             {"step": 0, "name": "确认行程", "desc": "正在确认行程", "status": "active"},
             {"step": 1, "name": "查询机票", "desc": "等待查询", "status": "pending"},
@@ -2811,6 +2870,8 @@ class AgentRunner:
             out = self._delegate_outcome(report)
             out.duration_ms = _elapsed_ms(started)
             out.extra["route_draft"] = draft.model_dump(mode="json")
+            if answer_feedback:
+                out.extra["answer_feedback"] = answer_feedback
             await self._save_route_draft(context, draft)
             return out, emitted
 
@@ -3292,14 +3353,14 @@ class AgentRunner:
                         "稍后重试｜只重查缺失的航段",
                         "先看已有结果｜不再询问",
                     ])
-                    question = Question(
+                    question = with_route_feedback(Question(
                         kind="leg",
                         question=(
                             f"有 {len(keys)} 个航段没查到"
                             f"（原因：{'、'.join(reasons)}），要怎么处理？"
                         ),
                         options=options,
-                    )
+                    ), draft)
             elif keys and not draft.many_legs_asked and len(draft.asked_legs) < 3:
                 key = next(
                     (item for item in keys if item not in draft.asked_legs),
@@ -3345,7 +3406,10 @@ class AgentRunner:
                     draft.pending = "leg"
                     draft.pending_leg = key
                     draft.pending_legs = [key]
-                    question = Question(kind="leg", question=prompt, options=options)
+                    question = with_route_feedback(
+                        Question(kind="leg", question=prompt, options=options),
+                        draft,
+                    )
 
             if question is None and missing_stays and not draft.hotel_question_asked:
                 hotel_keys = [list(key) for key in missing_stays]
@@ -3355,14 +3419,14 @@ class AgentRunner:
                 draft.pending_leg = None
                 draft.pending_legs = []
                 draft.pending_hotel_keys = hotel_keys
-                question = Question(
+                question = with_route_feedback(Question(
                     kind="hotel",
                     question=f"有 {len(cities)} 个城市的酒店没查到，要怎么处理？",
                     options=[
                         "稍后重试｜只重查缺失的酒店",
                         "先看已有结果｜不再询问",
                     ],
-                )
+                ), draft)
         if question is None:
             draft.pending = None
             draft.pending_leg = None
@@ -3491,6 +3555,8 @@ class AgentRunner:
         out.content = digest
         out.extra["artifact_already_emitted"] = True
         out.extra["route_draft"] = draft.model_dump(mode="json")
+        if answer_feedback:
+            out.extra["answer_feedback"] = answer_feedback
         await self._save_route_draft(context, draft)
         emitted.append((
             ev.ARTIFACT,
@@ -3857,6 +3923,25 @@ class AgentRunner:
             context["planner_resume"] = bool(isinstance(snapshot, dict) and snapshot)
             context["planner_snapshot"] = snapshot if isinstance(snapshot, dict) else None
             context["planner_resume_note"] = resume_task.get("note")
+        intent_context = context.get("intent")
+        if (
+            self.mount == "main"
+            and agent_name == "main"
+            and isinstance(intent_context, dict)
+            and intent_context.get("kind") == "answer_rejected"
+        ):
+            trace = intent_context.get("trace")
+            trace = trace if isinstance(trace, dict) else {}
+            reply = str(trace.get("reply") or "没看懂这个回答，请按原问题再答一次。")
+            need_input = trace.get("need_input")
+            if isinstance(need_input, dict):
+                recorder.assistant(reply)
+                if emit_text:
+                    yield ev.TEXT_DELTA, {"agent": "host", "delta": reply}
+                yield ev.NEED_INPUT, ev.normalize_need_input(need_input)
+                if emit_done:
+                    yield ev.DONE, {"reason": "need_input"}
+                return
         if self.mount == "main" and agent_name == "main":
             self._call_state.artifacts.clear()
             self._call_state.artifact_content.clear()
@@ -4013,6 +4098,7 @@ class AgentRunner:
         sem = asyncio.Semaphore(max(1, cfg.max_parallel_tool_calls))
         self._artifact_ids: list[str] = []
         immediate: tuple[str, dict[str, Any]] | None = None
+        pending_feedback = ""
         guide_empty_answer = False
         stop_after_batch = False
 
@@ -4022,7 +4108,7 @@ class AgentRunner:
             assistant_text: str = "",
         ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
             """Normalize, execute, record, and stream one batch of tool calls."""
-            nonlocal immediate, reason, guide_empty_answer, stop_after_batch
+            nonlocal immediate, pending_feedback, reason, guide_empty_answer, stop_after_batch
             normalized: list[dict[str, str]] = []
             signatures: set[tuple[str, str]] = set()
             for raw in calls:
@@ -4220,6 +4306,9 @@ class AgentRunner:
                 outcome, _, _ = results[c["id"]]
                 need = outcome.extra.get("need_input")
                 if need:
+                    feedback = str(outcome.extra.get("answer_feedback") or "").strip()
+                    if feedback:
+                        pending_feedback = feedback.rstrip("。") + "。"
                     immediate = (ev.NEED_INPUT, ev.normalize_need_input(need))
                     reason = "need_input"
                     break
@@ -4374,6 +4463,13 @@ class AgentRunner:
             yield ev.TEXT_DELTA, {"agent": "host", "delta": notice}
 
         if immediate is not None:
+            if pending_feedback:
+                recorder.assistant(pending_feedback)
+                if emit_text:
+                    yield ev.TEXT_DELTA, {
+                        "agent": "host",
+                        "delta": pending_feedback,
+                    }
             yield immediate
 
         if not guide_empty_answer:

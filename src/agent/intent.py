@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 
 IntentKind = Literal[
     "answer_pending",
+    "answer_rejected",
     "continue",
     "switch_topic",
     "new_topic",

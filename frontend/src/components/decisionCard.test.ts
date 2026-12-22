@@ -92,10 +92,15 @@ describe('DecisionCard inside MessageList', () => {
     const submit = card.querySelector<HTMLElement>('.decision-submit')!
     const cardStyles = decisionCardSource.match(/\.decision-card\s*\{([^}]*)\}/)?.[1] || ''
     const optionStyles = decisionCardSource.match(/\.decision-options\s*\{([^}]*)\}/)?.[1] || ''
+    const answerFocusStyles = decisionCardSource.match(
+      /\.answer-row input:focus,\s*\.answer-row input:focus-visible\s*\{([^}]*)\}/,
+    )?.[1] || ''
     expect(cardStyles).toContain('display: flex')
     expect(cardStyles).toContain('max-height: var(--card-max-h, none)')
     expect(optionStyles).toContain('min-height: 0')
     expect(optionStyles).toContain('overflow-y: auto')
+    expect(answerFocusStyles).toContain('outline: 0')
+    expect(answerFocusStyles).toContain('box-shadow: none')
     expect(optionsArea.contains(header)).toBe(false)
     expect(optionsArea.contains(submit)).toBe(false)
   })

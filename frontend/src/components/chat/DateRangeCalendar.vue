@@ -242,27 +242,36 @@ onBeforeUnmount(() => {
           <span v-for="weekday in WEEKDAYS" :key="weekday">{{ weekday }}</span>
         </div>
         <div class="calendar-days">
-          <button
+          <template
             v-for="cell in cellsFor(month)"
             :key="cell.iso"
-            type="button"
-            class="calendar-day"
-            :class="{
-              outside: !cell.inMonth,
-              today: cell.today,
-              selected: isSelected(cell.iso),
-              'range-start': mode === 'range' && selectionStart === cell.iso,
-              'range-end': mode === 'range' && selectionEnd === cell.iso,
-              'in-range': isInRange(cell.iso),
-            }"
-            :data-date="cell.iso"
-            :aria-label="cell.iso"
-            :aria-pressed="isSelected(cell.iso)"
-            :disabled="cell.disabled"
-            @click="choose(cell.iso)"
           >
-            {{ cell.day }}
-          </button>
+            <span
+              v-if="!compact && !cell.inMonth"
+              class="calendar-day placeholder"
+              aria-hidden="true"
+            />
+            <button
+              v-else
+              type="button"
+              class="calendar-day"
+              :class="{
+                outside: !cell.inMonth,
+                today: cell.today,
+                selected: isSelected(cell.iso),
+                'range-start': mode === 'range' && selectionStart === cell.iso,
+                'range-end': mode === 'range' && selectionEnd === cell.iso,
+                'in-range': isInRange(cell.iso),
+              }"
+              :data-date="cell.iso"
+              :aria-label="cell.iso"
+              :aria-pressed="isSelected(cell.iso)"
+              :disabled="cell.disabled"
+              @click="choose(cell.iso)"
+            >
+              {{ cell.day }}
+            </button>
+          </template>
         </div>
       </section>
     </div>
@@ -361,12 +370,16 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
 }
 
-.calendar-day:hover:not(:disabled) {
+.calendar-day:hover:not(:disabled):not(.selected) {
   background: var(--app-bg-hover);
 }
 
 .calendar-day.outside {
   color: var(--app-text-tertiary);
+}
+
+.calendar-day.placeholder {
+  pointer-events: none;
 }
 
 .calendar-day.today:not(.selected) {

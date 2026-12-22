@@ -3,6 +3,7 @@
 import { createApp, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import DateRangeCalendar from './chat/DateRangeCalendar.vue'
+import dateRangeCalendarSource from './chat/DateRangeCalendar.vue?raw'
 
 const mounted: Array<ReturnType<typeof createApp>> = []
 
@@ -41,12 +42,31 @@ afterEach(() => {
 })
 
 describe('DateRangeCalendar', () => {
+  it('keeps selected dates dark on hover while ordinary in-range dates keep hover feedback', () => {
+    const hoverRule = dateRangeCalendarSource.match(
+      /\.calendar-day:hover:not\(:disabled\):not\(\.selected\)\s*\{([^}]*)\}/,
+    )?.[1] || ''
+    const selectedRule = dateRangeCalendarSource.match(
+      /\.calendar-day\.selected\s*\{([^}]*)\}/,
+    )?.[1] || ''
+
+    expect(hoverRule).toContain('background: var(--app-bg-hover)')
+    expect(selectedRule).toContain('background: var(--app-bg-strong)')
+    expect(selectedRule).toContain('color: var(--app-text-inverse)')
+    expect(dateRangeCalendarSource).not.toContain(
+      '.calendar-day:hover:not(:disabled) {',
+    )
+    expect(dateRangeCalendarSource).toContain(
+      '.calendar-day.in-range:not(.selected)',
+    )
+  })
+
   it('shows two adjacent months, navigates one month at a time, and disables out-of-bounds dates', async () => {
     const root = mount({
       mode: 'single',
       modelValue: '',
       min: '2030-01-15',
-      max: '2030-03-02',
+      max: '2030-02-20',
     })
 
     expect(Array.from(root.querySelectorAll('.month-headings span')).map(
@@ -56,14 +76,15 @@ describe('DateRangeCalendar', () => {
     expect(root.querySelector('.date-range-calendar')?.classList.contains('compact')).toBe(false)
     expect(dateButton(root, '2030-01-14').disabled).toBe(true)
     expect(dateButton(root, '2030-01-15').disabled).toBe(false)
-    expect(dateButton(root, '2030-03-02').disabled).toBe(false)
-    expect(dateButton(root, '2030-03-03').disabled).toBe(true)
+    expect(dateButton(root, '2030-02-20').disabled).toBe(false)
+    expect(dateButton(root, '2030-02-21').disabled).toBe(true)
 
     root.querySelector<HTMLButtonElement>('button[aria-label="下一月"]')!.click()
     await nextTick()
     expect(Array.from(root.querySelectorAll('.month-headings span')).map(
       (item) => item.textContent,
     )).toEqual(['2030年2月', '2030年3月'])
+    expect(dateButton(root, '2030-02-21').disabled).toBe(true)
   })
 
   it('uses the measured width to show two months at 520px and one month at 400px', async () => {
@@ -86,6 +107,73 @@ describe('DateRangeCalendar', () => {
     await setClientWidth(narrow, 400)
     expect(narrow.querySelector('.date-range-calendar')?.classList.contains('compact')).toBe(true)
     expect(narrow.querySelectorAll('.calendar-month')).toHaveLength(1)
+  })
+
+  it('renders adjacent-month cells as inert placeholders in two-month mode', () => {
+    const root = mount({
+      mode: 'range',
+      modelValue: { start: '2026-12-23', end: '2026-12-31' },
+      min: '2026-12-01',
+      max: '2027-01-31',
+    })
+    const panels = Array.from(root.querySelectorAll<HTMLElement>('.calendar-month'))
+    const dates = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-date]'))
+      .map((button) => button.dataset.date!)
+
+    expect(panels).toHaveLength(2)
+    expect(new Set(dates).size).toBe(dates.length)
+    expect(panels[0].querySelector('[data-date="2026-12-31"]')).toBeTruthy()
+    expect(panels[1].querySelector('[data-date="2026-12-31"]')).toBeNull()
+    expect(panels[0].querySelector('[data-date="2027-01-01"]')).toBeNull()
+    expect(panels[1].querySelector('[data-date="2027-01-01"]')).toBeTruthy()
+
+    for (const panel of panels) {
+      expect(panel.querySelectorAll('.calendar-days > .calendar-day')).toHaveLength(42)
+    }
+    const placeholders = Array.from(
+      root.querySelectorAll<HTMLElement>('.calendar-day.placeholder'),
+    )
+    expect(placeholders.length).toBeGreaterThan(0)
+    for (const placeholder of placeholders) {
+      expect(placeholder.tagName).toBe('SPAN')
+      expect(placeholder.textContent).toBe('')
+      expect(placeholder.hasAttribute('data-date')).toBe(false)
+      expect(placeholder.getAttribute('aria-hidden')).toBe('true')
+      expect(placeholder.classList.contains('outside')).toBe(false)
+      expect(placeholder.classList.contains('selected')).toBe(false)
+      expect(placeholder.classList.contains('in-range')).toBe(false)
+      expect(placeholder.classList.contains('today')).toBe(false)
+    }
+
+    const selected = Array.from(
+      root.querySelectorAll<HTMLElement>('.calendar-day.selected'),
+    )
+    expect(selected.map((cell) => cell.dataset.date)).toEqual([
+      '2026-12-23',
+      '2026-12-31',
+    ])
+    expect(selected.every((cell) => panels[0].contains(cell))).toBe(true)
+    expect(panels[1].querySelectorAll('.selected, .in-range')).toHaveLength(0)
+  })
+
+  it('keeps adjacent-month overflow dates clickable in single-month mode', async () => {
+    const onUpdate = vi.fn()
+    const root = mount({
+      mode: 'single',
+      modelValue: '',
+      min: '2030-01-10',
+      max: '2030-03-02',
+    }, { 'onUpdate:modelValue': onUpdate })
+    await setClientWidth(root, 400)
+    const overflow = dateButton(root, '2030-02-01')
+
+    expect(root.querySelectorAll('.calendar-month')).toHaveLength(1)
+    expect(root.querySelector('.calendar-day.placeholder')).toBeNull()
+    expect(overflow.classList.contains('outside')).toBe(true)
+    expect(overflow.disabled).toBe(false)
+    overflow.click()
+    await nextTick()
+    expect(onUpdate).toHaveBeenCalledWith('2030-02-01')
   })
 
   it('selects a range in order, highlights the middle, and restarts on an earlier date', async () => {

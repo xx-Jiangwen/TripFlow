@@ -488,12 +488,103 @@ def test_bad_end_date_and_incomplete_range_are_rejected():
     )
     assert parse_answer(range_draft, "2026-10-01", TODAY) is None
     assert check_date_answer(range_draft, "2026-10-01", TODAY).feedback == (
-        "请同时提供出发和返程日期"
+        "只认出了出发日期 10月1日，还缺返程日期"
     )
     assert parse_answer(range_draft, "明天到再看时间", TODAY) is None
     assert check_date_answer(range_draft, "明天到再看时间", TODAY).feedback == (
-        "请同时提供出发和返程日期"
+        "只认出了出发日期 10月1日，还缺返程日期"
     )
+
+
+@pytest.mark.parametrize(
+    ("pending", "text", "expected"),
+    [
+        (
+            "date_range",
+            "12月22号出发 32号回来",
+            "「32号」不是有效日期，请重新输入",
+        ),
+        ("date_range", "2月30日出发 3月2日回来", "「2月30日」不是有效日期，请重新输入"),
+        ("start_date", "32号", "「32号」不是有效日期，请重新输入"),
+        ("end_date", "2026-02-30", "「2026-02-30」不是有效日期，请重新输入"),
+    ],
+)
+def test_invalid_date_tokens_are_named_in_feedback(pending, text, expected):
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海"],
+        start_date=date(2026, 10, 5) if pending == "end_date" else None,
+        pending=pending,
+    )
+
+    assert parse_answer(draft, text, TODAY) is None
+    assert check_date_answer(draft, text, TODAY).feedback == expected
+
+
+def test_single_return_date_identifies_the_missing_departure_date():
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海"],
+        pending="date_range",
+    )
+
+    assert check_date_answer(
+        draft,
+        "还没想好出发，明天回",
+        TODAY,
+    ).feedback == "只认出了返程日期 10月1日，还缺出发日期"
+
+
+@pytest.mark.parametrize(
+    ("draft", "kind", "feedback"),
+    [
+        (
+            RouteDraft(answer_error="没认出出发城市，请直接输入城市名"),
+            "origin",
+            "没认出出发城市，请直接输入城市名",
+        ),
+        (
+            RouteDraft(
+                origin="成都",
+                answer_error="没认出目的地城市，请直接输入城市名",
+            ),
+            "destinations",
+            "没认出目的地城市，请直接输入城市名",
+        ),
+        (
+            RouteDraft(
+                origin="成都",
+                destinations=["北京"],
+                days_total=5,
+                start_date=date(2026, 10, 1),
+                preferences="经典景点",
+                answer_error="没认出每个城市各玩几天，请点上面的选项",
+            ),
+            "days_per_city",
+            "没认出每个城市各玩几天，请点上面的选项",
+        ),
+        (
+            RouteDraft(
+                origin="成都",
+                destinations=["北京"],
+                days_total=5,
+                start_date=date(2026, 10, 1),
+                preferences="经典景点",
+                days_per_city=[3],
+                answer_error="没认出要按几天分配，请点上面的选项",
+            ),
+            "days_mismatch",
+            "没认出要按几天分配，请点上面的选项",
+        ),
+    ],
+)
+def test_answer_error_is_shown_on_the_same_non_date_question(draft, kind, feedback):
+    question = next_question(draft, TODAY)
+
+    assert question is not None
+    assert question.kind == kind
+    assert question.question.endswith(feedback + "。")
+    assert "请重新选择" not in question.question
 
 
 @pytest.mark.parametrize(

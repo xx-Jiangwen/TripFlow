@@ -247,6 +247,169 @@ async def test_pending_date_short_answer_is_rule_only_and_template_rewritten(tri
     assert await store.get_pending_need_input(user, first.conversation_id) is None
 
 
+async def _seed_pending_question(
+    trip_pool,
+    user: str,
+    pending: dict,
+):
+    store = MySQLConversationStore(trip_pool)
+    first = await store.begin_turn(user, None, "先帮我记一下")
+    topic = await store.create_topic(
+        user, first.conversation_id, turn_index=first.turn_index,
+        title="旅行准备", destination="成都",
+    )
+    await store.finish_turn(
+        user, first.conversation_id, first.turn_index,
+        [{"role": "assistant", "content": "请补充信息", "tool_calls": None}],
+        topic_id=topic["topic_id"], trip_id=topic["trip_id"],
+    )
+    await store.set_pending_need_input(
+        user, first.conversation_id, pending, turn_index=first.turn_index,
+    )
+    return store, first.conversation_id
+
+
+@pytest.mark.asyncio
+async def test_generic_answer_rejected_keeps_pending_and_supplies_date_bounds(
+    trip_pool,
+):
+    user = "resolver-reject-date-range"
+    pending = {
+        "slot": "date_range",
+        "question": "哪段时间出发？",
+        "options": [],
+        "input_type": "date",
+    }
+    store, cid = await _seed_pending_question(trip_pool, user, pending)
+    message = "32号"
+    second = await store.begin_turn(user, cid, message)
+    model = ScriptedLLM([])
+    from src.agent.store import turn_index_context
+
+    with turn_index_context(second.turn_index):
+        resolved = await TurnResolver(store, model).resolve(
+            user, cid, message=message, turn_index=second.turn_index,
+            history=second.history, answer_to="date_range",
+        )
+
+    context = await store.resolver_context(user, cid)
+    assert resolved.intent.kind == "answer_rejected"
+    assert model.calls == []
+    assert resolved.intent.trace["reply"] == "「32号」不是有效日期，请重新输入。"
+    from src.agent import events as ev
+
+    assert ev.normalize_need_input(
+        resolved.intent.trace["need_input"],
+    ) == resolved.intent.trace["need_input"]
+    assert resolved.intent.trace["need_input"] == {
+        "question": "哪段时间出发？",
+        "options": [],
+        "field": "date_range",
+        "input_type": "date_range",
+        "min": context.conversation_date.isoformat(),
+        "max": (context.conversation_date + timedelta(days=365)).isoformat(),
+    }
+    assert await store.get_pending_need_input(user, cid) == pending
+
+
+@pytest.mark.asyncio
+async def test_generic_answer_rejected_distinguishes_past_date_from_unrecognized(
+    trip_pool,
+):
+    user = "resolver-reject-past-date"
+    store, cid = await _seed_pending_question(trip_pool, user, {
+        "slot": "start_date",
+        "question": "哪天出发？",
+        "options": [],
+        "input_type": "date",
+    })
+    message = "2020-01-01"
+    second = await store.begin_turn(user, cid, message)
+    model = ScriptedLLM([])
+    from src.agent.store import turn_index_context
+
+    with turn_index_context(second.turn_index):
+        resolved = await TurnResolver(store, model).resolve(
+            user, cid, message=message, turn_index=second.turn_index,
+            history=second.history, answer_to="start_date",
+        )
+
+    assert resolved.intent.kind == "answer_rejected"
+    assert resolved.intent.trace["reply"] == "这个日期已经过了，请换一个今天之后的日期。"
+    assert await store.get_pending_need_input(user, cid) is not None
+
+
+@pytest.mark.asyncio
+async def test_generic_answer_rejected_text_slot_has_no_date_bounds(trip_pool):
+    user = "resolver-reject-members"
+    store, cid = await _seed_pending_question(trip_pool, user, {
+        "slot": "members",
+        "question": "几个人同行？",
+        "options": [],
+        "input_type": "text",
+    })
+    message = "很多人"
+    second = await store.begin_turn(user, cid, message)
+    model = ScriptedLLM([])
+    from src.agent.store import turn_index_context
+
+    with turn_index_context(second.turn_index):
+        resolved = await TurnResolver(store, model).resolve(
+            user, cid, message=message, turn_index=second.turn_index,
+            history=second.history, answer_to="members",
+        )
+
+    assert resolved.intent.kind == "answer_rejected"
+    assert resolved.intent.trace["reply"] == (
+        "没看懂这个回答，请按「几个人同行？」再答一次。"
+    )
+    assert resolved.intent.trace["need_input"] == {
+        "question": "几个人同行？",
+        "options": [],
+        "field": "members",
+        "input_type": "text",
+    }
+    assert await store.get_pending_need_input(user, cid) is not None
+
+
+@pytest.mark.asyncio
+async def test_parseable_or_mismatched_answer_to_uses_existing_resolver_path(trip_pool):
+    user = "resolver-reject-controls"
+    store, cid = await _seed_pending_question(trip_pool, user, {
+        "slot": "start_date",
+        "question": "哪天出发？",
+        "options": [],
+        "input_type": "date",
+    })
+    second = await store.begin_turn(user, cid, "明天")
+    from src.agent.store import turn_index_context
+
+    with turn_index_context(second.turn_index):
+        accepted = await TurnResolver(store, ScriptedLLM([])).resolve(
+            user, cid, message="明天", turn_index=second.turn_index,
+            history=second.history, answer_to="start_date",
+        )
+    assert accepted.intent.kind == "answer_pending"
+    assert await store.get_pending_need_input(user, cid) is None
+
+    other_user = "resolver-reject-mismatch"
+    other_store, other_cid = await _seed_pending_question(trip_pool, other_user, {
+        "slot": "start_date",
+        "question": "哪天出发？",
+        "options": [],
+        "input_type": "date",
+    })
+    third = await other_store.begin_turn(other_user, other_cid, "32号")
+    model = ScriptedLLM([_resolver_json("continue", rewritten="32号")])
+    with turn_index_context(third.turn_index):
+        mismatched = await TurnResolver(other_store, model).resolve(
+            other_user, other_cid, message="32号", turn_index=third.turn_index,
+            history=third.history, answer_to="members",
+        )
+    assert mismatched.intent.kind != "answer_rejected"
+    assert len(model.calls) == 1
+
+
 @pytest.mark.asyncio
 async def test_multi_topic_ambiguity_pauses_and_choice_keeps_tokyo_state(api_pool):
     trip_pool = api_pool

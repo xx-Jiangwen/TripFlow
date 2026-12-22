@@ -82,6 +82,7 @@ class RouteDraft(BaseModel):
     hotel_question_asked: bool = False
     suppress_missing_questions: bool = False
     date_error: str | None = None
+    answer_error: str | None = None
     notes: list[str] = Field(default_factory=list)
 
     @field_validator("origin", mode="before")
@@ -305,6 +306,22 @@ _DATE_TOKEN = re.compile(
 _DATE_RANGE_SEPARATOR = re.compile(
     r"\s*(?:到|至|~|～|—|–|(?<!\d)-(?!\d))\s*"
 )
+_DATE_LIKE_TOKEN = re.compile(
+    r"(?<!\d)(?:"
+    r"20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}"
+    r"|(?:20\d{2}\s*年\s*)?\d{1,2}\s*月\s*\d{1,2}\s*[日号]"
+    r"|\d{1,2}\s*[日号]"
+    r")(?!\d)"
+)
+
+
+def invalid_date_token_feedback(text: str, today: date) -> str | None:
+    """Name the first syntactically date-like token that cannot be a date."""
+    for match in _DATE_LIKE_TOKEN.finditer(text or ""):
+        token = re.sub(r"\s+", "", match.group(0))
+        if parse_date_value(token, today) is None:
+            return f"「{token}」不是有效日期，请重新输入"
+    return None
 
 
 def _yearless_date(month: int, day: int, today: date) -> date | None:
@@ -379,6 +396,31 @@ def _parse_date_range_answer(text: str, today: date) -> list[date]:
     return parsed
 
 
+def _single_date_range_feedback(
+    text: str,
+    parsed_date: date,
+    today: date,
+) -> str:
+    role = "start"
+    for segment in re.split(r"[，,、；;\s]+", text or ""):
+        if parse_date_value(segment, today) != parsed_date:
+            continue
+        if any(token in segment for token in ("回", "返")) and not any(
+            token in segment for token in ("出发", "启程", "去程")
+        ):
+            role = "end"
+        break
+    if role == "end":
+        return (
+            f"只认出了返程日期 {parsed_date.month}月{parsed_date.day}日，"
+            "还缺出发日期"
+        )
+    return (
+        f"只认出了出发日期 {parsed_date.month}月{parsed_date.day}日，"
+        "还缺返程日期"
+    )
+
+
 def _date_question(
     kind: str,
     question: str,
@@ -394,16 +436,22 @@ def _date_question(
 
 
 def _with_date_feedback(question: Question, draft: RouteDraft) -> Question:
-    if not draft.date_error:
+    feedback = draft.answer_error or draft.date_error
+    if not feedback:
         return question
-    feedback = draft.date_error.strip().rstrip("。")
-    if question.kind == "too_few_days":
+    feedback = feedback.strip().rstrip("。")
+    if question.kind == "too_few_days" and draft.date_error and not draft.answer_error:
         text = f"{feedback}。{question.question}"
-    elif feedback.endswith((
+    elif any(marker in feedback for marker in (
         "输入或用日历选择",
         "重新输入",
         "重新选择",
         "重试",
+        "请直接输入",
+        "请换一个城市",
+        "请直接告诉",
+        "请点上面的选项",
+        "或按「",
     )):
         text = f"{question.question}{feedback}。"
     else:
@@ -411,75 +459,78 @@ def _with_date_feedback(question: Question, draft: RouteDraft) -> Question:
     return question.model_copy(update={"question": text})
 
 
+def with_route_feedback(question: Question, draft: RouteDraft) -> Question:
+    return _with_date_feedback(question, draft)
+
+
 def next_question(draft: RouteDraft, today: date) -> Question | None:
     """Return the first missing or invalid route constraint in fixed priority order."""
+    def ask(question: Question) -> Question:
+        return _with_date_feedback(question, draft)
+
     if not draft.origin:
-        return Question(kind="origin", question="从哪里出发？")
+        return ask(Question(kind="origin", question="从哪里出发？"))
     destinations = draft.destinations or []
     if not destinations:
-        return Question(kind="destinations", question="想去哪些城市？")
+        return ask(Question(kind="destinations", question="想去哪些城市？"))
     if len(destinations) > 3:
-        return Question(
+        return ask(Question(
             kind="too_many",
             question="这次先比较哪 3 个城市？（目前最多比较 3 个）",
-        )
+        ))
     total = draft.days_total
     valid_total = total if total is not None and 1 <= total <= 30 else None
     valid_start = draft.start_date is not None and draft.start_date >= today
     if not valid_start:
         if valid_total is None:
-            return _with_date_feedback(
+            return ask(
                 _date_question(
                     "date_range",
                     "哪天出发、哪天返程？",
                     today,
                 ),
-                draft,
             )
-        return _with_date_feedback(
+        return ask(
             _date_question("start_date", "哪天出发？", today),
-            draft,
         )
     if valid_total is None:
-        return _with_date_feedback(
+        return ask(
             _date_question("end_date", "哪天返程？", today),
-            draft,
         )
     if valid_total < len(destinations):
-        return _with_date_feedback(
+        return ask(
             Question(
                 kind="too_few_days",
                 question=f"只有 {valid_total} 天，不够每个城市至少 1 天，要玩几天？",
             ),
-            draft,
         )
     if not (draft.preferences or "").strip():
-        return Question(
+        return ask(Question(
             kind="preferences",
             question="这次更想怎么玩？",
             options=list(PREFERENCE_OPTIONS),
             input_type="text",
-        )
+        ))
     if draft.days_per_city is None:
         options = [
             _split_option(destinations, split)
             for split in propose_splits(destinations, valid_total)
         ]
-        return Question(
+        return ask(Question(
             kind="days_per_city",
             question="每个城市各玩几天？",
             options=options,
-        )
+        ))
     allocated = sum(draft.days_per_city)
     if allocated != valid_total:
-        return Question(
+        return ask(Question(
             kind="days_mismatch",
             question=f"加起来是 {allocated} 天，和你说的 {valid_total} 天不一致，按哪个？",
             options=[
                 f"按 {valid_total} 天｜请重新分配",
                 f"按 {allocated} 天｜把总天数改成 {allocated} 天",
             ],
-        )
+        ))
     return None
 
 
@@ -525,6 +576,17 @@ def check_date_answer(
     """Validate a pending date answer without applying it to the draft."""
     kind = (draft.pending or "").removeprefix("route_")
     raw = (text or "").strip()
+    if kind in {"start_date", "end_date", "date_range"}:
+        invalid = invalid_date_token_feedback(raw, today)
+        if invalid:
+            return DateAnswerCheck(feedback=invalid)
+    if kind == "start_date":
+        start = parse_date_value(raw, today)
+        if start is None:
+            return None
+        if start < today:
+            return DateAnswerCheck(feedback="出发日期不能早于今天")
+        return DateAnswerCheck(answer={"start_date": start})
     if kind == "end_date":
         end = parse_date_value(raw, today)
         start = draft.start_date
@@ -540,7 +602,9 @@ def check_date_answer(
         parsed = _parse_date_range_answer(raw, today)
         if len(parsed) < 2:
             if len(parsed) == 1:
-                return DateAnswerCheck(feedback="请同时提供出发和返程日期")
+                return DateAnswerCheck(feedback=_single_date_range_feedback(
+                    raw, parsed[0], today,
+                ))
             return None
         checked = _validate_date_pair(
             parsed[0],
@@ -635,8 +699,8 @@ def parse_answer(draft: RouteDraft, text: str, today: date) -> dict[str, Any] | 
         number = parse_day_number(raw)
         return {"days_total": number} if number is not None else None
     if kind == "start_date":
-        parsed = parse_date_value(raw, today)
-        return {"start_date": parsed} if parsed and parsed >= today else None
+        checked = check_date_answer(draft, raw, today)
+        return checked.answer if checked is not None else None
     if kind in {"end_date", "date_range"}:
         checked = check_date_answer(draft, raw, today)
         return checked.answer if checked is not None else None
