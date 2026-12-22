@@ -18,13 +18,16 @@ import copy
 import json
 import logging
 import time
+import uuid
 from contextlib import aclosing
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from functools import partial
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from src.plugin_host.auth import AuthStore
 from src.plugin_host.outcome import Artifact, ToolStatus, failure
@@ -48,6 +51,8 @@ from src.trips.router import get_principal
 from . import events as ev
 from .actions import save_itinerary_artifact
 from .loop import AgentConfig, AgentRunner, build_system_prompt
+from .route_itinerary import resolve_plan
+from .route_plan import RouteDraft, reprice_route_artifact
 from .intent import TurnIntent
 from .provenance import constraints_fingerprint
 from .resolver import ResolverConfig, TurnResolution, TurnResolver
@@ -165,6 +170,185 @@ class ResumeAction(BaseModel):
     discard: bool = False
 
 
+class PartyEditAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    artifact_id: str = Field(min_length=1, max_length=128)
+    travelers: int = Field(ge=1, le=9)
+    room_type: Literal["大床房", "双床房"]
+
+
+class RouteChoiceAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    artifact_id: str = Field(min_length=1, max_length=128)
+    route_index: int = Field(ge=0, le=20)
+
+
+class ArtifactRendererMismatch(TripError):
+    code = "artifact_renderer_mismatch"
+    http_status = 409
+
+
+class PartyUpdateInvalid(TripError):
+    code = "party_update_invalid"
+    http_status = 422
+
+
+class RouteChoiceInvalid(TripError):
+    code = "route_choice_invalid"
+    http_status = 422
+
+
+def _agent_today() -> date:
+    return datetime.now(ZoneInfo("Asia/Shanghai")).date()
+
+
+def _action_city(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    city = value.strip()
+    if city.endswith("市"):
+        city = city[:-1].strip()
+    return city
+
+
+def _prepare_route_choice(
+    data: Any,
+    route_index: int,
+    today: date,
+) -> dict[str, Any]:
+    """Build deterministic multi-city planner constraints from a route card."""
+    if not isinstance(data, dict):
+        raise RouteChoiceInvalid("路线卡片数据不完整")
+    request = data.get("request")
+    routes = data.get("routes")
+    if not isinstance(request, dict):
+        raise RouteChoiceInvalid("路线卡片缺少行程参数")
+    if not isinstance(routes, list) or not (0 <= route_index < len(routes)):
+        raise RouteChoiceInvalid("所选路线方案不存在")
+    route = routes[route_index]
+    if not isinstance(route, dict):
+        raise RouteChoiceInvalid("所选路线方案格式不正确")
+
+    raw_destinations = request.get("destinations")
+    if not isinstance(raw_destinations, list) or not raw_destinations:
+        raise RouteChoiceInvalid("路线卡片缺少目的地列表")
+    destinations: list[str] = []
+    for raw_city in raw_destinations:
+        city = _action_city(raw_city)
+        if not city:
+            raise RouteChoiceInvalid("路线卡片的目的地列表不合法")
+        if city in destinations:
+            raise RouteChoiceInvalid("路线卡片的目的地列表有重复城市")
+        destinations.append(city)
+
+    raw_order = route.get("order")
+    if not isinstance(raw_order, list) or not raw_order:
+        raise RouteChoiceInvalid("所选路线方案缺少游玩顺序")
+    order: list[str] = []
+    for raw_city in raw_order:
+        city = _action_city(raw_city)
+        if not city:
+            raise RouteChoiceInvalid("所选路线方案的游玩顺序不合法")
+        if city in order:
+            raise RouteChoiceInvalid("所选路线方案的游玩顺序有重复城市")
+        order.append(city)
+    if set(order) != set(destinations) or len(order) != len(destinations):
+        raise RouteChoiceInvalid("所选路线方案的游玩顺序与目的地不一致")
+
+    raw_days = request.get("days_per_city")
+    days_by_city: dict[str, int] = {}
+    if isinstance(raw_days, dict):
+        for raw_city, raw_value in raw_days.items():
+            city = _action_city(raw_city)
+            if not city:
+                raise RouteChoiceInvalid("路线卡片的每城天数不合法")
+            if type(raw_value) is not int or raw_value < 1:
+                raise RouteChoiceInvalid(f"每城天数必须是正整数（{city}）")
+            if city in days_by_city:
+                raise RouteChoiceInvalid(f"每城天数有重复城市：{city}")
+            days_by_city[city] = raw_value
+    elif isinstance(raw_days, list):
+        if len(raw_days) != len(destinations):
+            raise RouteChoiceInvalid("路线卡片的每城天数与目的地数量不一致")
+        for city, raw_value in zip(destinations, raw_days, strict=True):
+            if type(raw_value) is not int or raw_value < 1:
+                raise RouteChoiceInvalid(f"每城天数必须是正整数（{city}）")
+            days_by_city[city] = raw_value
+    else:
+        raise RouteChoiceInvalid("路线卡片缺少每城天数")
+    if set(days_by_city) != set(destinations) or set(days_by_city) != set(order):
+        raise RouteChoiceInvalid("路线卡片的每城天数与路线不匹配")
+
+    raw_start = request.get("start_date")
+    if not isinstance(raw_start, str) or not raw_start.strip():
+        raise RouteChoiceInvalid("路线卡片缺少出发日期")
+    try:
+        start = date.fromisoformat(raw_start.strip())
+    except ValueError:
+        raise RouteChoiceInvalid("路线卡片的出发日期格式不正确") from None
+    raw_total = request.get("days_total")
+    if type(raw_total) is not int or raw_total < 1:
+        raise RouteChoiceInvalid("路线卡片的总天数不合法")
+    end = (start + timedelta(days=raw_total - 1)).isoformat()
+
+    raw_travelers = request.get("travelers")
+    travelers = 1 if raw_travelers is None else raw_travelers
+    raw_return = request.get("return_to_origin", True)
+    if raw_return is None:
+        raw_return = True
+    preferences = request.get("preferences")
+    if preferences is not None and not isinstance(preferences, str):
+        raise RouteChoiceInvalid("路线卡片的偏好格式不正确")
+    origin = request.get("origin")
+    if origin is not None and not isinstance(origin, str):
+        raise RouteChoiceInvalid("路线卡片的出发地格式不正确")
+    room_type = request.get("room_type")
+    if room_type not in ("大床房", "双床房"):
+        room_type = "大床房"
+
+    constraints: dict[str, Any] = {
+        "origin": _action_city(origin) or None,
+        "destinations": list(destinations),
+        "order": list(order),
+        "start_date": start.isoformat(),
+        "end_date": end,
+        "days_total": raw_total,
+        "days_per_city": {city: days_by_city[city] for city in order},
+        "preferences": preferences.strip() if isinstance(preferences, str) and preferences.strip() else None,
+        "travelers": travelers,
+        "return_to_origin": raw_return,
+    }
+    plan, errors = resolve_plan(constraints, None, today)
+    if plan is None or errors:
+        raise RouteChoiceInvalid(
+            "所选路线方案无法生成行程：" + "；".join(errors or ["约束不完整"]),
+        )
+    message = f"选择方案：{'→'.join(order)}，生成逐日行程"
+    city_days = "、".join(f"{city} {days_by_city[city]} 天" for city in order)
+    request_text = (
+        f"按已确认路线生成逐日行程：{'→'.join(order)}，"
+        f"{start.isoformat()} 至 {end}，共 {raw_total} 天"
+        f"（每城天数 {city_days}），{travelers} 人。"
+    )
+    call = {
+        "id": f"host_route_choice_{uuid.uuid4().hex[:12]}",
+        "name": "delegate_trip_planner",
+        "arguments": json.dumps(
+            {"request": request_text, "constraints": constraints},
+            ensure_ascii=False,
+        ),
+    }
+    return {
+        "constraints": constraints,
+        "order": order,
+        "destinations": destinations,
+        "days_by_city": days_by_city,
+        "message": message,
+        "call": call,
+        "room_type": room_type,
+    }
+
+
 class AgentChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -174,6 +358,8 @@ class AgentChatRequest(BaseModel):
     confirm: ConfirmAction | None = None
     lock: LockAction | None = None
     resume: ResumeAction | None = None
+    party: PartyEditAction | None = None
+    route_choice: RouteChoiceAction | None = None
     refresh: bool = False
     interrupt: bool = False
     pause: bool = False
@@ -185,8 +371,10 @@ class AgentChatRequest(BaseModel):
         ):
             raise ValueError("answer_to 只能与 message 一起使用")
         if self.resume is not None:
-            if any(value is not None for value in (self.confirm, self.lock)):
-                raise ValueError("resume 不能与 confirm / lock 同时使用")
+            if any(value is not None for value in (
+                self.confirm, self.lock, self.party, self.route_choice,
+            )):
+                raise ValueError("resume 不能与 confirm / lock / party / route_choice 同时使用")
             if not self.session_id:
                 raise ValueError("resume 操作必须提供 session_id")
             if self.refresh or self.interrupt or self.pause:
@@ -194,13 +382,22 @@ class AgentChatRequest(BaseModel):
             if self.message is not None and not self.message.strip():
                 raise ValueError("message 不能为空")
             return self
-        given = [k for k in ("message", "confirm", "lock") if getattr(self, k) is not None]
+        given = [
+            k for k in ("message", "confirm", "lock", "party", "route_choice")
+            if getattr(self, k) is not None
+        ]
         if len(given) != 1:
-            raise ValueError("message / confirm / lock / resume 必须恰有其一")
+            raise ValueError(
+                "message / confirm / lock / resume / party / route_choice 必须恰有其一",
+            )
         if self.message is not None and not self.message.strip():
             raise ValueError("message 不能为空")
         if self.lock is not None and not self.session_id:
             raise ValueError("lock 操作必须提供 session_id")
+        if self.party is not None and not self.session_id:
+            raise ValueError("party 操作必须提供 session_id")
+        if self.route_choice is not None and not self.session_id:
+            raise ValueError("route_choice 操作必须提供 session_id")
         if self.refresh and self.message is None:
             raise ValueError("refresh 只能与 message 一起使用")
         if self.interrupt and self.message is None:
@@ -825,6 +1022,8 @@ async def agent_chat(
     request_kind = (
         "resume" if req.resume is not None
         else "lock" if req.lock is not None
+        else "party" if req.party is not None
+        else "route_choice" if req.route_choice is not None
         else "confirm" if req.confirm is not None
         else "refresh" if req.refresh
         else "message"
@@ -977,6 +1176,155 @@ async def agent_chat(
         return "COMPLETED"
 
     try:
+        party_action: tuple[dict[str, Any], dict[str, Any]] | None = None
+        route_choice_action: tuple[dict[str, Any], dict[str, Any]] | None = None
+        if req.party is not None:
+            artifact = await store.get_artifact_for_conversation(
+                principal, req.session_id, req.party.artifact_id,
+            )
+            if artifact.get("renderer") != "route-compare":
+                raise ArtifactRendererMismatch("该结果卡片不是路线比价卡片，无法修改人数和房型")
+            try:
+                new_data = reprice_route_artifact(
+                    artifact.get("data"), req.party.travelers, req.party.room_type,
+                )
+            except (TypeError, ValueError):
+                raise PartyUpdateInvalid("路线卡片数据不完整，无法修改人数和房型") from None
+            party_action = (artifact, new_data)
+        if req.route_choice is not None:
+            artifact = await store.get_artifact_for_conversation(
+                principal, req.session_id, req.route_choice.artifact_id,
+            )
+            if artifact.get("renderer") != "route-compare":
+                raise ArtifactRendererMismatch("该结果卡片不是路线比价卡片，无法生成行程")
+            prepared = _prepare_route_choice(
+                artifact.get("data"), req.route_choice.route_index, _agent_today(),
+            )
+            route_choice_action = (artifact, prepared)
+
+        if req.party is not None:
+            artifact, new_data = party_action
+            travelers = req.party.travelers
+            room_type = req.party.room_type
+            rooms = (travelers + 1) // 2
+            user_message = f"改为 {travelers} 人 · {rooms} 间{room_type}"
+            reply_message = (
+                f"已更新为 {travelers} 人 · {rooms} 间{room_type}，参考价已重新计算。"
+            )
+            turn = await store.begin_turn(principal, req.session_id, user_message)
+            active.turn_index = turn.turn_index
+            TURN_REGISTRY.rekey(active, turn.conversation_id)
+            cid, tix = turn.conversation_id, turn.turn_index
+            trace.bind_turn(cid, tix)
+            await store.update_artifact_data(
+                principal, cid, artifact["id"], new_data, turn_index=tix,
+            )
+            route_getter = getattr(store, "get_route_draft", None)
+            if callable(route_getter):
+                try:
+                    existing_draft = await route_getter(principal, cid)
+                except Exception as exc:  # noqa: BLE001 - card update still succeeds
+                    logger.warning(
+                        "[agent] party route draft read failed: %s",
+                        type(exc).__name__,
+                    )
+                    existing_draft = None
+                if isinstance(existing_draft, dict):
+                    try:
+                        draft = RouteDraft.model_validate(existing_draft)
+                        updated = RouteDraft.model_validate(
+                            draft.model_copy(update={
+                                "travelers": travelers,
+                                "room_type": room_type,
+                            }).model_dump(mode="json"),
+                        )
+                        setter = getattr(store, "set_route_draft", None)
+                        if callable(setter):
+                            kwargs = (
+                                {"turn_index": tix}
+                                if isinstance(store, MySQLConversationStore)
+                                else {}
+                            )
+                            await setter(
+                                principal, cid,
+                                updated.model_dump(mode="json"),
+                                **kwargs,
+                            )
+                    except (ValidationError, Exception) as exc:  # noqa: BLE001
+                        logger.warning(
+                            "[agent] party route draft update failed: %s",
+                            type(exc).__name__,
+                        )
+            current = await store.current_context(principal, cid)
+            updated_artifact_event = {
+                "id": artifact["id"],
+                "renderer": artifact.get("renderer") or "route-compare",
+                "title": artifact.get("title") or "多城市路线参考价",
+                "data": new_data,
+                "provenance": artifact.get("provenance") or {},
+            }
+
+            async def _persist_party_cancelled() -> bool:
+                task = asyncio.create_task(
+                    finish(
+                        principal, cid, tix, recorder.rows,
+                        current.get("current_topic_id"), current.get("current_trip_id"),
+                    )
+                )
+                _background.add(task)
+                task.add_done_callback(_background.discard)
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), _PERSIST_WAIT_S)
+                    return True
+                except (TimeoutError, asyncio.CancelledError):
+                    logger.warning("[agent] interrupted turn persistence did not finish in time")
+                    return False
+
+            async def party_stream():
+                trace_saved = False
+                persisted = False
+                persist_attempted = False
+                recorder = TurnRecorder()
+                recorder.assistant(reply_message)
+                try:
+                    yield ev.sse(ev.SESSION, {"session_id": cid})
+                    yield ev.sse(ev.ARTIFACT, updated_artifact_event)
+                    trace.mark_first_token()
+                    yield ev.sse(ev.TEXT_DELTA, {"agent": "host", "delta": reply_message})
+                    await finish(
+                        principal, cid, tix, recorder.rows,
+                        current.get("current_topic_id"), current.get("current_trip_id"),
+                    )
+                    persisted = True
+                    trace.set_outcome("completed")
+                    await _persist_turn_trace(trace, trace_store)
+                    trace_saved = True
+                    yield ev.sse(ev.DONE, {"reason": "completed"})
+                except asyncio.CancelledError:
+                    reason = active.reason or "disconnected"
+                    if not persisted and not persist_attempted:
+                        persist_attempted = True
+                        persisted = await _persist_party_cancelled()
+                    trace.set_outcome(_cancel_trace_outcome(reason))
+                    if not trace_saved:
+                        await _persist_turn_trace(trace, trace_store)
+                        trace_saved = True
+                    raise
+                finally:
+                    if not persisted and not persist_attempted and recorder.rows:
+                        persist_attempted = True
+                        persisted = await _persist_party_cancelled()
+                    if not trace_saved:
+                        if trace.outcome is None:
+                            trace.set_outcome(_cancel_trace_outcome(active.reason))
+                        await _persist_turn_trace(trace, trace_store)
+
+            return StreamingResponse(
+                _pumped_stream(party_stream(), active, trace, trace_store),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+
         if req.lock is not None:
             locked = await store.lock_artifact(
                 principal, req.session_id, req.lock.artifact_id, req.lock.item_index,
@@ -1074,6 +1422,8 @@ async def agent_chat(
             if resume_task is not None:
                 note = req.message.strip() if req.message else None
                 message = note or f"继续已暂停的任务：{resume_task['origin_text']}"
+            elif route_choice_action is not None:
+                message = route_choice_action[1]["message"]
             else:
                 message = req.message.strip()
             turn = await store.begin_turn(principal, req.session_id, message)
@@ -1092,6 +1442,7 @@ async def agent_chat(
 
         skip_resolver = (
             confirm_resume is not None
+            or route_choice_action is not None
             or (resume_task is not None and not req.message)
         )
         resolver_error: BaseException | None = None
@@ -1378,6 +1729,47 @@ async def agent_chat(
                 await clearer(principal, cid, **kwargs)
             else:
                 await setter(principal, cid, draft, **kwargs)
+        if route_choice_action is not None and route_draft is not None:
+            artifact, prepared = route_choice_action
+            try:
+                draft = RouteDraft.model_validate(route_draft)
+            except ValidationError:
+                await save_route_draft(None)
+                route_draft = None
+            else:
+                constraints = prepared["constraints"]
+                destinations = list(prepared["destinations"])
+                days_by_city = prepared["days_by_city"]
+                synced = draft.model_dump(mode="json")
+                synced.update({
+                    "origin": constraints.get("origin"),
+                    "destinations": destinations,
+                    "days_total": constraints["days_total"],
+                    "start_date": constraints["start_date"],
+                    "end_date": constraints["end_date"],
+                    "preferences": constraints.get("preferences"),
+                    "days_per_city": [
+                        days_by_city[city] for city in destinations
+                    ],
+                    "order": list(prepared["order"]),
+                    "return_to_origin": constraints["return_to_origin"],
+                    "travelers": constraints["travelers"],
+                    "room_type": prepared.get("room_type") or draft.room_type,
+                    "pending": None,
+                    "pending_leg": None,
+                    "pending_legs": [],
+                    "pending_hotel_keys": [],
+                    "date_error": None,
+                })
+                try:
+                    updated_draft = RouteDraft.model_validate(synced)
+                except ValidationError:
+                    await save_route_draft(None)
+                    route_draft = None
+                else:
+                    payload = updated_draft.model_dump(mode="json")
+                    await save_route_draft(payload)
+                    route_draft = payload
         if (
             route_draft is not None
             and resolution is not None
@@ -1396,7 +1788,7 @@ async def agent_chat(
             trace.record_memory("explicit", "skipped_resolver_paused", "SKIPPED")
             if forget_preview:
                 trace.record_memory("forget", "skipped_resolver_paused", "SKIPPED")
-        elif confirm_resume is None:
+        elif confirm_resume is None and route_choice_action is None:
             try:
                 forget_outcome = await memory_store.apply_forget_requests(
                     principal, message,
@@ -1600,6 +1992,8 @@ async def agent_chat(
                 "route_draft": route_draft,
                 "save_route_draft": save_route_draft,
             }
+            if route_choice_action is not None:
+                run_context["route_choice_call"] = route_choice_action[1]["call"]
 
         async def _persist_shielded(recorder_rows: list[dict[str, Any]]) -> bool:
             task = asyncio.create_task(

@@ -1,13 +1,18 @@
 // @vitest-environment happy-dom
 
 import { createApp, nextTick } from 'vue'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import ArtifactCard from './cards/ArtifactCard.vue'
+import RouteCompareCard from './cards/RouteCompareCard.vue'
 import type { Artifact } from '../types/chat'
 
 const mounted: Array<ReturnType<typeof createApp>> = []
 
-function mountArtifact(data: Record<string, unknown>, demo = false): HTMLElement {
+function mountArtifact(
+  data: Record<string, unknown>,
+  demo = false,
+  listeners: Record<string, (...args: never[]) => unknown> = {},
+): HTMLElement {
   const target = document.createElement('div')
   document.body.appendChild(target)
   const artifact: Artifact = {
@@ -22,10 +27,29 @@ function mountArtifact(data: Record<string, unknown>, demo = false): HTMLElement
     },
     data,
   }
-  const app = createApp(ArtifactCard, { artifact })
+  const app = createApp(ArtifactCard, { artifact, ...listeners })
   app.mount(target)
   mounted.push(app)
   return target
+}
+
+function mountRouteCard(
+  data: Record<string, unknown>,
+  listeners: Record<string, (...args: never[]) => unknown> = {},
+): HTMLElement {
+  const target = document.createElement('div')
+  document.body.appendChild(target)
+  const app = createApp(RouteCompareCard as never, { data, ...listeners })
+  app.mount(target)
+  mounted.push(app)
+  return target
+}
+
+function roomTypeButton(root: ParentNode, label: string): HTMLButtonElement {
+  const button = Array.from(root.querySelectorAll<HTMLButtonElement>('.room-type'))
+    .find((item) => item.textContent?.trim() === label)
+  if (!button) throw new Error(`找不到房型按钮：${label}`)
+  return button
 }
 
 function flightLeg(
@@ -212,7 +236,8 @@ describe('route compare card', () => {
     expect(text).toContain('2026年10月1日 – 10月10日')
     expect(text).toContain('10 天 9 晚')
     expect(text).toContain('1 人')
-    expect(text).toContain('1 间房')
+    expect(text).toContain('1 间大床房')
+    expect(root.querySelector('button[aria-label="修改人数和房型"]')).toBeTruthy()
     expect(text).toContain('最低参考总价')
     expect(text).toContain('¥7,220')
     expect(text).toContain('中国国航 CA1234')
@@ -295,6 +320,8 @@ describe('route compare card', () => {
     expect(text).not.toContain('¥0')
     expect(root.querySelector('.status-empty')?.textContent?.trim()).toBe('没查到')
     expect(root.querySelector('.status-timeout')?.textContent?.trim()).toBe('超时')
+    expect(root.querySelector('.incomplete-note')?.textContent).toBe('不完整')
+    expect(root.querySelector('.choose-route')?.textContent?.trim()).toBe('用这个方案做行程')
     expect(text).toContain('未查到航班')
   })
 
@@ -375,5 +402,140 @@ describe('route compare card', () => {
     expect(text).toContain('价格为参考价，实时变动，以预订链接页为准。')
     expect(text).toContain('抓取时间')
     expect(text).toContain('未注明')
+  })
+
+  it('emits party-edit and choose-route directly from RouteCompareCard', async () => {
+    const onPartyEdit = vi.fn()
+    const onChooseRoute = vi.fn()
+    const root = mountRouteCard(completeData(), { onPartyEdit, onChooseRoute })
+
+    root.querySelector<HTMLButtonElement>('.party-edit')!.click()
+    await nextTick()
+    root.querySelector<HTMLButtonElement>('button[aria-label="增加人数"]')!.click()
+    await nextTick()
+    roomTypeButton(root, '双床房').click()
+    await nextTick()
+    const apply = root.querySelector<HTMLButtonElement>('.party-apply')!
+    expect(apply.disabled).toBe(false)
+    apply.click()
+    await nextTick()
+    expect(onPartyEdit).toHaveBeenCalledWith({ travelers: 2, room_type: '双床房' })
+    expect(root.querySelector('.party-editor')).toBeNull()
+
+    root.querySelector<HTMLButtonElement>('.choose-route')!.click()
+    await nextTick()
+    expect(onChooseRoute).toHaveBeenCalledWith({
+      route_index: 0,
+      order: ['北京', '上海', '广州'],
+    })
+  })
+
+  it('opens the inline party editor, cancels without emitting, and applies through ArtifactCard with artifact_id', async () => {
+    const onParty = vi.fn()
+    const root = mountArtifact(completeData(), false, { onParty })
+
+    root.querySelector<HTMLButtonElement>('button[aria-label="修改人数和房型"]')!.click()
+    await nextTick()
+    expect(root.querySelector('.party-editor')).toBeTruthy()
+    expect(root.querySelector('.party-hint')?.textContent)
+      .toBe('房型仅用于记录和后续行程，当前酒店参考价不区分房型')
+    expect(root.querySelector('.party-count')?.textContent).toBe('1 人')
+    expect(root.querySelector<HTMLButtonElement>('.party-apply')!.disabled).toBe(true)
+    expect(roomTypeButton(root, '大床房').getAttribute('aria-pressed')).toBe('true')
+    expect(roomTypeButton(root, '双床房').getAttribute('aria-pressed')).toBe('false')
+
+    root.querySelector<HTMLButtonElement>('.party-cancel')!.click()
+    await nextTick()
+    expect(root.querySelector('.party-editor')).toBeNull()
+    expect(onParty).not.toHaveBeenCalled()
+
+    root.querySelector<HTMLButtonElement>('.party-edit')!.click()
+    await nextTick()
+    root.querySelector<HTMLButtonElement>('button[aria-label="增加人数"]')!.click()
+    await nextTick()
+    roomTypeButton(root, '双床房').click()
+    await nextTick()
+    expect(roomTypeButton(root, '双床房').getAttribute('aria-pressed')).toBe('true')
+    expect(root.querySelector<HTMLButtonElement>('.party-apply')!.disabled).toBe(false)
+    root.querySelector<HTMLButtonElement>('.party-apply')!.click()
+    await nextTick()
+
+    expect(onParty).toHaveBeenCalledOnce()
+    expect(onParty).toHaveBeenCalledWith({
+      artifact_id: 'route-card',
+      travelers: 2,
+      room_type: '双床房',
+    })
+    expect(root.querySelector('.party-editor')).toBeNull()
+  })
+
+  it('bounds the traveler stepper between 1 and 9 and requires a change to apply', async () => {
+    const onParty = vi.fn()
+    const root = mountArtifact(completeData(), false, { onParty })
+    const open = async () => {
+      root.querySelector<HTMLButtonElement>('.party-edit')!.click()
+      await nextTick()
+    }
+    const stepper = (label: string) =>
+      root.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!
+    await open()
+    expect(stepper('减少人数').disabled).toBe(true)
+    for (let index = 0; index < 12; index += 1) {
+      stepper('增加人数').click()
+      await nextTick()
+    }
+    expect(root.querySelector('.party-count')?.textContent).toBe('9 人')
+    expect(stepper('增加人数').disabled).toBe(true)
+    expect(stepper('减少人数').disabled).toBe(false)
+
+    root.querySelector<HTMLButtonElement>('.party-cancel')!.click()
+    await nextTick()
+    await open()
+    expect(root.querySelector('.party-count')?.textContent).toBe('1 人')
+    expect(root.querySelector<HTMLButtonElement>('.party-apply')!.disabled).toBe(true)
+
+    roomTypeButton(root, '双床房').click()
+    await nextTick()
+    expect(root.querySelector<HTMLButtonElement>('.party-apply')!.disabled).toBe(false)
+    roomTypeButton(root, '大床房').click()
+    await nextTick()
+    expect(root.querySelector<HTMLButtonElement>('.party-apply')!.disabled).toBe(true)
+    expect(onParty).not.toHaveBeenCalled()
+  })
+
+  it('renders a choose button for every route and emits without toggling route details', async () => {
+    const data = completeData()
+    const second = JSON.parse(JSON.stringify(data.routes[0]))
+    second.index = 1
+    second.rank = 2
+    second.order = ['上海', '北京', '广州']
+    second.total_cny = 8000
+    data.routes.push(second)
+    const onRouteChoice = vi.fn()
+    const root = mountArtifact(data, false, { onRouteChoice })
+    const toggles = Array.from(root.querySelectorAll<HTMLButtonElement>('.route-toggle'))
+    const chooses = Array.from(root.querySelectorAll<HTMLButtonElement>('.choose-route'))
+
+    expect(toggles).toHaveLength(2)
+    expect(toggles[0].getAttribute('aria-expanded')).toBe('true')
+    expect(toggles[1].getAttribute('aria-expanded')).toBe('false')
+    expect(chooses).toHaveLength(2)
+    expect(chooses[0].textContent?.trim()).toBe('用这个方案做行程')
+    expect(chooses[0].getAttribute('aria-label')).toBe('用这个方案做行程：北京 → 上海 → 广州')
+    expect(chooses[1].getAttribute('aria-label')).toBe('用这个方案做行程：上海 → 北京 → 广州')
+
+    chooses[1].click()
+    await nextTick()
+    expect(onRouteChoice).toHaveBeenCalledWith({
+      artifact_id: 'route-card',
+      route_index: 1,
+      order: ['上海', '北京', '广州'],
+    })
+    expect(toggles[1].getAttribute('aria-expanded')).toBe('false')
+    expect(root.querySelectorAll('.route-details')).toHaveLength(1)
+
+    chooses[0].click()
+    await nextTick()
+    expect(toggles[0].getAttribute('aria-expanded')).toBe('true')
   })
 })

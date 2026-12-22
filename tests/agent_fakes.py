@@ -196,8 +196,39 @@ class MemoryStore:
             raise SessionStoreUnavailable("会话存储暂不可用，请稍后重试")
         self.artifacts.append({"id": artifact.id, "conversation_id": conversation_id, "user_id": user_id,
                                "turn_index": turn_index, "tool_call_id": tool_call_id,
-                               "renderer": artifact.renderer, "data": artifact.data,
-                               "provenance": artifact.provenance})
+                               "renderer": artifact.renderer, "title": artifact.title,
+                               "data": artifact.data, "provenance": artifact.provenance})
+
+    async def get_artifact_for_conversation(self, user_id, conversation_id, artifact_id):
+        if self.conversations.get(conversation_id) != user_id:
+            raise NotFound("会话不存在")
+        for artifact in self.artifacts:
+            if (
+                artifact.get("id") == artifact_id
+                and artifact.get("conversation_id") == conversation_id
+                and artifact.get("user_id") == user_id
+            ):
+                out = copy.deepcopy(artifact)
+                out["provenance"] = out.get("provenance") or {}
+                out["title"] = out.get("title") or "多城市路线参考价"
+                out["stale"] = False
+                return out
+        raise NotFound("结果卡片不存在")
+
+    async def update_artifact_data(
+        self, user_id, conversation_id, artifact_id, data, *, turn_index=None,
+    ):
+        if self.conversations.get(conversation_id) != user_id:
+            raise NotFound("会话不存在")
+        for artifact in self.artifacts:
+            if (
+                artifact.get("id") == artifact_id
+                and artifact.get("conversation_id") == conversation_id
+                and artifact.get("user_id") == user_id
+            ):
+                artifact["data"] = copy.deepcopy(data)
+                return
+        raise NotFound("结果卡片不存在")
 
     async def finish_turn(self, user_id, conversation_id, turn_index, rows):
         if self.fail_on == "finish":

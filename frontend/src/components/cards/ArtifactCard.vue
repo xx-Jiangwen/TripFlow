@@ -25,6 +25,8 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   lock: [{ artifact_id: string; item_index: number }]
+  party: [{ artifact_id: string; travelers: number; room_type: string }]
+  'route-choice': [{ artifact_id: string; route_index: number; order: string[] }]
   map: [artifact: Artifact]
   open: [artifact: Artifact]
   refresh: [artifact: Artifact]
@@ -118,7 +120,12 @@ function temperatureRange(day: TianyiWeatherForecast): string {
       </div>
     </header>
     <div v-show="!collapsed" class="artifact-content">
-      <RouteCompareCard v-if="kind === 'route'" :data="artifact.data || {}" />
+      <RouteCompareCard
+        v-if="kind === 'route'"
+        :data="artifact.data || {}"
+        @party-edit="(value) => emit('party', { artifact_id: artifact.id, ...value })"
+        @choose-route="(value) => emit('route-choice', { artifact_id: artifact.id, ...value })"
+      />
       <FlightListCard
         v-else-if="kind === 'flight' || tianyiFlights.length"
         :flights="kind === 'flight' && Array.isArray(artifact.data?.flights) ? artifact.data.flights : tianyiFlights"

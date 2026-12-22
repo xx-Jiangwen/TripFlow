@@ -40,6 +40,44 @@ function itinerary(): Artifact {
   }
 }
 
+function addDays(iso: string, offset: number): string {
+  const [year, month, day] = iso.split('-').map(Number)
+  return new Date(Date.UTC(year, month - 1, day + offset)).toISOString().slice(0, 10)
+}
+
+function multiCityItinerary(): Artifact {
+  const groups = [
+    { city: '广州', start: '2026-12-22', days: 3, firstStops: 1 },
+    { city: '上海', start: '2026-12-25', days: 2, firstStops: 2 },
+    { city: '北京', start: '2026-12-27', days: 5, firstStops: 3 },
+  ]
+  let point = 0
+  const days = groups.flatMap((group, groupIndex) =>
+    Array.from({ length: group.days }, (_, index) => {
+      const stopCount = index === 0 ? group.firstStops : 1
+      return {
+        city: group.city,
+        date: addDays(group.start, index),
+        theme: `${group.city}主题${index + 1}`,
+        items: Array.from({ length: stopCount }, (_, itemIndex) => ({
+          time: '09:00',
+          name: `${group.city}${index + 1}-${itemIndex + 1}`,
+          type: '景点',
+          lat: 23 + groupIndex + point * 0.001,
+          lng: 113 + groupIndex + point++ * 0.001,
+        })),
+      }
+    }),
+  )
+  return {
+    id: 'trip-multi',
+    renderer: 'itinerary',
+    title: '广州→上海→北京 · 10 天行程',
+    provenance: { plugin: 'trip_planner' },
+    data: { days },
+  }
+}
+
 function mount(
   props: Record<string, unknown> = {},
   listeners: Record<string, (...args: never[]) => unknown> = {},
@@ -64,6 +102,17 @@ function buttonByText(root: ParentNode, text: string): HTMLButtonElement {
   return button
 }
 
+function chipStartingWith(
+  root: ParentNode,
+  selector: string,
+  prefix: string,
+): HTMLButtonElement {
+  const chip = Array.from(root.querySelectorAll<HTMLButtonElement>(selector))
+    .find((item) => item.textContent?.trim().startsWith(prefix))
+  if (!chip) throw new Error(`找不到日期按钮：${prefix}`)
+  return chip
+}
+
 function mountHotelList(hotels: Array<Record<string, unknown>>) {
   const target = document.createElement('div')
   document.body.appendChild(target)
@@ -73,7 +122,9 @@ function mountHotelList(hotels: Array<Record<string, unknown>>) {
   return target
 }
 
-afterEach(() => {
+afterEach(async () => {
+  // Let TripMap's async Leaflet import settle before the test environment tears down.
+  await new Promise((resolve) => setTimeout(resolve, 40))
   while (mounted.length) mounted.pop()!.unmount()
   document.body.innerHTML = ''
   vi.unstubAllGlobals()
@@ -139,6 +190,8 @@ describe('TripDetailPanel', () => {
     expect(root.querySelector('.item-heading strong')?.textContent).toContain('09:00 · 宽窄巷子')
     expect(root.querySelector('.item-type')?.textContent).toBe('景点')
     expect(root.querySelector('.item-notes')?.textContent).toBe('从窄巷子慢慢逛到宽巷子')
+    expect(root.querySelector('.stop-desc')).toBeNull()
+    expect(root.querySelector('.stop-images')).toBeNull()
   })
 
   it('emits close from the close button', async () => {
@@ -237,5 +290,263 @@ describe('TripDetailPanel', () => {
     const root = mountHotelList([{ name: '滨江酒店', tags: [] }])
 
     expect(root.querySelector('.actions button')?.textContent).toBe('用这个')
+  })
+
+  it('renders city segments, ten dated day chips, and city/date headers for a multi-city itinerary', () => {
+    const root = mount({ artifact: multiCityItinerary() })
+    const cities = Array.from(root.querySelectorAll<HTMLButtonElement>('.itinerary-city-chips .city-chip'))
+    const chips = Array.from(root.querySelectorAll<HTMLButtonElement>('.itinerary-chips .day-chip'))
+
+    expect(cities.map((chip) => chip.textContent?.trim())).toEqual([
+      '广州 3 天', '上海 2 天', '北京 5 天',
+    ])
+    expect(cities[0].classList.contains('selected')).toBe(true)
+    expect(cities[0].getAttribute('aria-pressed')).toBe('true')
+    expect(root.querySelector('.itinerary-city-chips')?.getAttribute('aria-label')).toBe('选择城市')
+    expect(chips).toHaveLength(10)
+    expect(chips[0].getAttribute('aria-pressed')).toBe('true')
+    expect(chips[0].textContent?.trim().startsWith('第 1 天')).toBe(true)
+    expect(chips[0].querySelector('.day-chip-date')?.textContent).toBe('12-22')
+    expect(chips[9].querySelector('.day-chip-date')?.textContent).toBe('12-31')
+    expect(chips[0].getAttribute('aria-label')).toBe('第 1 天 2026-12-22')
+    expect(chips[9].getAttribute('title')).toBe('第 10 天 2026-12-31')
+
+    const headers = Array.from(root.querySelectorAll('.itinerary-day header'))
+    expect(headers[0].querySelector('.day-city')?.textContent).toBe('广州')
+    expect(headers[0].querySelector('.day-date')?.textContent).toBe('2026-12-22')
+    expect(headers[3].querySelector('.day-city')?.textContent).toBe('上海')
+    expect(headers[3].querySelector('.day-date')?.textContent).toBe('2026-12-25')
+    expect(headers[5].querySelector('.day-city')?.textContent).toBe('北京')
+    expect(headers[5].querySelector('.day-date')?.textContent).toBe('2026-12-27')
+  })
+
+  it('syncs city selection when clicking a city or any day chip', async () => {
+    const root = mount({ artifact: multiCityItinerary() })
+    const cityChip = (text: string) => Array.from(
+      root.querySelectorAll<HTMLButtonElement>('.itinerary-city-chips .city-chip'),
+    ).find((chip) => chip.textContent?.trim() === text)!
+    const dayChips = () => Array.from(
+      root.querySelectorAll<HTMLButtonElement>('.itinerary-chips .day-chip'),
+    )
+
+    cityChip('上海 2 天').click()
+    await nextTick()
+    expect(dayChips()[3].classList.contains('selected')).toBe(true)
+    expect(dayChips()[3].getAttribute('aria-pressed')).toBe('true')
+    expect(cityChip('上海 2 天').classList.contains('selected')).toBe(true)
+    expect(cityChip('广州 3 天').classList.contains('selected')).toBe(false)
+
+    chipStartingWith(root, '.itinerary-chips .day-chip', '第 8 天').click()
+    await nextTick()
+    expect(dayChips()[7].classList.contains('selected')).toBe(true)
+    expect(dayChips()[7].getAttribute('aria-pressed')).toBe('true')
+    expect(cityChip('北京 5 天').classList.contains('selected')).toBe(true)
+    expect(cityChip('上海 2 天').classList.contains('selected')).toBe(false)
+  })
+
+  it('keeps city segments and all day chips in the map tab and switches map stops with the selected day', async () => {
+    const root = mount({ artifact: multiCityItinerary() })
+
+    buttonByText(root, '地图').click()
+    await nextTick()
+
+    const cityButtons = () => Array.from(
+      root.querySelectorAll<HTMLButtonElement>('.map-overlay .city-chip'),
+    )
+    const mapDays = () => Array.from(
+      root.querySelectorAll<HTMLButtonElement>('.map-chips .day-chip'),
+    )
+    expect(cityButtons().map((chip) => chip.textContent?.trim())).toEqual([
+      '广州 3 天', '上海 2 天', '北京 5 天',
+    ])
+    expect(root.querySelector('.map-city-chips')?.getAttribute('aria-label')).toBe('选择地图城市')
+    expect(mapDays()).toHaveLength(10)
+    expect(mapDays()[0].querySelector('.day-chip-date')?.textContent).toBe('12-22')
+    expect(mapDays()[9].querySelector('.day-chip-date')?.textContent).toBe('12-31')
+    expect(root.querySelectorAll('.stop-strip .stop-chip')).toHaveLength(1)
+    expect(cityButtons()[0].classList.contains('selected')).toBe(true)
+    expect(mapDays()[0].classList.contains('selected')).toBe(true)
+
+    cityButtons()[1].click()
+    await nextTick()
+    expect(root.querySelectorAll('.stop-strip .stop-chip')).toHaveLength(2)
+    expect(cityButtons()[1].classList.contains('selected')).toBe(true)
+    expect(mapDays()[3].classList.contains('selected')).toBe(true)
+
+    mapDays()[7].click()
+    await nextTick()
+    expect(mapDays()[7].classList.contains('selected')).toBe(true)
+    expect(cityButtons()[2].classList.contains('selected')).toBe(true)
+    expect(root.querySelectorAll('.stop-strip .stop-chip')).toHaveLength(1)
+
+    cityButtons()[2].click()
+    await nextTick()
+    expect(mapDays()[5].classList.contains('selected')).toBe(true)
+    expect(root.querySelectorAll('.stop-strip .stop-chip')).toHaveLength(3)
+    expect(
+      Array.from(root.querySelectorAll('.stop-strip .stop-chip > span'))
+        .map((item) => item.textContent),
+    ).toEqual(['1', '2', '3'])
+
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    buttonByText(root, '酒店').click()
+    await nextTick()
+    expect(root.querySelector('.city-chips')).toBeNull()
+    expect(root.querySelector('.day-chips')).toBeNull()
+  })
+
+  it('keeps legacy single-city output without city segments or date chips', () => {
+    const root = mount()
+
+    expect(root.querySelector('.city-chips')).toBeNull()
+    expect(root.querySelector('.map-city-chips')).toBeNull()
+    const chips = Array.from(root.querySelectorAll<HTMLButtonElement>('.itinerary-chips .day-chip'))
+    expect(chips.map((chip) => chip.textContent?.trim())).toEqual([
+      '第 1 天', '第 2 天', '第 3 天',
+    ])
+    expect(chips[0].querySelector('.day-chip-date')).toBeNull()
+    expect(root.querySelector('.day-city')).toBeNull()
+    expect(root.querySelector('.day-date')).toBeNull()
+  })
+
+  it('renders item descriptions and at most two guide images with attribution and safe links', async () => {
+    const artifact: Artifact = {
+      id: 'trip-guide',
+      renderer: 'itinerary',
+      title: '北京图文行程',
+      provenance: { plugin: 'trip_planner' },
+      data: {
+        days: [{
+          city: '北京',
+          date: '2026-12-23',
+          theme: '皇城',
+          items: [{
+            time: '09:00',
+            name: '故宫',
+            type: '景点',
+            lat: 39.9163,
+            lng: 116.3972,
+            description: '红墙金瓦，适合清晨游览。\n建议从午门进入。',
+            images: [
+              {
+                url: '/api/knowledge/xhs-image?path=a.webp',
+                alt: '故宫 · 故宫攻略',
+                source: '小红书《故宫攻略》（作者A）',
+                source_url: 'https://www.xiaohongshu.com/explore/abc',
+              },
+              {
+                url: '/api/knowledge/xhs-image?path=b.webp',
+                source: '小红书《角楼》',
+                source_url: 'javascript:alert(1)',
+              },
+              {
+                url: '/api/knowledge/xhs-image?path=c.webp',
+                alt: '第三张',
+                source: '小红书《第三篇》',
+                source_url: 'https://example.test/3',
+              },
+            ],
+          }],
+        }],
+      },
+    }
+    const root = mount({ artifact })
+
+    expect(root.querySelector('.stop-desc')?.textContent)
+      .toBe('红墙金瓦，适合清晨游览。\n建议从午门进入。')
+    const images = Array.from(root.querySelectorAll<HTMLImageElement>('.stop-image'))
+    expect(images).toHaveLength(2)
+    expect(images[0].getAttribute('src')).toBe('/api/knowledge/xhs-image?path=a.webp')
+    expect(images[0].getAttribute('alt')).toBe('故宫 · 故宫攻略')
+    expect(images[0].getAttribute('loading')).toBe('lazy')
+    expect(images[0].getAttribute('width')).toBe('160')
+    expect(images[0].getAttribute('height')).toBe('120')
+    expect(images[1].getAttribute('src')).toBe('/api/knowledge/xhs-image?path=b.webp')
+    expect(images[1].getAttribute('alt')).toBe('故宫')
+
+    const cards = Array.from(root.querySelectorAll('.stop-image-card'))
+    expect(cards).toHaveLength(2)
+    const firstSource = cards[0].querySelector('.image-source')!
+    expect(firstSource.textContent).toContain('配图来源：')
+    expect(firstSource.textContent).toContain('小红书《故宫攻略》（作者A）')
+    const link = firstSource.querySelector('a')!
+    expect(link.getAttribute('href')).toBe('https://www.xiaohongshu.com/explore/abc')
+    expect(link.getAttribute('target')).toBe('_blank')
+    expect(link.getAttribute('rel')).toBe('noopener noreferrer')
+    const secondSource = cards[1].querySelector('.image-source')!
+    expect(secondSource.querySelector('a')).toBeNull()
+    expect(secondSource.textContent).toContain('小红书《角楼》')
+    expect(root.innerHTML).not.toContain('javascript:')
+    expect(root.innerHTML).not.toContain('c.webp')
+    expect(root.innerHTML).not.toContain('第三篇')
+
+    buttonByText(root, '地图').click()
+    await nextTick()
+    expect(root.querySelectorAll('.stop-strip .stop-chip')).toHaveLength(1)
+  })
+
+  it('filters unsafe image urls and hides broken images after load errors', async () => {
+    const artifact: Artifact = {
+      id: 'trip-broken-images',
+      renderer: 'itinerary',
+      title: '坏图行程',
+      provenance: { plugin: 'trip_planner' },
+      data: {
+        days: [{
+          city: '北京',
+          theme: '测试',
+          items: [
+            {
+              time: '09:00',
+              name: '故宫',
+              type: '景点',
+              images: [
+                {
+                  url: '/api/knowledge/xhs-image?path=ok.webp',
+                  source: '小红书《故宫》',
+                  source_url: 'https://example.test/post',
+                },
+                { url: 'javascript:alert(1)' },
+                { url: '//evil.example/x.png' },
+                { url: 'http://example.test/pic.png', source: '外链图' },
+                { url: 'not-a-url' },
+                {},
+                null,
+              ],
+            },
+            {
+              time: '11:00',
+              name: '无图',
+              type: '景点',
+              images: [{ url: 'javascript:void(0)' }, { url: '' }],
+            },
+          ],
+        }],
+      },
+    }
+    const root = mount({ artifact })
+
+    let images = Array.from(root.querySelectorAll<HTMLImageElement>('.stop-image'))
+    expect(images).toHaveLength(2)
+    expect(images.map((image) => image.getAttribute('src'))).toEqual([
+      '/api/knowledge/xhs-image?path=ok.webp',
+      'http://example.test/pic.png',
+    ])
+    expect(root.querySelectorAll('.stop-images')).toHaveLength(1)
+    expect(root.innerHTML).not.toContain('javascript:')
+    expect(root.innerHTML).not.toContain('//evil.example')
+    expect(root.innerHTML).not.toContain('not-a-url')
+
+    images[0].dispatchEvent(new Event('error'))
+    await nextTick()
+    images = Array.from(root.querySelectorAll<HTMLImageElement>('.stop-image'))
+    expect(images).toHaveLength(1)
+    expect(images[0].getAttribute('src')).toBe('http://example.test/pic.png')
+    expect(root.querySelectorAll('.stop-image-card')).toHaveLength(2)
+
+    images[0].dispatchEvent(new Event('error'))
+    await nextTick()
+    expect(root.querySelectorAll('.stop-image')).toHaveLength(0)
+    expect(root.querySelectorAll('.stop-image-card')).toHaveLength(2)
   })
 })

@@ -11,6 +11,8 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   lock: [{ artifact_id: string; item_index: number }]
+  party: [{ artifact_id: string; travelers: number; room_type: string }]
+  'route-choice': [{ artifact_id: string; route_index: number; order: string[] }]
   map: [artifact: Artifact]
   open: [artifact: Artifact]
   refresh: [artifact: Artifact]
@@ -67,6 +69,8 @@ const statusLabel: Record<string, string> = {
         :children-by-parent="childrenByParent"
         :locked="locked"
         @lock="emit('lock', $event)"
+        @party="emit('party', $event)"
+        @route-choice="emit('route-choice', $event)"
         @map="emit('map', $event)"
         @open="emit('open', $event)"
         @refresh="emit('refresh', $event)"
@@ -77,6 +81,8 @@ const statusLabel: Record<string, string> = {
         :artifact="step.artifact"
         :locked-index="locked[step.artifact.id]"
         @lock="emit('lock', $event)"
+        @party="emit('party', $event)"
+        @route-choice="emit('route-choice', $event)"
         @map="emit('map', $event)"
         @open="emit('open', $event)"
         @refresh="emit('refresh', $event)"

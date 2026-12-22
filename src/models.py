@@ -1,6 +1,6 @@
 """TripFlow 核心数据模型"""
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from typing import Annotated, Optional
 from datetime import datetime
 from enum import Enum
@@ -119,6 +119,14 @@ class ParsedConstraint(BaseModel):
         return text
 
 
+class PlanImage(BaseModel):
+    """行程条目的配图（由宿主从本地攻略快照确定性附加）。"""
+    url: str
+    alt: str = ""
+    source: str = ""
+    source_url: str = ""
+
+
 class PlanItem(BaseModel):
     """单日行程中的一项"""
     type: str  # poi / transport / meal / stay
@@ -129,11 +137,14 @@ class PlanItem(BaseModel):
     lat: Optional[float] = None
     lng: Optional[float] = None
     source: str  # search:<tool> / rag:<file> / llm:推理
+    description: Optional[str] = None
+    images: list[PlanImage] = Field(default_factory=list)
 
 
 class DayPlan(BaseModel):
     """单日行程"""
     day_index: int
+    city: Optional[str] = None
     theme: str
     date: Optional[str] = None
     cost_estimate: float = 0

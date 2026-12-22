@@ -30,6 +30,13 @@ _USER_PRICE = re.compile(
     r"\s*(?:元|块钱|块|左右|上下|吧)?"
     r"\s*$"
 )
+RoomType = Literal["大床房", "双床房"]
+
+def draft_end_date(start: date, days_total: int, return_to_origin: bool) -> date:
+    """Single source of truth for a draft's inclusive end date."""
+    return start + timedelta(days=max(0, days_total - (1 if return_to_origin else 0)))
+
+
 PREFERENCE_OPTIONS = [
     "经典景点｜第一次去，标志性景点都想看",
     "美食优先｜吃和逛并重",
@@ -64,6 +71,7 @@ class RouteDraft(BaseModel):
     order: list[str] | None = None
     return_to_origin: bool = True
     travelers: int = Field(default=1, ge=1, le=9)
+    room_type: RoomType = "大床房"
     leg_overrides: dict[str, dict[str, Any]] | None = None
     pending: str | None = None
     pending_leg: str | None = None
@@ -130,6 +138,10 @@ class RouteDraft(BaseModel):
             note = f"已忽略无效的游玩顺序：{invalid}"
             if note not in self.notes:
                 self.notes.append(note)
+        if self.start_date is not None and self.days_total is not None:
+            self.end_date = draft_end_date(
+                self.start_date, self.days_total, self.return_to_origin,
+            )
         return self
 
 
@@ -201,6 +213,7 @@ class RouteCandidate(BaseModel):
     missing: list[str] = Field(default_factory=list)
     travelers: int = 1
     rooms: int = 1
+    room_type: RoomType = "大床房"
     return_to_origin: bool = True
     dropped: bool = False
 
@@ -860,6 +873,7 @@ def build_candidates(draft: RouteDraft) -> list[RouteCandidate]:
             stays=stays,
             travelers=draft.travelers,
             rooms=rooms,
+            room_type=draft.room_type,
             return_to_origin=draft.return_to_origin,
         ))
     return candidates
@@ -1073,6 +1087,106 @@ def rank(
     for position, candidate in enumerate(priced, start=1):
         candidate.rank = position
     return priced
+
+
+def reprice_route_artifact(
+    data: Mapping[str, Any],
+    travelers: int,
+    room_type: RoomType,
+) -> dict[str, Any]:
+    """Recompute per-route reference prices for a new party/room type.
+
+    Pure: returns a deep copy and never mutates the input artifact data.
+    Room type is recorded on the request but does not change current prices.
+    """
+    if not isinstance(data, Mapping):
+        raise ValueError("路线卡片数据格式不正确")
+    out = copy.deepcopy(dict(data))
+    request = out.get("request")
+    if not isinstance(request, dict):
+        request = {}
+        out["request"] = request
+    rooms = math.ceil(travelers / 2)
+    request["travelers"] = travelers
+    request["rooms"] = rooms
+    request["room_type"] = room_type
+
+    routes = out.get("routes")
+    if not isinstance(routes, list):
+        return out
+
+    repriced: list[dict[str, Any]] = []
+    original_index: dict[int, int] = {}
+    for position, route in enumerate(routes):
+        if not isinstance(route, dict):
+            continue
+        original_index[id(route)] = position
+        legs = route.get("legs")
+        stays = route.get("stays")
+        legs = legs if isinstance(legs, list) else []
+        stays = stays if isinstance(stays, list) else []
+        if not legs and not stays:
+            repriced.append(route)
+            continue
+        flight_total = 0.0
+        hotel_total = 0.0
+        complete = True
+        for leg in legs:
+            if not isinstance(leg, dict):
+                complete = False
+                continue
+            status = str(leg.get("status") or "").lower()
+            price = _amount(leg.get("price_cny"))
+            if status == "ok" and price is not None:
+                flight_total += float(price)
+            else:
+                complete = False
+        for stay in stays:
+            if not isinstance(stay, dict):
+                complete = False
+                continue
+            nights = stay.get("nights")
+            if not isinstance(nights, (int, float)) or isinstance(nights, bool):
+                nights = 0
+            if nights <= 0:
+                continue
+            status = str(stay.get("status") or "").lower()
+            price = _amount(stay.get("price_cny_per_night"))
+            if status == "ok" and price is not None:
+                hotel_total += float(price) * float(nights)
+            else:
+                complete = False
+        partial = _money(flight_total * travelers + hotel_total * rooms)
+        route["partial_cny"] = partial
+        route["complete"] = complete
+        if complete:
+            route["flight_cny"] = _money(flight_total * travelers)
+            route["hotel_cny"] = _money(hotel_total * rooms)
+            route["total_cny"] = partial
+        else:
+            route["flight_cny"] = None
+            route["hotel_cny"] = None
+            route["total_cny"] = None
+        repriced.append(route)
+
+    def _sort_key(route: dict[str, Any]) -> tuple[Any, Any, Any]:
+        complete = bool(route.get("complete"))
+        total = route.get("total_cny")
+        numeric_total = (
+            float(total)
+            if complete and isinstance(total, (int, float)) and not isinstance(total, bool)
+            else math.inf
+        )
+        index = route.get("index")
+        if not isinstance(index, int) or isinstance(index, bool):
+            index = original_index.get(id(route), 0)
+        return (not complete, numeric_total, index)
+
+    repriced.sort(key=_sort_key)
+    for position, route in enumerate(repriced, start=1):
+        route["rank"] = position
+    out["routes"] = repriced
+    return out
 
 
 def _display_money(value: Any) -> str:

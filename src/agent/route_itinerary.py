@@ -1,0 +1,458 @@
+"""Pure helpers for host-generated multi-city itineraries."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from typing import Any
+
+from pydantic import ValidationError
+
+from src.models import Itinerary
+
+from .route_plan import RouteDraft
+
+MAX_ROUTE_CITIES = 3
+MAX_TOTAL_DAYS = 30
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+@dataclass(frozen=True)
+class CitySegment:
+    city: str
+    days: int
+    start_date: date
+    end_date: date
+    start_index: int
+    end_index: int
+
+
+@dataclass(frozen=True)
+class RouteItineraryPlan:
+    origin: str | None
+    order: list[str]
+    days_per_city: dict[str, int]
+    start_date: date
+    end_date: date
+    total_days: int
+    preferences: str | None
+    travelers: int
+    return_to_origin: bool
+
+    def segments(self) -> list[CitySegment]:
+        segments: list[CitySegment] = []
+        cursor = 0
+        for city in self.order:
+            days = self.days_per_city[city]
+            start = self.start_date + timedelta(days=cursor)
+            end = start + timedelta(days=days - 1)
+            segments.append(CitySegment(
+                city=city,
+                days=days,
+                start_date=start,
+                end_date=end,
+                start_index=cursor,
+                end_index=cursor + days - 1,
+            ))
+            cursor += days
+        return segments
+
+
+def _normalize_city(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    city = value.strip()
+    if city.endswith("市"):
+        city = city[:-1].strip()
+    return city
+
+
+
+def is_multi_city_request(constraints: Any) -> bool:
+    if not isinstance(constraints, Mapping):
+        return False
+    for key in ("order", "route_order", "destinations"):
+        value = constraints.get(key)
+        if isinstance(value, (list, tuple)) and len(value) >= 2:
+            return True
+    days_per_city = constraints.get("days_per_city")
+    if isinstance(days_per_city, Mapping) and len(days_per_city) >= 2:
+        return True
+    return False
+
+
+def _provided(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str) and not value.strip():
+        return False
+    return True
+
+
+def _parse_date(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not _ISO_DATE.match(text):
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def resolve_plan(
+    constraints: Any,
+    route_draft: Any,
+    today: date,
+) -> tuple[RouteItineraryPlan | None, list[str]]:
+    errors: list[str] = []
+    if not isinstance(constraints, Mapping):
+        return None, ["多城行程的 constraints 必须是对象"]
+
+    draft: RouteDraft | None = None
+    if route_draft is not None:
+        if isinstance(route_draft, RouteDraft):
+            draft = route_draft
+        elif isinstance(route_draft, Mapping):
+            try:
+                draft = RouteDraft.model_validate(route_draft)
+            except ValidationError:
+                errors.append("路线草稿结构非法")
+        else:
+            errors.append("路线草稿结构非法")
+
+    # -- city order -------------------------------------------------------
+    raw_order = constraints.get("order")
+    if raw_order is None or (
+        isinstance(raw_order, (list, tuple)) and len(raw_order) == 0
+    ):
+        raw_order = constraints.get("route_order")
+    order: list[str] = []
+    if raw_order is None:
+        errors.append("缺少游玩顺序 order")
+    elif not isinstance(raw_order, (list, tuple)):
+        errors.append("游玩顺序必须是城市数组")
+    else:
+        normalized: list[str] = []
+        for item in raw_order:
+            city = _normalize_city(item)
+            if not city:
+                errors.append("游玩顺序里的城市名必须是非空字符串")
+                continue
+            normalized.append(city)
+        duplicates: list[str] = []
+        for city in normalized:
+            if city in order:
+                if city not in duplicates:
+                    duplicates.append(city)
+            else:
+                order.append(city)
+        if duplicates:
+            errors.append("游玩顺序里有重复城市：" + "、".join(duplicates))
+        if not order:
+            errors.append("游玩顺序不能为空")
+        elif len(order) < 2:
+            errors.append("多城行程至少需要 2 个不同城市")
+        elif len(order) > MAX_ROUTE_CITIES:
+            errors.append(f"多城行程最多支持 {MAX_ROUTE_CITIES} 个不同城市")
+
+    if draft is not None and draft.destinations and order:
+        draft_cities = list(draft.destinations)
+        unknown = [city for city in order if city not in draft_cities]
+        missing = [city for city in draft_cities if city not in order]
+        if unknown:
+            errors.append("游玩顺序包含未确认的城市：" + "、".join(unknown))
+        if missing:
+            errors.append("游玩顺序缺少已确认的城市：" + "、".join(missing))
+
+    # -- days per city ----------------------------------------------------
+    raw_days = constraints.get("days_per_city")
+    model_days: dict[str, int] | None = None
+    if raw_days is not None and not (
+        isinstance(raw_days, Mapping) and len(raw_days) == 0
+    ):
+        if not isinstance(raw_days, Mapping):
+            errors.append("每城天数必须是正整数（需为城市到正整数的对象）")
+        else:
+            model_days = {}
+            for raw_city, raw_value in raw_days.items():
+                city = _normalize_city(raw_city)
+                if not city:
+                    errors.append("每城天数的城市名必须是非空字符串")
+                    continue
+                if type(raw_value) is not int or raw_value < 1:
+                    errors.append(
+                        f"每城天数必须是正整数（{city}：{raw_value!r}）",
+                    )
+                    continue
+                if city in model_days:
+                    errors.append(f"每城天数有重复城市：{city}")
+                    continue
+                model_days[city] = raw_value
+
+    draft_days_map: dict[str, int] | None = None
+    if (
+        draft is not None
+        and draft.destinations
+        and draft.days_per_city is not None
+        and len(draft.destinations) == len(draft.days_per_city)
+    ):
+        draft_days_map = dict(
+            zip(draft.destinations, draft.days_per_city, strict=True),
+        )
+
+    if model_days is not None and draft_days_map is not None:
+        for city, draft_value in draft_days_map.items():
+            if city in model_days and model_days[city] != draft_value:
+                errors.append(
+                    "每城天数与已确认路线不一致："
+                    f"{city} 模型 {model_days[city]} 天 / 草稿 {draft_value} 天",
+                )
+
+    days_map = model_days if model_days is not None else draft_days_map
+    if days_map is None:
+        errors.append("缺少每城天数 days_per_city")
+    elif order:
+        missing_cities = [city for city in order if city not in days_map]
+        extra_cities = [city for city in days_map if city not in order]
+        if missing_cities:
+            errors.append("每城天数缺少城市：" + "、".join(missing_cities))
+        if extra_cities:
+            errors.append("每城天数包含路线外城市：" + "、".join(extra_cities))
+
+    # -- dates and total days --------------------------------------------
+    model_start: date | None = None
+    if _provided(constraints.get("start_date")):
+        model_start = _parse_date(constraints.get("start_date"))
+        if model_start is None:
+            errors.append("出发日期 start_date 必须是 YYYY-MM-DD")
+    model_end: date | None = None
+    if _provided(constraints.get("end_date")):
+        model_end = _parse_date(constraints.get("end_date"))
+        if model_end is None:
+            errors.append("返程日期 end_date 必须是 YYYY-MM-DD")
+
+    model_total: int | None = None
+    raw_total = constraints.get("days_total")
+    if _provided(raw_total):
+        if type(raw_total) is not int:
+            errors.append("总天数 days_total 必须是整数")
+        else:
+            model_total = raw_total
+
+    draft_start = draft.start_date if draft is not None else None
+    draft_end = draft.end_date if draft is not None else None
+    draft_total = draft.days_total if draft is not None else None
+
+    if model_start is not None and draft_start is not None and model_start != draft_start:
+        errors.append(
+            "出发日期与已确认路线不一致："
+            f"模型 {model_start.isoformat()} / 草稿 {draft_start.isoformat()}",
+        )
+    if model_end is not None and draft_end is not None and model_end != draft_end:
+        errors.append(
+            "返程日期与已确认路线不一致："
+            f"模型 {model_end.isoformat()} / 草稿 {draft_end.isoformat()}",
+        )
+    if model_total is not None and draft_total is not None and model_total != draft_total:
+        errors.append(
+            "总天数与已确认路线不一致："
+            f"模型 {model_total} 天 / 草稿 {draft_total} 天",
+        )
+
+    start_date = model_start if model_start is not None else draft_start
+    end_date = model_end if model_end is not None else draft_end
+    total_days = model_total if model_total is not None else draft_total
+
+    if start_date is not None and start_date < today:
+        errors.append("出发日期不能早于今天")
+    if (
+        start_date is not None
+        and end_date is None
+        and total_days is None
+        and days_map is not None
+    ):
+        allocated_total = sum(days_map.values())
+        if allocated_total >= 1:
+            total_days = allocated_total
+
+    if start_date is None:
+        errors.append("缺少出发日期 start_date")
+    if end_date is None and total_days is None:
+        errors.append("缺少返程日期或总天数（end_date / days_total）")
+
+    if start_date is not None and end_date is not None:
+        if end_date < start_date:
+            errors.append("返程日期不能早于出发日期")
+        else:
+            span = (end_date - start_date).days + 1
+            if total_days is None:
+                total_days = span
+            elif total_days != span:
+                errors.append(
+                    "总天数与日期不一致："
+                    f"days_total={total_days} / 起止日期共 {span} 天"
+                    f"（{start_date.isoformat()} 至 {end_date.isoformat()}）",
+                )
+    elif start_date is not None and end_date is None and total_days is not None:
+        if total_days >= 1:
+            end_date = start_date + timedelta(days=total_days - 1)
+
+    if total_days is not None and not (1 <= total_days <= MAX_TOTAL_DAYS):
+        errors.append(f"总天数必须在 1–{MAX_TOTAL_DAYS} 天之间")
+
+    if days_map is not None and total_days is not None:
+        allocated = sum(days_map.values())
+        if allocated != total_days:
+            errors.append(
+                f"每城天数合计为 {allocated} 天，与总天数 {total_days} 天不一致",
+            )
+
+    # -- other fields -----------------------------------------------------
+    raw_origin = constraints.get("origin")
+    if raw_origin is None:
+        origin = draft.origin if draft is not None else None
+    elif isinstance(raw_origin, str):
+        origin = _normalize_city(raw_origin) or None
+    else:
+        errors.append("出发地 origin 必须是字符串")
+        origin = draft.origin if draft is not None else None
+
+    raw_preferences = constraints.get("preferences")
+    if raw_preferences is None:
+        preferences = (
+            (draft.preferences or "").strip() or None
+            if draft is not None else None
+        )
+    elif isinstance(raw_preferences, str):
+        preferences = raw_preferences.strip() or None
+    else:
+        errors.append("偏好 preferences 必须是字符串")
+        preferences = (
+            (draft.preferences or "").strip() or None
+            if draft is not None else None
+        )
+
+    raw_travelers = constraints.get("travelers")
+    if raw_travelers is None:
+        travelers = draft.travelers if draft is not None else 1
+    elif type(raw_travelers) is not int or not (1 <= raw_travelers <= 9):
+        errors.append("同行人数 travelers 必须是 1–9 的整数")
+        travelers = draft.travelers if draft is not None else 1
+    else:
+        travelers = raw_travelers
+
+    raw_return = constraints.get("return_to_origin")
+    if raw_return is None:
+        return_to_origin = draft.return_to_origin if draft is not None else True
+    elif not isinstance(raw_return, bool):
+        errors.append("return_to_origin 必须是布尔值")
+        return_to_origin = draft.return_to_origin if draft is not None else True
+    else:
+        return_to_origin = raw_return
+
+    if errors:
+        return None, errors
+    if (
+        not order
+        or days_map is None
+        or start_date is None
+        or end_date is None
+        or total_days is None
+    ):
+        return None, ["多城行程约束不完整"]
+    return RouteItineraryPlan(
+        origin=origin,
+        order=list(order),
+        days_per_city=dict(days_map),
+        start_date=start_date,
+        end_date=end_date,
+        total_days=total_days,
+        preferences=preferences,
+        travelers=travelers,
+        return_to_origin=return_to_origin,
+    ), []
+
+
+def city_request(plan: RouteItineraryPlan, segment: CitySegment) -> str:
+    head = (
+        f"为「{segment.city}」安排 {segment.days} 天逐日行程"
+        f"（本趟共 {plan.total_days} 天，第 {segment.start_index + 1}–"
+        f"{segment.end_index + 1} 天，{segment.start_date.isoformat()} 至 "
+        f"{segment.end_date.isoformat()}）。"
+    )
+    parts: list[str] = []
+    if plan.origin:
+        parts.append(f"出发地：{plan.origin}")
+    parts.append(f"同行：{plan.travelers} 人")
+    if plan.preferences:
+        parts.append(f"偏好：{plan.preferences}")
+    return head + "；".join(parts) + "。"
+
+
+def city_params(plan: RouteItineraryPlan, segment: CitySegment) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "dest": segment.city,
+        "days": segment.days,
+        "start_date": segment.start_date.isoformat(),
+        "interests": [plan.preferences] if plan.preferences else [],
+    }
+    if plan.origin:
+        params["origin"] = plan.origin
+    return params
+
+
+def merge_itineraries(
+    plan: RouteItineraryPlan,
+    results: dict[str, Itinerary],
+) -> tuple[Itinerary | None, list[str]]:
+    errors: list[str] = []
+    for city in plan.order:
+        itinerary = results.get(city)
+        if itinerary is None:
+            errors.append(f"{city}：缺少行程结果")
+            continue
+        if getattr(itinerary, "status", None) == "error":
+            errors.append(f"{city}：行程生成失败")
+        expected = plan.days_per_city[city]
+        actual = len(getattr(itinerary, "days", []) or [])
+        if actual != expected:
+            errors.append(
+                f"{city}：行程天数不符（预期 {expected} 天，实际 {actual} 天）",
+            )
+    if errors:
+        return None, errors
+
+    merged_days = []
+    index = 0
+    for city in plan.order:
+        for day in results[city].days:
+            copied = day.model_copy(deep=True)
+            copied.day_index = index + 1
+            copied.city = city
+            copied.date = (plan.start_date + timedelta(days=index)).isoformat()
+            merged_days.append(copied)
+            index += 1
+
+    status = (
+        "partial"
+        if any(results[city].status == "partial" for city in plan.order)
+        else "ok"
+    )
+    total_cost = sum(
+        float(getattr(results[city], "total_cost_estimate", 0) or 0)
+        for city in plan.order
+    )
+    return Itinerary(
+        title=f"{'→'.join(plan.order)} · {plan.total_days} 天行程",
+        total_cost_estimate=total_cost,
+        days=merged_days,
+        status=status,
+    ), []

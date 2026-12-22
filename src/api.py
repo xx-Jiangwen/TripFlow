@@ -10,7 +10,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from src.orchestrator import Orchestrator
 from src.chat_session import get_or_create_session
@@ -20,6 +20,7 @@ from src.llm import LLM
 from src.knowledge.paths import xhs_available, xhs_dir
 
 logger = logging.getLogger("tripflow")
+from src.trips.errors import NotFound, TripError, ValidationFailed
 from src.trips.router import get_principal
 
 
@@ -301,6 +302,34 @@ async def get_request_progress(request_id: str, principal: Annotated[str, Depend
     if progress is None:
         return {"steps": []}
     return {"steps": progress}
+
+
+class XhsImageForbidden(TripError):
+    code = "xhs_image_forbidden"
+    http_status = 403
+
+
+@app.get("/api/knowledge/xhs-image")
+async def get_xhs_image(
+    path: str,
+    principal: Annotated[str, Depends(get_principal)],
+):
+    """Serve one read-only snapshot image from an allow-listed relative path."""
+    from src.agent.guide_images import XhsImageError, resolve_xhs_image_path
+
+    try:
+        resolved, media_type = resolve_xhs_image_path(path)
+    except XhsImageError as exc:
+        if exc.status == 404:
+            raise NotFound(exc.message)
+        if exc.status == 403:
+            raise XhsImageForbidden(exc.message)
+        raise ValidationFailed(exc.message)
+    return FileResponse(
+        str(resolved),
+        media_type=media_type,
+        headers={"Cache-Control": "private, max-age=86400"},
+    );
 
 
 @app.get("/api/health")

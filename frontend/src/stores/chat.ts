@@ -252,17 +252,32 @@ export function reduceChatEvent(
     case 'artifact': {
       const artifact = data as unknown as Artifact
       const callId = String(data.call_id || '')
-      const duplicate = state.feed.some((item) =>
-        item.kind === 'artifact'
-          ? item.artifact.id === artifact.id
-          : item.kind === 'tool' && item.step.artifact?.id === artifact.id,
+      const existingCardIndex = state.feed.findIndex((item) =>
+        item.kind === 'artifact' && item.artifact.id === artifact.id,
       )
-      if (duplicate) {
-        next = {
-          ...next,
-          feed: dedupeArtifactCards(state.feed),
+      if (existingCardIndex >= 0) {
+        const feed = [...state.feed]
+        const current = feed[existingCardIndex]
+        if (current.kind === 'artifact') {
+          feed[existingCardIndex] = { ...current, artifact }
+          next = { ...next, feed: dedupeArtifactCards(feed) }
+          break
         }
-        break
+      }
+      const existingStepIndex = state.feed.findIndex((item) =>
+        item.kind === 'tool' && item.step.artifact?.id === artifact.id,
+      )
+      if (existingStepIndex >= 0) {
+        const feed = [...state.feed]
+        const current = feed[existingStepIndex]
+        if (current.kind === 'tool') {
+          feed[existingStepIndex] = {
+            ...current,
+            step: { ...current.step, artifact },
+          }
+          next = { ...next, feed: dedupeArtifactCards(feed) }
+          break
+        }
       }
       const existingIndex = state.feed.findIndex(
         (item) => item.kind === 'tool' && item.step.callId === callId,

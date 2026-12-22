@@ -7,6 +7,8 @@ import ToolNode from './ToolNode.vue'
 const props = defineProps<{ steps: ToolStep[]; locked: Record<string, number> }>()
 const emit = defineEmits<{
   lock: [{ artifact_id: string; item_index: number }]
+  party: [{ artifact_id: string; travelers: number; room_type: string }]
+  'route-choice': [{ artifact_id: string; route_index: number; order: string[] }]
   map: [artifact: Artifact]
   open: [artifact: Artifact]
   refresh: [artifact: Artifact]
@@ -58,6 +60,8 @@ const summary = computed(() => {
         :children-by-parent="childrenByParent"
         :locked="locked"
         @lock="emit('lock', $event)"
+        @party="emit('party', $event)"
+        @route-choice="emit('route-choice', $event)"
         @map="emit('map', $event)"
         @open="emit('open', $event)"
         @refresh="emit('refresh', $event)"

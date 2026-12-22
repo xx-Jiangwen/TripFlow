@@ -18,6 +18,15 @@ export interface ArrowPoint extends ScreenPoint {
   angle: number
 }
 
+export interface ItinerarySegment {
+  city: string
+  startIndex: number
+  endIndex: number
+  days: number
+  startDate?: string
+  endDate?: string
+}
+
 export interface HotelRow {
   name?: string
   area?: string
@@ -72,6 +81,58 @@ export function dayStops(
     })
   }
   return stops
+}
+
+export function itinerarySegments(
+  days: readonly unknown[] | null | undefined,
+): ItinerarySegment[] {
+  if (!Array.isArray(days)) return []
+  const segments: ItinerarySegment[] = []
+  let current: ItinerarySegment | null = null
+  days.forEach((value, index) => {
+    const day = record(value)
+    const rawCity = day?.city
+    const city = typeof rawCity === 'string' ? rawCity.trim() : ''
+    if (!city) {
+      current = null
+      return
+    }
+    const date = typeof day?.date === 'string' && day.date.trim()
+      ? day.date.trim()
+      : undefined
+    if (current && current.city === city) {
+      current.endIndex = index
+      current.days = current.endIndex - current.startIndex + 1
+      current.endDate = date
+      return
+    }
+    current = {
+      city,
+      startIndex: index,
+      endIndex: index,
+      days: 1,
+      startDate: date,
+      endDate: date,
+    }
+    segments.push(current)
+  })
+  return segments
+}
+
+export function shortDate(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
+  if (!match) return ''
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const parsed = new Date(Date.UTC(year, month - 1, day))
+  if (
+    parsed.getUTCFullYear() !== year
+    || parsed.getUTCMonth() !== month - 1
+    || parsed.getUTCDate() !== day
+  ) return ''
+  return `${match[2]}-${match[3]}`
 }
 
 export function screenAngle(a: ScreenPoint, b: ScreenPoint): number {

@@ -1,4 +1,5 @@
 # tests/test_plan_agent.py
+import json
 import os
 from types import SimpleNamespace
 import pytest
@@ -11,6 +12,58 @@ def test_system_prompt_contains_required_elements():
     assert "JSON Schema" in SYSTEM_PROMPT
     assert "source" in SYSTEM_PROMPT
     assert "仅输出 JSON" in SYSTEM_PROMPT
+
+
+def test_system_prompt_requires_item_descriptions_and_forbids_model_image_urls():
+    assert '"description"' in SYSTEM_PROMPT
+    assert "必须填写 description" in SYSTEM_PROMPT
+    assert "不得编造价格" in SYSTEM_PROMPT
+    assert "不得输出任何图片 URL" in SYSTEM_PROMPT
+    assert "配图由宿主确定性地从本地攻略快照附加" in SYSTEM_PROMPT
+
+
+class _DescribedItineraryLLM:
+    async def chat(self, system, user):
+        return json.dumps({
+            "title": "北京一日历史行",
+            "total_cost_estimate": 300,
+            "days": [{
+                "day_index": 1,
+                "theme": "皇城根下",
+                "date": "2026-12-23",
+                "cost_estimate": 300,
+                "items": [
+                    {
+                        "type": "poi",
+                        "name": "故宫",
+                        "time": "09:00",
+                        "cost": 60,
+                        "source": "rag:北京攻略.md",
+                        "description": "红墙金瓦，适合清晨游览。",
+                    },
+                    {
+                        "type": "transport",
+                        "name": "地铁 1 号线",
+                        "time": "08:20",
+                        "cost": 4,
+                        "source": "llm:推理",
+                    },
+                ],
+            }],
+        }, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
+async def test_plan_agent_parses_item_descriptions_without_images():
+    llm = _DescribedItineraryLLM()
+    parsed = ParsedConstraint(dest="北京", days=1, budget_cny=2000, interests=["历史"])
+    result = await plan_agent(llm, parsed, {}, [])
+
+    assert isinstance(result, Itinerary)
+    item = result.days[0].items[0]
+    assert item.description == "红墙金瓦，适合清晨游览。"
+    assert item.images == []
+    assert result.days[0].items[1].description is None
 
 
 @pytest.mark.asyncio

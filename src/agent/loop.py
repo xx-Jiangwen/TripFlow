@@ -61,6 +61,14 @@ from .builtin_tools import (
 )
 from .resolver import parse_date_value, parse_route
 from .route_intent import parse_request as parse_route_request
+from .guide_images import enrich_itinerary_guides
+from .route_itinerary import (
+    city_params,
+    city_request,
+    is_multi_city_request,
+    merge_itineraries,
+    resolve_plan,
+)
 from .route_plan import (
     Question,
     RouteDraft,
@@ -68,6 +76,7 @@ from .route_plan import (
     apply_leg_overrides,
     build_candidates,
     check_date_answer,
+    draft_end_date,
     next_question,
     parse_answer as parse_route_answer,
     propose_splits,
@@ -214,7 +223,7 @@ BASE_PROMPT = """你是 TripFlow 旅行助手，负责识别用户意图、分�
 今天是 {today}（仅作日期换算参考，不代表用户的出行日期）。
 
 工作方式：
-- 你不直接查询事实数据。航班、火车、酒店、天气等交通出行信息交给 delegate_transport；攻略、景点、当地玩法交给 delegate_research；逐日行程交给 delegate_trip_planner。可以在一次回复里同时委派多个。
+- 你不直接查询事实数据。航班、火车、酒店、天气等交通出行信息交给 delegate_transport；攻略、景点、当地玩法交给 delegate_research；逐日行程交给 delegate_trip_planner。可以在一次回复里同时委派多个。多城市已确认路线后要生成逐日行程时，只调用一次 delegate_trip_planner 并传入整条路线（order、days_per_city、起止日期等），不要按城市拆成多次调用；宿主会合并成一张多城行程卡片。
 - 委派时把用户的目标、已知条件（出发地、目的地、日期、人数、偏好）和约束写清楚；不要编造价格、时刻或地点。
 - 委派事实查询前必须先具备必需信息：航班和火车需要出发地、目的地、出发日期；酒店需要城市、入住和退房日期；天气需要城市和日期。用户没有在本对话中说明且无法从已知信息推导时，先用一句简短的话向用户询问（有用时给出具体选项），得到回答前不要委派；绝不能让子 Agent 使用「近期」「明后天」或任何默认日期查询。
 - 今天的日期不是用户的出发日期。用户没有说哪天出发时，不能把今天、明天或任何默认日期当作出发日期，必须先问清；只有用户在本对话中明确说过日期（含「明天」「下周一」等相对说法）或行程状态中已有日期时才可查询。
@@ -629,7 +638,9 @@ def _itinerary_digest(itinerary: Any) -> str:
         day_index = _field(day, "day_index", 0)
         theme = _clip_text(_field(day, "theme", "") or "未安排", 20)
         date_text = _clip_text(_field(day, "date", None) or "日期未定", 20)
-        prefix = f"第{day_index}天 {theme}（{date_text}）"
+        city = _clip_text(_field(day, "city", "") or "", 12)
+        label = f"{city} {theme}" if city else theme
+        prefix = f"第{day_index}天 {label}（{date_text}）"
         items = list(_field(day, "items", []) or [])
         chosen: list[str] = []
         for item in items[:_DIGEST_MAX_ITEMS]:
@@ -672,6 +683,7 @@ class _TurnCallState:
     skill_read_locks: dict[tuple[str, str | None], asyncio.Lock] = dataclasses.field(
         default_factory=dict,
     )
+    route_itinerary_cities: list[str] = dataclasses.field(default_factory=list)
 
 
 def _already_shown(outcome: ToolOutcome) -> ToolOutcome:
@@ -1435,11 +1447,11 @@ class AgentRunner:
                     context.get("answer_to"),
                 )
             if feedback:
-                retry = draft.model_copy(update={
+                retry = draft.model_validate(draft.model_copy(update={
                     "pending": None,
                     "date_error": feedback,
                     **((checked.partial if checked is not None else None) or {}),
-                })
+                }).model_dump(mode="json"))
                 context["route_draft"] = retry.model_dump(mode="json")
                 return {
                     "id": f"host_route_resume_{uuid.uuid4().hex[:12]}",
@@ -1971,6 +1983,25 @@ class AgentRunner:
         outcome.duration_ms = _elapsed_ms(started)
         return outcome, emitted
 
+    def _new_planner_orchestrator(self, cfg: AgentConfig) -> Any:
+        factory = self.orchestrator_factory
+        if factory is not None:
+            parameters = inspect.signature(factory).parameters
+            accepts_flag = (
+                "disable_thinking" in parameters
+                or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD
+                    for p in parameters.values()
+                )
+            )
+            return (
+                factory(disable_thinking=cfg.disable_thinking)
+                if accepts_flag else factory()
+            )
+        return __import__(
+            "src.orchestrator", fromlist=["Orchestrator"],
+        ).Orchestrator(disable_thinking=cfg.disable_thinking)
+
     @staticmethod
     def _delegate_outcome(report: SubAgentReport) -> ToolOutcome:
         if report.status == "NEED_INPUT":
@@ -2012,21 +2043,38 @@ class AgentRunner:
         )
         rid = f"planner_{uuid.uuid4().hex[:12]}"
         emitted: list[ev.AgentEvent] = []
-        factory = self.orchestrator_factory
-        if factory is not None:
-            parameters = inspect.signature(factory).parameters
-            accepts_flag = (
-                "disable_thinking" in parameters
-                or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+        generated_cities = self._call_state.route_itinerary_cities
+        if generated_cities:
+            single_city = ""
+            if isinstance(constraints, dict):
+                for key in ("city", "dest"):
+                    candidate = constraints.get(key)
+                    if isinstance(candidate, str) and candidate.strip():
+                        single_city = candidate.strip().removesuffix("市").strip()
+                        break
+            if (
+                is_multi_city_request(constraints)
+                or (single_city and single_city in generated_cities)
+                or any(city in request for city in generated_cities)
+            ):
+                logger.info(
+                    "[agent] skip duplicate trip planner call after multi-city itinerary",
+                )
+                return ToolOutcome(
+                    status=ToolStatus.SKIPPED,
+                    content=(
+                        "[SKIPPED] 本轮已生成完整的多城行程卡片，不要按城市重复生成；"
+                        "直接使用已展示的行程。"
+                    ),
+                    duration_ms=_elapsed_ms(started),
+                    extra={"summary": "本轮已生成多城行程，跳过重复的城市行程"},
+                ), emitted
+        if is_multi_city_request(constraints):
+            return await self._run_route_itinerary(
+                spec, args, constraints, context, parent_call_id,
+                deadline=deadline,
             )
-            orch = (
-                factory(disable_thinking=cfg.disable_thinking)
-                if accepts_flag else factory()
-            )
-        else:
-            orch = __import__(
-                "src.orchestrator", fromlist=["Orchestrator"],
-            ).Orchestrator(disable_thinking=cfg.disable_thinking)
+        orch = self._new_planner_orchestrator(cfg)
         previous_itinerary = context.get("previous_itinerary")
         if isinstance(resume_snapshot, dict) and resume_snapshot.get("previous_itinerary"):
             previous_itinerary = resume_snapshot["previous_itinerary"]
@@ -2180,12 +2228,22 @@ class AgentRunner:
             out = self._delegate_outcome(report)
             out.duration_ms = _elapsed_ms(started)
             return out, emitted
+        fallback_city = None
+        if isinstance(constraints, dict):
+            for key in ("city", "dest"):
+                value = constraints.get(key)
+                if isinstance(value, str) and value.strip():
+                    fallback_city = value.strip()
+                    break
+        enriched_itinerary = enrich_itinerary_guides(
+            itinerary, city_fallback=fallback_city,
+        )
         artifact_id = new_artifact_id()
         artifact = __import__("src.plugin_host.outcome", fromlist=["Artifact"]).Artifact(
             id=artifact_id,
             renderer="itinerary",
-            title=getattr(itinerary, "title", "行程规划"),
-            data=itinerary.model_dump(),
+            title=getattr(enriched_itinerary, "title", "行程规划"),
+            data=enriched_itinerary.model_dump(),
             provenance={"plugin": "trip_planner", "tool": "plan", "demo": False, "fallback": False},
         )
         status = "PARTIAL" if getattr(itinerary, "status", "ok") == "partial" else "OK"
@@ -2199,6 +2257,258 @@ class AgentRunner:
         emitted.extend([
             (ev.ARTIFACT, {**artifact.to_event(), "call_id": parent_call_id, "parent_call_id": parent_call_id}),
         ])
+        return out, emitted
+
+    async def _run_route_itinerary(
+        self,
+        spec: DelegateSpec,
+        args: dict[str, Any],
+        constraints: Any,
+        context: dict[str, Any],
+        parent_call_id: str,
+        *,
+        deadline: float | None = None,
+    ) -> tuple[ToolOutcome, list[ev.AgentEvent]]:
+        started = time.monotonic()
+        emitted: list[ev.AgentEvent] = []
+        plan, errors = resolve_plan(
+            constraints, context.get("route_draft"), _route_today(context),
+        )
+        if plan is None:
+            return failure(
+                ToolStatus.ERROR,
+                "多城行程约束有问题：" + "；".join(errors),
+                code="bad_constraints",
+                duration_ms=_elapsed_ms(started),
+            ), emitted
+
+        cfg = AgentConfig.load("trip_planner")
+        segments = plan.segments()
+        steps: list[dict[str, Any]] = [
+            {
+                "step": index,
+                "name": segment.city,
+                "desc": f"正在生成{segment.city}行程",
+                "status": "pending",
+            }
+            for index, segment in enumerate(segments)
+        ]
+        last_published: str | None = None
+
+        def publish_steps() -> None:
+            nonlocal last_published
+            snapshot = json.dumps(steps, ensure_ascii=False, sort_keys=True)
+            if snapshot == last_published:
+                return
+            last_published = snapshot
+            emitted.append((
+                ev.PROGRESS,
+                {"call_id": parent_call_id, "steps": copy.deepcopy(steps)},
+            ))
+
+        publish_steps()
+        base_thread = str(
+            context.get("planner_thread_id")
+            or f"planner_{uuid.uuid4().hex[:16]}"
+        )
+        rids: list[str] = []
+        tasks: list[asyncio.Task] = []
+        task_indices: dict[asyncio.Task, int] = {}
+
+        for index, segment in enumerate(segments):
+            rid = f"planner_{uuid.uuid4().hex[:12]}"
+            rids.append(rid)
+            thread_id = f"{base_thread}_{index}"
+
+            async def run_city(
+                seg: Any = segment,
+                city_rid: str = rid,
+                city_thread: str = thread_id,
+            ) -> Any:
+                with use_model_purpose("planner"):
+                    orch = self._new_planner_orchestrator(cfg)
+                    return await orch.run(
+                        city_request(plan, seg),
+                        accumulated_params=city_params(plan, seg),
+                        previous_itinerary=None,
+                        user_id=context.get("user_id"),
+                        session_id=context.get("conversation_id"),
+                        request_id=city_rid,
+                        travel_state=None,
+                        skip_transport=True,
+                        thread_id=city_thread,
+                    )
+
+            steps[index]["status"] = "active"
+            task = asyncio.create_task(run_city())
+            tasks.append(task)
+            task_indices[task] = index
+        publish_steps()
+
+        itineraries: dict[str, Any] = {}
+        failures: dict[str, str] = {}
+        pending = set(tasks)
+        timed_out = False
+        try:
+            while pending:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    timeout: float | None = min(0.05, remaining)
+                else:
+                    timeout = None
+                done, pending = await asyncio.wait(
+                    pending,
+                    timeout=timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    continue
+                for task in done:
+                    index = task_indices[task]
+                    segment = segments[index]
+                    city = segment.city
+                    try:
+                        result = task.result()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "[agent] multi-city itinerary %s failed: %s",
+                            city, type(exc).__name__,
+                        )
+                        failures[city] = f"{city}：行程生成失败"
+                        steps[index]["status"] = "done"
+                        steps[index]["desc"] = f"{city}生成失败"
+                        continue
+                    param = getattr(result, "param_result", None)
+                    if (
+                        param is not None
+                        and getattr(param, "complete", True) is False
+                    ):
+                        reply = str(getattr(param, "reply", "") or "").strip()
+                        reason = reply or "行程参数不完整"
+                        logger.warning(
+                            "[agent] multi-city itinerary %s incomplete: %s",
+                            city, reason,
+                        )
+                        failures[city] = f"{city}：{reason}"
+                        steps[index]["status"] = "done"
+                        steps[index]["desc"] = f"{city}生成失败"
+                        continue
+                    itinerary = getattr(result, "itinerary", None)
+                    if (
+                        itinerary is None
+                        or getattr(itinerary, "status", None) == "error"
+                    ):
+                        result_errors = getattr(result, "errors", None) or []
+                        reason = (
+                            str(result_errors[0])
+                            if result_errors else "行程生成失败"
+                        )
+                        logger.warning(
+                            "[agent] multi-city itinerary %s error: %s",
+                            city, reason,
+                        )
+                        failures[city] = f"{city}：{reason}"
+                        steps[index]["status"] = "done"
+                        steps[index]["desc"] = f"{city}生成失败"
+                        continue
+                    itineraries[city] = itinerary
+                    steps[index]["status"] = "done"
+                publish_steps()
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            for rid in rids:
+                cleanup_progress(rid)
+
+        if timed_out:
+            logger.warning(
+                "[agent] multi-city route itinerary exceeded turn deadline",
+            )
+            return failure(
+                ToolStatus.TIMEOUT,
+                "多城行程生成超过本轮剩余时间，已取消",
+                code="turn_timeout",
+                duration_ms=_elapsed_ms(started),
+            ), emitted
+
+        merge_errors: list[str] = []
+        for segment in segments:
+            city = segment.city
+            if city in failures:
+                merge_errors.append(failures[city])
+                continue
+            itinerary = itineraries.get(city)
+            if itinerary is None:
+                merge_errors.append(f"{city}：缺少行程结果")
+                continue
+            expected = plan.days_per_city[city]
+            actual = len(getattr(itinerary, "days", []) or [])
+            if actual != expected:
+                merge_errors.append(
+                    f"{city}：行程天数不符（预期 {expected} 天，实际 {actual} 天）",
+                )
+        if merge_errors:
+            return failure(
+                ToolStatus.ERROR,
+                "多城行程生成失败：" + "；".join(merge_errors),
+                code="route_itinerary_failed",
+                duration_ms=_elapsed_ms(started),
+            ), emitted
+
+        merged, errors = merge_itineraries(plan, itineraries)
+        if merged is None or errors:
+            return failure(
+                ToolStatus.ERROR,
+                "多城行程生成失败：" + "；".join(errors or ["行程生成失败"]),
+                code="route_itinerary_failed",
+                duration_ms=_elapsed_ms(started),
+            ), emitted
+
+        enriched_merged = enrich_itinerary_guides(merged)
+        artifact_id = new_artifact_id()
+        artifact = __import__(
+            "src.plugin_host.outcome", fromlist=["Artifact"],
+        ).Artifact(
+            id=artifact_id,
+            renderer="itinerary",
+            title=enriched_merged.title,
+            data=enriched_merged.model_dump(),
+            provenance={
+                "plugin": "trip_planner",
+                "tool": "route_plan",
+                "demo": False,
+                "fallback": False,
+            },
+        )
+        status = "PARTIAL" if merged.status == "partial" else "OK"
+        report = SubAgentReport(
+            status=status,
+            summary=(
+                f"已生成{plan.total_days}天多城行程"
+                f"（{'→'.join(plan.order)}）"
+            ),
+            artifacts=[artifact_id],
+        )
+        out = self._delegate_outcome(report)
+        out.duration_ms = _elapsed_ms(started)
+        out.artifact = artifact
+        out.extra["artifact_already_emitted"] = True
+        out.content = f"{out.content}\n\n{_itinerary_digest(merged)}"
+        emitted.append((
+            ev.ARTIFACT,
+            {
+                **artifact.to_event(),
+                "call_id": parent_call_id,
+                "parent_call_id": parent_call_id,
+            },
+        ))
+        self._call_state.route_itinerary_cities = list(plan.order)
         return out, emitted
 
     @staticmethod
@@ -3067,13 +3377,8 @@ class AgentRunner:
             "destinations": list(draft.destinations or []),
             "days_total": total_days,
             "start_date": start.isoformat(),
-            "end_date": (
-                start + timedelta(
-                    days=max(
-                        0,
-                        total_days - (1 if draft.return_to_origin else 0),
-                    ),
-                )
+            "end_date": draft_end_date(
+                start, total_days, draft.return_to_origin,
             ).isoformat(),
             "preferences": draft.preferences,
             "nights": total_days - (1 if draft.return_to_origin else 0),
@@ -3085,10 +3390,12 @@ class AgentRunner:
             "return_to_origin": draft.return_to_origin,
             "travelers": draft.travelers,
             "rooms": math.ceil(draft.travelers / 2),
+            "room_type": draft.room_type,
         }
         route_payload = [
             item.model_dump(exclude={
-                "dropped", "travelers", "rooms", "return_to_origin",
+                "dropped", "travelers", "rooms", "room_type",
+                "return_to_origin",
             })
             for item in ranked
         ]
@@ -3556,6 +3863,7 @@ class AgentRunner:
             self._call_state.artifact_reads.clear()
             self._call_state.skill_reads.clear()
             self._call_state.skill_read_locks.clear()
+            self._call_state.route_itinerary_cities.clear()
             guard_texts = [
                 str(message.get("content") or "")
                 for message in messages
@@ -3946,30 +4254,50 @@ class AgentRunner:
             step = 0
             prefetched = False
             prefetch_call: dict[str, str] | None = None
-            route_resume_call = (
-                await self._route_resume_call(context)
-                if self.mount == "main" and agent_name == "main"
-                else None
-            )
-            if route_resume_call is not None:
-                prefetch_call = route_resume_call
-            elif (
-                self.mount == "main"
-                and agent_name == "main"
-                and isinstance(context.get("planner_snapshot"), dict)
-            ):
-                snapshot = context["planner_snapshot"]
-                planner_args = {
-                    "request": snapshot.get("request") or "",
-                    "constraints": snapshot.get("constraints") or {},
-                }
-                prefetch_call = {
-                    "id": f"host_planner_{uuid.uuid4().hex[:12]}",
-                    "name": "delegate_trip_planner",
-                    "arguments": json.dumps(planner_args, ensure_ascii=False),
-                }
-            elif self.mount == "main" and agent_name == "main":
-                prefetch_call = await self._route_prefetch_call(context)
+            is_main_agent = self.mount == "main" and agent_name == "main"
+            route_choice_present = is_main_agent and "route_choice_call" in context
+            route_choice_raw = context.get("route_choice_call") if is_main_agent else None
+            if route_choice_present:
+                if (
+                    isinstance(route_choice_raw, dict)
+                    and route_choice_raw.get("name") == "delegate_trip_planner"
+                    and isinstance(route_choice_raw.get("id"), str)
+                    and route_choice_raw.get("id")
+                    and isinstance(route_choice_raw.get("arguments"), str)
+                ):
+                    prefetch_call = {
+                        "id": route_choice_raw["id"],
+                        "name": "delegate_trip_planner",
+                        "arguments": route_choice_raw["arguments"],
+                    }
+                else:
+                    logger.warning(
+                        "[agent] ignoring malformed route_choice_call in context",
+                    )
+            else:
+                route_resume_call = (
+                    await self._route_resume_call(context)
+                    if is_main_agent
+                    else None
+                )
+                if route_resume_call is not None:
+                    prefetch_call = route_resume_call
+                elif (
+                    is_main_agent
+                    and isinstance(context.get("planner_snapshot"), dict)
+                ):
+                    snapshot = context["planner_snapshot"]
+                    planner_args = {
+                        "request": snapshot.get("request") or "",
+                        "constraints": snapshot.get("constraints") or {},
+                    }
+                    prefetch_call = {
+                        "id": f"host_planner_{uuid.uuid4().hex[:12]}",
+                        "name": "delegate_trip_planner",
+                        "arguments": json.dumps(planner_args, ensure_ascii=False),
+                    }
+                elif is_main_agent:
+                    prefetch_call = await self._route_prefetch_call(context)
             if prefetch_call is not None:
                 async for item in run_tool_calls([prefetch_call]):
                     yield item

@@ -85,9 +85,22 @@ DELEGATE_SPECS = {
     "research": DelegateSpec("delegate_research", "research",
                              "查目的地攻略、景点 POI、当地玩法，返回摘要和结果卡片",
                              "task", "context"),
-    "trip_planner": DelegateSpec("delegate_trip_planner", "trip_planner",
-                                 "根据已确认的目的地、天数、偏好生成逐日行程",
-                                 "request", "constraints"),
+    "trip_planner": DelegateSpec(
+        "delegate_trip_planner",
+        "trip_planner",
+        (
+            "根据已确认的目的地或路线、天数、偏好生成逐日行程。"
+            "多城市路线时只调用一次并一次传入整条路线："
+            "constraints 至少传 order（按游玩顺序的城市列表）；"
+            "还可传 days_per_city（城市→天数对象）、start_date、end_date、"
+            "days_total、preferences、origin、travelers、return_to_origin；"
+            "缺的会从已确认的路线草稿补齐并由宿主校验，"
+            "宿主会按城市生成并合并成一份多城行程。不要按城市分多次调用。"
+            "单城市仍传 city/dest、days、start_date 等。"
+        ),
+        "request",
+        "constraints",
+    ),
     "route_planner": DelegateSpec(
         "delegate_route_planner",
         "route_planner",

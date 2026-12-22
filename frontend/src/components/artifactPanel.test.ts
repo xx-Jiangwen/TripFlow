@@ -69,4 +69,65 @@ describe('ArtifactPanel', () => {
     expect(expanded.getAttribute('aria-expanded')).toBe('true')
     expect(expanded.getAttribute('title')).toBe('显示对话')
   })
+
+  it('forwards party and route-choice events with the panel artifact id', async () => {
+    const onParty = vi.fn()
+    const onRouteChoice = vi.fn()
+    const artifact: Artifact = {
+      id: 'preview-route',
+      renderer: 'route-compare',
+      title: '路线参考价',
+      data: {
+        request: {
+          origin: '成都',
+          destinations: ['北京', '上海'],
+          days_total: 5,
+          start_date: '2026-12-23',
+          end_date: '2026-12-27',
+          travelers: 1,
+          rooms: 1,
+          room_type: '大床房',
+        },
+        routes: [{
+          index: 0,
+          rank: 1,
+          complete: true,
+          order: ['北京', '上海'],
+          flight_cny: 800,
+          hotel_cny: 400,
+          total_cny: 1200,
+          partial_cny: 1200,
+          legs: [],
+          stays: [],
+          missing: [],
+        }],
+      },
+      provenance: { plugin: 'route_planner' },
+    }
+    const root = mount({ artifact }, { onParty, onRouteChoice })
+
+    root.querySelector<HTMLButtonElement>('.party-edit')!.click()
+    await nextTick()
+    root.querySelector<HTMLButtonElement>('button[aria-label="增加人数"]')!.click()
+    await nextTick()
+    const twin = Array.from(root.querySelectorAll<HTMLButtonElement>('.room-type'))
+      .find((button) => button.textContent?.trim() === '双床房')!
+    twin.click()
+    await nextTick()
+    root.querySelector<HTMLButtonElement>('.party-apply')!.click()
+    await nextTick()
+    expect(onParty).toHaveBeenCalledWith({
+      artifact_id: 'preview-route',
+      travelers: 2,
+      room_type: '双床房',
+    })
+
+    root.querySelector<HTMLButtonElement>('.choose-route')!.click()
+    await nextTick()
+    expect(onRouteChoice).toHaveBeenCalledWith({
+      artifact_id: 'preview-route',
+      route_index: 0,
+      order: ['北京', '上海'],
+    })
+  })
 })

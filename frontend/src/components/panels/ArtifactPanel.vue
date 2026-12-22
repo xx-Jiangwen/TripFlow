@@ -18,6 +18,8 @@ const emit = defineEmits<{
   close: []
   'toggle-expand': []
   lock: [{ artifact_id: string; item_index: number }]
+  party: [{ artifact_id: string; travelers: number; room_type: string }]
+  'route-choice': [{ artifact_id: string; route_index: number; order: string[] }]
   map: [artifact: Artifact]
   refresh: [artifact: Artifact]
 }>()
@@ -56,6 +58,8 @@ const emit = defineEmits<{
         :locked-index="lockedIndex"
         hide-header
         @lock="emit('lock', $event)"
+        @party="emit('party', $event)"
+        @route-choice="emit('route-choice', $event)"
         @map="emit('map', $event)"
         @refresh="emit('refresh', $event)"
       />

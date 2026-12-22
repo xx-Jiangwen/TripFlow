@@ -15,6 +15,7 @@ interface RequestView {
   returnToOrigin: boolean
   travelers: number | null
   rooms: number | null
+  roomType: string
 }
 
 interface LegView {
@@ -94,9 +95,22 @@ interface PayloadView {
 
 const props = defineProps<{ data: Shape }>()
 
+const emit = defineEmits<{
+  'party-edit': [{ travelers: number; room_type: string }]
+  'choose-route': [{ route_index: number; order: string[] }]
+}>()
+
 const REFERENCE_NOTE = '价格为参考价，实时变动，以预订链接页为准。'
 const moneyFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 const expandedRoutes = ref<number[]>([0])
+const partyEditing = ref(false)
+const draftTravelers = ref(1)
+const draftRoomType = ref<'大床房' | '双床房'>('大床房')
+const roomTypeOptions: Array<'大床房' | '双床房'> = ['大床房', '双床房']
+
+function setDraftRoomType(type: '大床房' | '双床房') {
+  draftRoomType.value = type
+}
 
 function record(value: unknown): Shape {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Shape : {}
@@ -210,6 +224,7 @@ const payload = computed<PayloadView>(() => {
       returnToOrigin: request.return_to_origin !== false,
       travelers: numberValue(request.travelers),
       rooms: numberValue(request.rooms),
+      roomType: text(request.room_type) || '大床房',
     },
     routes: records(root.routes).map(normalizeRoute),
     guides: records(root.guides).map(normalizeGuide),
@@ -377,6 +392,48 @@ function guideStatus(guide: GuideView): string {
   return ''
 }
 
+const currentTravelers = computed(() => payload.value.request.travelers ?? 1)
+const currentRoomType = computed<'大床房' | '双床房'>(() =>
+  payload.value.request.roomType === '双床房' ? '双床房' : '大床房',
+)
+const partyChanged = computed(() =>
+  draftTravelers.value !== currentTravelers.value
+  || draftRoomType.value !== currentRoomType.value,
+)
+const canApplyParty = computed(() =>
+  partyChanged.value
+  && Number.isInteger(draftTravelers.value)
+  && draftTravelers.value >= 1
+  && draftTravelers.value <= 9,
+)
+
+function openPartyEditor() {
+  draftTravelers.value = Math.min(9, Math.max(1, Math.round(currentTravelers.value)))
+  draftRoomType.value = currentRoomType.value
+  partyEditing.value = true
+}
+
+function cancelPartyEditor() {
+  partyEditing.value = false
+}
+
+function stepTravelers(delta: number) {
+  draftTravelers.value = Math.min(9, Math.max(1, draftTravelers.value + delta))
+}
+
+function applyPartyEdit() {
+  if (!canApplyParty.value) return
+  emit('party-edit', {
+    travelers: draftTravelers.value,
+    room_type: draftRoomType.value,
+  })
+  partyEditing.value = false
+}
+
+function chooseRoute(route: RouteView, routeIndex: number) {
+  emit('choose-route', { route_index: routeIndex, order: [...route.order] })
+}
+
 function isExpanded(index: number): boolean {
   return expandedRoutes.value.includes(index)
 }
@@ -398,7 +455,59 @@ function toggleRoute(index: number) {
           <span>{{ dateRange(payload.request.startDate, payload.request.endDate) }}</span>
           <span v-if="tripDuration">{{ tripDuration }}</span>
           <span v-if="payload.request.travelers !== null">{{ payload.request.travelers }} 人</span>
-          <span v-if="payload.request.rooms !== null">{{ payload.request.rooms }} 间房</span>
+          <span v-if="payload.request.rooms !== null">{{ payload.request.rooms }} 间{{ payload.request.roomType }}</span>
+          <button
+            type="button"
+            class="party-edit"
+            aria-label="修改人数和房型"
+            @click.stop="openPartyEditor"
+          >修改</button>
+        </div>
+        <div v-if="partyEditing" class="party-editor" @click.stop>
+          <div class="party-row">
+            <span class="party-label">同行人数</span>
+            <div class="party-stepper" role="group" aria-label="同行人数">
+              <button
+                type="button"
+                class="stepper-button"
+                aria-label="减少人数"
+                :disabled="draftTravelers <= 1"
+                @click="stepTravelers(-1)"
+              >−</button>
+              <span class="party-count" aria-live="polite">{{ draftTravelers }} 人</span>
+              <button
+                type="button"
+                class="stepper-button"
+                aria-label="增加人数"
+                :disabled="draftTravelers >= 9"
+                @click="stepTravelers(1)"
+              >+</button>
+            </div>
+          </div>
+          <div class="party-row">
+            <span class="party-label">房型</span>
+            <div class="room-types" role="group" aria-label="房型">
+              <button
+                v-for="type in roomTypeOptions"
+                :key="type"
+                type="button"
+                class="room-type"
+                :class="{ selected: draftRoomType === type }"
+                :aria-pressed="draftRoomType === type"
+                @click="setDraftRoomType(type)"
+              >{{ type }}</button>
+            </div>
+          </div>
+          <p class="party-hint">房型仅用于记录和后续行程，当前酒店参考价不区分房型</p>
+          <div class="party-actions">
+            <button type="button" class="party-cancel" @click="cancelPartyEditor">取消</button>
+            <button
+              type="button"
+              class="party-apply"
+              :disabled="!canApplyParty"
+              @click="applyPartyEdit"
+            >应用</button>
+          </div>
         </div>
       </div>
       <div class="summary-price">
@@ -456,6 +565,15 @@ function toggleRoute(index: number) {
             </span>
             <ChevronDown :size="15" class="chevron" :class="{ open: isExpanded(routeIndex) }" />
           </button>
+          <div class="route-select-row">
+            <span v-if="!route.complete" class="incomplete-note">不完整</span>
+            <button
+              type="button"
+              class="choose-route"
+              :aria-label="`用这个方案做行程：${routeOrder(route.order)}`"
+              @click.stop="chooseRoute(route, routeIndex)"
+            >用这个方案做行程</button>
+          </div>
 
           <div v-if="isExpanded(routeIndex)" class="route-details">
             <section class="detail-block">
@@ -665,6 +783,23 @@ function toggleRoute(index: number) {
 .summary-meta { display: flex; gap: 5px 9px; margin-top: 7px; flex-wrap: wrap; color: var(--app-text-tertiary); font-size: 10.5px; }
 .summary-meta span { display: inline-flex; align-items: center; gap: 9px; }
 .summary-meta span + span::before { width: 2px; height: 2px; border-radius: 50%; background: var(--app-text-tertiary); content: ""; }
+.party-edit { padding: 1px 7px; border: 1px solid var(--app-border); border-radius: var(--app-radius-pill); background: var(--app-bg-card); color: var(--app-text-secondary); font-size: 10px; font-weight: 600; }
+.party-edit:hover { border-color: var(--app-border-solid); color: var(--app-text-primary); }
+.party-editor { margin-top: 10px; padding: 10px; border: 1px solid var(--app-border); border-radius: var(--app-radius-lg); background: var(--app-bg-card); }
+.party-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.party-label { width: 56px; flex: none; color: var(--app-text-secondary); font-size: 10.5px; }
+.party-stepper, .room-types { display: inline-flex; align-items: center; gap: 5px; }
+.stepper-button { display: grid; width: 24px; height: 24px; place-items: center; border: 1px solid var(--app-border); border-radius: 7px; background: var(--app-bg-card); color: var(--app-text-primary); font-size: 14px; line-height: 1; }
+.stepper-button:disabled { opacity: .45; cursor: not-allowed; }
+.party-count { min-width: 36px; text-align: center; font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.room-type { padding: 4px 10px; border: 1px solid var(--app-border); border-radius: var(--app-radius-pill); background: var(--app-bg-card); color: var(--app-text-secondary); font-size: 10.5px; font-weight: 550; }
+.room-type.selected { border-color: var(--app-brand); background: var(--app-brand-soft); color: var(--app-brand-deep); font-weight: 650; }
+.party-hint { margin: 0 0 8px; color: var(--app-text-tertiary); font-size: 9.5px; line-height: 1.45; }
+.party-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.party-cancel, .party-apply { min-height: 26px; padding: 0 10px; border-radius: var(--app-radius-pill); font-size: 10.5px; font-weight: 600; }
+.party-cancel { border: 1px solid var(--app-border); background: var(--app-bg-card); color: var(--app-text-secondary); }
+.party-apply { border: 0; background: var(--app-brand); color: var(--app-text-inverse); }
+.party-apply:disabled { opacity: .45; cursor: not-allowed; }
 .summary-price { display: grid; min-width: 104px; justify-items: end; text-align: right; }
 .summary-price > span { color: var(--app-text-tertiary); font-size: 9.5px; }
 .summary-price strong { margin-top: 2px; font-size: 20px; font-variant-numeric: tabular-nums; line-height: 1.2; white-space: nowrap; }
@@ -703,6 +838,10 @@ function toggleRoute(index: number) {
 .partial-price { color: var(--app-text-secondary); font-size: 10px; white-space: nowrap; }
 .chevron { color: var(--app-text-tertiary); transition: transform var(--app-dur-fast) var(--app-ease); }
 .chevron.open { transform: rotate(180deg); }
+.route-select-row { display: flex; align-items: center; justify-content: flex-end; gap: 6px; padding: 0 10px 9px; }
+.incomplete-note { color: var(--app-warning); font-size: 9.5px; font-weight: 600; }
+.choose-route { min-height: 27px; padding: 0 10px; border: 1px solid color-mix(in srgb, var(--app-brand) 35%, var(--app-border)); border-radius: var(--app-radius-pill); background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 10.5px; font-weight: 650; }
+.choose-route:hover { border-color: var(--app-brand); background: color-mix(in srgb, var(--app-brand-soft) 78%, var(--app-bg-card)); }
 .route-details { padding: 0 10px 10px; border-top: 1px solid var(--app-border-subtle); background: color-mix(in srgb, var(--app-bg-content) 70%, transparent); }
 .detail-block { padding-top: 10px; }
 .detail-heading { padding-bottom: 6px; }

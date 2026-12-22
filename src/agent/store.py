@@ -608,6 +608,34 @@ class MySQLConversationStore:
                 (artifact.id, conversation_id, user_id, turn_index, tool_call_id, artifact.renderer,
                  artifact.title[:255], _dumps(artifact.data), _dumps(artifact.provenance)))
 
+    async def update_artifact_data(
+        self,
+        user_id: str,
+        conversation_id: str,
+        artifact_id: str,
+        data: dict[str, Any],
+        *,
+        turn_index: int | None = None,
+    ) -> None:
+        """Replace the data of an existing owned artifact in place (same id)."""
+        async with self._tx() as cur:
+            if turn_index is not None:
+                await self._fence(cur, user_id, conversation_id, turn_index)
+            else:
+                await cur.execute(
+                    "SELECT id FROM conversations WHERE id=%s AND user_id=%s FOR UPDATE",
+                    (conversation_id, user_id),
+                )
+                if not await cur.fetchone():
+                    raise ConversationNotFound("会话不存在")
+            await cur.execute(
+                "UPDATE artifacts SET data=%s "
+                "WHERE id=%s AND user_id=%s AND conversation_id=%s",
+                (_dumps(data), artifact_id, user_id, conversation_id),
+            )
+            if cur.rowcount != 1:
+                raise NotFound("结果卡片不存在")
+
     async def finish_turn(self, user_id: str, conversation_id: str, turn_index: int,
                           rows: list[dict[str, Any]], *,
                           topic_id: str | None = None, trip_id: str | None = None) -> None:

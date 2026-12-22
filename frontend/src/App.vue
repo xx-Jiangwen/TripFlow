@@ -665,6 +665,47 @@ async function lockArtifact(value: { artifact_id: string; item_index: number }) 
   await settleRun(await executeTurn({ lock: value }, { lock: value }))
 }
 
+async function editRouteParty(value: {
+  artifact_id: string
+  travelers: number
+  room_type: string
+}) {
+  const sessionId = currentId.value || chatState.value.sessionId
+  if (!sessionId || chatState.value.busy) return
+  const rooms = Math.ceil(value.travelers / 2)
+  const localUser = `改为 ${value.travelers} 人 · ${rooms} 间${value.room_type}`
+  await settleRun(await executeTurn(
+    {
+      party: {
+        artifact_id: value.artifact_id,
+        travelers: value.travelers,
+        room_type: value.room_type,
+      },
+    },
+    { localUser },
+  ))
+}
+
+async function chooseRoute(value: {
+  artifact_id: string
+  route_index: number
+  order: string[]
+}) {
+  const sessionId = currentId.value || chatState.value.sessionId
+  if (!sessionId || chatState.value.busy) return
+  const order = Array.isArray(value.order) ? value.order.filter(Boolean) : []
+  const localUser = `选择方案：${order.join('→')}，生成逐日行程`
+  await settleRun(await executeTurn(
+    {
+      route_choice: {
+        artifact_id: value.artifact_id,
+        route_index: value.route_index,
+      },
+    },
+    { localUser },
+  ))
+}
+
 async function refreshArtifact(_artifact: Artifact) {
   if (chatState.value.busy) return
   const previous = [...chatState.value.feed]
@@ -938,6 +979,8 @@ onUnmounted(() => {
             @confirm="answerConfirm"
             @auth="openPlugins"
             @lock="lockArtifact"
+            @party="editRouteParty"
+            @route-choice="chooseRoute"
             @map="openArtifactMap"
             @open="openArtifact"
             @refresh="refreshArtifact"
@@ -993,6 +1036,8 @@ onUnmounted(() => {
           @toggle-expand="detailExpanded = !detailExpanded"
           @close="closeDetailPanel"
           @lock="lockArtifact"
+          @party="editRouteParty"
+          @route-choice="chooseRoute"
           @map="openArtifactMap"
           @refresh="refreshArtifact"
         />

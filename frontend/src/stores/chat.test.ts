@@ -356,6 +356,46 @@ describe('stream state reducer', () => {
     )
     expect(cards).toHaveLength(1)
   })
+
+  it('replaces an artifact in place when an update arrives with the same id', () => {
+    let state = beginUserTurn(emptyChatState(), '路线', 'c1')
+    state = apply(state, 'tool_call', {
+      call_id: 'r1', tool: 'compare_routes', display_name: '路线比较',
+    })
+    state = apply(state, 'artifact', {
+      id: 'card-route', call_id: 'r1', renderer: 'route-compare', title: '路线参考价',
+      data: { request: { travelers: 1, rooms: 1, room_type: '大床房' }, routes: [] },
+      provenance: { plugin: 'route_planner' },
+    })
+    const feedLength = state.feed.length
+    state = apply(state, 'artifact', {
+      id: 'card-route', renderer: 'route-compare', title: '路线参考价',
+      data: { request: { travelers: 2, rooms: 1, room_type: '双床房' }, routes: [{ total_cny: 750 }] },
+      provenance: { plugin: 'route_planner' },
+    })
+
+    expect(state.feed).toHaveLength(feedLength)
+    const cards = state.feed.filter((item) =>
+      item.kind === 'artifact' || (item.kind === 'tool' && item.step.artifact),
+    )
+    expect(cards).toHaveLength(1)
+    const tool = state.feed.find((item) => item.kind === 'tool' && item.step.callId === 'r1')
+    expect(tool?.kind === 'tool' && tool.step.artifact?.data.request)
+      .toEqual({ travelers: 2, rooms: 1, room_type: '双床房' })
+
+    let standalone = apply(emptyChatState(), 'artifact', {
+      id: 'standalone-card', renderer: 'route-compare', title: '路线参考价',
+      data: { request: { travelers: 1 } }, provenance: { plugin: 'route_planner' },
+    })
+    standalone = apply(standalone, 'artifact', {
+      id: 'standalone-card', renderer: 'route-compare', title: '路线参考价',
+      data: { request: { travelers: 4 } }, provenance: { plugin: 'route_planner' },
+    })
+    expect(standalone.feed).toHaveLength(1)
+    const card = standalone.feed[0]
+    expect(card?.kind === 'artifact' && card.artifact.data.request)
+      .toEqual({ travelers: 4 })
+  })
 })
 
 describe('conversation hydration', () => {

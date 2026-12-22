@@ -4,7 +4,9 @@ import {
   arrowPoints,
   conversationHotels,
   dayStops,
+  itinerarySegments,
   screenAngle,
+  shortDate,
 } from './mapRoute'
 
 describe('dayStops', () => {
@@ -80,6 +82,70 @@ describe('arrowPoints', () => {
 
     expect(arrows).toHaveLength(4)
     expect(arrows.map((arrow) => arrow.x)).toEqual([240, 480, 720, 960])
+  })
+})
+
+describe('itinerarySegments', () => {
+  it('groups consecutive days by city and keeps first/last dates', () => {
+    const days = [
+      { city: '广州', date: '2026-12-22' },
+      { city: '广州', date: '2026-12-23' },
+      { city: '广州', date: '2026-12-24' },
+      { city: '上海', date: '2026-12-25' },
+      { city: '上海', date: '2026-12-26' },
+      { city: '北京', date: '2026-12-27' },
+    ]
+
+    expect(itinerarySegments(days)).toEqual([
+      { city: '广州', startIndex: 0, endIndex: 2, days: 3, startDate: '2026-12-22', endDate: '2026-12-24' },
+      { city: '上海', startIndex: 3, endIndex: 4, days: 2, startDate: '2026-12-25', endDate: '2026-12-26' },
+      { city: '北京', startIndex: 5, endIndex: 5, days: 1, startDate: '2026-12-27', endDate: '2026-12-27' },
+    ])
+  })
+
+  it('returns an empty list when no day has a city and breaks segments around city-less days', () => {
+    expect(itinerarySegments(null)).toEqual([])
+    expect(itinerarySegments(undefined)).toEqual([])
+    expect(itinerarySegments([])).toEqual([])
+    expect(itinerarySegments([{ date: '2026-12-22' }, { city: '  ', date: '2026-12-23' }])).toEqual([])
+    expect(itinerarySegments([
+      { city: '广州', date: '2026-12-22' },
+      { date: '2026-12-23' },
+      { city: '广州', date: '2026-12-24' },
+    ])).toEqual([
+      { city: '广州', startIndex: 0, endIndex: 0, days: 1, startDate: '2026-12-22', endDate: '2026-12-22' },
+      { city: '广州', startIndex: 2, endIndex: 2, days: 1, startDate: '2026-12-24', endDate: '2026-12-24' },
+    ])
+  })
+
+  it('splits a city again when the route returns to it and omits missing segment dates', () => {
+    expect(itinerarySegments([
+      { city: '广州' },
+      { city: '广州', date: '2026-12-23' },
+      { city: '上海', date: '2026-12-24' },
+      { city: '广州' },
+    ])).toEqual([
+      { city: '广州', startIndex: 0, endIndex: 1, days: 2, startDate: undefined, endDate: '2026-12-23' },
+      { city: '上海', startIndex: 2, endIndex: 2, days: 1, startDate: '2026-12-24', endDate: '2026-12-24' },
+      { city: '广州', startIndex: 3, endIndex: 3, days: 1, startDate: undefined, endDate: undefined },
+    ])
+  })
+})
+
+describe('shortDate', () => {
+  it('formats valid ISO dates as MM-DD', () => {
+    expect(shortDate('2026-12-22')).toBe('12-22')
+    expect(shortDate('2026-01-05')).toBe('01-05')
+  })
+
+  it('returns an empty string for malformed or invalid dates', () => {
+    expect(shortDate('')).toBe('')
+    expect(shortDate('2026/12/22')).toBe('')
+    expect(shortDate('2026-12-22T09:00:00')).toBe('')
+    expect(shortDate('2026-13-01')).toBe('')
+    expect(shortDate('2026-02-30')).toBe('')
+    expect(shortDate(undefined)).toBe('')
+    expect(shortDate(20261222)).toBe('')
   })
 })
 
