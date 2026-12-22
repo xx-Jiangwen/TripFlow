@@ -35,6 +35,9 @@ _CITY_RE = "|".join(re.escape(city) for city in _CITIES)
 _CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
               "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 _WEEKDAYS = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
+_DATE_SLOTS = frozenset({
+    "start_date", "end_date", "date", "date_range", "出发日期", "返程日期", "日期",
+})
 
 
 @dataclass(frozen=True)
@@ -534,7 +537,8 @@ class TurnResolver:
 
     async def resolve(self, user_id: str, conversation_id: str, *,
                       message: str, turn_index: int,
-                      history: list[dict[str, Any]]) -> TurnResolution:
+                      history: list[dict[str, Any]],
+                      answer_to: str | None = None) -> TurnResolution:
         started = time.monotonic()
         ctx = await self.store.resolver_context(user_id, conversation_id)
         pending = await self.store.get_pending_need_input(user_id, conversation_id)
@@ -573,10 +577,56 @@ class TurnResolver:
                 switched=False,
                 paused=False,
             )
+        pending_answer = self._pending_answer(pending, message, ctx.conversation_date)
+        answer_matches = bool(
+            pending and self._answer_target_matches(pending, answer_to)
+        )
+        past_date_feedback = (
+            self._past_date_answer_feedback(
+                pending, pending_answer, ctx.conversation_date,
+            )
+            if answer_matches and pending_answer is not None
+            else None
+        )
+        if (
+            pending
+            and answer_matches
+            and (pending_answer is None or past_date_feedback is not None)
+        ):
+            reply, need_input = self._answer_rejection(
+                pending, message, ctx.conversation_date,
+                reply_override=past_date_feedback,
+            )
+            intent = TurnIntent(
+                kind="answer_rejected",
+                topic_id=current.get("topic_id") if current else None,
+                trip_ref=current.get("trip_id") if current else None,
+                rewritten=message,
+                source="rule",
+                confidence=1.0,
+                trace={
+                    "rejected_answer": message[:500],
+                    "slot": pending_slot,
+                    "reply": reply,
+                    "need_input": need_input,
+                },
+            )
+            await self.store.record_turn_intent(
+                user_id, conversation_id, turn_index,
+                topic_id=current.get("topic_id") if current else None,
+                trip_id=current.get("trip_id") if current else None,
+                intent=intent.model_dump(mode="json"),
+            )
+            return TurnResolution(
+                intent=intent,
+                topic=current,
+                topics=ctx.topics,
+                switched=False,
+                paused=False,
+            )
         switched = False
         planned_queries = guide_queries(message)
 
-        pending_answer = self._pending_answer(pending, message, ctx.conversation_date)
         if pending_answer:
             intent, topic = await self._answer_pending(
                 user_id, conversation_id, turn_index, message, pending or {},
@@ -717,6 +767,87 @@ class TurnResolver:
         if parsed:
             return parsed
         return message if message.strip() in options else None
+
+    @staticmethod
+    def _answer_target_matches(
+        pending: dict[str, Any],
+        answer_to: str | None,
+    ) -> bool:
+        if not isinstance(answer_to, str) or not answer_to:
+            return False
+        pending_slot = str(
+            pending.get("slot") or pending.get("field") or ""
+        )
+        return bool(
+            pending_slot
+            and answer_to.removeprefix("route_")
+            == pending_slot.removeprefix("route_")
+        )
+
+    @staticmethod
+    def _answer_rejection(
+        pending: dict[str, Any],
+        message: str,
+        reference: date,
+        *,
+        reply_override: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        slot = str(pending.get("slot") or pending.get("field") or "")
+        question = str(pending.get("question") or "请补充信息").strip()
+        if reply_override:
+            reply = reply_override
+        elif slot in _DATE_SLOTS:
+            from .route_plan import invalid_date_token_feedback
+
+            reply = (
+                invalid_date_token_feedback(message, reference)
+                or "没认出这个日期，请重新输入"
+            )
+        else:
+            reply = f"没看懂这个回答，请按「{question}」再答一次"
+        if slot == "date_range":
+            input_type = "date_range"
+        else:
+            input_type = str(
+                pending.get("input_type")
+                or ("date" if slot in _DATE_SLOTS else "text")
+            )
+        need_input: dict[str, Any] = {
+            "question": question,
+            "options": [str(option) for option in pending.get("options") or []],
+            "field": slot,
+            "input_type": input_type,
+        }
+        if input_type in {"date", "date_range"}:
+            need_input["min"] = pending.get("min") or reference.isoformat()
+            need_input["max"] = pending.get("max") or (
+                reference + timedelta(days=365)
+            ).isoformat()
+        return reply.rstrip("。") + "。", need_input
+
+    @staticmethod
+    def _past_date_answer_feedback(
+        pending: dict[str, Any],
+        answer: dict[str, Any] | str,
+        reference: date,
+    ) -> str | None:
+        slot = str(pending.get("slot") or pending.get("field") or "")
+        input_type = str(pending.get("input_type") or "")
+        if slot not in _DATE_SLOTS and input_type not in {"date", "date_range"}:
+            return None
+        if not isinstance(answer, dict):
+            return None
+        for key in ("start_date", "end_date"):
+            raw = answer.get(key)
+            if not raw:
+                continue
+            try:
+                parsed = date.fromisoformat(str(raw))
+            except ValueError:
+                continue
+            if parsed < reference:
+                return "这个日期已经过了，请换一个今天之后的日期"
+        return None
 
     async def _answer_pending(
         self,

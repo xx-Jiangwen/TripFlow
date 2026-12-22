@@ -403,10 +403,10 @@ async def test_card_date_answer_that_cannot_be_parsed_retries_the_route_draft(
     [
         ("date_range", None),
         ("date_range", "route_start_date"),
-        ("origin", "route_origin"),
+        ("origin", "route_start_date"),
     ],
 )
-async def test_unparsed_answer_without_matching_date_target_keeps_existing_reset(
+async def test_unparsed_answer_without_matching_target_keeps_existing_reset(
     monkeypatch, pending, answer_to,
 ):
     draft = _one_city_draft(
@@ -451,7 +451,171 @@ async def test_card_date_answer_with_one_date_keeps_existing_incomplete_range_fe
     assert call is not None
     constraints = json.loads(call["arguments"])["constraints"]
     assert constraints["pending"] is None
-    assert constraints["date_error"] == "请同时提供出发和返程日期"
+    assert constraints["date_error"] == "只认出了出发日期 10月1日，还缺返程日期"
+
+
+@pytest.mark.asyncio
+async def test_card_date_answer_with_invalid_token_names_the_bad_date(
+    monkeypatch,
+):
+    draft = _one_city_draft(days_total=None, start_date=None, pending="date_range")
+    context = {
+        "today": TODAY,
+        "user_text": "12月22号出发 32号回来",
+        "answer_to": "route_date_range",
+        "route_draft": draft.model_dump(mode="json"),
+    }
+
+    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+
+    assert call is not None
+    constraints = json.loads(call["arguments"])["constraints"]
+    assert constraints["date_error"] == "「32号」不是有效日期，请重新输入"
+    assert context["route_answer_feedback"] == "「32号」不是有效日期，请重新输入"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pending", "answer_to", "feedback"),
+    [
+        ("origin", "route_origin", "没认出出发城市，请直接输入城市名"),
+        ("destinations", "route_destinations", "没认出目的地城市，请直接输入城市名"),
+        ("too_many", "route_too_many", "没认出目的地城市，请直接输入城市名"),
+        ("days_total", "route_days_total", "没认出要玩几天，请直接告诉我天数，例如「5 天」"),
+        ("too_few_days", "route_too_few_days", "没认出要玩几天，请直接告诉我天数，例如「5 天」"),
+        (
+            "days_per_city",
+            "route_days_per_city",
+            "没认出每个城市各玩几天，请点上面的选项，或按「北京 3 天｜上海 2 天」输入",
+        ),
+        ("days_mismatch", "route_days_mismatch", "没认出要按几天分配，请点上面的选项"),
+        ("leg", "route_leg", "没认出这条要怎么处理，请点上面的选项"),
+        ("hotel", "route_hotel", "没认出这条要怎么处理，请点上面的选项"),
+    ],
+)
+async def test_unparsed_card_answer_preserves_every_route_question(
+    monkeypatch, pending, answer_to, feedback,
+):
+    draft = _one_city_draft(pending=pending)
+    context = {
+        "today": TODAY,
+        "user_text": "完全没认出这个回答",
+        "answer_to": answer_to,
+        "route_draft": draft.model_dump(mode="json"),
+    }
+
+    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+
+    assert call is not None
+    constraints = json.loads(call["arguments"])["constraints"]
+    assert constraints["pending"] is None
+    assert constraints["answer_error"] == feedback
+    assert constraints["date_error"] is None
+    assert context["route_answer_feedback"] == feedback
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("draft", "text", "answer_to", "feedback"),
+    [
+        (
+            _one_city_draft(origin=None, days_total=None, start_date=None, pending="origin"),
+            "不知道",
+            "route_origin",
+            "没认出出发城市，请直接输入城市名",
+        ),
+        (
+            _one_city_draft(days_total=None, start_date=None, pending="date_range"),
+            "12月22号出发 32号回来",
+            "route_date_range",
+            "「32号」不是有效日期，请重新输入",
+        ),
+        (
+            _one_city_draft(days_total=None, start_date=None, pending="date_range"),
+            "2027-10-05 至 2027-10-01",
+            "route_date_range",
+            "返程日期不能早于出发日期",
+        ),
+    ],
+)
+async def test_route_retry_emits_host_explanation_before_need_input(
+    draft, text, answer_to, feedback,
+):
+    host = RouteResumeHost()
+    llm = ScriptedLLM([])
+    runner = AgentRunner(llm, host, AgentConfig())
+    recorder = TurnRecorder()
+    context = {
+        "user_id": "route-feedback",
+        "conversation_id": "route-feedback",
+        "today": TODAY,
+        "user_text": text,
+        "answer_to": answer_to,
+        "route_draft": draft.model_dump(mode="json"),
+    }
+
+    events = [
+        item async for item in runner.run(
+            [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": text},
+            ],
+            recorder,
+            context=context,
+        )
+    ]
+    names = [name for name, _ in events]
+    text_index = names.index("text_delta")
+    need_index = names.index("need_input")
+    explanation = "".join(
+        str(data.get("delta") or "")
+        for name, data in events
+        if name == "text_delta" and data.get("agent") == "host"
+    )
+
+    assert text_index < need_index
+    assert explanation == feedback + "。"
+    assert recorder.full_text == feedback + "。"
+    assert llm.calls == []
+
+
+@pytest.mark.parametrize(
+    ("pending", "answer_to", "text", "expected"),
+    [
+        (
+            "origin",
+            "route_origin",
+            "未知市",
+            "暂不支持「未知市」作为出发地，请换一个城市",
+        ),
+        (
+            "destinations",
+            "route_destinations",
+            "未知市",
+            "暂不支持「未知市」作为目的地，请换一个城市",
+        ),
+        (
+            "origin",
+            "route_origin",
+            "完全没认出这个回答",
+            "没认出出发城市，请直接输入城市名",
+        ),
+        (
+            "destinations",
+            "route_destinations",
+            "北京",
+            "没认出目的地，请直接输入城市名",
+        ),
+    ],
+)
+def test_city_feedback_only_treats_explicit_city_suffixes_as_unsupported(
+    pending, answer_to, text, expected,
+):
+    draft = _one_city_draft(pending=pending)
+
+    assert AgentRunner._route_date_retry_feedback(
+        draft, answer_to, text, TODAY,
+    ) == expected
 
 
 async def _invoke_planner(

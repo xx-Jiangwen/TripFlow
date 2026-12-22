@@ -555,6 +555,12 @@ function onKeydown(event: KeyboardEvent) {
   font-size: 13px;
 }
 
+.answer-row input:focus,
+.answer-row input:focus-visible {
+  outline: 0;
+  box-shadow: none;
+}
+
 .answer-row input::placeholder {
   color: var(--app-text-tertiary);
   opacity: 1;

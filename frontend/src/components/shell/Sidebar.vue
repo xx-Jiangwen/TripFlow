@@ -206,6 +206,7 @@ function focusSearch() {
 .conversation-search { display: flex; height: 32px; flex: none; align-items: center; gap: 6px; margin: 10px 12px 4px; padding: 0 9px; border: 1px solid transparent; border-radius: var(--app-radius-lg); background: var(--app-bg-hover); color: var(--app-text-tertiary); }
 .conversation-search:focus-within { border-color: var(--app-border-solid); }
 .conversation-search input { min-width: 0; flex: 1; border: 0; outline: 0; background: transparent; color: var(--app-text-primary); font-size: 11px; }
+.conversation-search input:focus, .conversation-search input:focus-visible { outline: 0; box-shadow: none; }
 .conversation-search input::placeholder { color: var(--app-text-tertiary); }
 .sidebar-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 10px 10px; }
 .conversation-group { margin-top: 8px; }

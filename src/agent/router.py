@@ -1266,7 +1266,7 @@ async def agent_chat(
                         ):
                             return await resolver.resolve(
                                 principal, cid, message=message, turn_index=tix,
-                                history=turn.history,
+                                history=turn.history, answer_to=req.answer_to,
                             )
 
                     resolver_task = asyncio.create_task(resolve())

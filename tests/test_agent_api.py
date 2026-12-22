@@ -543,6 +543,69 @@ async def test_typed_need_input_round_trips_through_event_persist_and_detail(
 
 
 @pytest.mark.asyncio
+async def test_generic_answer_rejected_streams_explanation_and_keeps_pending(
+    trip_pool,
+):
+    from src.agent.store import MySQLConversationStore
+
+    store = MySQLConversationStore(trip_pool)
+    user = "generic-rejected-owner"
+    first = await store.begin_turn(user, None, "先帮我记一下")
+    cid = first.conversation_id
+    await store.finish_turn(
+        user, cid, first.turn_index,
+        [{"role": "assistant", "content": "请补充日期", "tool_calls": None}],
+    )
+    await store.set_pending_need_input(user, cid, {
+        "slot": "date_range",
+        "question": "哪段时间出发？",
+        "options": [],
+        "input_type": "date_range",
+    }, turn_index=first.turn_index)
+    resolver_context = await store.resolver_context(user, cid)
+    h = Harness(await PluginRegistry().load(), store=store, user=user)
+    h.install()
+    try:
+        response = await h.post({
+            "session_id": cid,
+            "message": "32号",
+            "answer_to": "date_range",
+        })
+        events = parse_sse(response.text)
+        names = [name for name, _ in events]
+        explanation = "".join(
+            str(data.get("delta") or "")
+            for name, data in events
+            if name == "text_delta" and data.get("agent") == "host"
+        )
+        need = dict(events)["need_input"]
+
+        assert names.index("text_delta") < names.index("need_input")
+        assert explanation == "「32号」不是有效日期，请重新输入。"
+        assert h.llms[0].calls == []
+        assert need == {
+            "question": "哪段时间出发？",
+            "options": [],
+            "field": "date_range",
+            "input_type": "date_range",
+            "min": resolver_context.conversation_date.isoformat(),
+            "max": (
+                resolver_context.conversation_date + timedelta(days=365)
+            ).isoformat(),
+        }
+        assert events[-1] == ("done", {"reason": "need_input"})
+        pending = await store.get_pending_need_input(user, cid)
+        assert pending["slot"] == "date_range"
+        assert pending["question"] == "哪段时间出发？"
+        assert pending["min"] == need["min"]
+        assert pending["max"] == need["max"]
+        conversation = await store.get_conversation(user, cid)
+        assert conversation["messages"][-1]["content"] == explanation
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
 async def test_plugin_missing_args_is_persisted_and_next_message_resumes(harness):
     tomorrow = (date.today() + timedelta(days=1)).isoformat()
     harness.script_agents(
