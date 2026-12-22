@@ -344,6 +344,9 @@ def parse_date_pair(text: str, today: date) -> tuple[date, date] | None:
 
 def _parse_date_range_answer(text: str, today: date) -> list[date]:
     raw = (text or "").strip()
+    parsed = _parse_dates(raw, today)
+    if len(parsed) >= 2:
+        return parsed[:2]
     for separator in _DATE_RANGE_SEPARATOR.finditer(raw):
         left = raw[:separator.start()].strip()
         right = raw[separator.end():].strip()
@@ -353,11 +356,14 @@ def _parse_date_range_answer(text: str, today: date) -> list[date]:
         end = parse_date_value(right, today)
         if start is not None and end is not None:
             return [start, end]
-        if start is not None:
-            return [start]
-        if end is not None:
-            return [end]
-    return _parse_dates(raw, today)
+    relative = [
+        candidate
+        for part in re.split(r"[，,、；;\s]+", raw)
+        if part and (candidate := parse_date_value(part, today)) is not None
+    ]
+    if relative:
+        return relative[:2]
+    return parsed
 
 
 def _date_question(
@@ -380,6 +386,13 @@ def _with_date_feedback(question: Question, draft: RouteDraft) -> Question:
     feedback = draft.date_error.strip().rstrip("。")
     if question.kind == "too_few_days":
         text = f"{feedback}。{question.question}"
+    elif feedback.endswith((
+        "输入或用日历选择",
+        "重新输入",
+        "重新选择",
+        "重试",
+    )):
+        text = f"{question.question}{feedback}。"
     else:
         text = f"{question.question}{feedback}，请重新选择。"
     return question.model_copy(update={"question": text})

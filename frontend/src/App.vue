@@ -4,6 +4,7 @@ import { ApiError, apiFetch, apiRequest } from './api/client'
 import { parseSSEData, readSSE } from './api/sse'
 import MessageList from './components/chat/MessageList.vue'
 import PausedTaskCard from './components/chat/PausedTaskCard.vue'
+import QuestionDock from './components/chat/QuestionDock.vue'
 import ArtifactPanel from './components/panels/ArtifactPanel.vue'
 import MapPanel from './components/panels/MapPanel.vue'
 import PluginPanel from './components/panels/PluginPanel.vue'
@@ -57,6 +58,7 @@ import {
 } from './types/chat'
 import { artifactMapPoints } from './utils/map'
 import { conversationHotels } from './utils/mapRoute'
+import { buildNeedInputAnswer } from './utils/needInputAnswer'
 
 type View = 'home' | 'conversation' | 'preferences' | 'trips'
 type DetailTab = 'itinerary' | 'map' | 'hotels'
@@ -616,11 +618,15 @@ async function sendMessage(text: string) {
 async function answerNeedInput(value: string) {
   const text = value.trim()
   if (!text) return
+  const answerTo = pendingQuestion.value?.field
   chatState.value = {
     ...chatState.value,
     feed: chatState.value.feed.filter((item) => item.kind !== 'need_input'),
   }
-  await settleRun(await executeTurn({ message: text }, { localUser: text }))
+  await settleRun(await executeTurn(
+    buildNeedInputAnswer(text, answerTo),
+    { localUser: text },
+  ))
 }
 
 async function dismissNeedInput() {
@@ -930,8 +936,6 @@ onUnmounted(() => {
             :user-email="user?.email || ''"
             :question="pendingQuestion"
             @confirm="answerConfirm"
-            @answer="answerNeedInput"
-            @dismiss="dismissNeedInput"
             @auth="openPlugins"
             @lock="lockArtifact"
             @map="openArtifactMap"
@@ -947,6 +951,13 @@ onUnmounted(() => {
             @resume="resumePausedTask()"
             @resume-note="resumePausedTask($event)"
             @discard="giveUpPausedTask"
+          />
+          <QuestionDock
+            v-if="pendingQuestion"
+            :key="pendingQuestion.id"
+            :question="pendingQuestion"
+            @answer="answerNeedInput"
+            @dismiss="dismissNeedInput"
           />
           <Composer
             v-show="!pendingQuestion"
@@ -1026,7 +1037,7 @@ onUnmounted(() => {
 .main { display: flex; min-width: 0; height: 100%; min-height: 0; flex-direction: column; overflow: hidden; background: var(--app-bg-content); }
 .workspace { display: flex; width: 100%; height: 0; min-width: 0; min-height: 0; flex: 1 1 0; overflow: hidden; }
 .main-content { display: flex; width: 100%; height: 100%; min-width: 0; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; }
-.main-content.conversation-view { position: relative; display: grid; height: 100%; grid-template-rows: minmax(0, 1fr) auto auto; }
+.main-content.conversation-view { position: relative; display: grid; height: 100%; grid-template-rows: minmax(0, 1fr) auto auto; container-type: size; }
 .page-shell { min-width: 0; min-height: 0; flex: 1; }
 .boot-screen { display: grid; height: 100%; place-items: center; align-content: center; gap: 12px; background: var(--app-bg-page); color: var(--app-text-tertiary); font-size: 11px; }
 .boot-mark { display: grid; width: 42px; height: 42px; place-items: center; border-radius: 13px; background: var(--app-bg-strong); color: var(--app-text-inverse); font-size: 18px; font-weight: 600; }

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, timedelta
 
 import httpx
 import pytest
@@ -222,23 +222,27 @@ async def test_pending_date_short_answer_is_rule_only_and_template_rewritten(tri
         "topic_id": topic["topic_id"], "slot": "start_date",
         "question": "多久去", "options": [],
     }, turn_index=first.turn_index)
-    second = await store.begin_turn(user, first.conversation_id, "12.21号")
+    conversation_date = (
+        await store.resolver_context(user, first.conversation_id)
+    ).conversation_date
+    expected_date = (conversation_date + timedelta(days=1)).isoformat()
+    second = await store.begin_turn(user, first.conversation_id, "明天")
     model = ScriptedLLM([])
     from src.agent.store import turn_index_context
 
     with turn_index_context(second.turn_index):
         resolved = await TurnResolver(store, model).resolve(
             user, first.conversation_id,
-            message="12.21号", turn_index=second.turn_index, history=second.history,
+            message="明天", turn_index=second.turn_index, history=second.history,
         )
 
     assert model.calls == []
     assert resolved.intent.kind == "answer_pending"
-    assert resolved.intent.slot_answers == {"start_date": "2026-12-21"}
-    assert resolved.intent.rewritten == "我想 2026-12-21 出发去成都"
+    assert resolved.intent.slot_answers == {"start_date": expected_date}
+    assert resolved.intent.rewritten == f"我想 {expected_date} 出发去成都"
     context = await store.current_context(user, first.conversation_id)
     state = context["travel_state"]
-    assert state["start_date"]["value"] == "2026-12-21"
+    assert state["start_date"]["value"] == expected_date
     assert state["start_date"]["status"] == "user_provided"
     assert await store.get_pending_need_input(user, first.conversation_id) is None
 

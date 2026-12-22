@@ -1392,6 +1392,26 @@ class AgentRunner:
             await callback(copy.deepcopy(payload))
         context["route_draft"] = copy.deepcopy(payload)
 
+    @staticmethod
+    def _route_date_retry_feedback(
+        draft: RouteDraft,
+        answer_to: Any,
+    ) -> str | None:
+        if not isinstance(answer_to, str) or not answer_to:
+            return None
+        pending = (draft.pending or "").removeprefix("route_")
+        target = answer_to.removeprefix("route_")
+        if target != pending:
+            return None
+        return {
+            "date_range": (
+                "没认出出发和返程日期，请按「1月10日出发，1月15日返程」"
+                "输入或用日历选择"
+            ),
+            "start_date": "没认出出发日期，请按「1月10日」输入或用日历选择",
+            "end_date": "没认出返程日期，请按「1月15日」输入或用日历选择",
+        }.get(pending)
+
     async def _route_resume_call(
         self,
         context: dict[str, Any],
@@ -1408,11 +1428,17 @@ class AgentRunner:
         answer = parse_route_answer(draft, text, _route_today(context))
         if answer is None:
             checked = check_date_answer(draft, text, _route_today(context))
-            if checked is not None and checked.feedback:
+            feedback = checked.feedback if checked is not None else None
+            if feedback is None:
+                feedback = self._route_date_retry_feedback(
+                    draft,
+                    context.get("answer_to"),
+                )
+            if feedback:
                 retry = draft.model_copy(update={
                     "pending": None,
-                    "date_error": checked.feedback,
-                    **(checked.partial or {}),
+                    "date_error": feedback,
+                    **((checked.partial if checked is not None else None) or {}),
                 })
                 context["route_draft"] = retry.model_dump(mode="json")
                 return {

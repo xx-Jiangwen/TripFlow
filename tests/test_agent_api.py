@@ -176,6 +176,52 @@ async def test_agent_chat_refresh_is_forwarded_and_requires_message(
 
 
 @pytest.mark.asyncio
+async def test_answer_to_is_forwarded_with_message_and_rejected_for_other_actions(
+    harness, monkeypatch,
+):
+    captured: dict[str, object] = {}
+
+    async def run(_self, _messages, recorder, *, context=None, **_kwargs):
+        captured["answer_to"] = (context or {}).get("answer_to")
+        recorder.assistant("我再确认一下日期。")
+        yield ev.TEXT_DELTA, {"agent": "main", "delta": "我再确认一下日期。"}
+        yield ev.DONE, {"reason": "completed"}
+
+    monkeypatch.setattr(AgentRunner, "run", run)
+    response = await harness.post({
+        "message": "没认出这个日期",
+        "answer_to": "route_date_range",
+    })
+    assert response.status_code == 200
+    assert captured["answer_to"] == "route_date_range"
+
+    invalid_bodies = [
+        {
+            "confirm": {"call_id": "call-1", "approve": True},
+            "answer_to": "route_date_range",
+        },
+        {
+            "lock": {"artifact_id": "artifact-1", "item_index": 0},
+            "answer_to": "route_date_range",
+        },
+        {
+            "session_id": "session-1",
+            "resume": {"task_id": "task-1", "version": 1},
+            "answer_to": "route_date_range",
+        },
+        {
+            "session_id": "session-1",
+            "resume": {"task_id": "task-1", "version": 1},
+            "message": "继续",
+            "answer_to": "route_date_range",
+        },
+    ]
+    for body in invalid_bodies:
+        invalid = await harness.post(body)
+        assert invalid.status_code == 422
+
+
+@pytest.mark.asyncio
 async def test_acceptance_parallel_transport_and_planner_delegation_sse(harness):
     from src.llm import LLMResponse, ToolCall
     from src.models import DayPlan, Itinerary, TripState

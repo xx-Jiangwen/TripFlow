@@ -170,6 +170,7 @@ class AgentChatRequest(BaseModel):
 
     session_id: str | None = Field(default=None, min_length=1, max_length=64)
     message: str | None = Field(default=None, max_length=4000)
+    answer_to: str | None = Field(default=None, min_length=1, max_length=128)
     confirm: ConfirmAction | None = None
     lock: LockAction | None = None
     resume: ResumeAction | None = None
@@ -179,6 +180,10 @@ class AgentChatRequest(BaseModel):
 
     @model_validator(mode="after")
     def _exactly_one(self) -> "AgentChatRequest":
+        if self.answer_to is not None and (
+            self.message is None or self.resume is not None
+        ):
+            raise ValueError("answer_to 只能与 message 一起使用")
         if self.resume is not None:
             if any(value is not None for value in (self.confirm, self.lock)):
                 raise ValueError("resume 不能与 confirm / lock 同时使用")
@@ -1575,6 +1580,7 @@ async def agent_chat(
                 "topic_id": topic_id,
                 "trip_id": trip_id,
                 "user_text": message,
+                "answer_to": req.answer_to,
                 "intent": resolution.intent.model_dump(mode="json") if resolution else None,
                 "rewritten": resolution.intent.rewritten if resolution else message,
                 "refresh": req.refresh,

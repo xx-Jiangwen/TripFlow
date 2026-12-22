@@ -3,6 +3,7 @@
 import { createApp, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import MessageList from './chat/MessageList.vue'
+import QuestionDock from './chat/QuestionDock.vue'
 import decisionCardSource from './chat/DecisionCard.vue?raw'
 import { emptyChatState, type ChatItem } from '../types/chat'
 
@@ -30,7 +31,15 @@ function mountQuestion(
   prompt: NeedInput = question(),
   listeners: Record<string, (...args: never[]) => unknown> = {},
 ) {
-  return mountMessageList([], { question: prompt, ...listeners })
+  const target = document.createElement('div')
+  document.body.appendChild(target)
+  const app = createApp(QuestionDock as never, {
+    question: prompt,
+    ...listeners,
+  })
+  app.mount(target)
+  mounted.push(app)
+  return target
 }
 
 function mountMessageList(feed: ChatItem[], listeners: Record<string, unknown> = {}) {
@@ -123,12 +132,11 @@ describe('DecisionCard inside MessageList', () => {
     expect(body.style.display).not.toBe('none')
   })
 
-  it('renders at the end of the message content and submits an option once', async () => {
+  it('renders in the dock and submits an option once', async () => {
     const onAnswer = vi.fn()
     const root = mountQuestion(question(), { onAnswer })
-    const card = root.querySelector('.messages-inner > .composer-question')
+    const card = root.querySelector('.question-dock > .docked-question-card')
     expect(card).toBeTruthy()
-    expect(card?.parentElement?.lastElementChild).toBe(card)
     expect(root.querySelector('.composer')).toBeNull()
 
     const options = root.querySelectorAll<HTMLButtonElement>('[role="radio"]')
@@ -148,7 +156,7 @@ describe('DecisionCard inside MessageList', () => {
   it('prefers trimmed free text, restores the recommendation when cleared, and supports Enter', async () => {
     const onAnswer = vi.fn()
     const root = mountQuestion(question(), { onAnswer })
-    const input = root.querySelector<HTMLInputElement>('input[placeholder="输入你的回答"]')!
+    const input = root.querySelector<HTMLInputElement>('input[placeholder="输入你的想法"]')!
     const icon = root.querySelector('.answer-row .decision-answer-icon')
     expect(icon?.classList.contains('lucide-pencil')).toBe(true)
 
@@ -167,7 +175,7 @@ describe('DecisionCard inside MessageList', () => {
 
     const secondAnswer = vi.fn()
     const secondRoot = mountQuestion(question(), { onAnswer: secondAnswer })
-    const secondInput = secondRoot.querySelector<HTMLInputElement>('input[placeholder="输入你的回答"]')!
+    const secondInput = secondRoot.querySelector<HTMLInputElement>('input[placeholder="输入你的想法"]')!
     setInputValue(secondInput, 'x')
     await nextTick()
     setInputValue(secondInput, '')
@@ -187,7 +195,8 @@ describe('DecisionCard inside MessageList', () => {
     const submit = root.querySelector<HTMLButtonElement>('.decision-submit')!
     const trigger = root.querySelector<HTMLButtonElement>('button[aria-label="日期"]')!
 
-    expect(root.querySelector('.answer-row')).toBeNull()
+    const freeInput = root.querySelector<HTMLInputElement>('.answer-row input')!
+    expect(freeInput.placeholder).toBe('输入你的想法，例如：1月10日')
     expect(root.querySelector('[role="radio"]')).toBeNull()
     expect(root.querySelector('input[type="date"]')).toBeNull()
     expect(trigger.textContent).toContain('添加日期')
@@ -233,7 +242,9 @@ describe('DecisionCard inside MessageList', () => {
     const startTrigger = root.querySelector<HTMLButtonElement>('button[aria-label="出发日期"]')!
     const endTrigger = root.querySelector<HTMLButtonElement>('button[aria-label="返程日期"]')!
 
-    expect(root.querySelector('.answer-row')).toBeNull()
+    expect(root.querySelector<HTMLInputElement>('.answer-row input')?.placeholder).toBe(
+      '输入你的想法，例如：1月10日出发，1月15日返程',
+    )
     expect(startTrigger.textContent).toContain('添加日期')
     expect(endTrigger.textContent).toContain('添加日期')
     expect(submit.disabled).toBe(true)
@@ -264,6 +275,75 @@ describe('DecisionCard inside MessageList', () => {
     submit.click()
     await nextTick()
     expect(onAnswer).toHaveBeenCalledWith('2026-12-24 至 2026-12-27')
+  })
+
+  it.each([
+    ['date', '明天出发', '输入你的想法，例如：1月10日'],
+    ['date_range', '下周五出发，下周日回', '输入你的想法，例如：1月10日出发，1月15日返程'],
+  ] as const)('submits free text for a %s card', async (inputType, text, placeholder) => {
+    const onAnswer = vi.fn()
+    const root = mountQuestion(question({
+      question: '选择日期',
+      options: [],
+      inputType,
+      min: '2026-12-21',
+      max: '2027-12-21',
+    }), { onAnswer })
+    const input = root.querySelector<HTMLInputElement>('.answer-row input')!
+
+    expect(input.placeholder).toBe(placeholder)
+    setInputValue(input, `  ${text}  `)
+    await nextTick()
+    root.querySelector<HTMLButtonElement>('.decision-submit')!.click()
+    await nextTick()
+
+    expect(onAnswer).toHaveBeenCalledWith(text)
+  })
+
+  it('uses whichever the user edits last between free text and the calendar', async () => {
+    const calendarThenText = vi.fn()
+    const firstRoot = mountQuestion(question({
+      question: '哪天出发？',
+      options: [],
+      inputType: 'date',
+      min: '2026-12-21',
+      max: '2027-12-21',
+    }), { onAnswer: calendarThenText })
+
+    firstRoot.querySelector<HTMLButtonElement>('button[aria-label="日期"]')!.click()
+    await nextTick()
+    firstRoot.querySelector<HTMLButtonElement>('[data-date="2026-12-24"]')!.click()
+    await nextTick()
+    setInputValue(
+      firstRoot.querySelector<HTMLInputElement>('.answer-row input')!,
+      '改成下周一',
+    )
+    await nextTick()
+    firstRoot.querySelector<HTMLButtonElement>('.decision-submit')!.click()
+    await nextTick()
+    expect(calendarThenText).toHaveBeenCalledWith('改成下周一')
+
+    const textThenCalendar = vi.fn()
+    const secondRoot = mountQuestion(question({
+      question: '哪天出发？',
+      options: [],
+      inputType: 'date',
+      min: '2026-12-21',
+      max: '2027-12-21',
+    }), { onAnswer: textThenCalendar })
+    const secondInput = secondRoot.querySelector<HTMLInputElement>('.answer-row input')!
+    setInputValue(secondInput, '下周一')
+    await nextTick()
+    expect(secondInput.value).toBe('下周一')
+
+    secondRoot.querySelector<HTMLButtonElement>('button[aria-label="日期"]')!.click()
+    await nextTick()
+    secondRoot.querySelector<HTMLButtonElement>('[data-date="2026-12-25"]')!.click()
+    await nextTick()
+    expect(secondInput.value).toBe('')
+    secondRoot.querySelector<HTMLButtonElement>('.decision-submit')!.click()
+    await nextTick()
+    expect(textThenCalendar).toHaveBeenCalledWith('2026-12-25')
   })
 
   it('scrolls the open calendar popover into the nearest scroll viewport', async () => {

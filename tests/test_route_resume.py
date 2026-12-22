@@ -13,6 +13,7 @@ from src.agent.loop import AgentConfig, AgentRunner
 from src.agent.route_plan import (
     RouteDraft,
     build_candidates,
+    next_question,
     parse_answer,
     query_plan,
 )
@@ -334,6 +335,123 @@ def _one_city_draft(**updates: Any) -> RouteDraft:
     }
     values.update(updates)
     return RouteDraft.model_validate(values)
+
+
+def _resume_runner(monkeypatch) -> AgentRunner:
+    return AgentRunner(ScriptedLLM([]), RouteResumeHost(), AgentConfig())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pending", "answer_to", "feedback"),
+    [
+        (
+            "date_range",
+            "route_date_range",
+            "没认出出发和返程日期，请按「1月10日出发，1月15日返程」输入或用日历选择",
+        ),
+        (
+            "start_date",
+            "route_start_date",
+            "没认出出发日期，请按「1月10日」输入或用日历选择",
+        ),
+        (
+            "end_date",
+            "route_end_date",
+            "没认出返程日期，请按「1月15日」输入或用日历选择",
+        ),
+    ],
+)
+async def test_card_date_answer_that_cannot_be_parsed_retries_the_route_draft(
+    monkeypatch, pending, answer_to, feedback,
+):
+    draft = _one_city_draft(
+        days_total=2 if pending == "start_date" else None,
+        start_date=date(2027, 10, 1) if pending == "end_date" else None,
+        pending=pending,
+    )
+    context = {
+        "today": TODAY,
+        "user_text": "完全没认出这个日期",
+        "answer_to": answer_to,
+        "route_draft": draft.model_dump(mode="json"),
+    }
+
+    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+
+    assert call is not None
+    assert call["name"] == "delegate_route_planner"
+    constraints = json.loads(call["arguments"])["constraints"]
+    assert constraints["pending"] is None
+    assert constraints["date_error"] == feedback
+    assert context["route_draft"]["pending"] is None
+    assert context["route_draft"]["date_error"] == feedback
+    question = next_question(RouteDraft.model_validate(constraints), TODAY)
+    assert question is not None
+    prefix = {
+        "date_range": "哪天出发、哪天返程？",
+        "start_date": "哪天出发？",
+        "end_date": "哪天返程？",
+    }[pending]
+    assert question.question == f"{prefix}{feedback}。"
+    assert "请重新选择" not in question.question
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pending", "answer_to"),
+    [
+        ("date_range", None),
+        ("date_range", "route_start_date"),
+        ("origin", "route_origin"),
+    ],
+)
+async def test_unparsed_answer_without_matching_date_target_keeps_existing_reset(
+    monkeypatch, pending, answer_to,
+):
+    draft = _one_city_draft(
+        origin=None if pending == "origin" else "成都",
+        destinations=["北京"] if pending == "origin" else ["北京"],
+        days_total=None,
+        start_date=None,
+        pending=pending,
+    )
+    context = {
+        "today": TODAY,
+        "user_text": "完全没认出这个答案",
+        "route_draft": draft.model_dump(mode="json"),
+    }
+    if answer_to is not None:
+        context["answer_to"] = answer_to
+
+    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+
+    assert call is None
+    assert context["route_draft"] is None
+
+
+@pytest.mark.asyncio
+async def test_card_date_answer_with_one_date_keeps_existing_incomplete_range_feedback(
+    monkeypatch,
+):
+    draft = _one_city_draft(
+        days_total=None,
+        start_date=None,
+        pending="date_range",
+    )
+    context = {
+        "today": TODAY,
+        "user_text": "明天去，返程还没想好",
+        "answer_to": "route_date_range",
+        "route_draft": draft.model_dump(mode="json"),
+    }
+
+    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+
+    assert call is not None
+    constraints = json.loads(call["arguments"])["constraints"]
+    assert constraints["pending"] is None
+    assert constraints["date_error"] == "请同时提供出发和返程日期"
 
 
 async def _invoke_planner(

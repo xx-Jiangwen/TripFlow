@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import {
   Check,
   ChevronDown,
@@ -29,7 +29,7 @@ const props = withDefaults(defineProps<{
   max: '',
   recommendedIndex: 0,
   freeText: true,
-  placeholder: '输入你的回答',
+  placeholder: '',
   submitLabel: '提交',
 })
 
@@ -54,11 +54,16 @@ const datePickerOpen = ref(false)
 const calendarPopover = ref<HTMLElement | null>(null)
 const collapsed = ref(false)
 
-watch(answerText, (value) => {
-  selectedIndex.value = value.length ? null : recommendedSelection()
-})
-
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
+
+const answerPlaceholder = computed(() => {
+  if (props.placeholder) return props.placeholder
+  if (props.inputType === 'date_range') {
+    return '输入你的想法，例如：1月10日出发，1月15日返程'
+  }
+  if (props.inputType === 'date') return '输入你的想法，例如：1月10日'
+  return '输入你的想法'
+})
 
 function isAllowedDate(value: string): boolean {
   if (!ISO_DATE.test(value)) return false
@@ -76,6 +81,7 @@ const rangeIsBackwards = computed(() => (
 ))
 const canSubmit = computed(() => {
   if (submitted.value) return false
+  if (props.freeText && answerText.value.trim().length > 0) return true
   if (props.inputType === 'date') return isAllowedDate(dateValue.value)
   if (props.inputType === 'date_range') {
     return rangeStartAllowed.value && rangeEndAllowed.value && !rangeIsBackwards.value
@@ -88,10 +94,26 @@ const canSubmit = computed(() => {
 })
 
 function choose(index: number) {
+  answerText.value = ''
   selectedIndex.value = index
 }
 
+function onAnswerInput(event: Event) {
+  const value = (event.target as HTMLInputElement).value
+  answerText.value = value
+  if (value.trim().length > 0) {
+    selectedIndex.value = null
+    dateValue.value = ''
+    rangeStart.value = ''
+    rangeEnd.value = ''
+    datePickerOpen.value = false
+  } else {
+    selectedIndex.value = recommendedSelection()
+  }
+}
+
 function updateCalendarValue(value: string | DateRangeValue) {
+  answerText.value = ''
   if (typeof value === 'string') {
     if (props.inputType === 'date') dateValue.value = value
     return
@@ -118,12 +140,14 @@ function toggleCollapsed() {
 function submit() {
   if (!canSubmit.value) return
   let value = ''
-  if (props.inputType === 'date') {
+  const typed = answerText.value.trim()
+  if (props.freeText && typed) {
+    value = typed
+  } else if (props.inputType === 'date') {
     value = dateValue.value
   } else if (props.inputType === 'date_range') {
     value = `${rangeStart.value} 至 ${rangeEnd.value}`
   } else {
-    const typed = answerText.value.trim()
     const chosen = selectedIndex.value === null
       ? ''
       : props.options[selectedIndex.value]?.value || ''
@@ -212,20 +236,8 @@ function onKeydown(event: KeyboardEvent) {
         </button>
       </div>
 
-      <label v-if="inputType === 'text' && freeText" class="answer-row">
-        <Pencil class="decision-answer-icon" :size="15" aria-hidden="true" />
-        <input
-          v-model="answerText"
-          type="text"
-          :placeholder="placeholder"
-          :aria-label="placeholder"
-          autocomplete="off"
-          @keydown="onKeydown"
-        />
-      </label>
-
       <div
-        v-else-if="inputType === 'date' || inputType === 'date_range'"
+        v-if="inputType === 'date' || inputType === 'date_range'"
         class="date-picker"
       >
         <button
@@ -276,9 +288,26 @@ function onKeydown(event: KeyboardEvent) {
           />
         </div>
       </div>
-      <p v-if="rangeIsBackwards" class="date-error" role="alert">
+      <p
+        v-if="!answerText.trim() && rangeIsBackwards"
+        class="date-error"
+        role="alert"
+      >
         返程日期不能早于出发日期
       </p>
+
+      <label v-if="freeText" class="answer-row">
+        <Pencil class="decision-answer-icon" :size="15" aria-hidden="true" />
+        <input
+          :value="answerText"
+          type="text"
+          :placeholder="answerPlaceholder"
+          :aria-label="answerPlaceholder"
+          autocomplete="off"
+          @input="onAnswerInput"
+          @keydown="onKeydown"
+        />
+      </label>
 
       <footer class="decision-footer">
         <button

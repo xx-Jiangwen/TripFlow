@@ -407,6 +407,45 @@ def test_date_range_answer_parses_each_side_with_relative_dates(
 
 
 @pytest.mark.parametrize(
+    ("text", "start", "end", "total"),
+    [
+        (
+            "下周五出发，下周日回",
+            date(2027, 1, 1),
+            date(2027, 1, 3),
+            3,
+        ),
+        (
+            "明天去，后天回",
+            date(2026, 12, 23),
+            date(2026, 12, 24),
+            2,
+        ),
+        (
+            "下周五出发，1月15日回",
+            date(2027, 1, 1),
+            date(2027, 1, 15),
+            15,
+        ),
+    ],
+)
+def test_date_range_answer_recognizes_segmented_relative_dates(
+    text, start, end, total,
+):
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海"],
+        pending="date_range",
+    )
+
+    assert parse_answer(draft, text, date(2026, 12, 22)) == {
+        "start_date": start,
+        "end_date": end,
+        "days_total": total,
+    }
+
+
+@pytest.mark.parametrize(
     ("text", "reason"),
     [
         ("2026-10-02 至 2026-10-01", "返程日期不能早于出发日期"),
@@ -454,6 +493,82 @@ def test_bad_end_date_and_incomplete_range_are_rejected():
     assert parse_answer(range_draft, "明天到再看时间", TODAY) is None
     assert check_date_answer(range_draft, "明天到再看时间", TODAY).feedback == (
         "请同时提供出发和返程日期"
+    )
+
+
+@pytest.mark.parametrize(
+    ("pending", "feedback", "expected_prefix"),
+    [
+        (
+            "date_range",
+            "没认出出发和返程日期，请按「1月10日出发，1月15日返程」输入或用日历选择",
+            "哪天出发、哪天返程？",
+        ),
+        (
+            "start_date",
+            "没认出出发日期，请按「1月10日」输入或用日历选择",
+            "哪天出发？",
+        ),
+        (
+            "end_date",
+            "没认出返程日期，请按「1月15日」输入或用日历选择",
+            "哪天返程？",
+        ),
+        (
+            "date_range",
+            "日期格式不对，请重新输入",
+            "哪天出发、哪天返程？",
+        ),
+    ],
+)
+def test_actionable_date_feedback_is_not_followed_by_a_duplicate_retry_prompt(
+    pending, feedback, expected_prefix,
+):
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京"],
+        days_total=2 if pending == "start_date" else None,
+        start_date=date(2026, 10, 1) if pending == "end_date" else None,
+        pending=pending,
+        date_error=feedback,
+    )
+
+    question = next_question(draft, TODAY)
+
+    assert question is not None
+    assert question.kind == pending
+    assert question.question == f"{expected_prefix}{feedback}。"
+    assert "请重新选择" not in question.question
+
+
+def test_existing_date_feedback_keeps_the_standard_retry_suffix():
+    missing_side = next_question(
+        RouteDraft(
+            origin="成都",
+            destinations=["北京"],
+            pending="date_range",
+            date_error="请同时提供出发和返程日期",
+        ),
+        TODAY,
+    )
+    backwards = next_question(
+        RouteDraft(
+            origin="成都",
+            destinations=["北京"],
+            start_date=date(2026, 10, 1),
+            pending="end_date",
+            date_error="返程日期不能早于出发日期",
+        ),
+        TODAY,
+    )
+
+    assert missing_side is not None
+    assert missing_side.question == (
+        "哪天出发、哪天返程？请同时提供出发和返程日期，请重新选择。"
+    )
+    assert backwards is not None
+    assert backwards.question == (
+        "哪天返程？返程日期不能早于出发日期，请重新选择。"
     )
 
 

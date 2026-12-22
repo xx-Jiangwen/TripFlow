@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { PlugZap, RotateCcw } from '@lucide/vue'
 import type { Artifact, ChatItem, ChatState } from '../../types/chat'
 import { buildMessageDisplayItems } from '../../utils/messageDisplay'
-import { parseQuestionOptions, type DecisionOption } from '../../utils/questionOptions'
+import type { DecisionOption } from '../../utils/questionOptions'
 import ArtifactCard from '../cards/ArtifactCard.vue'
 import AssistantMessage from './AssistantMessage.vue'
 import DecisionCard from './DecisionCard.vue'
@@ -30,8 +30,6 @@ const emit = defineEmits<{
   refresh: [artifact: Artifact]
   undo: [memoryId: string]
   retry: [text: string]
-  answer: [value: string]
-  dismiss: []
 }>()
 const scroller = ref<HTMLElement | null>(null)
 let resizeObserver: ResizeObserver | null = null
@@ -39,7 +37,6 @@ let pinnedToBottom = true
 const scrollKeys = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ', 'Spacebar'])
 const userInitial = computed(() => (props.userEmail?.trim()[0] || 'U').toUpperCase())
 const displayItems = computed(() => buildMessageDisplayItems(props.state.feed))
-const questionOptions = computed(() => parseQuestionOptions(props.question?.options || []))
 const showThinkingBlock = computed(() => {
   if (!props.state.busy) return false
   const items = displayItems.value
@@ -76,19 +73,6 @@ watch(
   },
 )
 
-function updateCardMaxHeight() {
-  const element = scroller.value
-  if (!element) return
-  if (element.clientHeight > 0) {
-    element.style.setProperty(
-      '--card-max-h',
-      `calc(${element.clientHeight}px - 58px)`,
-    )
-  } else {
-    element.style.removeProperty('--card-max-h')
-  }
-}
-
 function releaseScrollPin() {
   pinnedToBottom = false
 }
@@ -109,11 +93,9 @@ function confirmDetail(item: Extract<ChatItem, { kind: 'confirm' }>): string {
 
 onMounted(async () => {
   await nextTick()
-  updateCardMaxHeight()
   if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight
   if ('ResizeObserver' in window) {
     resizeObserver = new ResizeObserver(() => {
-      updateCardMaxHeight()
       if (pinnedToBottom && scroller.value) {
         scroller.value.scrollTop = scroller.value.scrollHeight
       }
@@ -206,17 +188,6 @@ onUnmounted(() => resizeObserver?.disconnect())
           <div class="thinking"><span /><span /><span /></div>
         </AssistantMessage>
         <div v-else-if="state.busy" class="thinking"><span /><span /><span /></div>
-        <DecisionCard
-          v-if="question"
-          class="composer-question"
-          :question="question.question"
-          :options="questionOptions"
-          :input-type="question.inputType"
-          :min="question.min"
-          :max="question.max"
-          @answer="emit('answer', $event)"
-          @dismiss="emit('dismiss')"
-        />
       </div>
     </div>
   </div>
@@ -243,7 +214,6 @@ onUnmounted(() => resizeObserver?.disconnect())
 .interaction-card { margin: 2px 0 20px 34px; padding: 12px; border: 1px solid var(--app-border); border-radius: var(--app-radius-xl); background: var(--app-bg-card); }
 .interaction-card p { margin: 0; line-height: 1.6; }
 .decision-card { margin: 2px 0 20px 34px; }
-.composer-question { width: 100%; margin: 2px 0 0; }
 .auth-card > button { min-height: 30px; padding: 0 11px; border: 1px solid var(--app-border); border-radius: var(--app-radius-lg); background: var(--app-bg-card); font-size: 12px; }
 .auth-card > button:hover { background: var(--app-bg-hover); }
 .auth-card header { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; font-weight: 600; }
@@ -260,6 +230,6 @@ onUnmounted(() => resizeObserver?.disconnect())
 }
 @media (max-width: 480px) {
   .messages-inner { width: calc(100% - 20px); padding: 0 2px; }
-  .interaction-card, .decision-card:not(.composer-question), .notice-line, .intent-line { margin-left: 30px; }
+  .interaction-card, .decision-card, .notice-line, .intent-line { margin-left: 30px; }
 }
 </style>
