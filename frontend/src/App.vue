@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { PanelRightOpen } from '@lucide/vue'
 import { ApiError, apiFetch, apiRequest } from './api/client'
 import { parseSSEData, readSSE } from './api/sse'
 import MessageList from './components/chat/MessageList.vue'
@@ -890,11 +889,13 @@ onUnmounted(() => {
         :title="title"
         :sidebar-collapsed="sidebarCollapsed"
         :map-open="Boolean(mapArtifact)"
+        :preview-available="view === 'conversation' && !conversationLoading && !detailArtifact && !mapArtifact && Boolean(previewArtifact)"
         @new-task="newTask"
         @search="searchFromChrome"
         @share="share"
         @toggle-sidebar="sidebarCollapsed = !sidebarCollapsed"
         @toggle-map="mapArtifact = null"
+        @open-preview="reopenPreview"
       />
 
       <div class="workspace">
@@ -939,16 +940,6 @@ onUnmounted(() => {
             @undo="undoMemory"
             @retry="sendMessage"
           />
-          <button
-            v-if="!conversationLoading && !detailArtifact && !mapArtifact && previewArtifact"
-            type="button"
-            class="reopen-preview"
-            aria-label="打开结果预览"
-            title="打开结果预览"
-            @click="reopenPreview"
-          >
-            <PanelRightOpen :size="15" />
-          </button>
           <PausedTaskCard
             v-if="!conversationLoading && chatState.pausedTask"
             :task="chatState.pausedTask"
@@ -1036,8 +1027,6 @@ onUnmounted(() => {
 .workspace { display: flex; width: 100%; height: 0; min-width: 0; min-height: 0; flex: 1 1 0; overflow: hidden; }
 .main-content { display: flex; width: 100%; height: 100%; min-width: 0; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; }
 .main-content.conversation-view { position: relative; display: grid; height: 100%; grid-template-rows: minmax(0, 1fr) auto auto; }
-.reopen-preview { position: absolute; z-index: 6; top: 50%; right: 30px; display: grid; width: 30px; height: 34px; place-items: center; border: 1px solid var(--app-border); border-radius: var(--app-radius-lg); background: var(--app-bg-card); color: var(--app-text-secondary); box-shadow: var(--app-shadow-sm); transform: translateY(-50%); }
-.reopen-preview:hover { border-color: var(--app-border-solid); background: var(--app-bg-hover); color: var(--app-text-primary); }
 .page-shell { min-width: 0; min-height: 0; flex: 1; }
 .boot-screen { display: grid; height: 100%; place-items: center; align-content: center; gap: 12px; background: var(--app-bg-page); color: var(--app-text-tertiary); font-size: 11px; }
 .boot-mark { display: grid; width: 42px; height: 42px; place-items: center; border-radius: 13px; background: var(--app-bg-strong); color: var(--app-text-inverse); font-size: 18px; font-weight: 600; }

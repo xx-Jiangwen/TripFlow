@@ -1,17 +1,28 @@
 <script setup lang="ts">
-import { Menu, PanelRightClose, Plus, Search, Share2 } from '@lucide/vue'
+import {
+  Menu,
+  PanelRightClose,
+  PanelRightOpen,
+  Plus,
+  Search,
+  Share2,
+} from '@lucide/vue'
 
-defineProps<{
+withDefaults(defineProps<{
   title: string
   sidebarCollapsed?: boolean
   mapOpen?: boolean
-}>()
+  previewAvailable?: boolean
+}>(), {
+  previewAvailable: false,
+})
 const emit = defineEmits<{
   newTask: []
   search: []
   share: []
   toggleSidebar: []
   toggleMap: []
+  openPreview: []
 }>()
 </script>
 
@@ -32,6 +43,16 @@ const emit = defineEmits<{
       </button>
     </div>
     <h1>{{ title }}</h1>
+    <button
+      v-if="previewAvailable"
+      type="button"
+      class="icon-button"
+      title="打开结果预览"
+      aria-label="打开结果预览"
+      @click="emit('openPreview')"
+    >
+      <PanelRightOpen :size="16" />
+    </button>
     <button v-if="mapOpen" type="button" class="icon-button map-toggle" title="关闭地图" aria-label="关闭地图" @click="emit('toggleMap')">
       <PanelRightClose :size="16" />
     </button>

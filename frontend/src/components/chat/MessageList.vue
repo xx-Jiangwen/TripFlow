@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ChevronDown, ChevronUp, PlugZap, RotateCcw } from '@lucide/vue'
+import { PlugZap, RotateCcw } from '@lucide/vue'
 import type { Artifact, ChatItem, ChatState } from '../../types/chat'
 import { buildMessageDisplayItems } from '../../utils/messageDisplay'
 import { parseQuestionOptions, type DecisionOption } from '../../utils/questionOptions'
@@ -34,13 +34,6 @@ const emit = defineEmits<{
   dismiss: []
 }>()
 const scroller = ref<HTMLElement | null>(null)
-const scrollTrack = ref<HTMLElement | null>(null)
-const overflowing = ref(false)
-const thumbHeight = ref(48)
-const thumbOffset = ref(0)
-const draggingThumb = ref(false)
-let dragStartY = 0
-let dragStartScroll = 0
 let resizeObserver: ResizeObserver | null = null
 let pinnedToBottom = true
 const scrollKeys = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ', 'Spacebar'])
@@ -68,18 +61,7 @@ watch(
     await nextTick()
     if (scroller.value) {
       scroller.value.scrollTop = scroller.value.scrollHeight
-      updateScrollMetrics()
     }
-  },
-)
-
-watch(
-  () => props.state.feed.map((item) => (
-    item.kind === 'assistant' ? item.text.length : item.kind === 'tool' ? item.step.status : 0
-  )).join(':'),
-  async () => {
-    await nextTick()
-    updateScrollMetrics()
   },
 )
 
@@ -91,13 +73,8 @@ watch(
     if (!scroller.value) return
     pinnedToBottom = true
     scroller.value.scrollTop = scroller.value.scrollHeight
-    updateScrollMetrics()
   },
 )
-
-function trackHeight(): number {
-  return scrollTrack.value?.clientHeight || 0
-}
 
 function updateCardMaxHeight() {
   const element = scroller.value
@@ -112,62 +89,12 @@ function updateCardMaxHeight() {
   }
 }
 
-function updateScrollMetrics() {
-  const element = scroller.value
-  if (!element) return
-  const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
-  overflowing.value = maxScroll > 1
-  if (!overflowing.value) {
-    thumbHeight.value = Math.max(36, trackHeight())
-    thumbOffset.value = 0
-    return
-  }
-  const available = Math.max(1, trackHeight())
-  const proportional = available * (element.clientHeight / element.scrollHeight)
-  thumbHeight.value = Math.min(available, Math.max(36, proportional))
-  const travel = Math.max(0, available - thumbHeight.value)
-  thumbOffset.value = travel * (element.scrollTop / maxScroll)
-}
-
 function releaseScrollPin() {
   pinnedToBottom = false
 }
 
 function onScrollerKeydown(event: KeyboardEvent) {
   if (scrollKeys.has(event.key)) releaseScrollPin()
-}
-
-function scrollByPage(direction: -1 | 1) {
-  const element = scroller.value
-  if (!element) return
-  releaseScrollPin()
-  element.scrollBy({ top: direction * Math.max(120, element.clientHeight * 0.8), behavior: 'smooth' })
-}
-
-function beginThumbDrag(event: PointerEvent) {
-  if (!scroller.value) return
-  releaseScrollPin()
-  draggingThumb.value = true
-  dragStartY = event.clientY
-  dragStartScroll = scroller.value.scrollTop
-  ;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId)
-  event.preventDefault()
-}
-
-function dragThumb(event: PointerEvent) {
-  const element = scroller.value
-  if (!draggingThumb.value || !element) return
-  releaseScrollPin()
-  const travel = Math.max(1, trackHeight() - thumbHeight.value)
-  const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
-  element.scrollTop = dragStartScroll + ((event.clientY - dragStartY) / travel) * maxScroll
-}
-
-function endThumbDrag(event: PointerEvent) {
-  if (!draggingThumb.value) return
-  draggingThumb.value = false
-  const target = event.currentTarget as HTMLElement
-  if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId)
 }
 
 const confirmOptions: DecisionOption[] = [
@@ -184,14 +111,12 @@ onMounted(async () => {
   await nextTick()
   updateCardMaxHeight()
   if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight
-  updateScrollMetrics()
   if ('ResizeObserver' in window) {
     resizeObserver = new ResizeObserver(() => {
       updateCardMaxHeight()
       if (pinnedToBottom && scroller.value) {
         scroller.value.scrollTop = scroller.value.scrollHeight
       }
-      updateScrollMetrics()
     })
     if (scroller.value) resizeObserver.observe(scroller.value)
     const inner = scroller.value?.firstElementChild
@@ -211,7 +136,6 @@ onUnmounted(() => resizeObserver?.disconnect())
       aria-label="对话内容"
       aria-live="polite"
       tabindex="0"
-      @scroll="updateScrollMetrics"
       @wheel.passive="releaseScrollPin"
       @touchstart.passive="releaseScrollPin"
       @touchmove.passive="releaseScrollPin"
@@ -295,50 +219,21 @@ onUnmounted(() => resizeObserver?.disconnect())
         />
       </div>
     </div>
-    <div class="scroll-rail" aria-label="对话滚动控制">
-      <button type="button" aria-label="向上滚动" title="向上滚动" :disabled="!overflowing" @click="scrollByPage(-1)">
-        <ChevronUp :size="13" />
-      </button>
-      <div
-        ref="scrollTrack"
-        class="scroll-track"
-        @pointermove="dragThumb"
-        @pointerup="endThumbDrag"
-        @pointercancel="endThumbDrag"
-      >
-        <button
-          v-if="overflowing"
-          type="button"
-          class="scroll-thumb"
-          :class="{ dragging: draggingThumb }"
-          :style="{ height: `${thumbHeight}px`, transform: `translateY(${thumbOffset}px)` }"
-          aria-label="拖动以滚动对话"
-          @pointerdown="beginThumbDrag"
-        />
-      </div>
-      <button type="button" aria-label="向下滚动" title="向下滚动" :disabled="!overflowing" @click="scrollByPage(1)">
-        <ChevronDown :size="13" />
-      </button>
-    </div>
   </div>
 </template>
 
 <style scoped>
 .messages-viewport { position: relative; display: flex; width: 100%; height: 100%; min-height: 0; overflow: hidden; }
-.messages { width: 100%; height: 100%; min-height: 0; flex: 1; overflow-y: scroll; padding: 34px 0 24px; overscroll-behavior: contain; outline: none; scrollbar-width: none; }
-.messages::-webkit-scrollbar { width: 0; height: 0; }
+.messages { width: 100%; height: 100%; min-height: 0; flex: 1; overflow-y: scroll; padding: 34px 0 24px; overscroll-behavior: contain; outline: none; }
+@supports not selector(::-webkit-scrollbar) {
+  .messages { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--app-info) 28%, var(--app-bg-content)) transparent; }
+}
+.messages::-webkit-scrollbar { width: 14px; }
+.messages::-webkit-scrollbar-track { background: transparent; }
+.messages::-webkit-scrollbar-thumb { border-radius: 999px; background: color-mix(in srgb, var(--app-info) 28%, var(--app-bg-content)); }
+.messages::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--app-info) 45%, var(--app-bg-content)); }
 .messages:focus-visible { outline: 1px solid var(--app-border-solid); outline-offset: -4px; }
 .messages-inner { width: min(var(--app-content-max), calc(100% - 48px)); margin: 0 auto; padding: 0 18px; }
-.scroll-rail { position: absolute; top: 18px; right: 7px; bottom: 18px; display: flex; width: 18px; flex-direction: column; align-items: center; gap: 3px; padding: 2px 0; border: 1px solid var(--app-border-subtle); border-radius: var(--app-radius-pill); background: color-mix(in srgb, var(--app-bg-content) 88%, transparent); opacity: 0.72; transition: opacity var(--app-dur-fast) var(--app-ease), background var(--app-dur-fast) var(--app-ease); }
-.scroll-rail:hover, .scroll-rail:focus-within { background: var(--app-bg-content); opacity: 1; }
-.scroll-rail > button { display: grid; width: 16px; height: 16px; flex: none; place-items: center; padding: 0; border-radius: 50%; background: transparent; color: var(--app-text-tertiary); }
-.scroll-rail > button:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
-.scroll-rail > button:disabled { cursor: default; opacity: 0.28; }
-.scroll-rail > button:disabled:hover { background: transparent; color: var(--app-text-tertiary); }
-.scroll-track { position: relative; width: 100%; min-height: 24px; flex: 1; }
-.scroll-thumb { position: absolute; top: 0; left: 5px; width: 6px; min-height: 36px; padding: 0; border-radius: var(--app-radius-pill); background: var(--app-text-tertiary); opacity: 0.55; touch-action: none; cursor: grab; }
-.scroll-thumb:hover, .scroll-thumb.dragging { opacity: 0.9; }
-.scroll-thumb.dragging { cursor: grabbing; }
 .intent-line { margin: -14px 0 20px 34px; color: var(--app-text-tertiary); font-size: 11px; }
 .intent-line::before { content: ""; display: inline-block; width: 18px; margin-right: 7px; border-top: 1px solid var(--app-border-solid); vertical-align: middle; }
 .standalone-card { margin: 0 0 16px 34px; }
@@ -362,7 +257,6 @@ onUnmounted(() => resizeObserver?.disconnect())
 @media (max-width: 860px) {
   .messages { padding: 26px 0 18px; }
   .messages-inner { width: calc(100% - 32px); padding: 0 8px; }
-  .scroll-rail { right: 3px; }
 }
 @media (max-width: 480px) {
   .messages-inner { width: calc(100% - 20px); padding: 0 2px; }

@@ -3,6 +3,7 @@
 import { createApp, defineComponent, h, nextTick, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import MessageList from './chat/MessageList.vue'
+import messageListSource from './chat/MessageList.vue?raw'
 import { emptyChatState, type ChatItem, type ChatState } from '../types/chat'
 
 const mounted: Array<ReturnType<typeof createApp>> = []
@@ -128,20 +129,16 @@ afterEach(() => {
 })
 
 describe('conversation scroll pinning', () => {
-  it('pins on mount and resize, then releases on wheel, touch, keyboard, or scroll rail', async () => {
-    const triggers: Array<[string, (root: HTMLElement, scroller: HTMLElement) => void]> = [
-      ['wheel', (_root, scroller) => {
+  it('pins on mount and resize, then releases on wheel, touch, or keyboard', async () => {
+    const triggers: Array<[string, (scroller: HTMLElement) => void]> = [
+      ['wheel', (scroller) => {
         scroller.dispatchEvent(new WheelEvent('wheel', { bubbles: true }))
       }],
-      ['touch', (_root, scroller) => {
-        scroller.dispatchEvent(new Event('touchstart', { bubbles: true }))
+      ['touch', (scroller) => {
+        scroller.dispatchEvent(new Event('touchmove', { bubbles: true }))
       }],
-      ['keyboard', (_root, scroller) => {
+      ['keyboard', (scroller) => {
         scroller.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }))
-      }],
-      ['scroll rail', (root, scroller) => {
-        ;(scroller as HTMLElement & { scrollBy: () => void }).scrollBy = vi.fn()
-        root.querySelector<HTMLButtonElement>('button[aria-label="向上滚动"]')!.click()
       }],
     ]
 
@@ -160,7 +157,7 @@ describe('conversation scroll pinning', () => {
       await nextTick()
       expect(scroller.scrollTop).toBe(700)
 
-      trigger(root, scroller)
+      trigger(scroller)
       messagesScrollHeight = 900
       fireResize()
       await nextTick()
@@ -195,6 +192,28 @@ describe('conversation scroll pinning', () => {
     await nextTick()
 
     expect(scroller.scrollTop).toBe(900)
+  })
+
+  it('uses the native scrollbar without rendering a custom rail', async () => {
+    const root = mount(MessageList, { state: longState(), locked: {} })
+    await nextTick()
+
+    expect(root.querySelector('.messages')).toBeTruthy()
+    expect(root.querySelector('.scroll-rail')).toBeNull()
+    expect(root.querySelector('button[aria-label="向上滚动"]')).toBeNull()
+    expect(root.querySelector('button[aria-label="向下滚动"]')).toBeNull()
+  })
+
+  it('keeps Firefox scrollbar properties out of the base rule used by Chromium and Safari', () => {
+    const baseRule = messageListSource.match(/\.messages\s*\{([^}]*)\}/)?.[1] || ''
+    const firefoxOnly = messageListSource.match(
+      /@supports not selector\(::-webkit-scrollbar\)\s*\{\s*\.messages\s*\{([^}]*)\}\s*\}/,
+    )?.[1] || ''
+
+    expect(baseRule).not.toContain('scrollbar-width')
+    expect(baseRule).not.toContain('scrollbar-color')
+    expect(firefoxOnly).toContain('scrollbar-width: thin')
+    expect(firefoxOnly).toContain('scrollbar-color:')
   })
 
   it('sets and refreshes the card height limit from the visible message area', async () => {
@@ -241,7 +260,7 @@ describe('conversation scroll pinning', () => {
     expect(onDismiss).toHaveBeenCalledOnce()
   })
 
-  it('scrolls to the bottom and refreshes the rail when a question first appears', async () => {
+  it('scrolls to the bottom when a question first appears', async () => {
     messagesScrollHeight = 300
     const prompt = ref<NeedInput | null>(null)
     const state = longState()
@@ -259,7 +278,6 @@ describe('conversation scroll pinning', () => {
     await nextTick()
     const scroller = root.querySelector<HTMLElement>('.messages')!
     expect(root.querySelector('.composer-question')).toBeNull()
-    expect(root.querySelector('.scroll-thumb')).toBeNull()
 
     scroller.scrollTop = 0
     messagesScrollHeight = 900
@@ -270,6 +288,5 @@ describe('conversation scroll pinning', () => {
 
     expect(root.querySelector('.composer-question')).toBeTruthy()
     expect(scroller.scrollTop).toBe(900)
-    expect(root.querySelector('.scroll-thumb')).toBeTruthy()
   })
 })
