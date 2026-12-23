@@ -86,6 +86,12 @@ def resolve_capabilities(entries: list[Any]) -> Capabilities | None:
     return Capabilities(flight=flight, hotel=hotel, train=train)
 
 
+def resolve_hotel_tool(entries: list[Any]) -> str | None:
+    """Choose the hotel tool without requiring a flight tool (hotel stage)."""
+    names = {_entry_name(entry) for entry in entries}
+    return next((name for name in HOTEL_TOOLS if name in names), None)
+
+
 def _get(value: Any, key: str, default: Any = "") -> Any:
     if isinstance(value, Mapping):
         return value.get(key, default)
@@ -112,10 +118,17 @@ def hotel_args(tool_name: str, stay: Any) -> dict[str, Any]:
     city = str(_get(stay, "city", ""))
     checkin = str(_get(stay, "checkin", ""))
     checkout = str(_get(stay, "checkout", ""))
+    keyword = str(_get(stay, "keyword", "") or "").strip()
     if tool_plugin(tool_name) == "flight-hotel-mock":
-        return {"city": city, "checkin": checkin, "checkout": checkout}
+        args = {"city": city, "checkin": checkin, "checkout": checkout}
+        if keyword:
+            args["keyword"] = keyword
+        return args
     if tool_name in {TIANYI_HOTEL, "tianyi-travel__check_hotel"}:
-        return {"cityname": city, "datein": checkin, "dateout": checkout}
+        args = {"cityname": city, "datein": checkin, "dateout": checkout}
+        if keyword:
+            args["keyword"] = keyword
+        return args
     raise ValueError(f"不支持的酒店工具：{tool_name}")
 
 

@@ -293,26 +293,26 @@ def test_reprice_updates_party_and_rooms_without_mutating_input():
     assert two["request"]["rooms"] == 1
     assert two["request"]["room_type"] == "双床房"
     complete = next(r for r in two["routes"] if r["order"] == ["广州", "上海", "北京"])
-    # 300 * 2 + 50 * 3 * 1 = 750
+    # Route comparison is transport-only: 300 * 2 = 600.
     assert complete["flight_cny"] == 600
-    assert complete["hotel_cny"] == 150
-    assert complete["total_cny"] == 750
-    assert complete["partial_cny"] == 750
+    assert complete["hotel_cny"] is None
+    assert complete["total_cny"] == 600
+    assert complete["partial_cny"] == 600
     assert complete["complete"] is True
     incomplete = next(r for r in two["routes"] if r["order"] == ["北京", "上海", "广州"])
     assert incomplete["complete"] is False
     assert incomplete["total_cny"] is None
-    # 200 * 2 + 50 * 3 * 1 = 550
-    assert incomplete["partial_cny"] == 550
+    # 200 * 2 = 400.
+    assert incomplete["partial_cny"] == 400
     assert incomplete["missing"] == ["北京-上海-2026-12-26"]
 
     three = reprice_route_artifact(original, 3, "大床房")
     assert three["request"]["rooms"] == 2
     complete_three = next(r for r in three["routes"] if r["order"] == ["广州", "上海", "北京"])
-    # 300 * 3 + 50 * 3 * 2 = 1200
-    assert complete_three["total_cny"] == 1200
+    # 300 * 3 = 900.
+    assert complete_three["total_cny"] == 900
     assert complete_three["flight_cny"] == 900
-    assert complete_three["hotel_cny"] == 300
+    assert complete_three["hotel_cny"] is None
     # Room type alone does not change prices.
     three_big = reprice_route_artifact(original, 3, "大床房")
     three_twin = reprice_route_artifact(original, 3, "双床房")
@@ -321,18 +321,22 @@ def test_reprice_updates_party_and_rooms_without_mutating_input():
 
 def test_reprice_reranks_routes_by_new_total():
     data = route_artifact_data()
-    data["routes"][0]["legs"] = [_route_leg("成都", "广州", "2026-12-23", 100)]
-    data["routes"][0]["stays"] = [_route_stay("广州", 3, 10)]  # 100 + 30 = 130
+    data["routes"][0]["legs"] = [
+        _route_leg("成都", "广州", "2026-12-23", 100),
+        _route_leg("广州", "上海", "2026-12-26", 120),
+    ]
     data["routes"][1]["complete"] = True
-    data["routes"][1]["legs"] = [_route_leg("成都", "北京", "2026-12-23", 100)]
-    data["routes"][1]["stays"] = [_route_stay("北京", 3, 20)]  # 100 + 60 = 160
+    data["routes"][1]["legs"] = [
+        _route_leg("成都", "北京", "2026-12-23", 150),
+        _route_leg("北京", "上海", "2026-12-26", 150),
+    ]
     repriced = reprice_route_artifact(data, 1, "大床房")
-    # Driving cost is flight(100) + hotel nightly(10*3=30) = 130; Beijing = 160.
+    # Transport-only: Guangzhou→Shanghai = 220; Beijing→Shanghai = 300.
     assert repriced["routes"][0]["order"] == ["广州", "上海", "北京"]
     assert repriced["routes"][0]["rank"] == 1
     assert repriced["routes"][1]["order"] == ["北京", "上海", "广州"]
     assert repriced["routes"][1]["rank"] == 2
-    # With 3 travelers and 2 rooms, Guangzhou: 300 + 60 = 360; Beijing: 300 + 120 = 420.
+    # With 3 travelers the same order holds (660 vs 900).
     repriced_two = reprice_route_artifact(repriced, 3, "双床房")
     assert [r["rank"] for r in repriced_two["routes"]] == [1, 2]
 
@@ -374,7 +378,7 @@ async def test_party_action_updates_same_artifact_and_route_draft(route_harness)
         assert artifact["data"]["request"]["rooms"] == 1
         assert artifact["data"]["request"]["room_type"] == "双床房"
         route = next(r for r in artifact["data"]["routes"] if r["order"] == ["广州", "上海", "北京"])
-        assert route["total_cny"] == 750
+        assert route["total_cny"] == 600
         assert [d for e, d in events if e == "text_delta"] == [{
             "agent": "host", "delta": "已更新为 2 人 · 1 间双床房，参考价已重新计算。",
         }]
@@ -544,9 +548,15 @@ async def test_route_choice_end_to_end_uses_exact_constraints_and_single_itinera
         assert resp.status_code == 200
         events = parse_sse(resp.text)
         artifacts = [d for e, d in events if e == "artifact"]
-        assert len(artifacts) == 1
-        itinerary_artifact = artifacts[0]
+        assert len(artifacts) == 2
+        itinerary_artifact = next(a for a in artifacts if a["renderer"] == "itinerary")
+        hotel_artifact = next(a for a in artifacts if a["renderer"] == "hotel-list")
         assert itinerary_artifact["renderer"] == "itinerary"
+        assert hotel_artifact["title"] == "行程酒店推荐"
+        assert [stay["city"] for stay in hotel_artifact["data"]["stays"]] == [
+            "广州", "上海", "北京",
+        ]
+        assert hotel_artifact["data"]["stays"][0]["anchor"] == "广州景点"
         assert itinerary_artifact["title"] == "广州→上海→北京 · 10 天行程"
         days = itinerary_artifact["data"]["days"]
         assert len(days) == 10
@@ -606,6 +616,7 @@ async def test_route_choice_end_to_end_uses_exact_constraints_and_single_itinera
         # Route card remains stored once (same id), plus the single itinerary.
         assert [a["renderer"] for a in h.store.artifacts].count("route-compare") == 1
         assert [a["renderer"] for a in h.store.artifacts].count("itinerary") == 1
+        assert [a["renderer"] for a in h.store.artifacts].count("hotel-list") == 1
         assert events[-1] == ("done", {"reason": "completed"})
 
 

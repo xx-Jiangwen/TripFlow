@@ -201,12 +201,20 @@ watch(
 )
 
 function latestArtifact(state = chatState.value): Artifact | null {
+  let hotelFallback: Artifact | null = null
   for (let index = state.feed.length - 1; index >= 0; index -= 1) {
     const item = state.feed[index]
-    if (item.kind === 'artifact') return item.artifact
-    if (item.kind === 'tool' && item.step.artifact) return item.step.artifact
+    const artifact = item.kind === 'artifact'
+      ? item.artifact
+      : item.kind === 'tool' ? item.step.artifact : null
+    if (!artifact) continue
+    if (artifact.renderer === 'hotel-list') {
+      hotelFallback ??= artifact
+      continue
+    }
+    return artifact
   }
-  return null
+  return hotelFallback
 }
 const previewArtifact = computed(() => latestArtifact(chatState.value))
 
@@ -529,8 +537,10 @@ async function runStream(
         if (message.event === 'error') streamError = true
         if (message.event === 'artifact') {
           const artifact = data as unknown as Artifact
-          detailArtifact.value = artifact
-          if (artifact.renderer === 'itinerary') detailTab.value = 'itinerary'
+          if (!(artifact.renderer === 'hotel-list' && detailArtifact.value?.renderer === 'itinerary')) {
+            detailArtifact.value = artifact
+            if (artifact.renderer === 'itinerary') detailTab.value = 'itinerary'
+          }
         }
         setChatState(reduceChatEvent(chatState.value, message.event, data, { resume: resumeRun }))
       }

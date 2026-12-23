@@ -283,16 +283,15 @@ async def test_capture_script_uses_route_plan_and_forces_live_queries():
     run = await capture_route_queries(host, draft, user_id="u")
 
     assert args.train_samples == 3
-    assert run.planned == 32
-    assert run.attempted == 32
+    assert run.planned == 21
+    assert run.attempted == 21
     assert run.flight_queries == 18
-    assert run.hotel_queries == 11
     assert run.train_queries == 3
     assert run.blocked is None
-    assert run.statuses == {"OK": 32}
+    assert run.statuses == {"OK": 21}
     assert all(item[2]["refresh"] is True for item in host.calls)
     assert {name for name, _, _ in host.calls} == {
-        TIANYI_FLIGHT, TIANYI_HOTEL, TIANYI_TRAIN,
+        TIANYI_FLIGHT, TIANYI_TRAIN,
     }
     assert host.calls[0][1] == {
         "ori_cityname": "成都",
@@ -300,10 +299,6 @@ async def test_capture_script_uses_route_plan_and_forces_live_queries():
         "date": "2027-10-01",
         "orderField": "amount",
     }
-    assert any(
-        name == TIANYI_HOTEL and args["cityname"] == "广州"
-        for name, args, _ in host.calls
-    )
     flight_args = [
         call_args for name, call_args, _ in host.calls
         if name == TIANYI_FLIGHT
@@ -336,7 +331,7 @@ async def test_capture_script_train_samples_all_records_every_flight_key():
     )
 
     assert args.train_samples is None
-    assert run.planned == 47
+    assert run.planned == 36
     assert run.train_queries == 18
 
 
@@ -357,7 +352,7 @@ async def test_capture_script_stops_after_quota_without_more_requests():
         user_id="u",
     )
 
-    assert run.planned == 5
+    assert run.planned == 4
     assert run.attempted == 1
     assert "额度" in (run.blocked or "")
     assert len(host.calls) == 1

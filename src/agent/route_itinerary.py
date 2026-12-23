@@ -30,6 +30,14 @@ class CitySegment:
 
 
 @dataclass(frozen=True)
+class HotelStay:
+    city: str
+    checkin: str
+    checkout: str
+    nights: int
+
+
+@dataclass(frozen=True)
 class RouteItineraryPlan:
     origin: str | None
     order: list[str]
@@ -58,6 +66,68 @@ class RouteItineraryPlan:
             ))
             cursor += days
         return segments
+
+
+def hotel_stays(plan: RouteItineraryPlan) -> list[HotelStay]:
+    """Derive hotel check-in/out nights for a confirmed route plan.
+
+    Matches the route candidate stay dates: non-final cities check out on the
+    next city's arrival day; a returning trip checks out of the final city on
+    the return day (which can leave zero nights for a one-day final city).
+    """
+    stays: list[HotelStay] = []
+    segments = plan.segments()
+    for index, segment in enumerate(segments):
+        checkin = segment.start_date
+        if index == len(segments) - 1 and plan.return_to_origin:
+            checkout = plan.end_date
+        else:
+            checkout = segment.end_date + timedelta(days=1)
+        nights = (checkout - checkin).days
+        if nights <= 0:
+            continue
+        stays.append(HotelStay(
+            city=segment.city,
+            checkin=checkin.isoformat(),
+            checkout=checkout.isoformat(),
+            nights=nights,
+        ))
+    return stays
+
+
+def itinerary_anchor_keywords(itinerary: Any) -> dict[str, str]:
+    """Pick one deterministic landmark keyword per city from the itinerary.
+
+    Prefers the first poi item's name on the city's first day; falls back to
+    the first non-transport/meal/stay item when no poi exists.
+    """
+    anchors: dict[str, str] = {}
+    days = getattr(itinerary, "days", None) or []
+    for day in days:
+        city = _normalize_city(getattr(day, "city", None))
+        if not city or city in anchors:
+            continue
+        items = getattr(day, "items", None) or []
+        keyword = ""
+        for item in items:
+            if str(getattr(item, "type", "") or "").strip().lower() != "poi":
+                continue
+            name = str(getattr(item, "name", "") or "").strip()
+            if name:
+                keyword = name
+                break
+        if not keyword:
+            for item in items:
+                item_type = str(getattr(item, "type", "") or "").strip().lower()
+                if item_type in {"transport", "meal", "stay"}:
+                    continue
+                name = str(getattr(item, "name", "") or "").strip()
+                if name:
+                    keyword = name
+                    break
+        if keyword:
+            anchors[city] = keyword[:40]
+    return anchors
 
 
 def _normalize_city(value: Any) -> str:

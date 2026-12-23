@@ -508,6 +508,61 @@ describe('conversationHotelGroups', () => {
       ['北京', '2026-12-25', '2026-12-28', 1],
     ])
   })
+
+  it('collects the post-itinerary hotel artifact and keeps the matched landmark anchor per group', () => {
+    const hotelCard = artifact('hotels', 'hotel-list', {
+      stays: [
+        { city: '广州', anchor: '广州塔', anchor_matched: true },
+        { city: '上海', anchor: '外滩', anchor_matched: false },
+      ],
+      hotels: [
+        {
+          name: '广州塔附近酒店',
+          city: '广州',
+          checkin: '2026-12-22',
+          checkout: '2026-12-25',
+          stayKey: '广州|2026-12-22|2026-12-25',
+          anchor: '广州塔',
+          link: 'https://example.test/gz',
+          image: 'https://example.test/gz.jpg',
+          summary: '步行到广州塔',
+          tags: ['含早餐'],
+          price_cny_per_night: 400,
+        },
+        {
+          name: '上海城市酒店',
+          city: '上海',
+          checkin: '2026-12-25',
+          checkout: '2026-12-27',
+          stayKey: '上海|2026-12-25|2026-12-27',
+          link: 'https://example.test/sh',
+          price_cny_per_night: 300,
+        },
+      ],
+    })
+    const feed: ChatItem[] = [
+      { id: 'one', kind: 'artifact', artifact: hotelCard },
+    ]
+
+    const rows = conversationHotels(feed)
+    expect(rows.map((hotel) => [hotel.name, hotel.city, hotel.link])).toEqual([
+      ['广州塔附近酒店', '广州', 'https://example.test/gz'],
+      ['上海城市酒店', '上海', 'https://example.test/sh'],
+    ])
+    expect(rows[0]).toMatchObject({
+      anchor: '广州塔',
+      image: 'https://example.test/gz.jpg',
+      summary: '步行到广州塔',
+      tags: ['含早餐'],
+      stayKey: '广州|2026-12-22|2026-12-25',
+    })
+    expect(rows[1].anchor).toBeUndefined()
+    const groups = groupHotelRows(rows)
+    expect(groups.map((group) => [group.city, group.anchor])).toEqual([
+      ['广州', '广州塔'],
+      ['上海', undefined],
+    ])
+  })
 })
 
 describe('conversationFlights', () => {

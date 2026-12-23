@@ -56,11 +56,9 @@ function routeArtifact() {
       complete: true,
       order: ['北京', '上海'],
       flight_cny: 800,
-      hotel_cny: 400,
-      total_cny: 1200,
-      partial_cny: 1200,
+      total_cny: 800,
+      partial_cny: 800,
       legs: [],
-      stays: [],
       missing: [],
     }],
   }
@@ -545,5 +543,175 @@ describe('route card actions in App', () => {
     expect(dock.querySelector('.decision-question')?.textContent).toContain(
       '这次更想怎么玩？',
     )
+  })
+
+  it('keeps the itinerary panel open when the hotel artifact arrives and fills the hotel tab', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const itineraryArtifact = {
+      id: 'card-trip',
+      renderer: 'itinerary',
+      title: '北京→上海 · 4 天行程',
+      provenance: { plugin: 'trip_planner' },
+      data: {
+        days: [{
+          city: '北京',
+          date: '2026-12-23',
+          theme: '老城漫步',
+          items: [{ type: 'poi', name: '故宫', time: '09:00' }],
+        }],
+      },
+    }
+    const hotelArtifact = {
+      id: 'card-hotels',
+      renderer: 'hotel-list',
+      title: '行程酒店推荐',
+      provenance: { plugin: 'tianyi-travel' },
+      data: {
+        stays: [{
+          city: '北京',
+          checkin: '2026-12-23',
+          checkout: '2026-12-25',
+          nights: 2,
+          status: 'ok',
+          anchor: '故宫',
+          anchor_matched: true,
+          anchor_fallback: false,
+          price_cny_per_night: 400,
+          total_cny: 800,
+          message: '',
+          hotels: [{
+            name: '故宫附近酒店',
+            area: '东城区',
+            price_cny_per_night: 400,
+            link: 'https://example.test/hotel/gugong',
+            anchor: '故宫',
+            city: '北京',
+            checkin: '2026-12-23',
+            checkout: '2026-12-25',
+            stayKey: '北京|2026-12-23|2026-12-25',
+          }],
+        }],
+        hotels: [{
+          name: '故宫附近酒店',
+          area: '东城区',
+          price_cny_per_night: 400,
+          link: 'https://example.test/hotel/gugong',
+          anchor: '故宫',
+          city: '北京',
+          checkin: '2026-12-23',
+          checkout: '2026-12-25',
+          stayKey: '北京|2026-12-23|2026-12-25',
+        }],
+      },
+    }
+    const fetchMock = baseFetch(chatBodies, conversationDetail(), () => sseResponse([
+      { event: 'session', data: { session_id: 'c-route' } },
+      { event: 'artifact', data: { ...itineraryArtifact, call_id: 'plan-1' } },
+      { event: 'artifact', data: { ...hotelArtifact, call_id: 'plan-1:hotels', parent_call_id: 'plan-1' } },
+      { event: 'text_delta', data: { agent: 'main', delta: '已生成行程和酒店推荐。' } },
+      { event: 'done', data: { reason: 'completed' } },
+    ]))
+
+    const target = await mountApp(fetchMock)
+    target.querySelector<HTMLButtonElement>('.choose-route')!.click()
+    await flush()
+
+    expect(target.querySelector('aside.artifact-panel')).toBeNull()
+    expect(target.querySelector('aside.trip-detail-panel')).toBeTruthy()
+    expect(target.querySelector('#trip-panel-itinerary')).toBeTruthy()
+    expect(target.textContent).toContain('已生成行程和酒店推荐。')
+
+    const hotelsTab = Array.from(target.querySelectorAll<HTMLButtonElement>('.trip-tab'))
+      .find((tab) => tab.textContent?.trim() === '酒店')!
+    hotelsTab.click()
+    await flush()
+    expect(target.querySelector('#trip-panel-hotels')).toBeTruthy()
+    expect(target.querySelector('#trip-panel-hotels h2')?.textContent).toBe('1 家酒店可探索')
+    expect(target.querySelector('#trip-panel-hotels')?.textContent).toContain('故宫附近酒店')
+    expect(target.querySelector('.result-group-anchor')?.textContent).toBe('靠近 故宫')
+  })
+
+  it('prefers the itinerary artifact over a trailing hotel artifact when reopening a conversation', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const itineraryArtifact = {
+      id: 'card-trip',
+      renderer: 'itinerary',
+      title: '北京→上海 · 4 天行程',
+      provenance: { plugin: 'trip_planner' },
+      data: {
+        days: [{
+          city: '北京',
+          date: '2026-12-23',
+          theme: '老城漫步',
+          items: [{ type: 'poi', name: '故宫', time: '09:00' }],
+        }],
+      },
+    }
+    const hotelArtifact = {
+      id: 'card-hotels',
+      renderer: 'hotel-list',
+      title: '行程酒店推荐',
+      provenance: { plugin: 'tianyi-travel' },
+      data: {
+        stays: [],
+        hotels: [{
+          name: '故宫附近酒店',
+          area: '东城区',
+          price_cny_per_night: 400,
+          city: '北京',
+          checkin: '2026-12-23',
+          checkout: '2026-12-25',
+          anchor: '故宫',
+        }],
+      },
+    }
+    const detail = conversationDetail({
+      messages: [
+        { id: 1, role: 'user', text: '比较路线', turn_index: 1, seq: 0 },
+        { id: 2, role: 'assistant', text: '行程已生成。', turn_index: 1, seq: 1 },
+        {
+          id: 3,
+          role: 'tool',
+          text: '',
+          summary: '',
+          turn_index: 1,
+          seq: 2,
+          tool_steps: [
+            {
+              call_id: 'plan-1',
+              tool: 'delegate_trip_planner',
+              display_name: '行程规划',
+              status: 'OK',
+              summary: '已生成行程',
+              artifact: itineraryArtifact,
+            },
+            {
+              call_id: 'plan-1:hotels',
+              parent_call_id: 'plan-1',
+              tool: 'hotel-list',
+              display_name: '酒店',
+              status: 'OK',
+              summary: '行程酒店推荐',
+              artifact: hotelArtifact,
+            },
+          ],
+        },
+      ],
+    })
+    const fetchMock = baseFetch(chatBodies, detail, () => sseResponse([
+      { event: 'done', data: { reason: 'completed' } },
+    ]))
+
+    const target = await mountApp(fetchMock)
+
+    expect(target.querySelector('aside.artifact-panel')).toBeNull()
+    expect(target.querySelector('aside.trip-detail-panel')).toBeTruthy()
+    expect(target.querySelector('#trip-panel-itinerary')).toBeTruthy()
+    const hotelsTab = Array.from(target.querySelectorAll<HTMLButtonElement>('.trip-tab'))
+      .find((tab) => tab.textContent?.trim() === '酒店')!
+    hotelsTab.click()
+    await flush()
+    expect(target.querySelector('#trip-panel-hotels')?.textContent).toContain('故宫附近酒店')
+    expect(target.querySelector('.result-group-anchor')?.textContent).toBe('靠近 故宫')
   })
 })

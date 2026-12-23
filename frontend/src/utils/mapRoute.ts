@@ -41,6 +41,7 @@ export interface HotelRow {
   checkin?: string
   checkout?: string
   stayKey?: string
+  anchor?: string
 }
 
 export interface FlightRow {
@@ -72,6 +73,7 @@ export interface HotelGroup {
   city: string
   checkin?: string
   checkout?: string
+  anchor?: string
   hotels: HotelRow[]
 }
 
@@ -678,6 +680,7 @@ export function groupHotelRows(rows: readonly HotelRow[]): HotelGroup[] {
     const checkin = cleanText(hotel.checkin)
     const checkout = cleanText(hotel.checkout)
     const key = `${city}|${checkin}|${checkout}`
+    const anchor = cleanText(hotel.anchor)
     let group = byKey.get(key)
     if (!group) {
       group = {
@@ -685,10 +688,13 @@ export function groupHotelRows(rows: readonly HotelRow[]): HotelGroup[] {
         city,
         checkin: checkin || undefined,
         checkout: checkout || undefined,
+        ...(anchor ? { anchor } : {}),
         hotels: [],
       }
       byKey.set(key, group)
       groups.push(group)
+    } else if (!group.anchor && anchor) {
+      group.anchor = anchor
     }
     group.hotels.push(hotel)
   }

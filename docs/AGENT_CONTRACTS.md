@@ -4,7 +4,7 @@
 >
 > **依据**：`docs/roadmaps/TripFlow_Agentic_Travel_Planning_Roadmap.md` Agent 0-6 工作项。
 >
-> **最近更新**：2026-12-14（增加逐轮可观测性契约与指标口径）
+> **最近更新**：2026-12-23（多城市路线比价只查交通；酒店移到行程生成后按景点关键词查询）
 >
 > **建立日期**：2026-11-03
 >
@@ -783,3 +783,19 @@ trace 写入不会创建用户。
 读取入口是 `GET /api/agent/metrics?days=7`（登录 + CSRF，仅当前用户）和
 `scripts/metrics_report.py [--user USER] [--days N]`（省略用户时聚合所有用户）。
 `days` 允许 1–365；窗口按 UTC `started_at` 的滚动时长计算。
+
+### 7.10 多城市路线比价与行程酒店阶段（2026-12-23）
+
+多城市路线比价（`route-compare` artifact）**只比较交通参考价**：
+
+- 只并发查询机票、缺失航班后的火车兜底与城市攻略线索；不再查询酒店。
+- 方案只含 `legs` 与交通价格字段（`flight_cny` / `total_cny` / `partial_cny`；不含 `stays` / `hotel_cny`），`stats` 不含 `hotel_queries`。
+- 排序与 `complete` 只由航段/火车段状态决定；路线卡片不再展示或询问酒店缺失。
+
+选定路线（`route_choice`）生成逐日行程后，宿主在同一轮执行酒店阶段：
+
+- 先产出并保存 `itinerary` artifact，再按行程推导住宿日期（与路线候选停留日期一致），每城优先取行程当天首个 `poi` 名称作为 `check_hotel` 的 `keyword`（区域或地标）查询。
+- 关键词查询无有效报价时回退一次纯城市查询；鉴权/额度错误会短路剩余城市查询。酒店查询失败不使行程生成失败。
+- 新增 `hotel-list` artifact「行程酒店推荐」：`call_id` 为行程委托调用 id 加 `:hotels`，`data` 含 `stays[]`（`city/checkin/checkout/nights/anchor/anchor_matched/anchor_fallback/status/price_cny_per_night/total_cny/hotels[]/message`）、扁平 `hotels[]`（带 `city/checkin/checkout/stayKey`，匹配关键词的行带 `anchor`）与 `notes`。价格为参考价，总价取前 6 条有效报价中位数×晚数。
+- 行程报告摘要与工具内容追加酒店阶段摘要（含各城查询失败原因）；前端在行程详情面板保持打开，酒店页读取该 artifact 并按城市/日期分组，匹配到的景点锚点显示为「靠近 XX」。历史旧路线卡片仍可读取其原住宿数据。
+- 住宿与人数的关系：房间数仅记录在请求中，酒店阶段不按房间数放大总价，卡片注明参考价。

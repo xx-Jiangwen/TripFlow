@@ -66,7 +66,9 @@ from .guide_images import enrich_itinerary_guides
 from .route_itinerary import (
     city_params,
     city_request,
+    hotel_stays,
     is_multi_city_request,
+    itinerary_anchor_keywords,
     merge_itineraries,
     resolve_plan,
 )
@@ -95,6 +97,7 @@ from .route_tools import (
     hotel_args,
     hotel_rows,
     resolve_capabilities,
+    resolve_hotel_tool,
     tianyi_train_rows,
     tool_plugin,
     train_args,
@@ -213,6 +216,56 @@ def _route_price(value: Any) -> int | float | None:
     if not math.isfinite(number) or number <= 0:
         return None
     return int(number) if number.is_integer() else number
+
+
+def _route_money(value: float | int) -> float | int:
+    return int(value) if float(value).is_integer() else value
+
+
+def _public_hotel_rows(
+    rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int | float | None]:
+    """Normalize the first six priced hotel rows and their nightly median."""
+    priced = [
+        (price, row)
+        for row in rows
+        if isinstance(row, dict)
+        and (price := _route_price(row.get("price_cny_per_night"))) is not None
+    ][:6]
+    if not priced:
+        return [], None
+    median = statistics.median(price for price, _ in priced)
+    public: list[dict[str, Any]] = []
+    for _, row in priced:
+        item: dict[str, Any] = {
+            "name": str(row.get("name") or ""),
+            "price_cny_per_night": _route_price(row.get("price_cny_per_night")),
+            "area": str(row.get("area") or ""),
+            "link": str(row.get("link") or row.get("url") or ""),
+        }
+        for source_key, target_key in (
+            ("rating", "rating"),
+            ("star", "star"),
+        ):
+            if row.get(source_key) is not None:
+                item[target_key] = row[source_key]
+        image = row.get("image")
+        if isinstance(image, str) and image.strip().lower().startswith(
+            ("http://", "https://"),
+        ):
+            item["image"] = image.strip()
+        summary = row.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            item["summary"] = summary.strip()
+        tags = row.get("tags")
+        if isinstance(tags, list):
+            clean_tags = [
+                str(tag).strip() for tag in tags if str(tag).strip()
+            ][:4]
+            if clean_tags:
+                item["tags"] = clean_tags
+        public.append(item)
+    return public, int(median) if float(median).is_integer() else median
 
 
 def _guide_empty_note(city: str | None = None) -> str:
@@ -2356,6 +2409,328 @@ class AgentRunner:
         ])
         return out, emitted
 
+    async def _run_itinerary_hotel_stage(
+        self,
+        plan: Any,
+        itinerary: Any,
+        context: dict[str, Any],
+        *,
+        cfg: AgentConfig,
+        parent_call_id: str,
+        deadline: float | None = None,
+    ) -> tuple[Artifact | None, list[ev.AgentEvent], str]:
+        """Query hotels for the confirmed itinerary's stays after the guide.
+
+        Each city first uses one itinerary landmark as the check_hotel keyword,
+        falling back to a city-only query when the keyword finds nothing.
+        Failure in this stage never fails the itinerary itself.
+        """
+        stays = hotel_stays(plan)
+        if not stays:
+            return None, [], ""
+        entries = await self._mount_entries("transport", context.get("user_id"))
+        hotel_tool = resolve_hotel_tool(entries)
+        if hotel_tool is None:
+            return None, [], ""
+        if deadline is not None and time.monotonic() >= deadline:
+            return None, [], "酒店查询因本轮时间不足未执行。"
+        anchors = itinerary_anchor_keywords(itinerary)
+        hotel_source = tool_plugin(hotel_tool)
+        schedule = _RoutePluginSchedule(
+            max_parallel=min(2, max(1, int(cfg.route_plugin_parallel))),
+            min_interval_s=ROUTE_PLUGIN_MIN_INTERVAL_S,
+        )
+        steps = [{
+            "step": 0,
+            "name": "按行程景点查酒店",
+            "desc": f"正在查询 {len(stays)} 个城市",
+            "status": "active",
+        }]
+        events: list[ev.AgentEvent] = [(
+            ev.PROGRESS,
+            {"call_id": parent_call_id, "steps": copy.deepcopy(steps)},
+        )]
+        block_message: tuple[str, str] | None = None
+        rate_limited = False
+        any_demo = hotel_source == "flight-hotel-mock"
+        failure_messages = {
+            "empty": "未查到酒店",
+            "error": "查询失败",
+            "timeout": "查询超时",
+            "auth": "需要先连接授权",
+        }
+
+        async def fetch(
+            query_stay: dict[str, Any],
+        ) -> tuple[str, list[dict[str, Any]], Any, str]:
+            nonlocal block_message, rate_limited
+            args = hotel_args(hotel_tool, query_stay)
+            for attempt in range(ROUTE_RATE_LIMIT_RETRIES + 1):
+                if block_message is not None:
+                    return block_message[0], [], None, block_message[1]
+                await schedule.wait_for_pause()
+                async with schedule.semaphore:
+                    await schedule.prepare_start()
+                    if block_message is not None:
+                        return block_message[0], [], None, block_message[1]
+                    try:
+                        outcome = await self._call_route_query(
+                            hotel_tool,
+                            args,
+                            mount="transport",
+                            context=context,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "[route] hotel query crashed: %s", type(exc).__name__,
+                        )
+                        return "error", [], None, "查询失败"
+                if outcome.error_code == "rate_limited":
+                    retry_after = outcome.extra.get("retry_after_s")
+                    if (
+                        isinstance(retry_after, bool)
+                        or not isinstance(retry_after, (int, float))
+                    ):
+                        retry_after = None
+                    schedule.pause(retry_after)
+                    if attempt < ROUTE_RATE_LIMIT_RETRIES:
+                        continue
+                    rate_limited = True
+                    return "error", [], outcome, ROUTE_RATE_LIMIT_MESSAGE
+                if (
+                    outcome.status is ToolStatus.NEEDS_AUTH
+                    or outcome.error_code == "quota_exceeded"
+                ):
+                    status = (
+                        "auth"
+                        if outcome.status is ToolStatus.NEEDS_AUTH
+                        else "error"
+                    )
+                    message = str(
+                        outcome.summary
+                        or (
+                            "需要先连接授权"
+                            if status == "auth"
+                            else "查询额度已用完"
+                        )
+                    )
+                    block_message = (status, message)
+                    return status, [], outcome, message
+                rows = hotel_rows(outcome, hotel_tool)
+                status = classify(outcome, rows)
+                if status == "ok" and not rows:
+                    status = "empty"
+                return (
+                    status,
+                    rows,
+                    outcome,
+                    failure_messages.get(status, "查询失败"),
+                )
+            raise AssertionError("unreachable hotel retry state")
+
+        def empty_record(
+            stay: Any,
+            anchor: str,
+            status: str,
+            message: str,
+        ) -> dict[str, Any]:
+            return {
+                "city": stay.city,
+                "checkin": stay.checkin,
+                "checkout": stay.checkout,
+                "nights": stay.nights,
+                "status": status,
+                "anchor": anchor,
+                "anchor_matched": False,
+                "anchor_fallback": False,
+                "price_cny_per_night": None,
+                "total_cny": None,
+                "hotels": [],
+                "message": message,
+            }
+
+        async def query_stay(index: int, stay: Any) -> dict[str, Any]:
+            nonlocal any_demo
+            city = stay.city
+            anchor = anchors.get(city, "")
+            base = {
+                "city": city,
+                "checkin": stay.checkin,
+                "checkout": stay.checkout,
+            }
+            anchor_matched = False
+            anchor_fallback = False
+            outcome: Any = None
+            public: list[dict[str, Any]] = []
+            median: int | float | None = None
+            if anchor:
+                status, rows, outcome, message = await fetch({
+                    **base, "keyword": anchor,
+                })
+                public, median = _public_hotel_rows(rows)
+                if status == "ok" and public:
+                    anchor_matched = True
+                elif status in {"empty", "ok"}:
+                    anchor_fallback = True
+                    status, rows, outcome, message = await fetch(base)
+                    public, median = _public_hotel_rows(rows)
+                    if status == "ok" and not public:
+                        status = "empty"
+                        message = failure_messages["empty"]
+                else:
+                    public, median = [], None
+            else:
+                status, rows, outcome, message = await fetch(base)
+                public, median = _public_hotel_rows(rows)
+                if status == "ok" and not public:
+                    status = "empty"
+                    message = failure_messages["empty"]
+            if outcome is not None:
+                outcome_artifact = getattr(outcome, "artifact", None)
+                provenance = getattr(outcome_artifact, "provenance", None)
+                if isinstance(provenance, dict) and provenance.get("demo"):
+                    any_demo = True
+            if status == "ok" and public:
+                stay_key = f"{city}|{stay.checkin}|{stay.checkout}"
+                hotels: list[dict[str, Any]] = []
+                for row in public:
+                    entry = {
+                        **row,
+                        "city": city,
+                        "checkin": stay.checkin,
+                        "checkout": stay.checkout,
+                        "stayKey": stay_key,
+                    }
+                    if anchor_matched and anchor:
+                        entry["anchor"] = anchor
+                    hotels.append(entry)
+                return {
+                    "city": city,
+                    "checkin": stay.checkin,
+                    "checkout": stay.checkout,
+                    "nights": stay.nights,
+                    "status": "ok",
+                    "anchor": anchor,
+                    "anchor_matched": anchor_matched,
+                    "anchor_fallback": anchor_fallback,
+                    "price_cny_per_night": median,
+                    "total_cny": (
+                        _route_money(float(median) * stay.nights)
+                        if median is not None else None
+                    ),
+                    "hotels": hotels,
+                    "message": "",
+                }
+            status = "empty" if status == "ok" else status
+            return empty_record(
+                stay,
+                anchor,
+                status,
+                message or failure_messages.get(status, "查询失败"),
+            )
+
+        timeout: float | None = None
+        if deadline is not None:
+            timeout = max(0.0, deadline - time.monotonic() - 0.5)
+        tasks = {
+            asyncio.create_task(query_stay(index, stay)): (index, stay)
+            for index, stay in enumerate(stays)
+        }
+        results: dict[int, dict[str, Any]] = {}
+        done, pending = await asyncio.wait(tasks, timeout=timeout)
+        for task in done:
+            index, stay = tasks[task]
+            try:
+                results[index] = task.result()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[route] hotel stage task failed: %s", type(exc).__name__,
+                )
+                results[index] = empty_record(
+                    stay, anchors.get(stay.city, ""), "error", "查询失败",
+                )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        stay_records: list[dict[str, Any]] = []
+        for index, stay in enumerate(stays):
+            results.setdefault(
+                index,
+                empty_record(
+                    stay,
+                    anchors.get(stay.city, ""),
+                    "timeout",
+                    "查询超时",
+                ),
+            )
+            stay_records.append(results[index])
+        flat: list[dict[str, Any]] = []
+        for record in stay_records:
+            flat.extend(record["hotels"])
+        ok_cities = sum(1 for record in stay_records if record["status"] == "ok")
+        steps[0]["status"] = "done"
+        steps[0]["desc"] = f"已查询 {len(stay_records)} 城，{ok_cities} 城有结果"
+        events.append((
+            ev.PROGRESS,
+            {"call_id": parent_call_id, "steps": copy.deepcopy(steps)},
+        ))
+        notes = [
+            "酒店价格为参考价，实时变动，以预订链接页为准。",
+            "酒店优先按行程主要景点附近关键词查询，附近无结果时改为城市推荐。",
+        ]
+        if any_demo:
+            notes.append("演示数据 · 非真实报价，不可作为预订依据。")
+        if rate_limited:
+            notes.append(f"天翼出行{ROUTE_RATE_LIMIT_MESSAGE}。")
+        if block_message is not None:
+            notes.append(f"酒店查询未完成：{block_message[1]}。")
+        hotel_artifact = Artifact(
+            id=new_artifact_id(),
+            renderer="hotel-list",
+            title="行程酒店推荐",
+            data={
+                "stays": stay_records,
+                "hotels": flat,
+                "notes": notes,
+                "generated_at": datetime.now(
+                    ZoneInfo("Asia/Shanghai"),
+                ).isoformat(timespec="seconds"),
+            },
+            provenance={
+                "plugin": hotel_source,
+                "tool": "recommend_hotels",
+                "demo": any_demo,
+                "fallback": False,
+                "sources": [hotel_source],
+            },
+        )
+        lines: list[str] = []
+        for record in stay_records:
+            if record["status"] == "ok":
+                if record["anchor_matched"]:
+                    near = f"靠近{record['anchor']}"
+                elif record["anchor_fallback"]:
+                    near = f"「{record['anchor']}」附近无结果，改按城市推荐"
+                else:
+                    near = "按城市推荐"
+                lines.append(
+                    f"{record['city']}：{near}，{len(record['hotels'])} 家",
+                )
+            else:
+                lines.append(
+                    f"{record['city']}：查询未成功（{record['message']}）",
+                )
+        digest = (
+            "酒店推荐（已展示卡片，不要逐条复述价格与链接）："
+            + "；".join(lines)
+        )
+        return hotel_artifact, events, digest
+
     async def _run_route_itinerary(
         self,
         spec: DelegateSpec,
@@ -2569,9 +2944,7 @@ class AgentRunner:
 
         enriched_merged = enrich_itinerary_guides(merged)
         artifact_id = new_artifact_id()
-        artifact = __import__(
-            "src.plugin_host.outcome", fromlist=["Artifact"],
-        ).Artifact(
+        artifact = Artifact(
             id=artifact_id,
             renderer="itinerary",
             title=enriched_merged.title,
@@ -2583,20 +2956,6 @@ class AgentRunner:
                 "fallback": False,
             },
         )
-        status = "PARTIAL" if merged.status == "partial" else "OK"
-        report = SubAgentReport(
-            status=status,
-            summary=(
-                f"已生成{plan.total_days}天多城行程"
-                f"（{'→'.join(plan.order)}）"
-            ),
-            artifacts=[artifact_id],
-        )
-        out = self._delegate_outcome(report)
-        out.duration_ms = _elapsed_ms(started)
-        out.artifact = artifact
-        out.extra["artifact_already_emitted"] = True
-        out.content = f"{out.content}\n\n{_itinerary_digest(merged)}"
         emitted.append((
             ev.ARTIFACT,
             {
@@ -2605,6 +2964,52 @@ class AgentRunner:
                 "parent_call_id": parent_call_id,
             },
         ))
+        hotel_artifact, hotel_events, hotel_digest = (
+            await self._run_itinerary_hotel_stage(
+                plan,
+                enriched_merged,
+                context,
+                cfg=cfg,
+                parent_call_id=parent_call_id,
+                deadline=deadline,
+            )
+        )
+        emitted.extend(hotel_events)
+        report_artifacts = [artifact_id]
+        if hotel_artifact is not None:
+            hotel_call_id = f"{parent_call_id}:hotels"
+            if len(hotel_call_id) > 128:
+                hotel_call_id = (
+                    f"{parent_call_id[:110]}:{uuid.uuid4().hex[:8]}"
+                )
+            emitted.append((
+                ev.ARTIFACT,
+                {
+                    **hotel_artifact.to_event(),
+                    "call_id": hotel_call_id,
+                    "parent_call_id": parent_call_id,
+                },
+            ))
+            report_artifacts.append(hotel_artifact.id)
+        status = "PARTIAL" if merged.status == "partial" else "OK"
+        summary = (
+            f"已生成{plan.total_days}天多城行程"
+            f"（{'→'.join(plan.order)}）"
+        )
+        if hotel_artifact is not None:
+            summary += "；已按行程景点推荐酒店"
+        report = SubAgentReport(
+            status=status,
+            summary=summary,
+            artifacts=report_artifacts,
+        )
+        out = self._delegate_outcome(report)
+        out.duration_ms = _elapsed_ms(started)
+        out.artifact = artifact
+        out.extra["artifact_already_emitted"] = True
+        out.content = f"{out.content}\n\n{_itinerary_digest(merged)}"
+        if hotel_digest:
+            out.content += f"\n\n{hotel_digest}"
         self._call_state.route_itinerary_cities = list(plan.order)
         return out, emitted
 
@@ -2791,9 +3196,8 @@ class AgentRunner:
         steps: list[dict[str, Any]] = [
             {"step": 0, "name": "确认行程", "desc": "正在确认行程", "status": "active"},
             {"step": 1, "name": "查询机票", "desc": "等待查询", "status": "pending"},
-            {"step": 2, "name": "查询酒店", "desc": "等待查询", "status": "pending"},
-            {"step": 3, "name": "查询攻略", "desc": "等待查询", "status": "pending"},
-            {"step": 4, "name": "汇总排序", "desc": "等待汇总", "status": "pending"},
+            {"step": 2, "name": "查询攻略", "desc": "等待查询", "status": "pending"},
+            {"step": 3, "name": "汇总排序", "desc": "等待汇总", "status": "pending"},
         ]
         last_published: str | None = None
 
@@ -3023,28 +3427,6 @@ class AgentRunner:
             ))
 
         results: dict[Any, Any] = {}
-        if capabilities.hotel:
-            hotel_source = tool_plugin(capabilities.hotel)
-            for city, checkin, checkout in plan.hotels:
-                specs.append(_RouteQuerySpec(
-                    kind="hotel",
-                    key=(city, checkin, checkout),
-                    tool=capabilities.hotel,
-                    args=hotel_args(
-                        capabilities.hotel,
-                        {"city": city, "checkin": checkin, "checkout": checkout},
-                    ),
-                    source=hotel_source,
-                    demo=hotel_source == "flight-hotel-mock",
-                    mount="transport",
-                    refresh=("hotel", city, checkin, checkout) in refresh_keys,
-                ))
-        else:
-            for key in plan.hotels:
-                results[key] = RouteQueryResult(
-                    status="error",
-                    message="没有可用的酒店查询插件",
-                )
 
         guide_results: dict[str, dict[str, Any]] = {
             city: {
@@ -3069,18 +3451,15 @@ class AgentRunner:
 
         totals = {
             kind: sum(spec.kind == kind for spec in specs)
-            for kind in ("flight", "hotel", "guide")
+            for kind in ("flight", "guide")
         }
         completed = {kind: 0 for kind in totals}
         failed = {kind: 0 for kind in totals}
 
         def refresh_query_steps() -> None:
-            for index, kind in ((1, "flight"), (2, "hotel"), (3, "guide")):
+            for index, kind in ((1, "flight"), (2, "guide")):
                 total = totals[kind]
-                if kind == "hotel" and not capabilities.hotel:
-                    steps[index]["status"] = "done"
-                    steps[index]["desc"] = "无可用酒店查询插件"
-                elif total == 0:
+                if total == 0:
                     steps[index]["status"] = "done"
                     steps[index]["desc"] = (
                         "无可用攻略查询插件" if kind == "guide" else "无需查询"
@@ -3094,8 +3473,8 @@ class AgentRunner:
                     if failed[kind]:
                         desc += f"，失败 {failed[kind]}"
                     steps[index]["desc"] = desc
-            if steps[4]["status"] == "pending":
-                steps[4]["desc"] = "等待所有查询返回"
+            if steps[3]["status"] == "pending":
+                steps[3]["desc"] = "等待所有查询返回"
 
         refresh_query_steps()
         publish_steps()
@@ -3103,8 +3482,6 @@ class AgentRunner:
         def marker_for(spec_item: _RouteQuerySpec) -> tuple[str, ...] | None:
             if spec_item.kind == "flight":
                 return ("flight", *spec_item.key)
-            if spec_item.kind == "hotel":
-                return ("hotel", *spec_item.key)
             if spec_item.kind == "train":
                 return tuple(spec_item.key)
             return None
@@ -3152,8 +3529,8 @@ class AgentRunner:
 
         def route_notes_for(*, auth_failed: bool = False) -> list[str]:
             notes = [
-                "价格为参考价，实时变动，以预订链接页为准。",
-                "酒店参考价取返回列表每晚价的中位数。",
+                "交通价格为参考价，实时变动，以预订链接页为准。",
+                "住宿将在确认路线并生成行程后，按行程景点位置单独查询推荐。",
             ]
             if auth_failed:
                 notes.append("天翼出行鉴权失败，请更新天翼出行的 Key 后重试。")
@@ -3189,7 +3566,7 @@ class AgentRunner:
             route_payload_now = [
                 item.model_dump(exclude={
                     "dropped", "travelers", "rooms", "room_type",
-                    "return_to_origin",
+                    "return_to_origin", "stays", "hotel_cny",
                 })
                 for item in ranked_now
             ]
@@ -3208,7 +3585,6 @@ class AgentRunner:
                 "guides": guides_now,
                 "stats": {
                     "flight_queries": len(plan.flights),
-                    "hotel_queries": len(plan.hotels),
                     "train_queries": len(train_specs),
                     "failed": failed_now,
                     "dropped_routes": len(candidates) - len(ranked_now),
@@ -3402,7 +3778,7 @@ class AgentRunner:
 
         # Missing flights may still have a usable train fallback. Query only
         # those legs (plus legs the user explicitly chose to switch to train),
-        # after the normal flight/hotel wave so healthy routes never pay for it.
+        # after the normal flight/guide wave so healthy routes never pay for it.
         train_specs = []
         if capabilities.train:
             for origin, dest, travel_date in plan.flights:
@@ -3504,35 +3880,27 @@ class AgentRunner:
                         message="查询超时",
                     ))
         refresh_query_steps()
-        steps[4]["desc"] = "正在汇总参考价并排序"
-        steps[4]["status"] = "active"
+        steps[3]["desc"] = "正在汇总参考价并排序"
+        steps[3]["status"] = "active"
         publish_steps()
 
         ranked = rank(candidates, results)
         guides = [guide_results[city] for city in draft.destinations]
         if ranked:
-            steps[4]["desc"] = f"已汇总 {len(ranked)} 条路线，参考价已生成"
+            steps[3]["desc"] = f"已汇总 {len(ranked)} 条路线，交通参考价已生成"
         else:
-            steps[4]["desc"] = "没有可展示的路线"
-        steps[4]["status"] = "done"
+            steps[3]["desc"] = "没有可展示的路线"
+        steps[3]["status"] = "done"
         publish_steps()
 
         question: Question | None = None
         missing_legs: dict[str, Any] = {}
-        missing_stays: dict[tuple[str, str, str], Any] = {}
         for route in ranked:
             for leg in route.legs:
                 if leg.status != "ok":
                     missing_legs.setdefault(leg.key, leg)
-            for stay in route.stays:
-                if stay.nights > 0 and stay.status != "ok":
-                    missing_stays.setdefault(
-                        (stay.city, stay.checkin, stay.checkout),
-                        stay,
-                    )
         auth_failed = any(
-            item.status == "auth"
-            for item in [*missing_legs.values(), *missing_stays.values()]
+            item.status == "auth" for item in missing_legs.values()
         ) or any(
             (
                 item.get("status")
@@ -3660,22 +4028,6 @@ class AgentRunner:
                         draft,
                     )
 
-            if question is None and missing_stays and not draft.hotel_question_asked:
-                hotel_keys = [list(key) for key in missing_stays]
-                cities = list(dict.fromkeys(key[0] for key in hotel_keys))
-                draft.hotel_question_asked = True
-                draft.pending = "hotel"
-                draft.pending_leg = None
-                draft.pending_legs = []
-                draft.pending_hotel_keys = hotel_keys
-                question = with_route_feedback(Question(
-                    kind="hotel",
-                    question=f"有 {len(cities)} 个城市的酒店没查到，要怎么处理？",
-                    options=[
-                        "稍后重试｜只重查缺失的酒店",
-                        "先看已有结果｜不再询问",
-                    ],
-                ), draft)
         if question is None:
             draft.pending = None
             draft.pending_leg = None
@@ -3692,7 +4044,7 @@ class AgentRunner:
         if rate_limited_queries:
             digest += f"\n天翼出行{ROUTE_RATE_LIMIT_MESSAGE}。"
         complete = sum(1 for item in ranked if item.complete)
-        summary = f"已比较 {len(ranked)} 条路线，其中 {complete} 条价格完整"
+        summary = f"已比较 {len(ranked)} 条路线，其中 {complete} 条交通价格完整"
         if ranked:
             summary += f"，当前第 1 条为 {'→'.join(ranked[0].order)}"
         if auth_failed:

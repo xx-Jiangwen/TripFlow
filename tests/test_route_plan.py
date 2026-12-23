@@ -845,7 +845,7 @@ def test_rank_puts_complete_routes_first_and_never_prices_missing_as_zero():
     incomplete = rank([second], second_results)[0]
     assert incomplete.complete is False
     assert incomplete.total_cny is None
-    assert incomplete.partial_cny == 500 + 300 * 2
+    assert incomplete.partial_cny == 500
     assert incomplete.missing == ["b"]
 
     ordered = rank([second, first], {})
@@ -853,7 +853,7 @@ def test_rank_puts_complete_routes_first_and_never_prices_missing_as_zero():
     assert [route.index for route in ordered] == [0, 1]
 
     both = rank([first], first_results)
-    assert both[0].complete and both[0].total_cny == 1500
+    assert both[0].complete and both[0].total_cny == 900
     incomplete_other = first.model_copy(deep=True)
     incomplete_other.index = 2
     incomplete_other.legs[1] = RouteLeg(
@@ -897,7 +897,7 @@ def test_rank_complete_price_ordering_missing_last_and_ties_use_index():
     assert ordered[0].index == 2 and ordered[0].complete
     assert ordered[-1].index == 3
     assert ordered[-1].total_cny is None
-    assert ordered[-1].partial_cny == 300
+    assert ordered[-1].partial_cny == 0
 
 
 def test_rank_keeps_index_order_and_withholds_labels_while_queries_are_pending():

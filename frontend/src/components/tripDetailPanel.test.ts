@@ -955,4 +955,50 @@ describe('TripDetailPanel', () => {
     expect(exportMocks.downloadItineraryHtml).toHaveBeenCalledOnce()
     expect(onNotify).toHaveBeenCalledWith('已下载 北京行程.html')
   })
+
+  it('shows the matched itinerary landmark anchor on hotel groups', async () => {
+    const root = mount({
+      hotels: [
+        {
+          name: '广州塔附近酒店',
+          city: '广州',
+          checkin: '2026-12-22',
+          checkout: '2026-12-25',
+          anchor: '广州塔',
+          area: '广州塔',
+          rating: 4.8,
+          star: 4,
+          price_cny_per_night: 400,
+          link: 'https://example.test/hotel/gz',
+          image: 'https://example.test/hotel/gz.jpg',
+          summary: '步行到广州塔',
+          tags: ['含早餐', '近地铁'],
+        },
+        {
+          name: '上海城市酒店',
+          city: '上海',
+          checkin: '2026-12-25',
+          checkout: '2026-12-27',
+          tags: [],
+        },
+      ],
+    })
+
+    buttonByText(root, '酒店').click()
+    await nextTick()
+
+    const groups = Array.from(root.querySelectorAll<HTMLElement>('.hotel-group'))
+    expect(groups).toHaveLength(2)
+    expect(groups[0].querySelector('.result-group-anchor')?.textContent).toBe('靠近 广州塔')
+    expect(groups[0].textContent).toContain('广州塔附近酒店')
+    expect(groups[0].textContent).toContain('4星')
+    expect(groups[0].textContent).toContain('评分 4.8')
+    expect(groups[0].textContent).toContain('广州塔')
+    expect(groups[0].textContent).toContain('步行到广州塔')
+    expect(groups[0].textContent).toContain('含早餐')
+    expect(groups[0].querySelector<HTMLImageElement>('.thumb')?.getAttribute('src'))
+      .toBe('https://example.test/hotel/gz.jpg')
+    expect(groups[1].querySelector('.result-group-anchor')).toBeNull()
+    expect(groups[1].textContent).toContain('上海城市酒店')
+  })
 })

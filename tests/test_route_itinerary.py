@@ -13,17 +13,21 @@ import pytest
 
 from src.agent.loop import AgentConfig, AgentRunner
 from src.agent.route_itinerary import (
+    HotelStay,
     RouteItineraryPlan,
     city_params,
     city_request,
+    hotel_stays,
     is_multi_city_request,
+    itinerary_anchor_keywords,
     merge_itineraries,
     resolve_plan,
 )
 from src.agent.subagents import DELEGATE_SPECS
 from src.llm import ToolCall
 from src.models import DayPlan, Itinerary, ParamResult, PlanItem, TripState
-from src.plugin_host.outcome import ToolStatus
+from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus
+from types import SimpleNamespace
 from src.progress import get_progress, init_progress
 from src.agent.transcript import TurnRecorder
 from tests.agent_fakes import ScriptedLLM, call
@@ -874,3 +878,272 @@ def test_trip_planner_description_requires_single_multi_city_call():
     assert "只调用一次" in BASE_PROMPT
     assert "不要按城市拆成多次调用" in BASE_PROMPT
     assert "宿主会合并成一张多城行程卡片" in BASE_PROMPT
+
+def test_hotel_stays_match_route_candidate_stay_dates():
+    plan, errors = _plan()
+    assert errors == []
+    stays = hotel_stays(plan)
+    assert stays == [
+        HotelStay("广州", "2026-12-22", "2026-12-25", 3),
+        HotelStay("上海", "2026-12-25", "2026-12-27", 2),
+        HotelStay("北京", "2026-12-27", "2026-12-31", 4),
+    ]
+
+    no_return, errors = resolve_plan(
+        {**FULL_CONSTRAINTS, "return_to_origin": False},
+        None,
+        TODAY,
+    )
+    assert errors == []
+    no_return_stays = hotel_stays(no_return)
+    assert no_return_stays[-1] == HotelStay(
+        "北京", "2026-12-27", "2027-01-01", 5,
+    )
+
+
+def test_itinerary_anchor_keywords_prefers_first_poi_per_city():
+    itinerary = Itinerary(
+        title="测试行程",
+        days=[
+            DayPlan(
+                day_index=1,
+                city="广州",
+                theme="城市漫步",
+                items=[
+                    PlanItem(type="transport", name="地铁", source="llm:推理"),
+                    PlanItem(type="poi", name="广州塔", source="rag:test"),
+                    PlanItem(type="poi", name="沙面", source="rag:test"),
+                ],
+            ),
+            DayPlan(
+                day_index=2,
+                city="上海",
+                theme="城市漫步",
+                items=[
+                    PlanItem(type="poi", name="外滩", source="rag:test"),
+                    PlanItem(type="poi", name="豫园", source="rag:test"),
+                ],
+            ),
+            DayPlan(
+                day_index=3,
+                city="北京",
+                theme="城市漫步",
+                items=[
+                    PlanItem(type="transport", name="机场快线", source="llm:推理"),
+                    PlanItem(type="meal", name="烤鸭", source="llm:推理"),
+                    PlanItem(type="poi", name="故宫博物院", source="rag:test"),
+                ],
+            ),
+        ],
+    )
+
+    assert itinerary_anchor_keywords(itinerary) == {
+        "广州": "广州塔",
+        "上海": "外滩",
+        "北京": "故宫博物院",
+    }
+
+
+def _mock_hotel_outcome(city: str, hotels: list[dict[str, Any]]) -> ToolOutcome:
+    return ToolOutcome(
+        ToolStatus.OK,
+        "酒店结果已展示",
+        artifact=Artifact(
+            id=f"hotel-{city}",
+            renderer="hotel-list",
+            title="演示酒店",
+            data={"hotels": hotels},
+            provenance={
+                "plugin": "flight-hotel-mock",
+                "tool": "search_hotels",
+                "demo": True,
+            },
+        ),
+    )
+
+
+class HotelStageHost:
+    def __init__(self, responder: Any):
+        self.responder = responder
+        self.calls: list[dict[str, Any]] = []
+
+    async def tools_for_async(self, mount: str, user_id: str | None = None):
+        if mount == "transport":
+            return [
+                SimpleNamespace(name="flight_hotel_mock__search_flights"),
+                SimpleNamespace(name="flight_hotel_mock__search_hotels"),
+            ]
+        return []
+
+    def entry(self, name: str):
+        return SimpleNamespace(display_name=name, plugin=name.split("__")[0])
+
+    async def call(self, name: str, args: dict[str, Any], *, mount: str, **kwargs: Any):
+        self.calls.append({"name": name, "args": copy.deepcopy(args), "mount": mount})
+        assert name == "flight_hotel_mock__search_hotels"
+        return self.responder(args)
+
+
+@pytest.mark.asyncio
+async def test_multi_city_itinerary_queries_hotels_by_itinerary_landmark_with_city_fallback():
+    shared = SharedPlannerState(delay=0.005)
+    host = HotelStageHost(lambda args: (
+        _mock_hotel_outcome("广州", [{
+            "name": "广州塔附近酒店",
+            "price_cny_per_night": 400,
+            "rating": 4.8,
+            "star": 4,
+            "area": "广州塔",
+            "link": "https://example.test/hotel/gz",
+            "image": "https://example.test/hotel/gz.jpg",
+            "summary": "步行到广州塔",
+            "tags": ["含早餐", "近地铁"],
+        }])
+        if args["city"] == "广州" and args.get("keyword")
+        else ToolOutcome(ToolStatus.EMPTY, "[EMPTY] 未查到酒店")
+        if args["city"] == "上海" and args.get("keyword")
+        else _mock_hotel_outcome("上海", [{
+            "name": "上海城市酒店",
+            "price_cny_per_night": 300,
+            "area": "人民广场",
+        }])
+        if args["city"] == "上海"
+        else ToolOutcome(ToolStatus.ERROR, "[ERROR] 查询失败")
+    ))
+    runner = AgentRunner(
+        ScriptedLLM([]),
+        host,
+        AgentConfig(),
+        orchestrator_factory=_factory(shared),
+    )
+
+    outcome, nested = await runner._run_trip_planner(
+        DELEGATE_SPECS["trip_planner"],
+        {"request": "生成逐日行程", "constraints": copy.deepcopy(FULL_CONSTRAINTS)},
+        _context(),
+        "plan-hotel",
+    )
+
+    assert outcome.status is ToolStatus.OK
+    assert outcome.artifact is not None
+    assert outcome.artifact.renderer == "itinerary"
+    artifacts = [data for event, data in nested if event == "artifact"]
+    assert [item["renderer"] for item in artifacts] == ["itinerary", "hotel-list"]
+    assert artifacts[0]["call_id"] == "plan-hotel"
+    hotel_artifact = artifacts[1]
+    assert hotel_artifact["call_id"] == "plan-hotel:hotels"
+    assert hotel_artifact["parent_call_id"] == "plan-hotel"
+    assert hotel_artifact["title"] == "行程酒店推荐"
+    assert hotel_artifact["provenance"]["plugin"] == "flight-hotel-mock"
+    assert hotel_artifact["provenance"]["demo"] is True
+    data = hotel_artifact["data"]
+    stays = data["stays"]
+    assert [stay["city"] for stay in stays] == ["广州", "上海", "北京"]
+    guangzhou, shanghai, beijing = stays
+    assert guangzhou["status"] == "ok"
+    assert guangzhou["anchor"] == "广州景点1"
+    assert guangzhou["anchor_matched"] is True
+    assert guangzhou["anchor_fallback"] is False
+    assert guangzhou["nights"] == 3
+    assert guangzhou["price_cny_per_night"] == 400
+    assert guangzhou["total_cny"] == 1200
+    assert guangzhou["hotels"] == [{
+        "name": "广州塔附近酒店",
+        "price_cny_per_night": 400,
+        "rating": 4.8,
+        "star": 4,
+        "area": "广州塔",
+        "link": "https://example.test/hotel/gz",
+        "image": "https://example.test/hotel/gz.jpg",
+        "summary": "步行到广州塔",
+        "tags": ["含早餐", "近地铁"],
+        "city": "广州",
+        "checkin": "2026-12-22",
+        "checkout": "2026-12-25",
+        "stayKey": "广州|2026-12-22|2026-12-25",
+        "anchor": "广州景点1",
+    }]
+    assert shanghai["status"] == "ok"
+    assert shanghai["anchor"] == "上海景点1"
+    assert shanghai["anchor_matched"] is False
+    assert shanghai["anchor_fallback"] is True
+    assert shanghai["price_cny_per_night"] == 300
+    assert shanghai["total_cny"] == 600
+    assert [hotel["name"] for hotel in shanghai["hotels"]] == ["上海城市酒店"]
+    assert "anchor" not in shanghai["hotels"][0]
+    assert beijing["status"] == "error"
+    assert beijing["message"] == "查询失败"
+    assert beijing["hotels"] == []
+    assert [hotel["name"] for hotel in data["hotels"]] == [
+        "广州塔附近酒店", "上海城市酒店",
+    ]
+    assert any(
+        hotel["city"] == "上海" and hotel["stayKey"] == "上海|2026-12-25|2026-12-27"
+        for hotel in data["hotels"]
+    )
+    assert any(
+        "演示数据" in note for note in data["notes"]
+    )
+    # Landmark keyword first, then a city-only fallback; no fallback after error.
+    calls = [(call["args"]["city"], call["args"].get("keyword")) for call in host.calls]
+    assert calls.count(("广州", "广州景点1")) == 1
+    assert calls.count(("上海", "上海景点1")) == 1
+    assert calls.count(("上海", None)) == 1
+    assert calls.count(("北京", "北京景点1")) == 1
+    assert len(calls) == 4
+    # Progress includes the hotel stage and finishes cleanly.
+    hotel_progress = [
+        data for event, data in nested
+        if event == "progress" and any(
+            step["name"] == "按行程景点查酒店" for step in data["steps"]
+        )
+    ]
+    assert hotel_progress
+    assert hotel_progress[-1]["steps"][0]["status"] == "done"
+    # Report exposes both artifacts and summarizes the hotel stage.
+    report = outcome.extra["report"]
+    assert report["artifacts"] == [
+        outcome.artifact.id, hotel_artifact["id"],
+    ]
+    assert "已按行程景点推荐酒店" in report["summary"]
+    assert "酒店推荐" in outcome.content
+    assert "广州景点1" in outcome.content
+    assert "北京：查询未成功" in outcome.content
+
+
+@pytest.mark.asyncio
+async def test_hotel_auth_failure_does_not_fail_itinerary_or_query_other_cities():
+    shared = SharedPlannerState(delay=0.005)
+    host = HotelStageHost(
+        lambda args: ToolOutcome(
+            ToolStatus.NEEDS_AUTH,
+            "[NEEDS_AUTH] 需要连接授权",
+            extra={"summary": "需要先连接授权"},
+        ),
+    )
+    runner = AgentRunner(
+        ScriptedLLM([]),
+        host,
+        AgentConfig(),
+        orchestrator_factory=_factory(shared),
+    )
+
+    outcome, nested = await runner._run_trip_planner(
+        DELEGATE_SPECS["trip_planner"],
+        {"request": "生成逐日行程", "constraints": copy.deepcopy(FULL_CONSTRAINTS)},
+        _context(),
+        "plan-auth",
+    )
+
+    assert outcome.status is ToolStatus.OK
+    assert outcome.artifact is not None
+    assert outcome.artifact.renderer == "itinerary"
+    artifacts = [data for event, data in nested if event == "artifact"]
+    assert [item["renderer"] for item in artifacts] == ["itinerary", "hotel-list"]
+    stays = artifacts[1]["data"]["stays"]
+    assert [stay["status"] for stay in stays] == ["auth", "auth", "auth"]
+    assert all(stay["message"] == "需要先连接授权" for stay in stays)
+    assert artifacts[1]["data"]["hotels"] == []
+    assert len(host.calls) == 1
+    assert "需要先连接授权" in outcome.content
+    assert "酒店查询未完成" in " ".join(artifacts[1]["data"]["notes"])

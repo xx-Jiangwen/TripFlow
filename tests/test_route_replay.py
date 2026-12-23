@@ -253,17 +253,6 @@ async def test_route_planner_key_case_runs_entirely_from_recording(tmp_path):
             args,
             _flight_outcome(origin, dest, travel_date, price),
         ))
-    for city, checkin, checkout in plan.hotels:
-        args = hotel_args(
-            TIANYI_HOTEL,
-            {"city": city, "checkin": checkin, "checkout": checkout},
-        )
-        price = {"北京": 500, "上海": 400, "广州": 300}[city]
-        records.append(_record(
-            TIANYI_HOTEL,
-            args,
-            _hotel_outcome(city, checkin, checkout, price),
-        ))
     path = tmp_path / "capture.jsonl"
     _write_lines(path, records)
     replay = ReplayHost(path)
@@ -287,7 +276,8 @@ async def test_route_planner_key_case_runs_entirely_from_recording(tmp_path):
     assert len(card["routes"]) == 6
     assert all(route["complete"] is True for route in card["routes"])
     assert card["stats"]["flight_queries"] == 18
-    assert card["stats"]["hotel_queries"] == 11
-    assert len(replay.calls) == 29
-    assert all(call[0] in {TIANYI_FLIGHT, TIANYI_HOTEL} for call in replay.calls)
+    assert "hotel_queries" not in card["stats"]
+    assert len(replay.calls) == 18
+    assert all(call[0] == TIANYI_FLIGHT for call in replay.calls)
     assert any(event == "artifact" for event, _ in emitted)
+    assert all("stays" not in route and "hotel_cny" not in route for route in card["routes"])

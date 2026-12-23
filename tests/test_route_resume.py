@@ -1432,9 +1432,9 @@ async def test_missing_leg_switch_to_train_recalculates_and_marks_source():
     assert route["complete"] is True
     assert route["total_cny"] == sum(
         item["price_cny"] for item in route["legs"]
-    ) + sum(
-        stay["total_cny"] for stay in route["stays"]
     )
+    assert "stays" not in route
+    assert "hotel_cny" not in route
     assert final_draft.leg_overrides["成都-北京-2027-10-01"] == {"mode": "train"}
 
 
@@ -1583,39 +1583,22 @@ async def test_more_than_three_missing_legs_ask_once_and_look_now_stops_question
 
 
 @pytest.mark.asyncio
-async def test_hotel_missing_retry_only_refreshes_the_missing_hotel():
+async def test_route_compare_skips_hotels_and_does_not_ask_about_missing_hotels():
     hotel_key = ("北京", "2027-10-01", "2027-10-02")
     host = RouteResumeHost(hotel_once={hotel_key: ToolStatus.EMPTY})
-    initial, _, saved = await _invoke_planner(host, _one_city_draft())
-    assert initial.artifact is not None
-    need = initial.extra["need_input"]
-    assert need["field"] == "route_hotel"
-    assert need["question"] == "有 1 个城市的酒店没查到，要怎么处理？"
-    assert need["options"] == [
-        "稍后重试｜只重查缺失的酒店",
-        "先看已有结果｜不再询问",
+    outcome, _, _ = await _invoke_planner(host, _one_city_draft())
+    assert outcome.artifact is not None
+    assert outcome.extra.get("need_input") is None
+    route = outcome.artifact.data["routes"][0]
+    assert route["complete"] is True
+    assert "stays" not in route
+    assert "hotel_cny" not in route
+    assert not any(call["name"] == MOCK_HOTEL for call in host.calls)
+    transport_calls = [
+        call for call in host.effective if call["mount"] == "transport"
     ]
-    before_effective = len(host.effective)
-    before_calls = len(host.calls)
-
-    resumed, _, _ = await _answer(
-        host, RouteDraft.model_validate(saved[-1]), "稍后重试",
-    )
-    second_calls = host.calls[before_calls:]
-    assert [call for call in second_calls if call["refresh"]] == [{
-        "name": MOCK_HOTEL,
-        "args": {
-            "city": "北京",
-            "checkin": "2027-10-01",
-            "checkout": "2027-10-02",
-        },
-        "mount": "transport",
-        "refresh": True,
-    }]
-    assert len(host.effective) == before_effective + 1
-    assert resumed.artifact is not None
-    assert resumed.artifact.data["routes"][0]["complete"] is True
-    assert resumed.extra.get("need_input") is None
+    assert transport_calls
+    assert all(call["name"] == MOCK_FLIGHT for call in transport_calls)
 
 
 @pytest.mark.asyncio
@@ -1816,11 +1799,8 @@ async def test_route_planner_streams_artifacts_with_one_id_and_pending_placehold
         for route in first["routes"]
         for leg in route["legs"]
     )
-    assert any(
-        stay["status"] == "pending"
-        for route in first["routes"]
-        for stay in route["stays"]
-    )
+    assert all("stays" not in route and "hotel_cny" not in route for route in first["routes"])
+    assert not any(call["name"] == MOCK_HOTEL for call in host.calls)
     final = live_artifacts[-1]["data"]
     assert all(route["complete"] for route in final["routes"])
     assert final["routes"][0]["total_cny"] is not None

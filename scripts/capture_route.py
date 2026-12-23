@@ -30,10 +30,8 @@ from src.agent.router import build_plugin_host  # noqa: E402
 from src.agent.route_plan import RouteDraft, build_candidates, query_plan  # noqa: E402
 from src.agent.route_tools import (  # noqa: E402
     TIANYI_FLIGHT,
-    TIANYI_HOTEL,
     TIANYI_TRAIN,
     flight_args,
-    hotel_args,
     resolve_capabilities,
     train_args,
 )
@@ -51,7 +49,6 @@ class CaptureRun:
     planned: int
     attempted: int
     flight_queries: int
-    hotel_queries: int
     train_queries: int
     statuses: dict[str, int] = field(default_factory=dict)
     blocked: str | None = None
@@ -201,10 +198,9 @@ async def capture_route_queries(
         raise RuntimeError("没有可用的机票查询插件")
     if (
         capabilities.flight != TIANYI_FLIGHT
-        or capabilities.hotel != TIANYI_HOTEL
         or capabilities.train != TIANYI_TRAIN
     ):
-        raise RuntimeError("捕获脚本只允许调用天翼出行的机票、酒店和火车工具")
+        raise RuntimeError("捕获脚本只允许调用天翼出行的机票和火车工具")
 
     candidates = build_candidates(draft)
     if not candidates:
@@ -222,22 +218,10 @@ async def capture_route_queries(
         )
         for origin, destination, travel_date in plan.flights
     ]
-    queries.extend(
-        (
-            "hotel",
-            TIANYI_HOTEL,
-            hotel_args(
-                TIANYI_HOTEL,
-                {"city": city, "checkin": checkin, "checkout": checkout},
-            ),
-            ("hotel", city, checkin, checkout),
-        )
-        for city, checkin, checkout in plan.hotels
-    )
     # Capture corresponding train samples from the leading flight keys. Route
     # comparisons do not call trains unless a flight is missing; a small
     # sample is enough to verify Tianyi's fields without spending the whole
-    # quota. Keep trains last so flight/hotel quota is used first.
+    # quota. Keep trains last so flight quota is used first.
     train_keys = (
         plan.flights
         if train_samples is None
@@ -259,7 +243,6 @@ async def capture_route_queries(
     statuses: dict[str, int] = {}
     attempted = 0
     flight_count = 0
-    hotel_count = 0
     train_count = 0
     blocked: str | None = None
     for kind, tool, args, label in queries:
@@ -273,8 +256,6 @@ async def capture_route_queries(
         attempted += 1
         if kind == "flight":
             flight_count += 1
-        elif kind == "hotel":
-            hotel_count += 1
         else:
             train_count += 1
         status = (
@@ -295,7 +276,6 @@ async def capture_route_queries(
         planned=len(queries),
         attempted=attempted,
         flight_queries=flight_count,
-        hotel_queries=hotel_count,
         train_queries=train_count,
         statuses=statuses,
         blocked=blocked,
@@ -340,7 +320,7 @@ async def run(args: argparse.Namespace) -> int:
         ).expanduser()
         print(
             f"计划 {result.planned} 次，已录制 {result.attempted} 次"
-            f"（机票 {result.flight_queries}，酒店 {result.hotel_queries}，"
+            f"（机票 {result.flight_queries}，"
             f"火车样本 {result.train_queries}）。"
         )
         print(f"录制文件：{(capture_dir / 'capture.jsonl').resolve()}")

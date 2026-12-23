@@ -37,40 +37,14 @@ interface LegView {
   message: string
 }
 
-interface HotelView {
-  name: string
-  priceCnyPerNight: number | null
-  rating: number | null
-  star: number | null
-  area: string
-  url: string
-  image: string
-  summary: string
-  tags: string[]
-}
-
-interface StayView {
-  city: string
-  checkin: string
-  checkout: string
-  nights: number | null
-  status: string
-  priceCnyPerNight: number | null
-  totalCny: number | null
-  hotels: HotelView[]
-  message: string
-}
-
 interface RouteView {
   rank: number | null
   complete: boolean
   order: string[]
   flightCny: number | null
-  hotelCny: number | null
   totalCny: number | null
   partialCny: number | null
   legs: LegView[]
-  stays: StayView[]
 }
 
 interface GuideNoteView {
@@ -102,36 +76,9 @@ const emit = defineEmits<{
   'choose-route': [{ route_index: number; order: string[] }]
 }>()
 
-const REFERENCE_NOTE = '价格为参考价，实时变动，以预订链接页为准。'
-const HOTEL_PREVIEW_COUNT = 3
+const REFERENCE_NOTE = '交通价格为参考价，实时变动，以预订链接页为准。'
 const moneyFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 const expandedRoutes = ref<number[]>([0])
-const expandedStays = ref<string[]>([])
-
-function stayExpandKey(routeIndex: number, stayIndex: number): string {
-  return `${routeIndex}:${stayIndex}`
-}
-
-function isStayExpanded(routeIndex: number, stayIndex: number): boolean {
-  return expandedStays.value.includes(stayExpandKey(routeIndex, stayIndex))
-}
-
-function toggleStay(routeIndex: number, stayIndex: number): void {
-  const key = stayExpandKey(routeIndex, stayIndex)
-  expandedStays.value = expandedStays.value.includes(key)
-    ? expandedStays.value.filter((item) => item !== key)
-    : [...expandedStays.value, key]
-}
-
-function visibleStayHotels(
-  routeIndex: number,
-  stayIndex: number,
-  stay: StayView,
-): HotelView[] {
-  return isStayExpanded(routeIndex, stayIndex)
-    ? stay.hotels
-    : stay.hotels.slice(0, HOTEL_PREVIEW_COUNT)
-}
 
 function record(value: unknown): Shape {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Shape : {}
@@ -176,46 +123,34 @@ function normalizeLeg(raw: Shape): LegView {
   }
 }
 
-function normalizeHotel(raw: Shape): HotelView {
-  return {
-    name: text(raw.name),
-    priceCnyPerNight: numberValue(raw.price_cny_per_night),
-    rating: numberValue(raw.rating),
-    star: numberValue(raw.star),
-    area: text(raw.area),
-    url: text(raw.url) || text(raw.link),
-    image: text(raw.image),
-    summary: text(raw.summary),
-    tags: texts(raw.tags).slice(0, 4),
+function normalizeRoute(raw: Shape, travelers: number): RouteView {
+  const legs = records(raw.legs).map(normalizeLeg)
+  if (legs.length) {
+    const priced = legs.every((leg) => leg.status === 'ok' && leg.priceCny !== null)
+    const partialCny = legs.reduce(
+      (sum, leg) => sum + (leg.status === 'ok' && leg.priceCny !== null ? leg.priceCny : 0),
+      0,
+    ) * travelers
+    const complete = priced && partialCny > 0
+    return {
+      rank: numberValue(raw.rank),
+      complete,
+      order: texts(raw.order),
+      flightCny: complete ? partialCny : null,
+      totalCny: complete ? partialCny : null,
+      partialCny,
+      legs,
+    }
   }
-}
-
-function normalizeStay(raw: Shape): StayView {
-  return {
-    city: text(raw.city),
-    checkin: text(raw.checkin),
-    checkout: text(raw.checkout),
-    nights: numberValue(raw.nights),
-    status: text(raw.status).toLowerCase(),
-    priceCnyPerNight: numberValue(raw.price_cny_per_night),
-    totalCny: numberValue(raw.total_cny),
-    hotels: records(raw.hotels).map(normalizeHotel),
-    message: text(raw.message),
-  }
-}
-
-function normalizeRoute(raw: Shape): RouteView {
   const totalCny = numberValue(raw.total_cny)
   return {
     rank: numberValue(raw.rank),
     complete: raw.complete === true && totalCny !== null,
     order: texts(raw.order),
     flightCny: numberValue(raw.flight_cny),
-    hotelCny: numberValue(raw.hotel_cny),
     totalCny,
     partialCny: numberValue(raw.partial_cny),
-    legs: records(raw.legs).map(normalizeLeg),
-    stays: records(raw.stays).map(normalizeStay),
+    legs,
   }
 }
 
@@ -237,6 +172,7 @@ const payload = computed<PayloadView>(() => {
   const root = record(props.data)
   const request = record(root.request)
   const stats = record(root.stats)
+  const travelers = numberValue(request.travelers) ?? 1
   return {
     request: {
       origin: text(request.origin),
@@ -250,7 +186,7 @@ const payload = computed<PayloadView>(() => {
       rooms: numberValue(request.rooms),
       roomType: text(request.room_type) || '大床房',
     },
-    routes: records(root.routes).map(normalizeRoute),
+    routes: records(root.routes).map((raw) => normalizeRoute(raw, travelers)),
     guides: records(root.guides).map(normalizeGuide),
     droppedRoutes: numberValue(stats.dropped_routes) ?? 0,
     generatedAt: text(root.generated_at),
@@ -406,14 +342,6 @@ function placeRange(leg: LegView): string {
   return leg.depPlace || leg.arrPlace
 }
 
-function hotelFacts(hotel: HotelView): string {
-  const facts: string[] = []
-  if (hotel.star !== null && hotel.star > 0) facts.push(`${hotel.star} 星`)
-  if (hotel.rating !== null) facts.push(`评分 ${hotel.rating}`)
-  if (hotel.area) facts.push(hotel.area)
-  return facts.join(' · ')
-}
-
 function guideFallback(guide: GuideView): string {
   if (guide.status === 'error') return '攻略查询失败，请稍后再试'
   if (guide.status === 'unavailable') return '攻略暂不可用'
@@ -428,7 +356,6 @@ function guideStatus(guide: GuideView): string {
 
 function routePending(route: RouteView): boolean {
   return route.legs.some((leg) => leg.status === 'pending')
-    || route.stays.some((stay) => stay.status === 'pending')
 }
 
 const anyPending = computed(() => payload.value.routes.some(routePending))
@@ -466,7 +393,7 @@ function toggleRoute(index: number) {
         </div>
       </div>
       <div class="summary-price">
-        <span>{{ !anyPending && referenceTotal !== null ? '最低参考总价' : '参考总价' }}</span>
+        <span>{{ !anyPending && referenceTotal !== null ? '最低交通参考价' : '交通参考价' }}</span>
         <strong v-if="!anyPending && referenceTotal !== null">{{ formatMoney(referenceTotal) }}</strong>
         <strong v-else-if="anyPending" class="skeleton-total" aria-label="价格计算中">
           <span class="skeleton-bar wide" aria-hidden="true" />
@@ -532,24 +459,22 @@ function toggleRoute(index: number) {
               <span class="route-summary-copy">
                 <span class="route-order">{{ routeOrder(route.order) }}</span>
                 <span
-                  v-if="route.complete && (route.flightCny !== null || route.hotelCny !== null)"
+                  v-if="route.complete && route.flightCny !== null"
                   class="route-breakdown"
                 >
-                  <template v-if="route.flightCny !== null">交通 {{ formatMoney(route.flightCny) }}</template>
-                  <template v-if="route.flightCny !== null && route.hotelCny !== null"> · </template>
-                  <template v-if="route.hotelCny !== null">住宿 {{ formatMoney(route.hotelCny) }}</template>
+                  交通 {{ formatMoney(route.flightCny) }}
                 </span>
                 <span v-else-if="!route.complete && route.partialCny !== null" class="route-breakdown">
-                  已知部分参考价 {{ formatMoney(route.partialCny) }}
+                  已知部分交通价 {{ formatMoney(route.partialCny) }}
                 </span>
               </span>
               <span class="route-cost">
                 <span v-if="anyPending" class="tag-skeleton" aria-hidden="true" />
-                <span v-else-if="isCheapest(route)" class="cheapest-tag">最低价组合</span>
+                <span v-else-if="isCheapest(route)" class="cheapest-tag">最低交通组合</span>
                 <span v-else-if="!route.complete" class="incomplete-badge">不完整</span>
                 <strong v-if="route.complete && route.totalCny !== null">{{ formatMoney(route.totalCny) }}</strong>
-                <span v-else class="partial-price">总价待补全</span>
-                <small>{{ route.complete ? '参考总价' : '未计入缺失项' }}</small>
+                <span v-else class="partial-price">交通报价待补全</span>
+                <small>{{ route.complete ? '交通参考价' : '未计入缺失段' }}</small>
               </span>
               <ChevronDown :size="15" class="chevron" :class="{ open: isExpanded(routeIndex) }" />
             </button>
@@ -627,98 +552,6 @@ function toggleRoute(index: number) {
               </ol>
             </section>
 
-            <section class="detail-block stay-block">
-              <header class="detail-heading">
-                <h5>住宿</h5>
-                <span>{{ route.stays.length }} 城</span>
-              </header>
-              <p v-if="!route.stays.length" class="empty-copy">住宿明细暂缺。</p>
-              <div v-else class="stay-list">
-                <article
-                  v-for="(stay, stayIndex) in route.stays"
-                  :key="stayIndex"
-                  class="stay-row"
-                  :class="{ issue: stay.status !== 'ok' && stay.status !== 'skipped' && stay.status !== 'pending', pending: stay.status === 'pending' }"
-                >
-                  <header class="stay-header">
-                    <div class="stay-title">
-                      <strong>{{ stay.city || '住宿城市未注明' }}</strong>
-                      <span>{{ shortDate(stay.checkin) }} – {{ shortDate(stay.checkout) }}</span>
-                      <span v-if="stay.nights !== null">{{ stay.nights }} 晚</span>
-                    </div>
-                    <div v-if="stay.status === 'ok'" class="stay-cost">
-                      <span v-if="stay.priceCnyPerNight !== null">
-                        参考 {{ formatMoney(stay.priceCnyPerNight) }}/晚
-                      </span>
-                      <strong v-if="stay.totalCny !== null">合计 {{ formatMoney(stay.totalCny) }}</strong>
-                    </div>
-                    <span
-                      v-else-if="stay.status && stay.status !== 'skipped'"
-                      class="status-badge"
-                      :class="`status-${stay.status}`"
-                    >
-                      {{ statusLabel(stay.status) }}
-                    </span>
-                    <span v-else-if="stay.status === 'skipped'" class="mark">无需查询</span>
-                    <span v-else class="status-badge status-unknown">{{ statusLabel(stay.status) }}</span>
-                  </header>
-
-                  <p v-if="stay.status === 'skipped'" class="stay-message">无需查询住宿。</p>
-                  <p v-else-if="stay.status !== 'ok'" class="stay-message issue-message">
-                    {{ failureDetail(stay.status, stay.message) || '住宿报价未能取得，未计入总价。' }}
-                  </p>
-                  <ul v-else-if="stay.hotels.length" class="hotel-list">
-                    <li
-                      v-for="(hotel, hotelIndex) in visibleStayHotels(routeIndex, stayIndex, stay)"
-                      :key="hotelIndex"
-                      class="hotel-row"
-                    >
-                      <img
-                        v-if="safeHref(hotel.image)"
-                        :src="safeHref(hotel.image)!"
-                        :alt="hotel.name || '酒店图片'"
-                        class="hotel-thumb"
-                        loading="lazy"
-                        width="60"
-                        height="46"
-                      />
-                      <div class="hotel-copy">
-                        <strong>{{ hotel.name || '酒店名称未注明' }}</strong>
-                        <span v-if="hotelFacts(hotel)" class="hotel-facts">{{ hotelFacts(hotel) }}</span>
-                        <small v-if="hotel.summary" class="hotel-summary">{{ hotel.summary }}</small>
-                        <div v-if="hotel.tags.length" class="hotel-tags">
-                          <span v-for="tag in hotel.tags" :key="tag">{{ tag }}</span>
-                        </div>
-                      </div>
-                      <div class="hotel-side">
-                        <strong v-if="hotel.priceCnyPerNight !== null" class="hotel-price">
-                          {{ formatMoney(hotel.priceCnyPerNight) }}<small>/晚</small>
-                        </strong>
-                        <a
-                          v-if="safeHref(hotel.url)"
-                          class="hotel-link"
-                          :href="safeHref(hotel.url)!"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          查看预订 <ExternalLink :size="10" />
-                        </a>
-                      </div>
-                    </li>
-                    <li v-if="stay.hotels.length > HOTEL_PREVIEW_COUNT" class="hotel-more">
-                      <button type="button" @click="toggleStay(routeIndex, stayIndex)">
-                        {{
-                          isStayExpanded(routeIndex, stayIndex)
-                            ? '收起酒店'
-                            : `展开全部 ${stay.hotels.length} 家酒店`
-                        }}
-                      </button>
-                    </li>
-                  </ul>
-                  <p v-else class="stay-message">暂无酒店明细。</p>
-                </article>
-              </div>
-            </section>
             </div>
           </template>
         </article>
@@ -910,7 +743,7 @@ function toggleRoute(index: number) {
 .detail-block { padding-top: 10px; }
 .detail-heading { padding-bottom: 6px; }
 .detail-heading h5 { font-size: 11px; }
-.leg-list, .hotel-list, .note-list { margin: 0; padding: 0; list-style: none; }
+.leg-list, .note-list { margin: 0; padding: 0; list-style: none; }
 .leg-list { display: grid; gap: 7px; }
 .leg-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: start; padding: 9px; border: 1px solid var(--app-border-subtle); border-radius: var(--app-radius-lg); }
 .leg-row.issue { background: linear-gradient(90deg, color-mix(in srgb, var(--app-warning) 5%, transparent), transparent 70%); }
@@ -930,50 +763,14 @@ function toggleRoute(index: number) {
 .leg-carrier { margin-top: 3px; color: var(--app-text-secondary); font-size: 10.5px; }
 .leg-schedule { display: flex; gap: 4px 8px; margin-top: 4px; flex-wrap: wrap; color: var(--app-text-tertiary); font-size: 10px; }
 .leg-schedule strong { color: var(--app-text-secondary); font: 600 10.5px/1.5 var(--app-font-mono); font-variant-numeric: tabular-nums; }
-.leg-message, .stay-message { margin: 5px 0 0; padding: 5px 7px; border-radius: var(--app-radius-lg); background: color-mix(in srgb, var(--app-warning) 7%, transparent); color: var(--app-text-secondary); font-size: 10px; line-height: 1.45; }
+.leg-message { margin: 5px 0 0; padding: 5px 7px; border-radius: var(--app-radius-lg); background: color-mix(in srgb, var(--app-warning) 7%, transparent); color: var(--app-text-secondary); font-size: 10px; line-height: 1.45; }
 .pending-message { background: color-mix(in srgb, var(--app-brand-soft) 40%, transparent); color: var(--app-brand-deep); }
 .leg-message.user-note { background: var(--app-demo-soft); color: var(--app-demo); }
 .leg-actions { display: grid; min-width: 64px; justify-items: end; gap: 5px; }
 .item-price { font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.leg-actions a, .hotel-copy a, .note-list a { display: inline-flex; align-items: center; gap: 3px; color: var(--app-link); font-size: 10px; text-decoration: none; }
-.leg-actions a:hover, .hotel-copy a:hover, .note-list a:hover { text-decoration: underline; }
+.leg-actions a, .note-list a { display: inline-flex; align-items: center; gap: 3px; color: var(--app-link); font-size: 10px; text-decoration: none; }
+.leg-actions a:hover, .note-list a:hover { text-decoration: underline; }
 .no-link { color: var(--app-text-tertiary); font-size: 9px; white-space: nowrap; }
-.stay-block { margin-top: 3px; }
-.stay-list { display: grid; gap: 7px; }
-.stay-row { padding: 9px; border: 1px solid var(--app-border-subtle); border-radius: var(--app-radius-lg); }
-.stay-row.issue { border-color: color-mix(in srgb, var(--app-warning) 24%, var(--app-border-subtle)); }
-.stay-row.pending { border-color: color-mix(in srgb, var(--app-brand) 24%, var(--app-border-subtle)); }
-.stay-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 9px; }
-.stay-title { display: flex; align-items: baseline; gap: 4px 7px; flex-wrap: wrap; }
-.stay-title strong { font-size: 11.5px; }
-.stay-title span { color: var(--app-text-tertiary); font-size: 9.5px; }
-.stay-cost { display: grid; flex: none; justify-items: end; gap: 1px; text-align: right; }
-.stay-cost span { color: var(--app-text-tertiary); font-size: 9.5px; white-space: nowrap; }
-.stay-cost strong { font-size: 10.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.stay-message { margin-top: 7px; }
-.hotel-list { margin-top: 7px; border-top: 1px solid var(--app-border-subtle); }
-.hotel-list li { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 7px 0 0; }
-.hotel-thumb { width: 60px; height: 46px; flex: none; border-radius: 8px; object-fit: cover; background: var(--app-bg-hover); }
-.hotel-copy { display: grid; min-width: 0; flex: 1; gap: 2px; }
-.hotel-copy strong { overflow-wrap: anywhere; font-size: 10.5px; font-weight: 600; line-height: 1.35; }
-.hotel-facts { overflow: hidden; color: var(--app-text-tertiary); font-size: 9.5px; text-overflow: ellipsis; white-space: nowrap; }
-.hotel-summary {
-  display: -webkit-box;
-  overflow: hidden;
-  color: var(--app-text-secondary);
-  font-size: 9.5px;
-  line-height: 1.4;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-}
-.hotel-tags { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 1px; }
-.hotel-tags span { padding: 0 5px; border-radius: var(--app-radius-pill); background: var(--app-bg-hover); color: var(--app-text-secondary); font-size: 8.5px; line-height: 1.5; }
-.hotel-side { display: grid; flex: none; justify-items: end; gap: 3px; }
-.hotel-price { font-size: 10.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.hotel-price small { color: var(--app-text-tertiary); font-size: 8.5px; font-weight: 400; }
-.hotel-link { display: inline-flex; align-items: center; gap: 2px; color: var(--app-link); font-size: 9.5px; text-decoration: none; white-space: nowrap; }
-.hotel-link:hover { text-decoration: underline; }
-.hotel-more button { padding: 3px 0; background: transparent; color: var(--app-link); font-size: 10px; }
 .guide-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--app-border-subtle); }
 .guide-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 7px; }
 .guide-card { min-width: 0; padding: 9px; border: 1px solid var(--app-border-subtle); border-radius: var(--app-radius-lg); background: var(--app-bg-card); }
@@ -996,7 +793,6 @@ function toggleRoute(index: number) {
 .fetched-at time { font-variant-numeric: tabular-nums; }
 @media (max-width: 520px) {
   .route-compare { padding-right: 9px; padding-left: 9px; }
-  .hotel-thumb { width: 48px; height: 38px; }
   .trip-summary { align-items: start; }
   .route-toggle { grid-template-columns: 25px minmax(0, 1fr) 15px; }
   .route-cost { grid-column: 2; grid-row: 2; justify-items: start; text-align: left; }

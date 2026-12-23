@@ -1401,8 +1401,6 @@ def _apply_price_result(
     missing: list[str] = []
     flight_total = 0.0
     flight_failed = False
-    hotel_total = 0.0
-    hotel_failed = False
 
     for leg in candidate.legs:
         if leg.mode == "user" and leg.status == "ok" and leg.price_cny is not None:
@@ -1469,62 +1467,13 @@ def _apply_price_result(
             missing.append(leg.key)
             flight_failed = True
 
-    for stay in candidate.stays:
-        if stay.nights <= 0:
-            stay.status = "skipped"
-            stay.price_cny_per_night = None
-            stay.total_cny = 0
-            stay.message = ""
-            continue
-        raw = _lookup(results, (stay.city, stay.checkin, stay.checkout), "hotels")
-        status = _status(raw)
-        price = (
-            _amount(raw)
-            if isinstance(raw, (int, float)) and not isinstance(raw, bool)
-            else _amount(_value(raw, "price_cny")) if raw is not None else None
-        )
-        if status == "ok" and price is None:
-            status = "empty"
-        if raw is None and (
-            "hotel", stay.city, stay.checkin, stay.checkout,
-        ) in pending:
-            status = "pending"
-        stay.source = str(_value(raw, "source", "") or "")
-        stay.demo = bool(_value(raw, "demo", False))
-        stay.cached = bool(_value(raw, "cached", False))
-        if status == "ok":
-            stay.status = "ok"
-            stay.price_cny_per_night = price
-            stay.total_cny = _money(float(price) * stay.nights)
-            stay.hotels = copy.deepcopy(list(_value(raw, "hotels", []) or []))
-            stay.message = ""
-            hotel_total += float(price) * stay.nights
-        elif status == "pending":
-            stay.status = "pending"
-            stay.price_cny_per_night = None
-            stay.total_cny = None
-            stay.hotels = []
-            stay.message = "查询中"
-            hotel_failed = True
-        else:
-            stay.status = status
-            stay.price_cny_per_night = None
-            stay.total_cny = None
-            stay.hotels = []
-            stay.message = _message(raw, status)
-            hotel_failed = True
-
     candidate.missing = missing
-    candidate.complete = not missing and not flight_failed and not hotel_failed
+    candidate.complete = not missing and not flight_failed
     candidate.flight_cny = (
         _money(flight_total * candidate.travelers) if candidate.complete else None
     )
-    candidate.hotel_cny = (
-        _money(hotel_total * candidate.rooms) if candidate.complete else None
-    )
-    candidate.partial_cny = _money(
-        flight_total * candidate.travelers + hotel_total * candidate.rooms,
-    )
+    candidate.hotel_cny = None
+    candidate.partial_cny = _money(flight_total * candidate.travelers)
     candidate.total_cny = candidate.partial_cny if candidate.complete else None
 
 
@@ -1588,14 +1537,11 @@ def reprice_route_artifact(
             continue
         original_index[id(route)] = position
         legs = route.get("legs")
-        stays = route.get("stays")
         legs = legs if isinstance(legs, list) else []
-        stays = stays if isinstance(stays, list) else []
-        if not legs and not stays:
+        if not legs:
             repriced.append(route)
             continue
         flight_total = 0.0
-        hotel_total = 0.0
         complete = True
         for leg in legs:
             if not isinstance(leg, dict):
@@ -1607,27 +1553,12 @@ def reprice_route_artifact(
                 flight_total += float(price)
             else:
                 complete = False
-        for stay in stays:
-            if not isinstance(stay, dict):
-                complete = False
-                continue
-            nights = stay.get("nights")
-            if not isinstance(nights, (int, float)) or isinstance(nights, bool):
-                nights = 0
-            if nights <= 0:
-                continue
-            status = str(stay.get("status") or "").lower()
-            price = _amount(stay.get("price_cny_per_night"))
-            if status == "ok" and price is not None:
-                hotel_total += float(price) * float(nights)
-            else:
-                complete = False
-        partial = _money(flight_total * travelers + hotel_total * rooms)
+        partial = _money(flight_total * travelers)
         route["partial_cny"] = partial
         route["complete"] = complete
         if complete:
             route["flight_cny"] = _money(flight_total * travelers)
-            route["hotel_cny"] = _money(hotel_total * rooms)
+            route["hotel_cny"] = None
             route["total_cny"] = partial
         else:
             route["flight_cny"] = None
@@ -1683,7 +1614,7 @@ def route_digest(
     for position, route in enumerate(routes, start=1):
         order = "→".join(route.order)
         if route.complete:
-            price = f"参考总价 ¥{_display_money(route.total_cny)}"
+            price = f"交通参考价 ¥{_display_money(route.total_cny)}"
         else:
             price = f"不完整，已知 ¥{_display_money(route.partial_cny)}"
         parts = []
@@ -1699,13 +1630,6 @@ def route_digest(
         detail = "；".join(parts)
         if missing:
             detail += f"；缺失段：{missing}"
-        missing_stays = [
-            f"{stay.city}（{stay.message or '未查到酒店'}）"
-            for stay in route.stays
-            if stay.nights > 0 and stay.status != "ok"
-        ]
-        if missing_stays:
-            detail += "；住宿缺失：" + "、".join(missing_stays)
         route_lines.append(
             f"{route.rank or position}. {order} | {price} | {detail}",
         )

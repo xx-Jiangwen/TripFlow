@@ -18,6 +18,7 @@ from src.agent.route_tools import (
     flight_args,
     hotel_args,
     resolve_capabilities,
+    resolve_hotel_tool,
     tianyi_train_rows,
     train_args,
 )
@@ -351,7 +352,7 @@ async def test_route_delegate_builds_one_complete_card_and_hides_raw_query_artif
     assert card["request"]["preferences"] == "经典景点"
     assert card["request"]["nights"] == 9
     assert card["stats"]["flight_queries"] == 18
-    assert card["stats"]["hotel_queries"] == 11
+    assert "hotel_queries" not in card["stats"]
     assert card["stats"]["failed"] == 0
     assert outcome.artifact.provenance == {
         "plugin": "route_planner",
@@ -365,7 +366,7 @@ async def test_route_delegate_builds_one_complete_card_and_hides_raw_query_artif
     progress = [data for event, data in nested if event == "progress"]
     assert progress[-1]["steps"][-1]["status"] == "done"
     assert [item["name"] for item in progress[-1]["steps"]] == [
-        "确认行程", "查询机票", "查询酒店", "查询攻略", "汇总排序",
+        "确认行程", "查询机票", "查询攻略", "汇总排序",
     ]
     assert progress[-1]["steps"][1]["desc"].startswith("已查 18/18")
 
@@ -373,10 +374,9 @@ async def test_route_delegate_builds_one_complete_card_and_hides_raw_query_artif
     hotel_calls = [call for call in host.calls if call[0] == MOCK_HOTEL]
     guide_calls = [call for call in host.calls if call[0] == GUIDE]
     assert len(flight_calls) == 18
-    assert len(hotel_calls) == 11
+    assert len(hotel_calls) == 0
     assert len(guide_calls) == 3
     assert len({tuple(sorted(args.items())) for _, args, _ in flight_calls}) == 18
-    assert len({tuple(sorted(args.items())) for _, args, _ in hotel_calls}) == 11
     assert host.peak <= 4
     assert host.plugin_peak.get("flight_hotel_mock", 0) <= 2
 
@@ -385,8 +385,10 @@ async def test_route_delegate_builds_one_complete_card_and_hides_raw_query_artif
     assert routes[0]["total_cny"] == min(route["total_cny"] for route in routes)
     for route in routes:
         flight = sum(leg["price_cny"] for leg in route["legs"])
-        hotel = sum(stay["price_cny_per_night"] * stay["nights"] for stay in route["stays"])
-        assert route["total_cny"] == flight + hotel
+        assert route["total_cny"] == flight
+        assert route["flight_cny"] == flight
+        assert "hotel_cny" not in route
+        assert "stays" not in route
         assert route["complete"] is True
     by_city = {guide["city"]: guide for guide in card["guides"]}
     assert by_city["北京"]["status"] == "ok"
@@ -431,7 +433,7 @@ async def test_card_end_date_always_matches_total_days_not_a_stale_draft_end(
 
 
 @pytest.mark.asyncio
-async def test_tianyi_rows_use_cheapest_economy_fare_and_six_hotel_median():
+async def test_tianyi_route_compare_uses_cheapest_economy_fare_and_skips_hotels():
     host = TianyiPriceHost()
     constraints = {
         "origin": "上海",
@@ -450,16 +452,11 @@ async def test_tianyi_rows_use_cheapest_economy_fare_and_six_hotel_median():
     route = outcome.artifact.data["routes"][0]
     assert all(leg["price_cny"] == 410 for leg in route["legs"])
     assert all(leg["duration_min"] == 130 for leg in route["legs"])
-    assert route["stays"][0]["price_cny_per_night"] == 350
-    assert len(route["stays"][0]["hotels"]) == 6
-    first_hotel = route["stays"][0]["hotels"][0]
-    assert first_hotel["image"] == "https://example.test/hotel-0.jpg"
-    assert first_hotel["summary"] == "近地铁 0"
-    assert first_hotel["tags"] == ["含早餐", "近地铁"]
+    assert "stays" not in route
+    assert "hotel_cny" not in route
     assert route["flight_cny"] == 410 * 2 * 2
-    assert route["hotel_cny"] == 350
-    assert route["total_cny"] == 410 * 2 * 2 + 350
-    assert {name for name, _, _ in host.calls} == {TIANYI_FLIGHT, TIANYI_HOTEL}
+    assert route["total_cny"] == 410 * 2 * 2
+    assert {name for name, _, _ in host.calls} == {TIANYI_FLIGHT}
 
 
 @pytest.mark.asyncio
@@ -498,10 +495,8 @@ async def test_missing_flight_statuses_are_distinct_and_never_priced_as_zero(
         for item in route["legs"]:
             if item["status"] == "ok":
                 known += item["price_cny"]
-        for stay in route["stays"]:
-            if stay["status"] == "ok":
-                known += stay["price_cny_per_night"] * stay["nights"]
         assert route["partial_cny"] == known
+        assert "stays" not in route
     if expected == "auth":
         assert all(not route["complete"] for route in outcome.artifact.data["routes"])
         assert all(
@@ -543,10 +538,10 @@ async def test_plugin_auth_or_quota_failure_short_circuits_remaining_queries(
     assert outcome.artifact is not None
     plugin_calls = [
         item for item in host.calls
-        if item[0] in {MOCK_FLIGHT, MOCK_HOTEL}
+        if item[0] == MOCK_FLIGHT
     ]
     assert 1 <= len(plugin_calls) <= 5
-    assert len(plugin_calls) < 29
+    assert not any(item[0] == MOCK_HOTEL for item in host.calls)
     legs = [
         leg
         for route in outcome.artifact.data["routes"]
@@ -556,12 +551,10 @@ async def test_plugin_auth_or_quota_failure_short_circuits_remaining_queries(
     failed = [leg for leg in legs if leg["status"] == expected_status]
     assert failed
     assert all(message in leg["message"] for leg in failed)
-    hotels = [
-        stay
+    assert all(
+        "stays" not in route and "hotel_cny" not in route
         for route in outcome.artifact.data["routes"]
-        for stay in route["stays"]
-    ]
-    assert {stay["status"] for stay in hotels} == {expected_status}
+    )
 
 
 @pytest.mark.asyncio
@@ -581,9 +574,9 @@ async def test_route_plugin_concurrency_defaults_to_two_and_spaces_call_starts()
     starts = [
         started
         for (name, _, _), started in zip(host.calls, host.call_times, strict=True)
-        if name in {MOCK_FLIGHT, MOCK_HOTEL}
+        if name == MOCK_FLIGHT
     ]
-    assert len(starts) >= 3
+    assert len(starts) >= 2
     assert all(
         later - earlier >= 0.24
         for earlier, later in zip(starts, starts[1:])
@@ -614,7 +607,7 @@ async def test_rate_limit_pauses_then_retries_without_blocking_the_plugin():
     assert len(matching) == 2
     assert host.call_times[matching[1]] - host.call_times[matching[0]] >= 0.34
     assert len([call for call in host.calls if call[0] == MOCK_FLIGHT]) == 3
-    assert any(call[0] == MOCK_HOTEL for call in host.calls)
+    assert not any(call[0] == MOCK_HOTEL for call in host.calls)
     assert "请求太频繁" not in outcome.content
 
 
@@ -631,12 +624,11 @@ async def test_exhausted_rate_limit_retries_twice_then_continues_other_queries()
     assert len([
         call for call in host.calls if call[0] == MOCK_FLIGHT
     ]) == flight_queries * 3
-    stays = [
-        stay
+    assert all(
+        "stays" not in route and "hotel_cny" not in route
         for route in outcome.artifact.data["routes"]
-        for stay in route["stays"]
-    ]
-    assert any(stay["status"] == "ok" for stay in stays)
+    )
+    assert not any(call[0] == MOCK_HOTEL for call in host.calls)
     assert all(
         leg["message"] == "请求太频繁，已暂停查询，请稍后重试"
         for route in outcome.artifact.data["routes"]
@@ -1075,6 +1067,9 @@ def test_capability_selection_prefers_tianyi_and_requires_flights():
     assert demo.is_demo is True
     assert resolve_capabilities([PLAN_TIANYI_FLIGHT, PLAN_MOCK_FLIGHT]).flight == PLAN_TIANYI_FLIGHT
     assert caps.sources == ["tianyi-travel"]
+    assert resolve_hotel_tool([GUIDE]) is None
+    assert resolve_hotel_tool([MOCK_HOTEL]) == MOCK_HOTEL
+    assert resolve_hotel_tool([MOCK_HOTEL, TIANYI_HOTEL]) == TIANYI_HOTEL
 
 
 def test_tool_argument_builders_follow_each_plugin_schema():
@@ -1092,6 +1087,14 @@ def test_tool_argument_builders_follow_each_plugin_schema():
     }
     assert hotel_args(MOCK_HOTEL, stay) == {
         "city": "北京", "checkin": "2027-10-01", "checkout": "2027-10-04",
+    }
+    assert hotel_args(TIANYI_HOTEL, {**stay, "keyword": "故宫"}) == {
+        "cityname": "北京", "datein": "2027-10-01", "dateout": "2027-10-04",
+        "keyword": "故宫",
+    }
+    assert hotel_args(MOCK_HOTEL, {**stay, "keyword": "故宫"}) == {
+        "city": "北京", "checkin": "2027-10-01", "checkout": "2027-10-04",
+        "keyword": "故宫",
     }
     assert train_args("tianyi-travel__check_train", leg) == {
         "ori_cityname": "成都",

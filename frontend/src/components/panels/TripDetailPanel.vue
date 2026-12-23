@@ -914,11 +914,12 @@ watch(
             class="result-group hotel-group"
           >
             <header
-              v-if="group.city || group.checkin || group.checkout || hotelGroups.length > 1"
+              v-if="group.city || group.checkin || group.checkout || group.anchor || hotelGroups.length > 1"
               class="result-group-header"
             >
               <strong>{{ group.city || '酒店列表' }}</strong>
               <span v-if="stayDateLabel(group)" class="result-group-date">{{ stayDateLabel(group) }}</span>
+              <span v-if="group.anchor" class="result-group-anchor">靠近 {{ group.anchor }}</span>
               <small>{{ group.hotels.length }} 家酒店</small>
             </header>
             <HotelListCard
@@ -1039,6 +1040,7 @@ watch(
 .result-group-header { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
 .result-group-header strong { color: var(--app-text-primary); font-size: 14px; font-weight: 650; }
 .result-group-date { color: var(--app-text-secondary); font-size: 11.5px; }
+.result-group-anchor { padding: 1px 7px; border-radius: var(--app-radius-pill); background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 10.5px; font-weight: 600; }
 .result-group-header small { margin-left: auto; color: var(--app-text-tertiary); font-size: 11px; }
 .hotel-empty { padding: 30px 0; }
 @media (max-width: 1100px) {

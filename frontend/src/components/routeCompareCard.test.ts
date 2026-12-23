@@ -79,40 +79,6 @@ function flightLeg(
   }
 }
 
-function hotel(
-  name: string,
-  price: number,
-  star: number,
-  rating: number,
-  area: string,
-  url: string,
-) {
-  return { name, price_cny_per_night: price, star, rating, area, url }
-}
-
-function stay(
-  city: string,
-  checkin: string,
-  checkout: string,
-  price: number,
-  hotels: ReturnType<typeof hotel>[],
-) {
-  return {
-    city,
-    checkin,
-    checkout,
-    nights: 3,
-    status: 'ok',
-    price_cny_per_night: price,
-    total_cny: price * 3,
-    hotels,
-    source: 'tianyi-travel',
-    demo: false,
-    cached: false,
-    message: '',
-  }
-}
-
 // The fixture mirrors the route-compare contract and keeps the prices internally consistent.
 function completeData(): any {
   return {
@@ -134,9 +100,8 @@ function completeData(): any {
       complete: true,
       order: ['北京', '上海', '广州'],
       flight_cny: 2600,
-      hotel_cny: 4620,
-      total_cny: 7220,
-      partial_cny: 7220,
+      total_cny: 2600,
+      partial_cny: 2600,
       legs: [
         flightLeg(
           '2026-10-01', '成都', '北京', '中国国航 CA1234', 760,
@@ -154,20 +119,6 @@ function completeData(): any {
           '2026-10-10', '广州', '成都', '四川航空 3U8736', 680,
           '18:15', '20:45', '白云T1', '天府T2', 'https://example.test/flight/4',
         ),
-      ],
-      stays: [
-        stay('北京', '2026-10-01', '2026-10-04', 540, [
-          hotel('北京酒店 1', 420, 4, 4.6, '东城区', 'https://example.test/hotel/1'),
-          hotel('北京酒店 2', 480, 4, 4.7, '朝阳区', 'https://example.test/hotel/2'),
-          hotel('北京酒店 3', 540, 4, 4.8, '西城区', 'https://example.test/hotel/3'),
-          hotel('北京酒店 4', 600, 5, 4.9, '国贸', 'https://example.test/hotel/4'),
-        ]),
-        stay('上海', '2026-10-04', '2026-10-07', 480, [
-          hotel('上海酒店', 480, 4, 4.7, '静安区', 'https://example.test/hotel/5'),
-        ]),
-        stay('广州', '2026-10-07', '2026-10-10', 520, [
-          hotel('广州酒店', 520, 4, 4.7, '天河区', 'https://example.test/hotel/6'),
-        ]),
       ],
       missing: [],
     }],
@@ -200,7 +151,6 @@ function completeData(): any {
     ],
     stats: {
       flight_queries: 18,
-      hotel_queries: 11,
       train_queries: 0,
       failed: 0,
       dropped_routes: 0,
@@ -208,8 +158,8 @@ function completeData(): any {
     },
     generated_at: '2026-12-21T15:30:00+08:00',
     notes: [
-      '价格为参考价，实时变动，以预订链接页为准。',
-      '酒店参考价取返回列表每晚价的中位数。',
+      '交通价格为参考价，实时变动，以预订链接页为准。',
+      '住宿将在确认路线并生成行程后，按行程景点位置单独查询推荐。',
     ],
   }
 }
@@ -232,24 +182,22 @@ describe('route compare card', () => {
     expect(text).toContain('1 间大床房')
     expect(root.querySelector('button[aria-label="修改人数和房型"]')).toBeNull()
     expect(root.querySelector('.party-edit')).toBeNull()
-    expect(text).toContain('最低参考总价')
-    expect(text).toContain('¥7,220')
+    expect(text).toContain('最低交通参考价')
+    expect(text).toContain('¥2,600')
     expect(text).toContain('中国国航 CA1234')
     expect(text).toContain('08:00 – 10:50')
     expect(text).toContain('双流T2 → 首都T3')
     expect(text).toContain('¥760')
-    expect(text).toContain('北京酒店 1')
-    expect(text).toContain('北京酒店 2')
-    expect(text).toContain('北京酒店 3')
-    expect(text).not.toContain('北京酒店 4')
+    expect(text).not.toContain('酒店')
+    expect(text).not.toContain('住宿明细')
     expect(text).toContain('北京三日路线笔记')
     expect(text).toContain('旅行作者甲')
     expect(text).toContain('暂无采集攻略')
-    expect(text).toContain('酒店参考价取返回列表每晚价的中位数。')
+    expect(text).toContain('住宿将在确认路线并生成行程后，按行程景点位置单独查询推荐。')
     expect(root.querySelector('.fetched-at time')?.textContent).toMatch(/\d{2}:\d{2}/)
 
     const links = [...root.querySelectorAll<HTMLAnchorElement>('.route-compare a[href]')]
-    expect(links.length).toBeGreaterThanOrEqual(10)
+    expect(links.length).toBeGreaterThanOrEqual(6)
     for (const link of links) {
       expect(link.target).toBe('_blank')
       expect(link.rel).toBe('noopener noreferrer')
@@ -267,64 +215,12 @@ describe('route compare card', () => {
     expect(root.querySelector('.route-details')).toBeTruthy()
   })
 
-  it('shows hotel photos, facts, summaries, tags, booking links and extra hotels on demand', async () => {
-    const data = completeData()
-    Object.assign(data.routes[0].stays[0].hotels[0], {
-      image: 'https://example.test/hotel/photo.jpg',
-      summary: '近地铁，步行可达商圈',
-      tags: ['免费停车', '含早餐', '近地铁'],
-    })
-    const root = mountArtifact(data)
-    const first = root.querySelector<HTMLElement>('.hotel-row')!
-
-    expect(first.querySelector('img.hotel-thumb')?.getAttribute('src'))
-      .toBe('https://example.test/hotel/photo.jpg')
-    expect(first.textContent).toContain('北京酒店 1')
-    expect(first.textContent).toContain('4 星 · 评分 4.6 · 东城区')
-    expect(first.textContent).toContain('近地铁，步行可达商圈')
-    expect([...first.querySelectorAll('.hotel-tags span')].map((tag) => tag.textContent))
-      .toEqual(['免费停车', '含早餐', '近地铁'])
-    expect(first.querySelector<HTMLAnchorElement>('a.hotel-link')?.getAttribute('href'))
-      .toBe('https://example.test/hotel/1')
-    expect(first.querySelector<HTMLAnchorElement>('a.hotel-link')?.rel)
-      .toBe('noopener noreferrer')
-
-    expect(root.textContent).not.toContain('北京酒店 4')
-    const toggle = root.querySelector<HTMLButtonElement>('.hotel-more button')!
-    expect(toggle.textContent?.trim()).toBe('展开全部 4 家酒店')
-    toggle.click()
-    await nextTick()
-    expect(root.textContent).toContain('北京酒店 4')
-    expect(root.querySelectorAll('.hotel-row')).toHaveLength(6)
-    expect(root.querySelector<HTMLButtonElement>('.hotel-more button')?.textContent?.trim())
-      .toBe('收起酒店')
-    root.querySelector<HTMLButtonElement>('.hotel-more button')!.click()
-    await nextTick()
-    expect(root.textContent).not.toContain('北京酒店 4')
-  })
-
-  it('drops unsafe hotel image and booking URLs before rendering', () => {
-    const data = completeData()
-    Object.assign(data.routes[0].stays[0].hotels[0], {
-      image: 'javascript:alert(1)',
-      url: 'javascript:alert(2)',
-      summary: '安全测试',
-    })
-    const root = mountArtifact(data)
-    const first = root.querySelector<HTMLElement>('.hotel-row')!
-
-    expect(first.querySelector('img.hotel-thumb')).toBeNull()
-    expect(first.querySelector('a.hotel-link')).toBeNull()
-    expect(first.textContent).toContain('安全测试')
-  })
-
   it('keeps empty, failed, and timed-out legs distinct and shows only the known partial price', () => {
     const data = completeData()
     const route = data.routes[0]
     route.complete = false
     route.total_cny = null
     route.flight_cny = null
-    route.hotel_cny = null
     route.partial_cny = 5000
     route.missing = [route.legs[0].key, route.legs[1].key]
     Object.assign(route.legs[0], {
@@ -359,9 +255,9 @@ describe('route compare card', () => {
 
     expect(text).toContain('暂无完整报价')
     expect(text).toContain('不完整')
-    expect(text).toContain('已知部分参考价 ¥5,000')
-    expect(text).toContain('总价待补全')
-    expect(text).toContain('未计入缺失项')
+    expect(text).toContain('已知部分交通价 ¥1,220')
+    expect(text).toContain('交通报价待补全')
+    expect(text).toContain('未计入缺失段')
     expect(text).not.toContain('¥0')
     expect(root.querySelector('.status-empty')?.textContent?.trim()).toBe('没查到')
     expect(root.querySelector('.status-timeout')?.textContent?.trim()).toBe('超时')
@@ -439,12 +335,12 @@ describe('route compare card', () => {
     expect(text).toContain('日期未注明')
     expect(text).toContain('暂无完整报价')
     expect(text).toContain('顺序未注明')
-    expect(text).toContain('总价待补全')
+    expect(text).toContain('交通报价待补全')
     expect(text).toContain('交通明细暂缺')
-    expect(text).toContain('住宿明细暂缺')
+    expect(text).not.toContain('住宿明细')
     expect(text).toContain('城市未注明')
     expect(text).toContain('暂无采集攻略')
-    expect(text).toContain('价格为参考价，实时变动，以预订链接页为准。')
+    expect(text).toContain('交通价格为参考价，实时变动，以预订链接页为准。')
     expect(text).toContain('抓取时间')
     expect(text).toContain('未注明')
   })
@@ -468,17 +364,9 @@ describe('route compare card', () => {
     route.complete = false
     route.total_cny = null
     route.flight_cny = null
-    route.hotel_cny = null
     route.partial_cny = null
     route.missing = []
     Object.assign(route.legs[0], { status: 'pending', price_cny: null, message: '查询中' })
-    Object.assign(route.stays[0], {
-      status: 'pending',
-      price_cny_per_night: null,
-      total_cny: null,
-      hotels: [],
-      message: '查询中',
-    })
     data.guides[0].status = 'pending'
     data.guides[0].notes = []
     data.guides[1].status = 'pending'
@@ -515,7 +403,6 @@ describe('route compare card', () => {
     second.order = ['上海', '北京', '广州']
     second.total_cny = null
     second.flight_cny = null
-    second.hotel_cny = null
     second.partial_cny = null
     Object.assign(second.legs[0], { status: 'pending', price_cny: null, message: '查询中' })
     data.routes[0].rank = null
@@ -530,8 +417,8 @@ describe('route compare card', () => {
     expect(root.querySelector('.route-toggle .rank.placeholder')).toBeTruthy()
     expect(root.querySelector('.tag-skeleton')).toBeTruthy()
     expect(root.querySelector('.cheapest-tag')).toBeNull()
-    expect(text).not.toContain('最低价组合')
-    expect(text).not.toContain('最低参考总价')
+    expect(text).not.toContain('最低交通组合')
+    expect(text).not.toContain('最低交通参考价')
     expect(text).toContain('价格计算中')
   })
 
@@ -551,10 +438,10 @@ describe('route compare card', () => {
     expect(items).toHaveLength(2)
     expect(root.querySelector('.route-item.placeholder')).toBeNull()
     expect(root.querySelectorAll('.cheapest-tag')).toHaveLength(1)
-    expect(root.querySelector('.cheapest-tag')?.textContent?.trim()).toBe('最低价组合')
+    expect(root.querySelector('.cheapest-tag')?.textContent?.trim()).toBe('最低交通组合')
     expect(items[0].querySelector('.rank')?.classList.contains('cheapest')).toBe(true)
     expect(items[1].querySelector('.rank')?.textContent?.trim()).toBe('2')
-    expect(root.textContent).toContain('最低参考总价')
+    expect(root.textContent).toContain('最低交通参考价')
   })
 
   it('shows an unordered scope summary when several route orders are compared', () => {
