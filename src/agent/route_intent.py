@@ -8,8 +8,13 @@ from typing import Any
 
 from src.destinations import SUPPORTED_CITIES
 
-from .resolver import parse_date_value, parse_route
-from .route_plan import parse_date_pair, parse_days_per_city
+from .resolver import parse_route
+from .route_plan import (
+    invalid_date_token_feedback,
+    parse_date_pair,
+    parse_days_per_city,
+    parse_single_date,
+)
 from .travel_state import parse_day_number
 
 _DAY_MENTION = re.compile(r"(\d+|[一二两三四五六七八九十]+)\s*天")
@@ -46,45 +51,89 @@ def parse_request(text: str, today: date | None = None) -> dict[str, Any] | None
         if city != route.origin
     ]
     destinations = list(dict.fromkeys(destinations))
-    if len(destinations) < 2:
+    invalid_mentions = list(route.invalid_mentions)
+    if len(destinations) < 2 and not invalid_mentions:
         return None
     parsed: dict[str, Any] = {
         "destinations": destinations,
     }
     if route.origin in SUPPORTED_CITIES:
         parsed["origin"] = route.origin
+    if invalid_mentions:
+        parsed["destination_error"] = (
+            f"暂不支持「{invalid_mentions[0]}」作为目的地，请换一个城市"
+        )
     total_days = _total_days(raw)
-    date_pair = parse_date_pair(raw, reference)
-    if date_pair is not None:
-        start_date, end_date = date_pair
-        calculated = (end_date - start_date).days + 1
-        parsed.update({
-            "start_date": start_date,
-            "end_date": end_date,
-            "days_total": calculated,
-        })
-        if end_date < start_date:
-            parsed["date_error"] = "返程日期不能早于出发日期"
-        elif calculated > 30:
-            parsed["date_error"] = (
-                f"从 {start_date.isoformat()} 到 {end_date.isoformat()} 是 "
-                f"{calculated} 天，超过了 30 天，请缩短"
-            )
-    else:
-        if total_days is not None:
+    invalid_date = invalid_date_token_feedback(raw, reference)
+    if invalid_date:
+        parsed["date_error"] = invalid_date
+        single_date, role = parse_single_date(raw, reference)
+        if single_date is not None:
+            if role == "end":
+                parsed["end_date"] = single_date
+                if total_days is not None:
+                    parsed["days_total"] = total_days
+            else:
+                parsed["start_date"] = single_date
+        elif total_days is not None:
             parsed["days_total"] = total_days
-        start_date = parse_date_value(raw, reference)
-        if start_date is not None:
-            parsed["start_date"] = start_date
-        if (
-            total_days is None
-            and start_date is None
-            and "origin" not in parsed
-        ):
-            return None
-    days_per_city = parse_days_per_city(raw, destinations)
-    if days_per_city is not None:
-        parsed["days_per_city"] = days_per_city
+    else:
+        date_pair = parse_date_pair(raw, reference)
+        if date_pair is not None:
+            start_date, end_date = date_pair
+            calculated = (end_date - start_date).days + 1
+            if end_date < start_date:
+                parsed["start_date"] = start_date
+                parsed["date_error"] = "返程日期不能早于出发日期"
+            elif calculated > 30:
+                parsed.update({
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "days_total": calculated,
+                    "date_error": (
+                        f"从 {start_date.isoformat()} 到 {end_date.isoformat()} 是 "
+                        f"{calculated} 天，超过了 30 天，请缩短"
+                    ),
+                })
+            else:
+                parsed.update({
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "days_total": calculated,
+                })
+                if start_date < reference:
+                    parsed["date_error"] = "出发日期不能早于今天"
+        else:
+            single_date, role = parse_single_date(raw, reference)
+            if single_date is not None:
+                if role == "end":
+                    parsed["end_date"] = single_date
+                    if total_days is not None:
+                        parsed["days_total"] = total_days
+                    parsed["date_error"] = (
+                        f"只认出了返程日期 {single_date.month}月{single_date.day}日，"
+                        "还缺出发日期"
+                    )
+                else:
+                    parsed["start_date"] = single_date
+                    if total_days is not None:
+                        parsed["days_total"] = total_days
+                    if single_date < reference:
+                        parsed["date_error"] = "出发日期不能早于今天"
+            elif total_days is not None:
+                parsed["days_total"] = total_days
+    if not invalid_mentions:
+        days_per_city = parse_days_per_city(raw, destinations)
+        if days_per_city is not None:
+            parsed["days_per_city"] = days_per_city
     if any(keyword in raw for keyword in _PREFERENCE_KEYWORDS):
         parsed["preferences"] = raw[:200]
+    if (
+        total_days is None
+        and "start_date" not in parsed
+        and "end_date" not in parsed
+        and "origin" not in parsed
+        and not invalid_mentions
+    ):
+        return None
     return parsed

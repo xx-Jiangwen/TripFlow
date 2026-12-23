@@ -13,7 +13,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from src.agents.json_utils import extract_json
-from src.destinations import SUPPORTED_CITIES, resolve_dest
+from src.destinations import SUPPORTED_CITIES, province_prefix_conflict, resolve_dest
 from src.state.travel_state import TravelState
 
 from .guide_intent import guide_queries
@@ -79,6 +79,7 @@ class RouteParse:
     mentioned: tuple[str, ...]
     destination_marker: str | None = None
     explicit_replacement: bool = False
+    invalid_mentions: tuple[str, ...] = ()
 
     @property
     def destination(self) -> str | None:
@@ -112,6 +113,20 @@ def parse_date_value(text: str, reference: date) -> date | None:
     if iso:
         try:
             return date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
+        except ValueError:
+            return None
+
+    cn_explicit = re.search(
+        r"(?<!\d)(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?(?!\d)",
+        raw,
+    )
+    if cn_explicit:
+        try:
+            return date(
+                int(cn_explicit.group(1)),
+                int(cn_explicit.group(2)),
+                int(cn_explicit.group(3)),
+            )
         except ValueError:
             return None
 
@@ -230,6 +245,18 @@ def _people_value(text: str) -> list[str] | None:
     return ["成人"] * n if n <= 3 else ["成人", "儿童"] + ["成人"] * (n - 2)
 
 
+def _city_province_conflict(raw: str, city_start: int, city: str) -> str | None:
+    """Return the conflicting province-prefixed city token, if any."""
+    prov = province_prefix_conflict(raw, city_start, city)
+    if prov is None:
+        return None
+    start = max(0, city_start - len(prov))
+    end = city_start + len(city)
+    if end < len(raw) and raw[end] == "市":
+        end += 1
+    return raw[start:end]
+
+
 def parse_route(text: str) -> RouteParse:
     """Separate departure cities from marked destinations.
 
@@ -240,10 +267,19 @@ def parse_route(text: str) -> RouteParse:
     if not raw:
         return RouteParse(origin=None, destinations=(), mentioned=())
 
-    mentioned = sorted(
+    raw_mentions = sorted(
         ((match.start(), match.group(0)) for match in re.finditer(_CITY_RE, raw)),
         key=lambda item: item[0],
     )
+    invalid_mentions: list[str] = []
+    mentioned: list[tuple[int, str]] = []
+    for start, city in raw_mentions:
+        conflict = _city_province_conflict(raw, start, city)
+        if conflict is not None:
+            if conflict not in invalid_mentions:
+                invalid_mentions.append(conflict)
+            continue
+        mentioned.append((start, city))
     mentioned_cities = tuple(dict.fromkeys(city for _, city in mentioned))
     origins: list[tuple[int, str]] = []
     destinations: list[tuple[int, str, str]] = []
@@ -254,8 +290,12 @@ def parse_route(text: str) -> RouteParse:
         rf"(?P<origin>{_CITY_RE})\s*(?P<verb>飞往|飞|到|去|前往)\s*(?P<dest>{_CITY_RE})",
         raw,
     ):
-        origins.append((match.start("origin"), match.group("origin")))
-        destinations.append((match.start("dest"), match.group("dest"), match.group("verb")))
+        origin_city = match.group("origin")
+        if _city_province_conflict(raw, match.start("origin"), origin_city) is None:
+            origins.append((match.start("origin"), origin_city))
+        dest_city = match.group("dest")
+        if _city_province_conflict(raw, match.start("dest"), dest_city) is None:
+            destinations.append((match.start("dest"), dest_city, match.group("verb")))
 
     for pattern in (
         rf"从\s*(?P<city>{_CITY_RE})",
@@ -263,20 +303,29 @@ def parse_route(text: str) -> RouteParse:
         rf"由\s*(?P<city>{_CITY_RE})",
     ):
         for match in re.finditer(pattern, raw):
-            origins.append((match.start("city"), match.group("city")))
+            city = match.group("city")
+            if _city_province_conflict(raw, match.start("city"), city) is not None:
+                continue
+            origins.append((match.start("city"), city))
 
     destination_pattern = re.compile(
         rf"(?P<marker>飞往|前往|换成|改去|改成|(?<!不)去|到|往|飞)\s*"
         rf"(?P<city>{_CITY_RE})"
     )
     for match in destination_pattern.finditer(raw):
+        city = match.group("city")
+        if _city_province_conflict(raw, match.start("city"), city) is not None:
+            continue
         destinations.append((
-            match.start("city"), match.group("city"), match.group("marker"),
+            match.start("city"), city, match.group("marker"),
         ))
     for match in re.finditer(
         rf"(?P<city>{_CITY_RE})\s*(?:玩玩?|旅行|游)", raw,
     ):
-        destinations.append((match.start("city"), match.group("city"), "activity"))
+        city = match.group("city")
+        if _city_province_conflict(raw, match.start("city"), city) is not None:
+            continue
+        destinations.append((match.start("city"), city, "activity"))
 
     origins_sorted = sorted(origins)
     destinations_sorted = sorted(destinations)
@@ -300,6 +349,7 @@ def parse_route(text: str) -> RouteParse:
         mentioned=mentioned_cities,
         destination_marker=destination_marker,
         explicit_replacement=explicit_replacement,
+        invalid_mentions=tuple(invalid_mentions),
     )
 
 

@@ -423,4 +423,52 @@ describe('route card actions in App', () => {
     ]))
     await flush()
   })
+  it('sends a date range answer with its pending field and renders the backend feedback', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const detail = conversationDetail({
+      pending_need_input: {
+        question: '哪天出发、哪天返程？',
+        options: [],
+        slot: 'route_date_range',
+        input_type: 'date_range',
+        min: '2026-12-22',
+        max: '2027-12-22',
+      },
+    })
+    const fetchMock = baseFetch(chatBodies, detail, () => sseResponse([
+      { event: 'session', data: { session_id: 'c-route' } },
+      {
+        event: 'need_input',
+        data: {
+          question: '哪天出发、哪天返程？只认出了返程日期 1月15日，还缺出发日期。',
+          options: [],
+          field: 'route_date_range',
+          input_type: 'date_range',
+          min: '2026-12-22',
+          max: '2027-12-22',
+        },
+      },
+      { event: 'done', data: { reason: 'need_input' } },
+    ]))
+
+    const target = await mountApp(fetchMock)
+    const input = target.querySelector<HTMLInputElement>('.question-dock .answer-row input')!
+    input.value = '2027-01-15返程'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+    target.querySelector<HTMLButtonElement>('.question-dock .decision-submit')!.click()
+    await flush()
+
+    expect(chatBodies).toHaveLength(1)
+    expect(chatBodies[0]).toEqual({
+      session_id: 'c-route',
+      message: '2027-01-15返程',
+      answer_to: 'route_date_range',
+    })
+    const dock = target.querySelector('.question-dock')!
+    expect(dock.querySelector('.decision-question')?.textContent).toContain(
+      '只认出了返程日期 1月15日，还缺出发日期',
+    )
+    expect(dock.querySelector<HTMLInputElement>('.answer-row input')?.value).toBe('')
+  })
 })

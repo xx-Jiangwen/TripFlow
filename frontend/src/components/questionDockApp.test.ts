@@ -53,7 +53,7 @@ describe('conversation question dock', () => {
           paused_task: null,
           messages: [],
           pending_need_input: {
-            question: '哪天出发、哪天返程？',
+            question: '哪天出发、哪天返程？只认出了返程日期 1月15日，还缺出发日期。',
             options: [],
             slot: 'route_date_range',
             input_type: 'date_range',
@@ -77,6 +77,11 @@ describe('conversation question dock', () => {
 
     const dock = target.querySelector('.question-dock')
     expect(dock?.querySelector('.decision-card')).toBeTruthy()
+    expect(dock?.querySelector('.decision-question')?.textContent).toContain(
+      '只认出了返程日期 1月15日，还缺出发日期',
+    )
+    expect(dock?.querySelector('button[aria-label="出发日期"]')).toBeTruthy()
+    expect(dock?.querySelector('button[aria-label="返程日期"]')).toBeTruthy()
     expect(target.querySelector('.messages-inner .decision-card')).toBeNull()
     expect(dock?.querySelector('.question-disclaimer')?.textContent).toBe(
       '内容由 AI 生成，请核实重要信息',

@@ -539,6 +539,18 @@ async def test_unparsed_card_answer_preserves_every_route_question(
             "route_date_range",
             "返程日期不能早于出发日期",
         ),
+        (
+            _one_city_draft(days_total=None, start_date=None, pending="date_range"),
+            "2027-10-15返程",
+            "route_date_range",
+            "只认出了返程日期 10月15日，还缺出发日期",
+        ),
+        (
+            _one_city_draft(days_total=None, start_date=None, pending="date_range"),
+            "2027年2月30日出发，2027年3月2日回来",
+            "route_date_range",
+            "「2027年2月30日」不是有效日期，请重新输入",
+        ),
     ],
 )
 async def test_route_retry_emits_host_explanation_before_need_input(
@@ -608,6 +620,24 @@ async def test_route_retry_emits_host_explanation_before_need_input(
             "route_destinations",
             "北京",
             "没认出目的地，请直接输入城市名",
+        ),
+        (
+            "destinations",
+            "route_destinations",
+            "浙江省上海市",
+            "暂不支持「浙江省上海市」作为目的地，请换一个城市",
+        ),
+        (
+            "destinations",
+            "route_destinations",
+            "浙江省上海市和成都",
+            "暂不支持「浙江省上海市」作为目的地，请换一个城市",
+        ),
+        (
+            "origin",
+            "route_origin",
+            "从浙江省上海市出发",
+            "暂不支持「浙江省上海市」作为出发地，请换一个城市",
         ),
     ],
 )
@@ -1632,3 +1662,137 @@ async def test_mysql_incremental_artifact_events_upsert_the_same_row(trip_pool):
         "routes": [{"index": 0}],
         "stats": {"flight_queries": 18},
     }
+
+
+@pytest.mark.asyncio
+async def test_card_destination_answer_with_conflicting_province_names_the_bad_city(
+    monkeypatch,
+):
+    draft = RouteDraft(origin="成都", destinations=[], pending="destinations")
+    context = {
+        "today": TODAY,
+        "user_text": "浙江省上海市和成都",
+        "answer_to": "route_destinations",
+        "route_draft": draft.model_dump(mode="json"),
+    }
+
+    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+
+    assert call is not None
+    constraints = json.loads(call["arguments"])["constraints"]
+    feedback = "暂不支持「浙江省上海市」作为目的地，请换一个城市"
+    assert constraints["answer_error"] == feedback
+    question = next_question(RouteDraft.model_validate(constraints), TODAY)
+    assert question is not None
+    assert question.kind == "destinations"
+    assert question.question == f"想去哪些城市？{feedback}。"
+
+
+@pytest.mark.asyncio
+async def test_api_first_request_with_only_return_date_asks_for_start_with_feedback():
+    store = MemoryStore()
+    host = RouteResumeHost()
+    runner = AgentRunner(ScriptedLLM([]), host, AgentConfig(max_steps=4))
+    app.dependency_overrides[get_principal] = lambda: "api-return-date-owner"
+    app.dependency_overrides[get_conversation_store] = lambda: store
+    app.dependency_overrides[get_agent_runner] = lambda: runner
+    host_today = date.today()
+    return_date = host_today + timedelta(days=30)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            first = await client.post(
+                "/api/agent/chat",
+                json={
+                    "message": (
+                        "从成都出发，想去杭州、南京、上海玩，"
+                        f"{return_date.isoformat()}返程"
+                    ),
+                },
+                headers=HEADERS,
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    events = parse_sse(first.text)
+    need_input = dict(events)["need_input"]
+    assert need_input == {
+        "question": (
+            "哪天出发、哪天返程？"
+            f"只认出了返程日期 {return_date.month}月{return_date.day}日，还缺出发日期。"
+        ),
+        "options": [],
+        "field": "route_date_range",
+        "input_type": "date_range",
+        "min": host_today.isoformat(),
+        "max": (host_today + timedelta(days=365)).isoformat(),
+    }
+    sid = dict(events)["session"]["session_id"]
+    assert store.route_drafts[sid]["end_date"] == return_date.isoformat()
+    assert store.route_drafts[sid]["start_date"] is None
+
+
+@pytest.mark.asyncio
+async def test_api_rejects_conflicting_province_destination_and_resumes_after_correction():
+    store = MemoryStore()
+    host = RouteResumeHost()
+    runners = [
+        AgentRunner(ScriptedLLM([]), host, AgentConfig(max_steps=4)),
+        AgentRunner(ScriptedLLM([]), host, AgentConfig(max_steps=4)),
+    ]
+    app.dependency_overrides[get_principal] = lambda: "api-bad-dest-owner"
+    app.dependency_overrides[get_conversation_store] = lambda: store
+    app.dependency_overrides[get_agent_runner] = lambda: runners.pop(0)
+    feedback = "暂不支持「浙江省上海市」作为目的地，请换一个城市"
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            first = await client.post(
+                "/api/agent/chat",
+                json={"message": "从成都出发，想去浙江省上海市和杭州玩5天"},
+                headers=HEADERS,
+            )
+            events = parse_sse(first.text)
+            need_input = dict(events)["need_input"]
+            sid = dict(events)["session"]["session_id"]
+            assert need_input == {
+                "question": f"想去哪些城市？{feedback}。",
+                "options": [],
+                "field": "route_destinations",
+                "input_type": "text",
+            }
+            assert store.route_drafts[sid]["destination_error"] == feedback
+            assert "days_per_city" not in store.route_drafts[sid] or (
+                store.route_drafts[sid]["days_per_city"] is None
+            )
+
+            corrected = await client.post(
+                "/api/agent/chat",
+                json={
+                    "session_id": sid,
+                    "message": "杭州、南京",
+                    "answer_to": "route_destinations",
+                },
+                headers=HEADERS,
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    corrected_events = parse_sse(corrected.text)
+    start_date = dict(corrected_events)["need_input"]
+    host_today = date.today()
+    assert start_date == {
+        "question": "哪天出发？",
+        "options": [],
+        "field": "route_start_date",
+        "input_type": "date",
+        "min": host_today.isoformat(),
+        "max": (host_today + timedelta(days=365)).isoformat(),
+    }
+    assert store.route_drafts[sid]["destinations"] == ["杭州", "南京"]
+    assert store.route_drafts[sid]["destination_error"] is None
+    assert store.route_drafts[sid]["days_total"] == 5

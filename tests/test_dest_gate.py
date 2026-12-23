@@ -41,6 +41,12 @@ def test_unsupported_dest_routes_to_incomplete():
     from src.orchestrator import route_by_intent
 
     assert route_by_intent(_state("火星玩3天", {"dest": "火星", "days": 3})) == "incomplete"
+    assert route_by_intent(_state(
+        "浙江省上海市玩3天", {"dest": "浙江省上海市", "days": 3},
+    )) == "incomplete"
+    assert route_by_intent(_state(
+        "广东省北京市玩3天", {"dest": "广东省北京市", "days": 3},
+    )) == "incomplete"
 
 
 @requires_snapshot
@@ -82,6 +88,11 @@ def test_missing_params_still_incomplete():
         pytest.param("云南省昆明", True, marks=requires_snapshot),
         pytest.param("广东省广州市", True, marks=requires_snapshot),
         pytest.param("内蒙古自治区呼和浩特", True, marks=requires_snapshot),
+        pytest.param("浙江省杭州市", True, marks=requires_snapshot),
+        pytest.param("江苏省南京", True, marks=requires_snapshot),
+        # 省名与城市归属冲突：不能剥掉省名后静默当成另一座城市
+        ("浙江省上海市", False), ("广东省北京市", False),
+        ("江苏省广州市", False), ("浙江省东京", False),
         # 数据里没有：必须挡住（否则 planner 只能编）
         ("火星", False), ("月球", False), ("亚特兰蒂斯", False),
         ("霍格沃茨", False), ("", False), (None, False),
@@ -109,6 +120,19 @@ def test_supported_dest_matrix(dest, expected):
 
     assert is_supported_dest(dest) is expected, f"{dest!r} 判定错误"
 
+
+@requires_snapshot
+def test_conflicting_province_city_is_rejected_not_silently_renamed():
+    """「浙江省上海市」不能被剥成上海——用户写了一个自相矛盾的地名。"""
+    from src.destinations import province_prefix_conflict, resolve_dest
+
+    assert resolve_dest("浙江省上海市") is None
+    assert resolve_dest("广东省北京市") is None
+    assert resolve_dest("浙江省东京") is None
+    assert resolve_dest("浙江省杭州市") == "杭州"
+    assert province_prefix_conflict("浙江省上海市", 3, "上海") == "浙江省"
+    # 并列城市不是省份前缀：北京上海是两个合法城市
+    assert province_prefix_conflict("北京上海", 2, "上海") is None
 
 def test_single_char_stem_is_rejected():
     """单字/过短输入不算命中。

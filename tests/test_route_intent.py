@@ -144,3 +144,160 @@ def test_first_request_preferences_are_bounded_to_two_hundred_characters():
 
     assert len(parsed["preferences"]) == 200
     assert parsed["preferences"].startswith("想去北京和上海玩10天")
+
+
+def test_explicit_chinese_year_single_date_keeps_its_year():
+    parsed = parse_request(
+        "从成都出发，想去杭州、南京、上海玩，2027年12月30日出发，共5天",
+        TODAY,
+    )
+
+    assert parsed["start_date"] == date(2027, 12, 30)
+    assert parsed["days_total"] == 5
+    assert "date_error" not in parsed
+
+
+def test_only_start_date_request_keeps_start_and_asks_for_return():
+    from src.agent.route_plan import RouteDraft, next_question
+
+    parsed = parse_request(
+        "从成都出发，想去杭州、南京、上海玩，2027-01-10出发",
+        TODAY,
+    )
+    question = next_question(RouteDraft.model_validate(parsed), TODAY)
+
+    assert question is not None
+    assert question.kind == "end_date"
+    assert question.input_type == "date"
+    assert question.question == "哪天返程？"
+
+def test_only_return_date_is_not_treated_as_departure():
+    parsed = parse_request(
+        "从成都出发，想去杭州、南京、上海玩，2027-01-15返程",
+        TODAY,
+    )
+
+    assert "start_date" not in parsed
+    assert parsed["end_date"] == date(2027, 1, 15)
+    assert parsed["date_error"] == "只认出了返程日期 1月15日，还缺出发日期"
+
+
+def test_only_return_date_with_total_keeps_total_and_waits_for_start():
+    parsed = parse_request(
+        "从成都出发，想去杭州、南京、上海玩，2027-01-15返程，共5天",
+        TODAY,
+    )
+
+    assert "start_date" not in parsed
+    assert parsed["end_date"] == date(2027, 1, 15)
+    assert parsed["days_total"] == 5
+    assert parsed["date_error"] == "只认出了返程日期 1月15日，还缺出发日期"
+
+
+def test_first_request_with_past_dates_reports_actionable_feedback():
+    past_start = parse_request(
+        "从成都出发，想去杭州、南京、上海玩，2026-12-01出发，共5天",
+        TODAY,
+    )
+    past_pair = parse_request(
+        "从成都出发，想去杭州、南京、上海玩，2026-12-01出发，2026-12-05返程",
+        TODAY,
+    )
+
+    assert past_start["start_date"] == date(2026, 12, 1)
+    assert past_start["date_error"] == "出发日期不能早于今天"
+    assert past_pair["start_date"] == date(2026, 12, 1)
+    assert past_pair["days_total"] == 5
+    assert past_pair["date_error"] == "出发日期不能早于今天"
+
+
+def test_reversed_date_pair_is_rejected_without_negative_total():
+    parsed = parse_request(
+        "从成都出发，想去杭州、南京、上海玩，2027-01-15出发，2027-01-10返程",
+        TODAY,
+    )
+
+    assert parsed["start_date"] == date(2027, 1, 15)
+    assert "end_date" not in parsed
+    assert "days_total" not in parsed
+    assert parsed["date_error"] == "返程日期不能早于出发日期"
+
+
+def test_over_30_day_pair_is_rejected_with_feedback():
+    parsed = parse_request(
+        "从成都出发，想去杭州、南京、上海玩，2027-01-01出发，2027-02-15返程",
+        TODAY,
+    )
+
+    assert parsed["days_total"] == 46
+    assert "超过了 30 天，请缩短" in parsed["date_error"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_error", "expected_date_key", "expected_date"),
+    [
+        (
+            "从成都出发，想去杭州、南京、上海玩，2027-02-30出发，共5天",
+            "「2027-02-30」不是有效日期，请重新输入",
+            "start_date",
+            None,
+        ),
+        (
+            "从成都出发，想去杭州、南京、上海玩，2027-01-10出发，2027-02-30返程，共5天",
+            "「2027-02-30」不是有效日期，请重新输入",
+            "start_date",
+            date(2027, 1, 10),
+        ),
+        (
+            "从成都出发，想去杭州、南京、上海玩，2027-02-30出发，2027-03-02返程",
+            "「2027-02-30」不是有效日期，请重新输入",
+            "end_date",
+            date(2027, 3, 2),
+        ),
+    ],
+)
+def test_first_request_with_one_invalid_date_reports_the_bad_token(
+    text, expected_error, expected_date_key, expected_date,
+):
+    parsed = parse_request(text, TODAY)
+
+    assert parsed["date_error"] == expected_error
+    if expected_date is None:
+        assert expected_date_key not in parsed
+    else:
+        assert parsed[expected_date_key] == expected_date
+
+
+def test_first_request_with_valid_start_and_invalid_return_keeps_start_only():
+    parsed = parse_request(
+        "从成都出发，想去杭州、南京、上海玩，2027-01-10出发，2027-02-30返程，共5天",
+        TODAY,
+    )
+
+    assert parsed["start_date"] == date(2027, 1, 10)
+    assert "days_total" not in parsed
+    assert parsed["date_error"] == "「2027-02-30」不是有效日期，请重新输入"
+
+
+def test_conflicting_province_destination_is_reported_not_silently_accepted():
+    parsed = parse_request(
+        "从北京出发，想去浙江省上海市和成都玩5天",
+        TODAY,
+    )
+
+    assert parsed["origin"] == "北京"
+    assert parsed["destinations"] == ["成都"]
+    assert "上海" not in parsed["destinations"]
+    assert parsed["destination_error"] == (
+        "暂不支持「浙江省上海市」作为目的地，请换一个城市"
+    )
+    assert "days_per_city" not in parsed
+
+
+def test_invalid_province_city_query_is_not_dropped_as_unrelated():
+    parsed = parse_request("想去浙江省上海市和成都", TODAY)
+
+    assert parsed["destinations"] == ["成都"]
+    assert parsed["destination_error"] == (
+        "暂不支持「浙江省上海市」作为目的地，请换一个城市"
+    )

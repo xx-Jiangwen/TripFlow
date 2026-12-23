@@ -1398,6 +1398,8 @@ class AgentRunner:
         payload["pending_hotel_keys"] = []
         payload["date_error"] = None
         payload["answer_error"] = None
+        if "destinations" in answer:
+            payload["destination_error"] = None
         refresh_keys = [
             list(item) for item in answer.get("refresh_keys", [])
             if isinstance(item, (list, tuple))
@@ -1435,6 +1437,8 @@ class AgentRunner:
         if pending == "origin" or pending in {"destinations", "too_many"}:
             role = "出发地" if pending == "origin" else "目的地"
             parsed = parse_route(text)
+            if parsed.invalid_mentions:
+                return f"暂不支持「{parsed.invalid_mentions[0]}」作为{role}，请换一个城市"
             raw = text.strip()
             if pending == "origin":
                 raw = re.sub(r"^(?:我)?(?:从|由|在)?", "", raw)
@@ -2852,7 +2856,7 @@ class AgentRunner:
                     "leg_overrides", "pending", "pending_leg", "pending_legs",
                     "pending_hotel_keys", "asked_legs", "many_legs_asked",
                     "hotel_question_asked", "suppress_missing_questions",
-                    "date_error",
+                    "date_error", "destination_error",
                 ):
                     if raw_constraints.get(key) is None and inherited.get(key) is not None:
                         raw_constraints[key] = copy.deepcopy(inherited[key])

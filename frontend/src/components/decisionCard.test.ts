@@ -353,6 +353,65 @@ describe('DecisionCard inside MessageList', () => {
     expect(textThenCalendar).toHaveBeenCalledWith('2026-12-25')
   })
 
+  it.each([
+    ['date_range', '哪天出发、哪天返程？只认出了返程日期 1月15日，还缺出发日期。', 'route_date_range'],
+    ['date', '哪天返程？返程日期不能早于出发日期，请重新选择。', 'route_end_date'],
+    ['text', '想去哪些城市？暂不支持「浙江省上海市」作为目的地，请换一个城市。', 'route_destinations'],
+  ] as const)('renders backend validation feedback for %s questions and accepts a correction', async (inputType, feedback, field) => {
+    const onAnswer = vi.fn()
+    const root = mountQuestion(question({
+      question: feedback,
+      options: [],
+      inputType,
+      field,
+      min: '2026-12-21',
+      max: '2027-12-21',
+    }), { onAnswer })
+
+    expect(root.querySelector('.decision-question')?.textContent).toContain(feedback)
+    if (inputType === 'date_range') {
+      expect(root.querySelector('button[aria-label="出发日期"]')).toBeTruthy()
+      expect(root.querySelector('button[aria-label="返程日期"]')).toBeTruthy()
+    } else if (inputType === 'date') {
+      expect(root.querySelector('button[aria-label="日期"]')).toBeTruthy()
+    }
+
+    const input = root.querySelector<HTMLInputElement>('.answer-row input')!
+    const correction = inputType === 'date_range'
+      ? '2027-01-10 至 2027-01-15'
+      : inputType === 'date' ? '2027-01-10' : '杭州、南京'
+    setInputValue(input, correction)
+    await nextTick()
+    root.querySelector<HTMLButtonElement>('.decision-submit')!.click()
+    await nextTick()
+    expect(onAnswer).toHaveBeenCalledWith(correction)
+  })
+
+  it('disables out-of-bounds dates in range mode while forwarding typed text for backend validation', async () => {
+    const onAnswer = vi.fn()
+    const root = mountQuestion(question({
+      question: '哪天出发、哪天返程？',
+      options: [],
+      inputType: 'date_range',
+      min: '2030-01-15',
+      max: '2030-02-05',
+    }), { onAnswer })
+
+    root.querySelector<HTMLButtonElement>('button[aria-label="出发日期"]')!.click()
+    await nextTick()
+    expect(root.querySelector<HTMLButtonElement>('[data-date="2030-01-14"]')!.disabled).toBe(true)
+    expect(root.querySelector<HTMLButtonElement>('[data-date="2030-02-06"]')!.disabled).toBe(true)
+    expect(root.querySelector<HTMLButtonElement>('[data-date="2030-01-15"]')!.disabled).toBe(false)
+    expect(root.querySelector<HTMLButtonElement>('[data-date="2030-02-05"]')!.disabled).toBe(false)
+
+    const input = root.querySelector<HTMLInputElement>('.answer-row input')!
+    setInputValue(input, '2030-02-05 至 2030-02-01')
+    await nextTick()
+    root.querySelector<HTMLButtonElement>('.decision-submit')!.click()
+    await nextTick()
+    expect(onAnswer).toHaveBeenCalledWith('2030-02-05 至 2030-02-01')
+  })
+
   it('scrolls the open calendar popover into the nearest scroll viewport', async () => {
     const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
     const scrolled: HTMLElement[] = []

@@ -86,6 +86,7 @@ class RouteDraft(BaseModel):
     suppress_missing_questions: bool = False
     date_error: str | None = None
     answer_error: str | None = None
+    destination_error: str | None = None
     notes: list[str] = Field(default_factory=list)
 
     @field_validator("origin", mode="before")
@@ -405,6 +406,27 @@ def parse_date_pair(text: str, today: date) -> tuple[date, date] | None:
     return parsed[0], parsed[1]
 
 
+def _date_role(text: str, parsed_date: date, today: date) -> str:
+    """Return "end" when the date is explicitly marked as a return date."""
+    for segment in re.split(r"[，,、；;\s]+", text or ""):
+        if parse_date_value(segment, today) != parsed_date:
+            continue
+        if any(token in segment for token in ("回", "返")) and not any(
+            token in segment for token in ("出发", "启程", "去程")
+        ):
+            return "end"
+        return "start"
+    return "start"
+
+
+def parse_single_date(text: str, today: date) -> tuple[date | None, str]:
+    """Return the first valid date and whether the text marks it as return."""
+    parsed = _parse_dates(text, today)
+    if not parsed:
+        return None, "start"
+    return parsed[0], _date_role(text, parsed[0], today)
+
+
 def _parse_date_range_answer(text: str, today: date) -> list[date]:
     raw = (text or "").strip()
     parsed = _parse_dates(raw, today)
@@ -434,15 +456,7 @@ def _single_date_range_feedback(
     parsed_date: date,
     today: date,
 ) -> str:
-    role = "start"
-    for segment in re.split(r"[，,、；;\s]+", text or ""):
-        if parse_date_value(segment, today) != parsed_date:
-            continue
-        if any(token in segment for token in ("回", "返")) and not any(
-            token in segment for token in ("出发", "启程", "去程")
-        ):
-            role = "end"
-        break
+    role = _date_role(text, parsed_date, today)
     if role == "end":
         return (
             f"只认出了返程日期 {parsed_date.month}月{parsed_date.day}日，"
@@ -470,6 +484,12 @@ def _date_question(
 
 def _with_date_feedback(question: Question, draft: RouteDraft) -> Question:
     feedback = draft.answer_error or draft.date_error
+    if (
+        question.kind == "destinations"
+        and draft.destination_error
+        and not draft.answer_error
+    ):
+        feedback = draft.destination_error
     if not feedback:
         return question
     feedback = feedback.strip().rstrip("。")
@@ -481,6 +501,7 @@ def _with_date_feedback(question: Question, draft: RouteDraft) -> Question:
         "重新选择",
         "重试",
         "请直接输入",
+        "还缺",
         "请换一个城市",
         "请直接告诉",
         "请点上面的选项",
@@ -504,7 +525,7 @@ def next_question(draft: RouteDraft, today: date) -> Question | None:
     if not draft.origin:
         return ask(Question(kind="origin", question="从哪里出发？"))
     destinations = draft.destinations or []
-    if not destinations:
+    if draft.destination_error or not destinations:
         return ask(Question(kind="destinations", question="想去哪些城市？"))
     if len(destinations) > 3:
         return ask(Question(
@@ -696,8 +717,9 @@ def parse_days_per_city(text: str, destinations: list[str]) -> list[int] | None:
     return None
 
 
-def _answer_cities(text: str) -> tuple[str | None, list[str]]:
+def _answer_cities(text: str) -> tuple[str | None, list[str], tuple[str, ...]]:
     parsed = parse_route(text)
+    invalid = parsed.invalid_mentions
     mentioned = [city for city in parsed.mentioned if city in SUPPORTED_CITIES]
     if parsed.explicit_replacement and parsed.destinations:
         destinations = [city for city in parsed.destinations if city in SUPPORTED_CITIES]
@@ -709,7 +731,7 @@ def _answer_cities(text: str) -> tuple[str | None, list[str]]:
     origin = parsed.origin if parsed.origin in SUPPORTED_CITIES else None
     if origin is None and len(mentioned) == 1:
         origin = mentioned[0]
-    return origin, list(dict.fromkeys(destinations))
+    return origin, list(dict.fromkeys(destinations)), invalid
 
 
 def parse_party_answer(text: str) -> dict[str, Any] | None:
@@ -781,11 +803,11 @@ def parse_answer(draft: RouteDraft, text: str, today: date) -> dict[str, Any] | 
         return None
 
     if kind == "origin":
-        origin, _ = _answer_cities(raw)
-        return {"origin": origin} if origin else None
+        origin, _, invalid = _answer_cities(raw)
+        return {"origin": origin} if origin and not invalid else None
     if kind in {"destinations", "too_many"}:
-        _, destinations = _answer_cities(raw)
-        return {"destinations": destinations} if destinations else None
+        _, destinations, invalid = _answer_cities(raw)
+        return {"destinations": destinations} if destinations and not invalid else None
     if kind in {"days_total", "too_few_days"}:
         parsed = parse_day_range_from_text(raw)
         if parsed:

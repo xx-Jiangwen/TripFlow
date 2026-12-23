@@ -11,6 +11,8 @@ from src.agent.resolver import (
     ResolverConfig,
     TurnResolver,
     _heuristic_params,
+    find_destination,
+    find_mentioned_city,
     parse_date_value,
     parse_route,
 )
@@ -186,6 +188,41 @@ async def test_non_overlapping_destination_creates_new_topic_without_pause(trip_
     assert state["dest"]["value"] == "杭州"
     assert state["start_date"]["value"] == "2026-12-28"
 
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("2027年12月30日", date(2027, 12, 30)),
+        ("2028年1月1日", date(2028, 1, 1)),
+        ("2027年1月10日", date(2027, 1, 10)),
+        ("2027-12-30", date(2027, 12, 30)),
+    ],
+)
+def test_parse_date_value_honors_explicit_chinese_year(text, expected):
+    """明确写了年份就必须用该年份，不能把 2027年 当成今天年份推算。"""
+    assert parse_date_value(text, date(2026, 12, 23)) == expected
+
+
+def test_parse_date_value_rejects_invalid_explicit_chinese_year():
+    assert parse_date_value("2027年2月30日", date(2026, 12, 23)) is None
+
+
+def test_parse_route_flags_conflicting_province_city_mentions():
+    route = parse_route("从北京出发，去浙江省上海市和成都玩5天")
+    assert route.origin == "北京"
+    assert "上海" not in route.mentioned
+    assert route.invalid_mentions == ("浙江省上海市",)
+    assert find_destination("去浙江省上海市") is None
+    assert find_mentioned_city("浙江省上海市") is None
+
+    valid = parse_route("从北京去广东省广州市和成都")
+    assert "广州" in valid.mentioned
+    assert valid.invalid_mentions == ()
+
+    # 并列城市不能被误判成省名+城市冲突
+    adjacent = parse_route("10天假期想去北京上海广州，成都出发")
+    assert set(adjacent.mentioned) == {"北京", "上海", "广州", "成都"}
+    assert adjacent.invalid_mentions == ()
 
 def test_heuristic_followup_never_infers_origin_as_destination():
     params = _heuristic_params(

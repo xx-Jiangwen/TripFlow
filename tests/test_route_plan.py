@@ -322,6 +322,11 @@ def test_parse_answer_covers_city_day_date_and_mismatch_choices():
     assert parse_answer(
         RouteDraft(pending="start_date"), "昨天", TODAY,
     ) is None
+    assert "出发日期不能早于今天" in (
+        check_date_answer(
+            RouteDraft(pending="start_date"), "2026-09-29", TODAY,
+        ).feedback or ""
+    )
     assert parse_answer(
         RouteDraft(
             destinations=["北京", "上海", "广州"], pending="days_per_city",
@@ -452,6 +457,8 @@ def test_date_range_answer_recognizes_segmented_relative_dates(
         ("2026-10-02 至 2026-10-01", "返程日期不能早于出发日期"),
         ("2026-10-01 至 2026-11-01", "从 2026-10-01 到 2026-11-01 是 32 天，超过了 30 天，请缩短"),
         ("2026-10-01 至 2026-10-02", "不够每城 1 天"),
+        ("2026-09-01 至 2026-09-05", "出发日期不能早于今天"),
+        ("2026-09-29 至 2026-10-05", "出发日期不能早于今天"),
     ],
 )
 def test_bad_date_range_is_rejected_with_actionable_feedback(text, reason):
@@ -901,3 +908,104 @@ def test_parse_party_answer_reads_modal_summary_and_free_text():
         "room_type": "大床房",
     }
     assert parse_answer(draft, "不想选", TODAY) is None
+
+
+def test_explicit_chinese_year_is_honored_for_single_date_answers():
+    start_draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海"],
+        days_total=5,
+        pending="start_date",
+    )
+    end_draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海"],
+        start_date=date(2027, 12, 20),
+        pending="end_date",
+    )
+
+    assert parse_answer(start_draft, "2027年12月30日", TODAY) == {
+        "start_date": date(2027, 12, 30),
+    }
+    assert parse_answer(start_draft, "2028年1月1日", TODAY) == {
+        "start_date": date(2028, 1, 1),
+    }
+    assert parse_answer(end_draft, "2028年1月1日", TODAY) == {
+        "end_date": date(2028, 1, 1),
+        "days_total": 13,
+    }
+
+
+def test_invalid_explicit_chinese_year_is_named_in_date_feedback():
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海"],
+        pending="date_range",
+    )
+
+    assert parse_answer(draft, "2027年2月30日出发，2027年3月2日回来", TODAY) is None
+    assert check_date_answer(
+        draft,
+        "2027年2月30日出发，2027年3月2日回来",
+        TODAY,
+    ).feedback == "「2027年2月30日」不是有效日期，请重新输入"
+
+
+def test_destination_error_reasks_destinations_with_feedback():
+    feedback = "暂不支持「浙江省上海市」作为目的地，请换一个城市"
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["杭州"],
+        destination_error=feedback,
+    )
+
+    question = next_question(draft, TODAY)
+
+    assert question is not None
+    assert question.kind == "destinations"
+    assert question.input_type == "text"
+    assert question.question == f"想去哪些城市？{feedback}。"
+
+    no_origin = RouteDraft(
+        destinations=["杭州"],
+        destination_error=feedback,
+    )
+    origin_question = next_question(no_origin, TODAY)
+    assert origin_question.kind == "origin"
+    assert origin_question.question == "从哪里出发？"
+
+
+def test_invalid_destination_answers_are_rejected():
+    destinations_draft = RouteDraft(
+        origin="成都",
+        destinations=[],
+        pending="destinations",
+    )
+    origin_draft = RouteDraft(pending="origin")
+
+    assert parse_answer(destinations_draft, "浙江省上海市", TODAY) is None
+    assert parse_answer(destinations_draft, "浙江省上海市和成都", TODAY) is None
+    assert parse_answer(destinations_draft, "广东省广州市、北京", TODAY) == {
+        "destinations": ["广州", "北京"],
+    }
+    assert parse_answer(origin_draft, "从浙江省上海市出发", TODAY) is None
+    assert parse_answer(origin_draft, "从广东省广州市出发", TODAY) == {
+        "origin": "广州",
+    }
+
+
+def test_single_side_date_feedback_is_not_followed_by_duplicate_retry_suffix():
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京"],
+        pending="date_range",
+        date_error="只认出了返程日期 10月1日，还缺出发日期",
+    )
+
+    question = next_question(draft, TODAY)
+
+    assert question is not None
+    assert question.kind == "date_range"
+    assert question.question == (
+        "哪天出发、哪天返程？只认出了返程日期 10月1日，还缺出发日期。"
+    )

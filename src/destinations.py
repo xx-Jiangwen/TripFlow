@@ -47,8 +47,8 @@ def _dest_core(name: str) -> str:
     return core
 
 
-def _load_data() -> tuple[frozenset[str], tuple[str, ...]]:
-    """从现有数据推导 (受支持城市集合, 省/直辖市全名列表)。
+def _load_data() -> tuple[frozenset[str], tuple[str, ...], dict[str, frozenset[str]]]:
+    """从现有数据推导 (受支持城市集合, 省/直辖市全名列表, 城市→所属省词干)。
 
     国内城市来自 `data/xhs_travel_dataset/cities.json`（`city`/`short`），
     境外城市来自 `data/guides/<城市>攻略.md` 的文件名。
@@ -56,9 +56,14 @@ def _load_data() -> tuple[frozenset[str], tuple[str, ...]]:
     **只收城市名，不收省名**：省名不是一个能检索的目的地。实测
     `RAGStore.search("云南")` 命中 0 条——把省名判为"支持"，等于放行一个
     必然检索不到任何资料的目的地，planner 只能靠编。
+
+    城市→省份映射用来校验前缀省名是否真的管辖该城市。没有这层校验时，
+    `浙江省上海市` 会被剥掉"浙江省"后静默当成上海——用户写出一个自相矛盾的
+    地名，系统却当成合法输入继续规划。
     """
     cities: set[str] = set()
     provinces: list[str] = []
+    city_provinces: dict[str, set[str]] = {}
 
     dataset = xhs_dir()
     p = dataset / "cities.json"
@@ -73,13 +78,17 @@ def _load_data() -> tuple[frozenset[str], tuple[str, ...]]:
                 if c:
                     cities.add(c)
             elif isinstance(c, dict):
+                prov = c.get("province")
+                prov_text = prov.strip() if isinstance(prov, str) else ""
+                prov_stem = _dest_core(prov_text) if prov_text else ""
+                if prov_text:
+                    provinces.append(prov_text)
                 for k in ("city", "short"):
                     v = c.get(k)
                     if isinstance(v, str) and v:
                         cities.add(v)
-                prov = c.get("province")
-                if isinstance(prov, str) and prov.strip():
-                    provinces.append(prov.strip())
+                        if prov_stem:
+                            city_provinces.setdefault(_dest_core(v), set()).add(prov_stem)
 
     for f in (_DATA_DIR / "guides").glob("*攻略.md"):
         city = f.name[: -len("攻略.md")]
@@ -89,15 +98,19 @@ def _load_data() -> tuple[frozenset[str], tuple[str, ...]]:
     if not xhs_available():
         logger.warning(
             "[knowledge] XHS 采集快照缺失，仅加载 %d 个城市: %s",
-            len(cities),
-            dataset,
+            len(cities), dataset,
         )
+    mapping = {
+        city: frozenset(stems)
+        for city, stems in city_provinces.items()
+        if city
+    }
     if not cities:
-        return _FALLBACK, tuple(provinces)
-    return frozenset(cities), tuple(provinces)
+        return _FALLBACK, tuple(provinces), mapping
+    return frozenset(cities), tuple(provinces), mapping
 
 
-SUPPORTED_CITIES, PROVINCES = _load_data()
+SUPPORTED_CITIES, PROVINCES, CITY_PROVINCES = _load_data()
 
 # 省名的两种写法：全名（"广东省"）与词干（"广东"）。两种都要能剥，
 # 否则"广东省广州市"（全名在前）与"广东广州市"（词干在前）只有一种能命中。
@@ -105,6 +118,36 @@ SUPPORTED_CITIES, PROVINCES = _load_data()
 _PROVINCE_FORMS: tuple[str, ...] = tuple(
     sorted({p for p in PROVINCES} | {_dest_core(p) for p in PROVINCES}, key=len, reverse=True)
 )
+_PROVINCE_FORM_STEMS: dict[str, str] = {
+    form: _dest_core(form) for form in _PROVINCE_FORMS
+}
+
+
+def city_provinces(city: str | None) -> frozenset[str]:
+    """返回城市所属省份词干；境外城市/未知城市为空集。"""
+    return CITY_PROVINCES.get(_dest_core(city or ""), frozenset())
+
+
+def province_prefix_conflict(text: str, city_start: int, city: str) -> str | None:
+    """返回紧挨城市前的、与城市归属冲突的省名前缀（无冲突返回 ``None``）。
+
+    只检查紧邻前缀，且当前缀本身是另一个受支持城市名时不算冲突——
+    ``北京上海`` 是两个并列城市，不是"北京省上海市"。而 ``浙江省上海市``
+    的"浙江省"不归上海管，属于自相矛盾的目的地写法。
+    """
+    prefix = (text or "")[:city_start]
+    if any(
+        prefix.endswith(name) or prefix.endswith(f"{name}市")
+        for name in SUPPORTED_CITIES
+    ):
+        return None
+    for prov in _PROVINCE_FORMS:
+        if prefix.endswith(prov):
+            stem = _PROVINCE_FORM_STEMS.get(prov, "")
+            if stem and stem in city_provinces(city):
+                return None
+            return prov
+    return None
 
 
 def resolve_dest(dest: str | None) -> str | None:
@@ -115,7 +158,8 @@ def resolve_dest(dest: str | None) -> str | None:
     1. **剥后缀**：``北京市`` → ``北京``。
     2. **剥前缀省名**：``广东省广州市`` → ``广州``、``云南省昆明`` → ``昆明``。
 
-    然后要求剩下的部分**恰好等于**一个受支持城市名（不做包含匹配）。
+    然后要求剩下的部分**恰好等于**一个受支持城市名（不做包含匹配），
+    且前缀省名必须确实管辖该城市（``浙江省上海市`` 必须拒绝，不能静默当上海）。
 
     **为什么不再是"词干双向包含"**：上一版用 `s in d or d in s` 判断，省名
     于是成了万能通行证——``云南火星``/``北京火星``/``广东霍格沃茨`` 全部放行
@@ -129,17 +173,22 @@ def resolve_dest(dest: str | None) -> str | None:
     if len(raw) < 2:
         return None
 
-    forms = {raw, _dest_core(raw)}
-    # 省名最多剥一层：""广东省广州市"" 剥掉"广东省"即得城市。
-    for f in list(forms):
-        for prov in _PROVINCE_FORMS:
-            if f.startswith(prov) and len(f) > len(prov):
-                forms.add(f[len(prov):])
+    core = _dest_core(raw)
+    if len(core) >= 2 and core in SUPPORTED_CITIES:
+        return core
 
-    for f in forms:
-        core = _dest_core(f)
-        if len(core) >= 2 and core in SUPPORTED_CITIES:
-            return core
+    # 省名最多剥一层："广东省广州市" 剥掉"广东省"即得城市。
+    for prov in _PROVINCE_FORMS:
+        if not raw.startswith(prov) or len(raw) <= len(prov):
+            continue
+        rest = raw[len(prov):].strip()
+        rest_core = _dest_core(rest)
+        if len(rest_core) < 2 or rest_core not in SUPPORTED_CITIES:
+            return None
+        stem = _PROVINCE_FORM_STEMS.get(prov, "")
+        if stem and stem in city_provinces(rest_core):
+            return rest_core
+        return None
     return None
 
 
