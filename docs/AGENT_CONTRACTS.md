@@ -602,7 +602,7 @@ ToolOutcome {
 
 | event | data |
 |---|---|
-| `session` | `{session_id}` |
+| `session` | `{session_id, turn_index?}` — 普通消息轮次带本次轮次编号，前端据此回退重试/编辑 |
 | `intent` | `{kind, topic_id, topic_title, switched}` |
 | `text_delta` | `{agent, delta}` |
 | `tool_call` | `{call_id, parent_call_id?, agent, tool, display_name, args_preview}` |
@@ -627,6 +627,14 @@ ToolOutcome {
   必须属于调用者。它不等待关闭，返回
   `{cancelled: bool, turn_index: int|null}`；活动轮次以
   `done {reason: "stopped"}` 结束。
+- `POST /api/agent/conversations/{id}/rollback` 接收 `{turn_index}`（从 1 起），
+  需要登录和 CSRF，且会话属于调用者；已有活动轮次时返回
+  `409 turn_in_progress`。它在一个事务内删除 `turn_index` 及之后的
+  `conversation_messages` / `artifacts` / 关联 `agent_tasks`，清理待处理状态、
+  路线草稿与后续话题，恢复 `current_topic_id` / `current_trip_id` 与
+  `fence_turn`，并为被删消息/话题写入 outbox `delete`，最后返回与
+  `GET /api/agent/conversations/{id}` 相同的会话详情。前端重试/编辑先调用它，
+  再发送原消息或修改后的消息；新的轮次复用被回退的轮次编号。
 - SSE 生产者由独立任务拥有；客户端断开只会取消该任务，不会取消整轮的服务端
   所有权。断开、取消和完成都会先尝试持久化本轮已有消息，再释放注册项。
 - `conversations.fence_turn` 记录最新允许写入的轮次。轮次级写入在同一事务中

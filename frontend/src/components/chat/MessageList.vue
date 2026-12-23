@@ -16,9 +16,11 @@ const props = withDefaults(defineProps<{
   locked: Record<string, number>
   userEmail?: string
   question?: NeedInputQuestion | null
+  actionsDisabled?: boolean
 }>(), {
   userEmail: '',
   question: null,
+  actionsDisabled: false,
 })
 const emit = defineEmits<{
   confirm: [approve: boolean]
@@ -30,7 +32,8 @@ const emit = defineEmits<{
   open: [artifact: Artifact]
   refresh: [artifact: Artifact]
   undo: [memoryId: string]
-  retry: [text: string]
+  retry: [payload: { text: string; turnIndex?: number }]
+  edit: [payload: { text: string; turnIndex?: number }]
 }>()
 const scroller = ref<HTMLElement | null>(null)
 let resizeObserver: ResizeObserver | null = null
@@ -131,7 +134,7 @@ onUnmounted(() => resizeObserver?.disconnect())
             :text="display.text"
             :created-at="display.createdAt"
             :retry-text="display.retryText"
-            @retry="emit('retry', $event)"
+            @retry="emit('retry', { text: $event, turnIndex: display.retryTurnIndex })"
           >
             <ToolSteps
               v-if="display.tools.length"
@@ -150,6 +153,9 @@ onUnmounted(() => resizeObserver?.disconnect())
             :text="display.item.text"
             :initial="userInitial"
             :created-at="display.item.createdAt"
+            :disabled="state.busy || actionsDisabled"
+            @retry="emit('retry', { text: display.item.text, turnIndex: display.item.turnIndex })"
+            @edit="emit('edit', { text: $event, turnIndex: display.item.turnIndex })"
           />
           <div v-else-if="display.item.kind === 'intent'" class="intent-line">{{ display.item.text }}</div>
           <div v-else-if="display.item.kind === 'notice'" class="notice-line" :class="display.item.tone">
@@ -178,11 +184,9 @@ onUnmounted(() => resizeObserver?.disconnect())
           </section>
         </template>
         <AssistantMessage v-if="showThinkingBlock" text="">
-          <template #header-extra>
-            <div class="thinking header-thinking" role="status" aria-label="正在思考">
-              <span /><span /><span />
-            </div>
-          </template>
+          <div class="thinking body-thinking" role="status" aria-label="正在思考">
+            <span /><span /><span />
+          </div>
         </AssistantMessage>
         <div v-else-if="state.busy" class="thinking"><span /><span /><span /></div>
       </div>
@@ -216,7 +220,7 @@ onUnmounted(() => resizeObserver?.disconnect())
 .undo-line { display: flex; align-items: center; gap: 7px; margin: -8px 0 20px 34px; color: var(--app-text-tertiary); font-size: 11px; }
 .undo-line button { padding: 2px 5px; background: transparent; color: var(--app-link); font-size: 11px; }
 .thinking { display: flex; gap: 4px; margin-left: 34px; padding: 5px 0 12px; }
-.thinking.header-thinking { align-self: center; margin-left: 2px; padding: 0; }
+.thinking.body-thinking { margin-left: 0; padding: 0 0 2px; }
 .thinking span { width: 5px; height: 5px; border-radius: 50%; background: var(--app-text-tertiary); animation: blink 1.1s infinite; }
 .thinking span:nth-child(2) { animation-delay: 0.15s; }
 .thinking span:nth-child(3) { animation-delay: 0.3s; }

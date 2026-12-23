@@ -371,6 +371,201 @@ class MySQLConversationStore:
             if cur.rowcount != 1:
                 raise ConversationNotFound("会话不存在")
 
+    async def rollback_turn(self, user_id: str, conversation_id: str,
+                            turn_index: int) -> None:
+        """Delete a turn and everything after it, restoring conversation state."""
+        if turn_index < 1:
+            raise ValueError("turn_index must be >= 1")
+        async with self._tx() as cur:
+            await cur.execute(
+                "SELECT id FROM conversations "
+                "WHERE id=%s AND user_id=%s FOR UPDATE",
+                (conversation_id, user_id),
+            )
+            if not await cur.fetchone():
+                raise ConversationNotFound("会话不存在")
+
+            await cur.execute(
+                "SELECT id FROM conversation_messages "
+                "WHERE conversation_id=%s AND user_id=%s AND turn_index >= %s "
+                "ORDER BY turn_index, seq, id",
+                (conversation_id, user_id, turn_index),
+            )
+            doomed_messages = [int(row["id"]) for row in await cur.fetchall()]
+            await cur.execute(
+                "SELECT id FROM artifacts WHERE conversation_id=%s AND user_id=%s "
+                "AND turn_index >= %s",
+                (conversation_id, user_id, turn_index),
+            )
+            doomed_artifacts = [str(row["id"]) for row in await cur.fetchall()]
+            if doomed_artifacts:
+                await cur.execute(
+                    "DELETE FROM artifacts WHERE conversation_id=%s AND user_id=%s "
+                    "AND turn_index >= %s",
+                    (conversation_id, user_id, turn_index),
+                )
+            for message_id in doomed_messages:
+                await MemoryStore.enqueue(
+                    cur, "conv_messages", str(message_id), "delete",
+                    {"reason": "rollback"},
+                )
+            if doomed_messages:
+                await cur.execute(
+                    "DELETE FROM conversation_messages WHERE conversation_id=%s "
+                    "AND user_id=%s AND turn_index >= %s",
+                    (conversation_id, user_id, turn_index),
+                )
+
+            await cur.execute(
+                "SELECT topic_id, last_turn_index, trip_id FROM conversation_topics "
+                "WHERE conversation_id=%s AND user_id=%s FOR UPDATE",
+                (conversation_id, user_id),
+            )
+            topics = list(await cur.fetchall())
+            await cur.execute(
+                "SELECT topic_id, MAX(turn_index) AS max_turn FROM conversation_messages "
+                "WHERE conversation_id=%s AND user_id=%s AND topic_id IS NOT NULL "
+                "GROUP BY topic_id",
+                (conversation_id, user_id),
+            )
+            remaining_topic_turns = {
+                str(row["topic_id"]): int(row["max_turn"])
+                for row in await cur.fetchall()
+            }
+            doomed_trip_ids: list[str] = []
+            for topic in topics:
+                topic_id = str(topic["topic_id"])
+                max_turn = remaining_topic_turns.get(topic_id)
+                if max_turn is None:
+                    if int(topic.get("last_turn_index") or 0) >= turn_index:
+                        await cur.execute(
+                            "DELETE FROM conversation_topics "
+                            "WHERE topic_id=%s AND conversation_id=%s AND user_id=%s",
+                            (topic_id, conversation_id, user_id),
+                        )
+                        await MemoryStore.enqueue(
+                            cur, "conv_topics", topic_id, "delete",
+                            {"reason": "rollback"},
+                        )
+                        if topic.get("trip_id"):
+                            doomed_trip_ids.append(str(topic["trip_id"]))
+                    continue
+                last_turn = int(topic.get("last_turn_index") or 0)
+                if last_turn != max_turn:
+                    await cur.execute(
+                        "UPDATE conversation_topics SET last_turn_index=%s "
+                        "WHERE topic_id=%s AND conversation_id=%s AND user_id=%s",
+                        (max_turn, topic_id, conversation_id, user_id),
+                    )
+                    await MemoryStore.enqueue(
+                        cur, "conv_topics", topic_id, "upsert",
+                        {"reason": "rollback"},
+                    )
+
+            await cur.execute(
+                "SELECT topic_id, trip_id FROM conversation_messages "
+                "WHERE conversation_id=%s AND user_id=%s "
+                "AND (topic_id IS NOT NULL OR trip_id IS NOT NULL) "
+                "ORDER BY turn_index DESC, seq DESC, id DESC LIMIT 1",
+                (conversation_id, user_id),
+            )
+            latest = await cur.fetchone()
+            next_topic_id = latest.get("topic_id") if latest else None
+            next_trip_id = latest.get("trip_id") if latest else None
+            if next_topic_id and not next_trip_id:
+                await cur.execute(
+                    "SELECT trip_id FROM conversation_topics "
+                    "WHERE topic_id=%s AND conversation_id=%s AND user_id=%s",
+                    (next_topic_id, conversation_id, user_id),
+                )
+                topic_row = await cur.fetchone()
+                if topic_row:
+                    next_trip_id = topic_row.get("trip_id")
+            if next_topic_id is None and next_trip_id is None:
+                await cur.execute(
+                    "SELECT topic_id, trip_id FROM conversation_topics "
+                    "WHERE conversation_id=%s AND user_id=%s "
+                    "ORDER BY last_turn_index DESC, updated_at DESC LIMIT 1",
+                    (conversation_id, user_id),
+                )
+                fallback_topic = await cur.fetchone()
+                if fallback_topic:
+                    next_topic_id = fallback_topic.get("topic_id")
+                    next_trip_id = fallback_topic.get("trip_id")
+            await cur.execute(
+                "SELECT COALESCE(MAX(turn_index), 0) AS t FROM conversation_messages "
+                "WHERE conversation_id=%s AND user_id=%s",
+                (conversation_id, user_id),
+            )
+            max_turn = int((await cur.fetchone())["t"])
+            await cur.execute(
+                "DELETE FROM agent_tasks WHERE conversation_id=%s AND user_id=%s "
+                "AND (origin_turn_index >= %s "
+                "OR (inserted_turn_index IS NOT NULL AND inserted_turn_index >= %s))",
+                (conversation_id, user_id, turn_index, turn_index),
+            )
+            await cur.execute(
+                "UPDATE conversations SET current_topic_id=%s, current_trip_id=%s, "
+                "pending_confirm=NULL, pending_need_input=NULL, route_draft=NULL, "
+                "fence_turn=%s, updated_at=CURRENT_TIMESTAMP(3) "
+                "WHERE id=%s AND user_id=%s",
+                (next_topic_id, next_trip_id, max_turn, conversation_id, user_id),
+            )
+
+            if doomed_trip_ids:
+                for trip_id in dict.fromkeys(doomed_trip_ids):
+                    await cur.execute(
+                        "SELECT 1 FROM conversation_topics WHERE trip_id=%s LIMIT 1",
+                        (trip_id,),
+                    )
+                    if await cur.fetchone():
+                        continue
+                    await cur.execute(
+                        "SELECT 1 FROM conversations WHERE current_trip_id=%s LIMIT 1",
+                        (trip_id,),
+                    )
+                    if await cur.fetchone():
+                        continue
+                    await cur.execute(
+                        "UPDATE trips SET archived_at=COALESCE(archived_at, CURRENT_TIMESTAMP(3)) "
+                        "WHERE trip_id=%s AND user_id=%s AND origin='topic' "
+                        "AND status='draft' AND archived_at IS NULL",
+                        (trip_id, user_id),
+                    )
+
+            if next_trip_id and doomed_artifacts:
+                await cur.execute(
+                    "SELECT travel_state, state_version FROM trips "
+                    "WHERE trip_id=%s AND user_id=%s AND archived_at IS NULL FOR UPDATE",
+                    (next_trip_id, user_id),
+                )
+                trip = await cur.fetchone()
+                if trip and trip.get("travel_state"):
+                    raw_state = trip["travel_state"]
+                    if isinstance(raw_state, (str, bytes, bytearray)):
+                        state = AgentTravelState.model_validate_json(raw_state)
+                    elif isinstance(raw_state, dict):
+                        state = AgentTravelState.model_validate(raw_state)
+                    else:
+                        state = AgentTravelState()
+                    doomed_set = set(doomed_artifacts)
+                    kept_locks = [
+                        item for item in state.locked_items
+                        if not (
+                            isinstance(item.detail, dict)
+                            and str(item.detail.get("artifact_id") or "") in doomed_set
+                        )
+                    ]
+                    if len(kept_locks) != len(state.locked_items):
+                        state.locked_items = kept_locks
+                        next_version = int(trip.get("state_version") or 0) + 1
+                        await cur.execute(
+                            "UPDATE trips SET travel_state=%s, state_version=%s, "
+                            "version=version+1 WHERE trip_id=%s AND user_id=%s",
+                            (_dumps(state.model_dump(mode="json")), next_version,
+                             next_trip_id, user_id),
+                        )
+
     async def get_task(
         self, user_id: str, conversation_id: str, task_id: str,
     ) -> dict[str, Any]:

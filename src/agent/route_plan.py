@@ -353,8 +353,20 @@ def _yearless_date(month: int, day: int, today: date) -> date | None:
     return None
 
 
+def _yearless_date_after(month: int, day: int, after: date) -> date | None:
+    for year in range(after.year, after.year + 9):
+        try:
+            candidate = date(year, month, day)
+        except ValueError:
+            continue
+        if candidate >= after:
+            return candidate
+    return None
+
+
 def _parse_dates(text: str, today: date) -> list[date]:
     parsed: list[date] = []
+    previous: date | None = None
     for match in _DATE_TOKEN.finditer(text or ""):
         try:
             if match.group("iso_year") is not None:
@@ -370,15 +382,18 @@ def _parse_dates(text: str, today: date) -> list[date]:
                     int(match.group("cn_day")),
                 )
             else:
-                candidate = _yearless_date(
-                    int(match.group("cn_month")),
-                    int(match.group("cn_day")),
-                    today,
+                month = int(match.group("cn_month"))
+                day = int(match.group("cn_day"))
+                candidate = (
+                    _yearless_date(month, day, today)
+                    if previous is None
+                    else _yearless_date_after(month, day, previous)
                 )
         except ValueError:
             continue
         if candidate is not None:
             parsed.append(candidate)
+            previous = candidate
     return parsed
 
 

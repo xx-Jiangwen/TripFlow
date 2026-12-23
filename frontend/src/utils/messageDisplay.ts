@@ -9,6 +9,7 @@ export interface AssistantDisplayBlock {
   tools: ToolStep[]
   createdAt?: string
   retryText?: string
+  retryTurnIndex?: number
 }
 
 export type MessageDisplayItem =
@@ -23,12 +24,14 @@ export type MessageDisplayItem =
 export function buildMessageDisplayItems(feed: ChatItem[]): MessageDisplayItem[] {
   const out: MessageDisplayItem[] = []
   let latestUser = ''
+  let latestUserTurnIndex: number | undefined
   let index = 0
 
   while (index < feed.length) {
     const item = feed[index]
     if (item.kind === 'user') {
       latestUser = item.text
+      latestUserTurnIndex = item.turnIndex
       out.push({ kind: 'item', item })
       index += 1
       continue
@@ -58,6 +61,7 @@ export function buildMessageDisplayItems(feed: ChatItem[]): MessageDisplayItem[]
         tools,
         createdAt,
         retryText: text && latestUser ? latestUser : undefined,
+        retryTurnIndex: text && latestUser ? latestUserTurnIndex : undefined,
       })
       continue
     }

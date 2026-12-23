@@ -26,7 +26,6 @@ async function copy() {
     <div class="assistant-body">
       <header>
         <strong>TripFlow</strong><span>旅行助手</span>
-        <slot name="header-extra" />
       </header>
       <slot />
       <MarkdownCard v-if="text" :markdown="text" />
@@ -40,6 +39,7 @@ async function copy() {
         <button
           v-if="text && retryText"
           type="button"
+          title="将对话及产物回退到此消息前"
           aria-label="重新生成回答"
           @click="emit('retry', retryText)"
         >

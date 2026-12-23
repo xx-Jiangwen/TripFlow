@@ -105,6 +105,7 @@ const view = ref<View>('home')
 const currentId = ref<string | null>(null)
 const conversationTitle = ref('新建任务')
 const conversationLoading = ref(false)
+const rollingBack = ref(false)
 const conversations = ref<ConversationSummary[]>([])
 const conversationsLoading = ref(false)
 const searchQuery = ref('')
@@ -631,10 +632,8 @@ async function settleRun(result: RunResult) {
   }
 }
 
-async function sendMessage(text: string) {
-  const value = text.trim()
+async function dispatchUserMessage(value: string) {
   if (!value) return
-  draft.value = ''
   if (chatState.value.busy) {
     queuedMessages.value = addToQueue(queuedMessages.value, value)
     return
@@ -642,6 +641,63 @@ async function sendMessage(text: string) {
   queuePaused = false
   if (view.value !== 'conversation') view.value = 'conversation'
   await settleRun(await executeTurn({ message: value }, { localUser: value }))
+}
+
+async function sendMessage(text: string) {
+  const value = text.trim()
+  if (!value) return
+  draft.value = ''
+  await dispatchUserMessage(value)
+}
+
+async function resendAfterRollback(payload: { text: string; turnIndex?: number }) {
+  const value = payload.text.trim()
+  if (!value || rollingBack.value || chatState.value.busy) return
+  const sessionId = currentId.value || chatState.value.sessionId
+  if (!sessionId || payload.turnIndex == null) {
+    await dispatchUserMessage(value)
+    return
+  }
+  rollingBack.value = true
+  let rolledBack = false
+  try {
+    const detail = await apiRequest<ConversationDetail>(
+      `/api/agent/conversations/${encodeURIComponent(sessionId)}/rollback`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ turn_index: payload.turnIndex }),
+      },
+    )
+    const activeSession = currentId.value || chatState.value.sessionId
+    if (activeSession !== sessionId) return
+    currentId.value = detail.id || sessionId
+    conversationTitle.value = detail.topics?.[0]?.title || detail.title || conversationTitle.value
+    chatState.value = hydrateConversation(detail)
+    locked.value = Object.fromEntries(
+      (detail.locks || []).map((lock) => [lock.artifact_id, lock.item_index]),
+    )
+    detailArtifact.value = latestArtifact(chatState.value)
+    mapArtifact.value = null
+    selectedHotelKey.value = null
+    queuedMessages.value = []
+    queuePaused = false
+    rolledBack = true
+  } catch (exc) {
+    showToast(exc instanceof Error ? exc.message : '回退对话失败', 'error')
+    return
+  } finally {
+    rollingBack.value = false
+  }
+  if (rolledBack) await dispatchUserMessage(value)
+}
+
+async function retryMessageTurn(payload: { text: string; turnIndex?: number }) {
+  await resendAfterRollback(payload)
+}
+
+async function editMessageTurn(payload: { text: string; turnIndex?: number }) {
+  await resendAfterRollback(payload)
 }
 
 async function answerNeedInput(value: string) {
@@ -1004,6 +1060,7 @@ onUnmounted(() => {
             :locked="locked"
             :user-email="user?.email || ''"
             :question="pendingQuestion"
+            :actions-disabled="rollingBack"
             @confirm="answerConfirm"
             @auth="openPlugins"
             @lock="lockArtifact"
@@ -1013,7 +1070,8 @@ onUnmounted(() => {
             @open="openArtifact"
             @refresh="refreshArtifact"
             @undo="undoMemory"
-            @retry="sendMessage"
+            @retry="retryMessageTurn"
+            @edit="editMessageTurn"
           />
           <PausedTaskCard
             v-if="!conversationLoading && chatState.pausedTask"

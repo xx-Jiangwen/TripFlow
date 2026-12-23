@@ -696,6 +696,21 @@ def test_parse_date_pair_requires_two_dates():
     assert parse_date_pair("2026-10-01 出发", TODAY) is None
 
 
+def test_parse_date_pair_rolls_both_yearless_dates_forward_together():
+    late_today = date(2026, 12, 23)
+    assert parse_date_pair(
+        "12月21号出发，12月30号回来", late_today,
+    ) == (date(2027, 12, 21), date(2027, 12, 30))
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海", "广州"],
+        days_total=10,
+        start_date=date(2027, 12, 21),
+        end_date=date(2027, 12, 30),
+    )
+    assert next_question(draft, late_today).kind == "preferences"
+
+
 def test_rank_puts_complete_routes_first_and_never_prices_missing_as_zero():
     first = RouteCandidate(
         index=0,

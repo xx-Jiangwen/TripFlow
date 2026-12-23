@@ -405,6 +405,78 @@ async def test_cross_user_conversation_is_404(harness):
 
 
 @pytest.mark.asyncio
+async def test_conversation_rollback_truncates_history_and_next_turn_reuses_index(harness):
+    harness.script(["第一轮回答"]).script(["第二轮回答"])
+    first = parse_sse((await harness.post({"message": "第一轮问题"})).text)
+    first_session = dict(first)["session"]
+    sid = first_session["session_id"]
+    assert first_session["turn_index"] == 1
+    second = parse_sse((await harness.post({"session_id": sid, "message": "第二轮问题"})).text)
+    assert dict(second)["session"]["turn_index"] == 2
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        resp = await client.post(
+            f"/api/agent/conversations/{sid}/rollback",
+            json={"turn_index": 2},
+            headers=HEADERS,
+        )
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    user_rows = [row for row in payload["messages"] if row["role"] == "user"]
+    assert [row["text"] for row in user_rows] == ["第一轮问题"]
+    assert [row["turn_index"] for row in user_rows] == [1]
+    assert all(row["turn_index"] < 2 for row in harness.store.rows)
+
+    harness.script(["修改后的回答"])
+    follow = parse_sse((await harness.post({
+        "session_id": sid, "message": "修改后的问题",
+    })).text)
+    assert dict(follow)["session"]["turn_index"] == 2
+    assert [
+        row["content"] for row in harness.store.rows
+        if row["role"] == "user" and row["conversation_id"] == sid
+    ] == ["第一轮问题", "修改后的问题"]
+
+
+@pytest.mark.asyncio
+async def test_conversation_rollback_rejects_active_turn_and_other_owner(harness):
+    from src.agent.turns import TURN_REGISTRY
+
+    harness.script(["回答"])
+    events = parse_sse((await harness.post({"message": "第一轮"})).text)
+    sid = dict(events)["session"]["session_id"]
+    active = TURN_REGISTRY.open(sid)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            busy = await client.post(
+                f"/api/agent/conversations/{sid}/rollback",
+                json={"turn_index": 1},
+                headers=HEADERS,
+            )
+            assert busy.status_code == 409
+            assert busy.json()["error"]["code"] == "turn_in_progress"
+    finally:
+        TURN_REGISTRY.close(active)
+
+    harness.user = "owner-b"
+    harness.install()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        missing = await client.post(
+            f"/api/agent/conversations/{sid}/rollback",
+            json={"turn_index": 1},
+            headers=HEADERS,
+        )
+    assert missing.status_code == 404
+    assert [row["content"] for row in harness.store.rows if row["role"] == "user"] == ["第一轮"]
+
+
+@pytest.mark.asyncio
 async def test_llm_failure_becomes_error_event_and_user_turn_is_kept(harness):
     class QuotaError(Exception):
         status_code = 403
@@ -1085,3 +1157,126 @@ async def test_store_dismiss_pending_need_input_is_fenced_by_ownership_only(trip
 
     with pytest.raises(ConversationNotFound):
         await store.dismiss_pending_need_input("other-owner", cid)
+
+
+@pytest.mark.asyncio
+async def test_store_rollback_deletes_turn_rows_artifacts_pending_and_restores_pointer(trip_pool):
+    from src.agent.store import MySQLConversationStore
+    from src.plugin_host.outcome import Artifact
+
+    store = MySQLConversationStore(trip_pool)
+    owner = "rollback-store-owner"
+    turn1 = await store.begin_turn(owner, None, "第一轮")
+    cid = turn1.conversation_id
+    topic1 = await store.create_topic(
+        owner, cid, turn_index=1, title="北京旅行", destination="北京",
+    )
+    await store.record_turn_intent(
+        owner, cid, 1,
+        topic_id=topic1["topic_id"], trip_id=topic1["trip_id"],
+        intent={"kind": "new", "rewritten": "第一轮"},
+    )
+    await store.finish_turn(
+        owner, cid, 1,
+        [{"role": "assistant", "content": "第一轮回答", "tool_calls": None}],
+        topic_id=topic1["topic_id"], trip_id=topic1["trip_id"],
+    )
+    artifact1_id = f"rollback-artifact-1-{owner}"
+    await store.save_artifact(
+        owner, cid, 1, "call-1",
+        Artifact(
+            id=artifact1_id, renderer="markdown", title="第一轮卡片",
+            data={"text": "第一轮"}, provenance={"plugin": "demo"},
+        ),
+    )
+
+    turn2 = await store.begin_turn(owner, cid, "第二轮")
+    assert turn2.turn_index == 2
+    topic2 = await store.create_topic(
+        owner, cid, turn_index=2, title="上海旅行", destination="上海",
+    )
+    await store.record_turn_intent(
+        owner, cid, 2,
+        topic_id=topic2["topic_id"], trip_id=topic2["trip_id"],
+        intent={"kind": "switch", "rewritten": "第二轮"},
+    )
+    await store.finish_turn(
+        owner, cid, 2,
+        [{"role": "assistant", "content": "第二轮回答", "tool_calls": None}],
+        topic_id=topic2["topic_id"], trip_id=topic2["trip_id"],
+    )
+    artifact2_id = f"rollback-artifact-2-{owner}"
+    await store.save_artifact(
+        owner, cid, 2, "call-2",
+        Artifact(
+            id=artifact2_id, renderer="markdown", title="第二轮卡片",
+            data={"text": "第二轮"}, provenance={"plugin": "demo"},
+        ),
+    )
+    await store.set_pending_need_input(owner, cid, {
+        "slot": "start_date", "question": "哪天出发？", "options": [],
+    }, turn_index=2)
+    await store.set_route_draft(owner, cid, {"pending": "start_date"}, turn_index=2)
+    task = await store.create_task(
+        owner, cid, origin_turn_index=2, origin_text="第二轮",
+    )
+
+    before = await store.get_conversation(owner, cid)
+    doomed_ids = [
+        str(row["id"]) for row in before["messages"] if row["turn_index"] == 2
+    ]
+    assert len(doomed_ids) >= 2
+
+    await store.rollback_turn(owner, cid, 2)
+
+    after = await store.get_conversation(owner, cid)
+    assert [row["content"] for row in after["messages"] if row["role"] == "user"] == [
+        "第一轮",
+    ]
+    assert all(row["turn_index"] == 1 for row in after["messages"])
+    assert [artifact["id"] for artifact in after["artifacts"]] == [artifact1_id]
+    assert after["pending_need_input"] is None
+    assert after["pending_confirm"] is None
+    assert after["paused_task"] is None
+    assert await store.get_route_draft(owner, cid) is None
+    assert [topic["topic_id"] for topic in after["topics"]] == [topic1["topic_id"]]
+
+    async with trip_pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT current_topic_id, current_trip_id, fence_turn "
+                "FROM conversations WHERE id=%s AND user_id=%s",
+                (cid, owner),
+            )
+            row = await cur.fetchone()
+            assert row["current_topic_id"] == topic1["topic_id"]
+            assert row["current_trip_id"] == topic1["trip_id"]
+            assert int(row["fence_turn"]) == 1
+
+            await cur.execute(
+                "SELECT archived_at FROM trips WHERE trip_id=%s AND user_id=%s",
+                (topic2["trip_id"], owner),
+            )
+            removed_trip = await cur.fetchone()
+            assert removed_trip is not None and removed_trip["archived_at"] is not None
+
+            await cur.execute(
+                "SELECT COUNT(*) AS c FROM agent_tasks WHERE task_id=%s",
+                (task["task_id"],),
+            )
+            assert int((await cur.fetchone())["c"]) == 0
+
+            placeholders = ",".join(["%s"] * len(doomed_ids))
+            await cur.execute(
+                f"SELECT COUNT(*) AS c FROM outbox WHERE aggregate='conv_messages' "
+                f"AND op='delete' AND aggregate_id IN ({placeholders})",
+                tuple(doomed_ids),
+            )
+            assert int((await cur.fetchone())["c"]) == len(doomed_ids)
+            await cur.execute(
+                "SELECT COUNT(*) AS c FROM outbox WHERE aggregate='conv_topics' "
+                "AND op='delete' AND aggregate_id=%s",
+                (topic2["topic_id"],),
+            )
+            assert int((await cur.fetchone())["c"]) == 1
+        await conn.commit()

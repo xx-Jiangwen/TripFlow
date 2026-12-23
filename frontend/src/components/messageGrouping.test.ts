@@ -45,7 +45,7 @@ function toolStep(
 describe('assistant tool grouping', () => {
   it('groups one answer and its tools into one assistant block and keeps notices separate', () => {
     const feed: ChatItem[] = [
-      { id: 'u1', kind: 'user', text: '查航班' },
+      { id: 'u1', kind: 'user', text: '查航班', turnIndex: 4 },
       { id: 'a1', kind: 'assistant', text: '最终答案' },
       { id: 't1', kind: 'tool', step: toolStep('flight', 'OK', 12400) },
       { id: 'n1', kind: 'notice', text: '已停止', tone: 'neutral' },
@@ -66,6 +66,7 @@ describe('assistant tool grouping', () => {
       expect(first.text).toBe('最终答案')
       expect(first.tools.map((step) => step.callId)).toEqual(['flight'])
       expect(first.retryText).toBe('查航班')
+      expect(first.retryTurnIndex).toBe(4)
     }
     const trailing = display[3]
     expect(trailing.kind).toBe('assistant')
@@ -179,7 +180,12 @@ describe('assistant tool grouping', () => {
 
     expect(root.querySelectorAll('.assistant-message')).toHaveLength(1)
     expect(root.querySelector('.assistant-message .thinking')).toBeTruthy()
-    expect(root.querySelector('.assistant-message header .thinking')).toBeTruthy()
+    expect(root.querySelector('.assistant-message header .thinking')).toBeNull()
+    const body = root.querySelector('.assistant-body')!
+    const ordered = Array.from(body.children)
+    expect(ordered[0].tagName).toBe('HEADER')
+    expect(ordered[1].className).toContain('thinking')
+    expect(ordered[1].className).toContain('body-thinking')
     expect(root.querySelector('.assistant-message .markdown-card')).toBeNull()
     expect(root.querySelector('.messages-inner > .thinking')).toBeNull()
   })

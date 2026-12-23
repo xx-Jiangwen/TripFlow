@@ -437,6 +437,11 @@ class RenameConversationRequest(BaseModel):
         return self
 
 
+class RollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    turn_index: int = Field(ge=1, le=1_000_000)
+
+
 def require_csrf(request: Request) -> None:
     from src.auth.router import _csrf
 
@@ -613,10 +618,14 @@ def _pumped_stream(
     return response()
 
 
-def _terminal_stream(session_id: str | None, reason: str) -> Any:
+def _terminal_stream(session_id: str | None, reason: str,
+                      turn_index: int | None = None) -> Any:
     async def source():
         if session_id:
-            yield ev.sse(ev.SESSION, {"session_id": session_id})
+            payload: dict[str, Any] = {"session_id": session_id}
+            if turn_index is not None:
+                payload["turn_index"] = turn_index
+            yield ev.sse(ev.SESSION, payload)
         yield ev.sse(ev.DONE, {"reason": reason})
 
     return source()
@@ -927,6 +936,24 @@ async def dismiss_pending_need_input(
         had_draft = await getter(principal, conversation_id) is not None
         await clearer(principal, conversation_id)
     return {"cleared": cleared or had_draft}
+
+
+@router.post(
+    "/conversations/{conversation_id}/rollback",
+    dependencies=[Depends(require_csrf)],
+)
+async def rollback_conversation(
+    conversation_id: str,
+    payload: RollbackRequest,
+    principal: Annotated[str, Depends(get_principal)],
+    store: Annotated[MySQLConversationStore, Depends(get_conversation_store)],
+):
+    """Delete one user turn and everything after it, then return the detail."""
+    active = TURN_REGISTRY.get(conversation_id)
+    if active is not None:
+        raise TurnInProgress("该对话已有一轮正在执行")
+    await store.rollback_turn(principal, conversation_id, payload.turn_index)
+    return _conversation_payload(await store.get_conversation(principal, conversation_id))
 
 
 @router.patch("/conversations/{conversation_id}", dependencies=[Depends(require_csrf)])
@@ -1296,7 +1323,7 @@ async def agent_chat(
                 recorder = TurnRecorder()
                 recorder.assistant(reply_message)
                 try:
-                    yield ev.sse(ev.SESSION, {"session_id": cid})
+                    yield ev.sse(ev.SESSION, {"session_id": cid, "turn_index": tix})
                     yield ev.sse(ev.ARTIFACT, updated_artifact_event)
                     trace.mark_first_token()
                     yield ev.sse(ev.TEXT_DELTA, {"agent": "host", "delta": reply_message})
@@ -1372,7 +1399,7 @@ async def agent_chat(
                 message = f"已锁定「{locked['name']}」。"
                 recorder.assistant(message)
                 try:
-                    yield ev.sse(ev.SESSION, {"session_id": cid})
+                    yield ev.sse(ev.SESSION, {"session_id": cid, "turn_index": tix})
                     trace.mark_first_token()
                     yield ev.sse(ev.TEXT_DELTA, {"agent": "host", "delta": message})
                     await finish(
@@ -1511,7 +1538,7 @@ async def agent_chat(
                                 )
 
                         try:
-                            yield ev.sse(ev.SESSION, {"session_id": cid})
+                            yield ev.sse(ev.SESSION, {"session_id": cid, "turn_index": tix})
                             trace.mark_first_token()
                             yield ev.sse(
                                 ev.TEXT_DELTA,
@@ -1653,7 +1680,7 @@ async def agent_chat(
                             await _persist_turn_trace(trace, trace_store)
                             return StreamingResponse(
                                 _traced_stream(
-                                    _terminal_stream(cid, terminal), trace,
+                                    _terminal_stream(cid, terminal, tix), trace,
                                 ),
                                 media_type="text/event-stream",
                                 headers={
@@ -1709,7 +1736,7 @@ async def agent_chat(
             trace.set_outcome(_cancel_trace_outcome(active.reason))
             await _persist_turn_trace(trace, trace_store)
             return StreamingResponse(
-                _traced_stream(_terminal_stream(cid, terminal), trace),
+                _traced_stream(_terminal_stream(cid, terminal, tix), trace),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )
@@ -2026,7 +2053,7 @@ async def agent_chat(
                 persisted = False
                 persist_attempted = False
                 try:
-                    yield ev.sse(ev.SESSION, {"session_id": cid})
+                    yield ev.sse(ev.SESSION, {"session_id": cid, "turn_index": tix})
                     yield ev.sse(ev.INTENT, resolution.event())
                     yield ev.sse(ev.NEED_INPUT, ev.normalize_need_input({
                         "question": ambiguity.question if ambiguity else "请选择",
@@ -2090,7 +2117,7 @@ async def agent_chat(
                 trace_saved = True
 
             try:
-                yield ev.sse(ev.SESSION, {"session_id": cid})
+                yield ev.sse(ev.SESSION, {"session_id": cid, "turn_index": tix})
                 if resolution is not None:
                     yield ev.sse(ev.INTENT, resolution.event())
                 if confirm_resume is not None:

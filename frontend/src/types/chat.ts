@@ -80,7 +80,7 @@ export interface IntentTrace {
 export type NeedInputType = 'text' | 'date' | 'date_range' | 'party'
 
 export type ChatItem =
-  | { id: string; kind: 'user'; text: string; intent?: IntentTrace | null; createdAt?: string }
+  | { id: string; kind: 'user'; text: string; intent?: IntentTrace | null; createdAt?: string; turnIndex?: number }
   | { id: string; kind: 'assistant'; text: string; agent?: string; createdAt?: string }
   | { id: string; kind: 'intent'; text: string }
   | { id: string; kind: 'tool'; step: ToolStep }

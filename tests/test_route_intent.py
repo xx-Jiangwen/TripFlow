@@ -108,6 +108,18 @@ def test_single_date_in_first_request_is_still_the_start_date():
     assert "days_total" not in parsed
 
 
+def test_yearless_pair_keeps_departure_and_return_in_the_same_year():
+    parsed = parse_request(
+        "帮我规划一趟旅行，成都出发，想去北京 上海 广州，12月21号出发，12月30号回来",
+        date(2026, 12, 23),
+    )
+
+    assert parsed["start_date"] == date(2027, 12, 21)
+    assert parsed["end_date"] == date(2027, 12, 30)
+    assert parsed["days_total"] == 10
+    assert "date_error" not in parsed
+
+
 @pytest.mark.parametrize(
     "keyword",
     [

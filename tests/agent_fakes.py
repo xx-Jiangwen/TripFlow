@@ -243,6 +243,65 @@ class MemoryStore:
             self.rows.append({"conversation_id": conversation_id, "user_id": user_id, "turn_index": turn_index,
                               "seq": seq, **copy.deepcopy(row)})
 
+    async def get_conversation(self, user_id, conversation_id):
+        if self.conversations.get(conversation_id) != user_id:
+            raise NotFound("会话不存在")
+        rows = [
+            copy.deepcopy(row) for row in self.rows
+            if row.get("conversation_id") == conversation_id
+            and row.get("user_id") == user_id
+        ]
+        for index, row in enumerate(rows, start=1):
+            row.setdefault("id", index)
+            row.setdefault("intent", None)
+            row.setdefault("summary", None)
+            row.setdefault("topic_id", None)
+            row.setdefault("trip_id", None)
+            row.setdefault("created_at", None)
+        artifacts = [
+            copy.deepcopy(artifact) for artifact in self.artifacts
+            if artifact.get("conversation_id") == conversation_id
+            and artifact.get("user_id") == user_id
+        ]
+        for artifact in artifacts:
+            artifact.setdefault("created_at", None)
+        return {
+            "id": conversation_id,
+            "title": "对话",
+            "created_at": None,
+            "updated_at": None,
+            "messages": rows,
+            "artifacts": artifacts,
+            "topics": [],
+            "locks": [],
+            "pending_need_input": copy.deepcopy(self.pending_need_input.get(conversation_id)),
+            "pending_confirm": copy.deepcopy(self.pending_confirm.get(conversation_id)),
+            "paused_task": None,
+        }
+
+    async def rollback_turn(self, user_id, conversation_id, turn_index):
+        if self.conversations.get(conversation_id) != user_id:
+            raise NotFound("会话不存在")
+        self.rows = [
+            row for row in self.rows
+            if not (
+                row.get("conversation_id") == conversation_id
+                and row.get("user_id") == user_id
+                and int(row.get("turn_index") or 0) >= turn_index
+            )
+        ]
+        self.artifacts = [
+            artifact for artifact in self.artifacts
+            if not (
+                artifact.get("conversation_id") == conversation_id
+                and artifact.get("user_id") == user_id
+                and int(artifact.get("turn_index") or 0) >= turn_index
+            )
+        ]
+        self.pending_confirm.pop(conversation_id, None)
+        self.pending_need_input.pop(conversation_id, None)
+        self.route_drafts.pop(conversation_id, None)
+
 
 def parse_sse(text: str) -> list[tuple[str, dict]]:
     out = []

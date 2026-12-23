@@ -180,9 +180,24 @@ export function reduceChatEvent(
     next = { ...next, feed: [...next.feed, item] }
   }
   switch (event) {
-    case 'session':
+    case 'session': {
       next.sessionId = String(data.session_id || state.sessionId || '') || null
+      const turnIndex = typeof data.turn_index === 'number' && Number.isFinite(data.turn_index)
+        ? data.turn_index
+        : undefined
+      if (turnIndex !== undefined) {
+        const feed = [...state.feed]
+        for (let index = feed.length - 1; index >= 0; index -= 1) {
+          const item = feed[index]
+          if (item.kind === 'user') {
+            feed[index] = { ...item, turnIndex }
+            next = { ...next, feed }
+            break
+          }
+        }
+      }
       break
+    }
     case 'intent':
       if (data.switched) {
         const title = String(data.topic_title || data.topic_id || '新话题')
@@ -551,6 +566,7 @@ export function hydrateConversation(detail: ConversationDetail): ChatState {
         text: message.text,
         intent: message.intent || null,
         createdAt: message.created_at || undefined,
+        turnIndex: message.turn_index,
       })
       if (message.intent?.switched && message.intent.topic_title) {
         feed.push({

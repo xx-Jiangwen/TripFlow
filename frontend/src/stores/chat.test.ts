@@ -63,6 +63,17 @@ describe('stream state reducer', () => {
     expect(state.feed.some((item) => item.kind === 'notice' && item.text.includes('时间上限'))).toBe(true)
   })
 
+  it('stores the server turn index on the optimistic user message', () => {
+    let state = beginUserTurn(emptyChatState(), '第一问', null)
+    state = apply(state, 'session', { session_id: 'c1', turn_index: 3 })
+    const user = state.feed.find((item) => item.kind === 'user')
+    expect(user?.kind === 'user' && user.turnIndex).toBe(3)
+    state = beginUserTurn(state, '第二问', 'c1')
+    state = apply(state, 'session', { session_id: 'c1', turn_index: 4 })
+    const users = state.feed.filter((item) => item.kind === 'user')
+    expect(users.map((item) => (item.kind === 'user' ? item.turnIndex : null))).toEqual([3, 4])
+  })
+
   it('makes error, stop, and max-step completion visible', () => {
     let state = beginUserTurn(emptyChatState(), 'hello', 'c1')
     state = apply(state, 'error', { code: 'session_store_unavailable', message: 'raw' })
@@ -442,6 +453,8 @@ describe('conversation hydration', () => {
       pending_need_input: { question: '哪天出发？', options: ['周六'], slot: 'date' },
     })
     expect(state.sessionId).toBe('c1')
+    const user = state.feed.find((item) => item.kind === 'user')
+    expect(user?.kind === 'user' && user.turnIndex).toBe(1)
     expect(state.feed.some((item) => item.kind === 'intent')).toBe(true)
     const tool = state.feed.find((item) => item.kind === 'tool' && item.step.artifact)
     expect(tool?.kind === 'tool' && tool.step.artifact?.data.pois).toHaveLength(1)
