@@ -10,7 +10,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from src.models import Itinerary
+from src.models import Itinerary, PlanItem
 
 from .route_plan import RouteDraft
 
@@ -95,39 +95,270 @@ def hotel_stays(plan: RouteItineraryPlan) -> list[HotelStay]:
     return stays
 
 
+def _field(value: Any, name: str, default: Any = None) -> Any:
+    if isinstance(value, Mapping):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+
 def itinerary_anchor_keywords(itinerary: Any) -> dict[str, str]:
     """Pick one deterministic landmark keyword per city from the itinerary.
 
     Prefers the first poi item's name on the city's first day; falls back to
     the first non-transport/meal/stay item when no poi exists.
     """
+    if isinstance(itinerary, Mapping) and isinstance(itinerary.get("days"), list):
+        days = itinerary.get("days") or []
+    else:
+        days = getattr(itinerary, "days", None) or []
     anchors: dict[str, str] = {}
-    days = getattr(itinerary, "days", None) or []
     for day in days:
-        city = _normalize_city(getattr(day, "city", None))
+        city = _normalize_city(_field(day, "city"))
         if not city or city in anchors:
             continue
-        items = getattr(day, "items", None) or []
+        items = _field(day, "items") or []
         keyword = ""
         for item in items:
-            if str(getattr(item, "type", "") or "").strip().lower() != "poi":
+            if str(_field(item, "type", "") or "").strip().lower() != "poi":
                 continue
-            name = str(getattr(item, "name", "") or "").strip()
+            name = str(_field(item, "name", "") or "").strip()
             if name:
                 keyword = name
                 break
         if not keyword:
             for item in items:
-                item_type = str(getattr(item, "type", "") or "").strip().lower()
+                item_type = str(_field(item, "type", "") or "").strip().lower()
                 if item_type in {"transport", "meal", "stay"}:
                     continue
-                name = str(getattr(item, "name", "") or "").strip()
+                name = str(_field(item, "name", "") or "").strip()
                 if name:
                     keyword = name
                     break
         if keyword:
             anchors[city] = keyword[:40]
     return anchors
+
+
+def itinerary_hotel_stays(
+    itinerary: Any,
+    *,
+    return_to_origin: bool = True,
+) -> list[HotelStay]:
+    """Derive hotel nights from an itinerary artifact's daily city/date rows."""
+    raw_days = (
+        itinerary.get("days") if isinstance(itinerary, Mapping)
+        else getattr(itinerary, "days", None)
+    ) or []
+    blocks: list[list[tuple[str, date]]] = []
+    for day in raw_days:
+        city = _normalize_city(_field(day, "city"))
+        parsed = _parse_date(_field(day, "date"))
+        if not city or parsed is None:
+            continue
+        if blocks and blocks[-1][0][0] == city:
+            blocks[-1].append((city, parsed))
+        else:
+            blocks.append([(city, parsed)])
+    stays: list[HotelStay] = []
+    for index, block in enumerate(blocks):
+        city = block[0][0]
+        checkin = block[0][1]
+        if index < len(blocks) - 1:
+            checkout = blocks[index + 1][0][1]
+        elif return_to_origin:
+            checkout = block[-1][1]
+        else:
+            checkout = block[-1][1] + timedelta(days=1)
+        nights = (checkout - checkin).days
+        if nights <= 0:
+            continue
+        stays.append(HotelStay(
+            city=city,
+            checkin=checkin.isoformat(),
+            checkout=checkout.isoformat(),
+            nights=nights,
+        ))
+    return stays
+
+
+def _hotel_link_value(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text.lower().startswith(("http://", "https://")):
+        return ""
+    return text
+
+
+def compose_final_itinerary(
+    draft: Any,
+    *,
+    selected_hotels: list[Mapping[str, Any]],
+    flights: list[Mapping[str, Any]],
+) -> tuple[Itinerary, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build the final itinerary from draft attractions + chosen hotels + flights."""
+    payload = draft.model_dump() if hasattr(draft, "model_dump") else draft
+    final = Itinerary.model_validate(payload)
+    final = Itinerary.model_validate(final.model_dump())
+    days = final.days
+
+    def day_for(date_value: str, city_value: str) -> Any | None:
+        if date_value:
+            for day in days:
+                if str(day.date or "") == date_value:
+                    return day
+        if city_value:
+            lowered = _normalize_city(city_value)
+            for day in days:
+                if _normalize_city(day.city) == lowered:
+                    return day
+        return None
+
+    final_flights: list[dict[str, Any]] = []
+    flight_cost = 0.0
+    for raw in flights or []:
+        if not isinstance(raw, Mapping):
+            continue
+        status = str(raw.get("status") or "").strip().lower()
+        if status and status != "ok":
+            continue
+        origin = str(raw.get("origin") or "").strip()
+        dest = str(raw.get("dest") or "").strip()
+        if not origin or not dest:
+            continue
+        date_value = str(raw.get("date") or "")
+        mode = str(raw.get("mode") or "flight")
+        carrier = str(raw.get("carrier") or ("火车" if mode == "train" else "航班"))
+        dep_time = str(raw.get("dep_time") or "")
+        arr_time = str(raw.get("arr_time") or "")
+        dep_place = str(raw.get("dep_place") or "")
+        arr_place = str(raw.get("arr_place") or "")
+        duration_min = raw.get("duration_min")
+        price = raw.get("price_cny")
+        link = _hotel_link_value(raw.get("url") or raw.get("link"))
+        row = {
+            "airline": carrier,
+            "depart": dep_time,
+            "arrive": arr_time,
+            "duration_min": duration_min,
+            "price_cny": price,
+            "origin": origin,
+            "dest": dest,
+            "date": date_value,
+            "link": link,
+            "fromCity": origin,
+            "toCity": dest,
+        }
+        final_flights.append(row)
+        day = day_for(date_value, dest) or day_for(date_value, origin) or (days[0] if days else None)
+        if day is not None:
+            schedule = (
+                f"{dep_time} {dep_place}".strip()
+                + " → "
+                + f"{arr_time} {arr_place}".strip()
+            ).strip(" →")
+            description = f"{date_value} {schedule}".strip()
+            if isinstance(price, (int, float)) and not isinstance(price, bool):
+                description = f"{description}，¥{price:g}".strip("，")
+            try:
+                cost = float(price) if isinstance(price, (int, float)) and not isinstance(price, bool) else 0.0
+                duration = int(duration_min) if isinstance(duration_min, (int, float)) and not isinstance(duration_min, bool) else None
+            except (TypeError, ValueError):
+                cost, duration = 0.0, None
+            flight_cost += cost
+            item = PlanItem(
+                type="transport",
+                name=f"{carrier} {origin}→{dest}",
+                time=dep_time or None,
+                duration_min=duration,
+                cost=cost,
+                source="confirmed:flight",
+                description=description or None,
+            )
+            if day.city and _normalize_city(day.city) == _normalize_city(origin):
+                day.items.append(item)
+            else:
+                day.items.insert(0, item)
+
+    final_hotels: list[dict[str, Any]] = []
+    hotel_cost = 0.0
+    for raw in selected_hotels or []:
+        if not isinstance(raw, Mapping):
+            continue
+        city = str(raw.get("city") or "").strip()
+        checkin = str(raw.get("checkin") or "").strip()
+        checkout = str(raw.get("checkout") or "").strip()
+        nights = raw.get("nights")
+        if type(nights) is not int:
+            try:
+                nights = (date.fromisoformat(checkout) - date.fromisoformat(checkin)).days
+            except ValueError:
+                nights = 0
+        if nights <= 0:
+            continue
+        hotel_value = raw.get("hotel")
+        hotel = dict(hotel_value) if isinstance(hotel_value, Mapping) else {
+            key: value for key, value in raw.items()
+            if key not in {"city", "checkin", "checkout", "nights", "stayKey", "stay_key", "anchor", "hotel"}
+        }
+        name = str(hotel.get("name") or "").strip()
+        if not name:
+            continue
+        stay_key = str(raw.get("stayKey") or raw.get("stay_key") or f"{city}|{checkin}|{checkout}")
+        price = hotel.get("price_cny_per_night")
+        total = (
+            float(price) * nights
+            if isinstance(price, (int, float)) and not isinstance(price, bool) and nights
+            else None
+        )
+        if total is not None:
+            hotel_cost += total
+        row = {
+            **hotel,
+            "name": name,
+            "city": city,
+            "checkin": checkin,
+            "checkout": checkout,
+            "nights": nights,
+            "stayKey": stay_key,
+        }
+        if raw.get("anchor"):
+            row["anchor"] = str(raw.get("anchor"))
+        if total is not None:
+            row["total_cny"] = int(total) if float(total).is_integer() else total
+        final_hotels.append(row)
+
+        day = None
+        for candidate in days:
+            if _normalize_city(candidate.city) != _normalize_city(city):
+                continue
+            day = candidate
+            if str(candidate.date or "") == checkin:
+                break
+        if day is not None:
+            description_parts = [f"{checkin} 入住，{checkout} 退房，共 {nights} 晚"]
+            area = str(hotel.get("area") or "").strip()
+            if area:
+                description_parts.append(f"区域：{area}")
+            description = " · ".join(description_parts)
+            cost = float(total) if total is not None else 0.0
+            day.items.append(PlanItem(
+                type="stay",
+                name=name,
+                time="入住",
+                cost=cost,
+                source="confirmed:hotel",
+                description=description,
+            ))
+
+    title = final.title.rstrip()
+    if "最终版" not in title:
+        final.title = f"{title} · 最终版"
+    if flight_cost or hotel_cost:
+        final.total_cost_estimate = round(
+            float(final.total_cost_estimate or 0) + flight_cost + hotel_cost, 2,
+        )
+    return final, final_hotels, final_flights
 
 
 def _normalize_city(value: Any) -> str:

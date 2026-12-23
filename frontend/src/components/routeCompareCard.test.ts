@@ -159,7 +159,7 @@ function completeData(): any {
     generated_at: '2026-12-21T15:30:00+08:00',
     notes: [
       '交通价格为参考价，实时变动，以预订链接页为准。',
-      '住宿将在确认路线并生成行程后，按行程景点位置单独查询推荐。',
+      '确认路线后先生成景点分配，再按景点位置推荐住宿并生成最终行程。',
     ],
   }
 }
@@ -190,14 +190,15 @@ describe('route compare card', () => {
     expect(text).toContain('¥760')
     expect(text).not.toContain('酒店')
     expect(text).not.toContain('住宿明细')
-    expect(text).toContain('北京三日路线笔记')
-    expect(text).toContain('旅行作者甲')
-    expect(text).toContain('暂无采集攻略')
-    expect(text).toContain('住宿将在确认路线并生成行程后，按行程景点位置单独查询推荐。')
+    expect(text).not.toContain('城市攻略线索')
+    expect(text).not.toContain('北京三日路线笔记')
+    expect(text).not.toContain('旅行作者甲')
+    expect(text).not.toContain('暂无采集攻略')
+    expect(text).toContain('确认路线后先生成景点分配，再按景点位置推荐住宿并生成最终行程。')
     expect(root.querySelector('.fetched-at time')?.textContent).toMatch(/\d{2}:\d{2}/)
 
     const links = [...root.querySelectorAll<HTMLAnchorElement>('.route-compare a[href]')]
-    expect(links.length).toBeGreaterThanOrEqual(6)
+    expect(links.length).toBeGreaterThanOrEqual(4)
     for (const link of links) {
       expect(link.target).toBe('_blank')
       expect(link.rel).toBe('noopener noreferrer')
@@ -338,8 +339,8 @@ describe('route compare card', () => {
     expect(text).toContain('交通报价待补全')
     expect(text).toContain('交通明细暂缺')
     expect(text).not.toContain('住宿明细')
-    expect(text).toContain('城市未注明')
-    expect(text).toContain('暂无采集攻略')
+    expect(text).not.toContain('城市攻略线索')
+    expect(text).not.toContain('暂无采集攻略')
     expect(text).toContain('交通价格为参考价，实时变动，以预订链接页为准。')
     expect(text).toContain('抓取时间')
     expect(text).toContain('未注明')
@@ -367,9 +368,6 @@ describe('route compare card', () => {
     route.partial_cny = null
     route.missing = []
     Object.assign(route.legs[0], { status: 'pending', price_cny: null, message: '查询中' })
-    data.guides[0].status = 'pending'
-    data.guides[0].notes = []
-    data.guides[1].status = 'pending'
 
     const root = mountArtifact(data)
     const text = root.textContent || ''
@@ -389,9 +387,8 @@ describe('route compare card', () => {
     expect(text).not.toContain('查询中')
     expect(text).not.toContain('待补全')
     expect(text).not.toContain('查询失败')
-    expect(root.querySelector('.guide-card.placeholder')).toBeTruthy()
-    expect(root.querySelector('.guide-card.placeholder .skeleton-bar')).toBeTruthy()
-    expect(text).not.toContain('攻略查询中')
+    expect(root.querySelector('.guide-card')).toBeNull()
+    expect(text).not.toContain('攻略')
   })
 
   it('withholds ranking labels while another route is still pending', () => {

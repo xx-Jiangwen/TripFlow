@@ -51,7 +51,11 @@ from src.trips.router import get_principal
 from . import events as ev
 from .actions import save_itinerary_artifact
 from .loop import AgentConfig, AgentRunner, build_system_prompt
-from .route_itinerary import resolve_plan
+from .route_itinerary import (
+    itinerary_anchor_keywords,
+    itinerary_hotel_stays,
+    resolve_plan,
+)
 from .route_plan import RouteDraft, reprice_route_artifact
 from .intent import TurnIntent
 from .provenance import constraints_fingerprint
@@ -191,6 +195,23 @@ class RouteChoiceAction(BaseModel):
     route_index: int = Field(ge=0, le=20)
 
 
+class AttractionConfirmAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    artifact_id: str = Field(min_length=1, max_length=128)
+
+
+class HotelSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    stay_key: str = Field(min_length=1, max_length=200)
+    hotel_index: int = Field(ge=0, le=1000)
+
+
+class HotelChoiceAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    artifact_id: str = Field(min_length=1, max_length=128)
+    selections: list[HotelSelection] = Field(default_factory=list, max_length=16)
+
+
 class ArtifactRendererMismatch(TripError):
     code = "artifact_renderer_mismatch"
     http_status = 409
@@ -203,6 +224,16 @@ class PartyUpdateInvalid(TripError):
 
 class RouteChoiceInvalid(TripError):
     code = "route_choice_invalid"
+    http_status = 422
+
+
+class AttractionConfirmInvalid(TripError):
+    code = "attraction_confirm_invalid"
+    http_status = 422
+
+
+class HotelChoiceInvalid(TripError):
+    code = "hotel_choice_invalid"
     http_status = 422
 
 
@@ -332,16 +363,16 @@ def _prepare_route_choice(
         raise RouteChoiceInvalid(
             "所选路线方案无法生成行程：" + "；".join(errors or ["约束不完整"]),
         )
-    message = f"选择方案：{'→'.join(order)}，生成逐日行程"
+    message = f"选择方案：{'→'.join(order)}，生成景点分配"
     city_days = "、".join(f"{city} {days_by_city[city]} 天" for city in order)
     request_text = (
-        f"按已确认路线生成逐日行程：{'→'.join(order)}，"
+        f"按已确认路线生成景点分配：{'→'.join(order)}，"
         f"{start.isoformat()} 至 {end}，共 {raw_total} 天"
         f"（每城天数 {city_days}），{travelers} 人。"
     )
     call = {
         "id": f"host_route_choice_{uuid.uuid4().hex[:12]}",
-        "name": "delegate_trip_planner",
+        "name": "delegate_attraction_planner",
         "arguments": json.dumps(
             {"request": request_text, "constraints": constraints},
             ensure_ascii=False,
@@ -358,6 +389,252 @@ def _prepare_route_choice(
     }
 
 
+def _clean_city(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    city = value.strip()
+    if city.endswith("市"):
+        city = city[:-1].strip()
+    return city
+
+
+def _valid_stay(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    city = _clean_city(raw.get("city"))
+    checkin = raw.get("checkin")
+    checkout = raw.get("checkout")
+    nights = raw.get("nights")
+    if not city or not isinstance(checkin, str) or not isinstance(checkout, str):
+        return None
+    if type(nights) is not int:
+        try:
+            nights = (date.fromisoformat(checkout) - date.fromisoformat(checkin)).days
+        except ValueError:
+            return None
+    if nights <= 0:
+        return None
+    return {
+        "city": city,
+        "checkin": checkin,
+        "checkout": checkout,
+        "nights": nights,
+    }
+
+
+def _prepare_attraction_confirm(artifact: dict[str, Any]) -> dict[str, Any]:
+    provenance = artifact.get("provenance")
+    if not isinstance(provenance, dict):
+        provenance = {}
+    if provenance.get("stage") != "attraction":
+        raise AttractionConfirmInvalid("该行程卡片不是待确认的景点分配")
+    data = artifact.get("data")
+    if not isinstance(data, dict):
+        raise AttractionConfirmInvalid("景点分配卡片数据不完整")
+    stays: list[dict[str, Any]] = []
+    raw_stays = provenance.get("stays")
+    if isinstance(raw_stays, list):
+        for raw in raw_stays:
+            cleaned = _valid_stay(raw)
+            if cleaned is not None:
+                stays.append(cleaned)
+    if not stays:
+        fallback_return = provenance.get("return_to_origin", True)
+        derived = itinerary_hotel_stays(
+            data,
+            return_to_origin=fallback_return if isinstance(fallback_return, bool) else True,
+        )
+        stays = [{
+            "city": stay.city,
+            "checkin": stay.checkin,
+            "checkout": stay.checkout,
+            "nights": stay.nights,
+        } for stay in derived]
+    if not stays:
+        raise AttractionConfirmInvalid("景点分配中没有可推荐酒店的住宿日期")
+    raw_anchors = provenance.get("anchors")
+    anchors: dict[str, str] = {}
+    if isinstance(raw_anchors, dict):
+        for city, keyword in raw_anchors.items():
+            city_clean = _clean_city(city)
+            if city_clean and isinstance(keyword, str) and keyword.strip():
+                anchors[city_clean] = keyword.strip()[:40]
+    if not anchors:
+        anchors = itinerary_anchor_keywords(data)
+    constraints: dict[str, Any] = {
+        "itinerary_artifact_id": artifact.get("id"),
+        "stays": stays,
+        "anchors": anchors,
+    }
+    route_artifact_id = provenance.get("route_artifact_id")
+    if isinstance(route_artifact_id, str) and route_artifact_id.strip():
+        constraints["route_artifact_id"] = route_artifact_id.strip()
+    route_index = provenance.get("route_index")
+    if isinstance(route_index, int) and not isinstance(route_index, bool):
+        constraints["route_index"] = route_index
+    city_days = "、".join(f"{stay['city']} {stay['nights']} 晚" for stay in stays)
+    call = {
+        "id": f"host_attraction_confirm_{uuid.uuid4().hex[:12]}",
+        "name": "delegate_hotel_planner",
+        "arguments": json.dumps(
+            {
+                "request": f"按已确认景点分配推荐酒店：{city_days}",
+                "constraints": constraints,
+            },
+            ensure_ascii=False,
+        ),
+    }
+    return {
+        "message": "确认景点分配，推荐酒店",
+        "call": call,
+        "constraints": constraints,
+    }
+
+
+def _selection_field(value: Any, name: str) -> Any:
+    if isinstance(value, dict):
+        return value.get(name)
+    return getattr(value, name, None)
+
+
+def _resolve_hotel_choice(
+    data: Any,
+    selections: list[Any],
+) -> list[dict[str, Any]]:
+    if not isinstance(data, dict):
+        raise HotelChoiceInvalid("酒店选择卡片数据不完整")
+    raw_stays = data.get("stays")
+    if not isinstance(raw_stays, list) or not raw_stays:
+        raise HotelChoiceInvalid("酒店选择卡片缺少住宿分组")
+    grouped: dict[str, dict[str, Any]] = {}
+    for raw in raw_stays:
+        if not isinstance(raw, dict):
+            continue
+        city = _clean_city(raw.get("city"))
+        checkin = str(raw.get("checkin") or "").strip()
+        checkout = str(raw.get("checkout") or "").strip()
+        if not city or not checkin or not checkout:
+            raise HotelChoiceInvalid("酒店选择卡片的住宿日期不完整")
+        key = str(
+            raw.get("stayKey") or raw.get("stay_key") or f"{city}|{checkin}|{checkout}"
+        ).strip()
+        if key in grouped:
+            raise HotelChoiceInvalid("酒店选择卡片存在重复的住宿分组")
+        hotels = [
+            hotel for hotel in (raw.get("hotels") or [])
+            if isinstance(hotel, dict)
+        ]
+        nights = raw.get("nights")
+        if type(nights) is not int:
+            try:
+                nights = (date.fromisoformat(checkout) - date.fromisoformat(checkin)).days
+            except ValueError:
+                raise HotelChoiceInvalid("酒店选择卡片的住宿日期格式不正确") from None
+        if nights <= 0:
+            raise HotelChoiceInvalid("酒店选择卡片的住宿晚数不正确")
+        grouped[key] = {
+            "city": city,
+            "checkin": checkin,
+            "checkout": checkout,
+            "nights": nights,
+            "stayKey": key,
+            "anchor": str(raw.get("anchor") or "").strip(),
+            "hotels": hotels,
+        }
+
+    chosen: dict[str, int] = {}
+    for selection in selections:
+        key = str(_selection_field(selection, "stay_key") or "").strip()
+        index = _selection_field(selection, "hotel_index")
+        if not key or key not in grouped:
+            raise HotelChoiceInvalid("所选酒店对应的城市分组不存在")
+        if key in chosen:
+            raise HotelChoiceInvalid("同一个城市住宿只能选择一家酒店")
+        if type(index) is not int or index < 0:
+            raise HotelChoiceInvalid("所选酒店序号不合法")
+        hotels = grouped[key]["hotels"]
+        if not hotels:
+            raise HotelChoiceInvalid("该城市住宿没有可选酒店，不能指定选择")
+        if index >= len(hotels):
+            raise HotelChoiceInvalid("所选酒店不在候选列表中")
+        chosen[key] = index
+
+    selected: list[dict[str, Any]] = []
+    for key, stay in grouped.items():
+        hotels = stay["hotels"]
+        if not hotels:
+            continue
+        if key not in chosen:
+            raise HotelChoiceInvalid(f"请为{stay['city']}住宿选择一家酒店")
+        hotel = copy.deepcopy(hotels[chosen[key]])
+        name = str(hotel.get("name") or "").strip()
+        if not name:
+            raise HotelChoiceInvalid("所选酒店缺少名称")
+        anchor = stay["anchor"] or str(hotel.get("anchor") or "").strip()
+        selected.append({
+            "city": stay["city"],
+            "checkin": stay["checkin"],
+            "checkout": stay["checkout"],
+            "nights": stay["nights"],
+            "stayKey": key,
+            "anchor": anchor,
+            "hotel": hotel,
+        })
+    if not selected:
+        raise HotelChoiceInvalid("没有可确认的酒店选择")
+    return selected
+
+
+def _itinerary_city_order(data: Any) -> list[str]:
+    if not isinstance(data, dict):
+        return []
+    order: list[str] = []
+    for raw in data.get("days") or []:
+        if not isinstance(raw, dict):
+            continue
+        city = _clean_city(raw.get("city"))
+        if city and (not order or order[-1] != city):
+            order.append(city)
+    return order
+
+
+def _route_legs_for_order(
+    route_data: Any,
+    order: list[str],
+    route_index: int | None = None,
+) -> list[dict[str, Any]]:
+    if not isinstance(route_data, dict):
+        return []
+    routes = [
+        route for route in (route_data.get("routes") or [])
+        if isinstance(route, dict)
+    ]
+    chosen: dict[str, Any] | None = None
+    if (
+        type(route_index) is int
+        and 0 <= route_index < len(routes)
+        and list(routes[route_index].get("order") or []) == order
+    ):
+        chosen = routes[route_index]
+    if chosen is None and order:
+        chosen = next(
+            (
+                route for route in routes
+                if list(route.get("order") or []) == order
+            ),
+            None,
+        )
+    if chosen is None and type(route_index) is int and 0 <= route_index < len(routes):
+        chosen = routes[route_index]
+    if chosen is None:
+        return []
+    return [
+        copy.deepcopy(leg)
+        for leg in (chosen.get("legs") or [])
+        if isinstance(leg, dict)
+    ]
+
+
 class AgentChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -369,6 +646,8 @@ class AgentChatRequest(BaseModel):
     resume: ResumeAction | None = None
     party: PartyEditAction | None = None
     route_choice: RouteChoiceAction | None = None
+    attraction_confirm: AttractionConfirmAction | None = None
+    hotel_choice: HotelChoiceAction | None = None
     refresh: bool = False
     interrupt: bool = False
     pause: bool = False
@@ -382,8 +661,12 @@ class AgentChatRequest(BaseModel):
         if self.resume is not None:
             if any(value is not None for value in (
                 self.confirm, self.lock, self.party, self.route_choice,
+                self.attraction_confirm, self.hotel_choice,
             )):
-                raise ValueError("resume 不能与 confirm / lock / party / route_choice 同时使用")
+                raise ValueError(
+                    "resume 不能与 confirm / lock / party / route_choice / "
+                    "attraction_confirm / hotel_choice 同时使用",
+                )
             if not self.session_id:
                 raise ValueError("resume 操作必须提供 session_id")
             if self.refresh or self.interrupt or self.pause:
@@ -392,12 +675,16 @@ class AgentChatRequest(BaseModel):
                 raise ValueError("message 不能为空")
             return self
         given = [
-            k for k in ("message", "confirm", "lock", "party", "route_choice")
+            k for k in (
+                "message", "confirm", "lock", "party", "route_choice",
+                "attraction_confirm", "hotel_choice",
+            )
             if getattr(self, k) is not None
         ]
         if len(given) != 1:
             raise ValueError(
-                "message / confirm / lock / resume / party / route_choice 必须恰有其一",
+                "message / confirm / lock / resume / party / route_choice / "
+                "attraction_confirm / hotel_choice 必须恰有其一",
             )
         if self.message is not None and not self.message.strip():
             raise ValueError("message 不能为空")
@@ -407,6 +694,10 @@ class AgentChatRequest(BaseModel):
             raise ValueError("party 操作必须提供 session_id")
         if self.route_choice is not None and not self.session_id:
             raise ValueError("route_choice 操作必须提供 session_id")
+        if self.attraction_confirm is not None and not self.session_id:
+            raise ValueError("attraction_confirm 操作必须提供 session_id")
+        if self.hotel_choice is not None and not self.session_id:
+            raise ValueError("hotel_choice 操作必须提供 session_id")
         if self.refresh and self.message is None:
             raise ValueError("refresh 只能与 message 一起使用")
         if self.interrupt and self.message is None:
@@ -1060,6 +1351,8 @@ async def agent_chat(
         else "lock" if req.lock is not None
         else "party" if req.party is not None
         else "route_choice" if req.route_choice is not None
+        else "attraction_confirm" if req.attraction_confirm is not None
+        else "hotel_choice" if req.hotel_choice is not None
         else "confirm" if req.confirm is not None
         else "refresh" if req.refresh
         else "message"
@@ -1214,6 +1507,8 @@ async def agent_chat(
     try:
         party_action: tuple[dict[str, Any], dict[str, Any]] | None = None
         route_choice_action: tuple[dict[str, Any], dict[str, Any]] | None = None
+        attraction_confirm_action: tuple[dict[str, Any], dict[str, Any]] | None = None
+        hotel_choice_action: tuple[dict[str, Any], dict[str, Any]] | None = None
         if req.party is not None:
             artifact = await store.get_artifact_for_conversation(
                 principal, req.session_id, req.party.artifact_id,
@@ -1237,6 +1532,88 @@ async def agent_chat(
                 artifact.get("data"), req.route_choice.route_index, _agent_today(),
             )
             route_choice_action = (artifact, prepared)
+        if req.attraction_confirm is not None:
+            artifact = await store.get_artifact_for_conversation(
+                principal, req.session_id, req.attraction_confirm.artifact_id,
+            )
+            if artifact.get("renderer") != "itinerary":
+                raise ArtifactRendererMismatch("该结果卡片不是景点分配卡片，无法推荐酒店")
+            prepared = _prepare_attraction_confirm(artifact)
+            attraction_confirm_action = (artifact, prepared)
+        if req.hotel_choice is not None:
+            artifact = await store.get_artifact_for_conversation(
+                principal, req.session_id, req.hotel_choice.artifact_id,
+            )
+            if artifact.get("renderer") != "hotel-list":
+                raise ArtifactRendererMismatch("该结果卡片不是酒店选择卡片，无法生成最终行程")
+            provenance = artifact.get("provenance")
+            provenance = provenance if isinstance(provenance, dict) else {}
+            if provenance.get("stage") != "hotel_options":
+                raise HotelChoiceInvalid("该结果卡片不是待选酒店阶段，无法生成最终行程")
+            selected_hotels = _resolve_hotel_choice(
+                artifact.get("data"), req.hotel_choice.selections,
+            )
+            draft_id = provenance.get("itinerary_artifact_id")
+            if not isinstance(draft_id, str) or not draft_id:
+                raise HotelChoiceInvalid("酒店卡片缺少对应的景点分配，请重新确认景点")
+            draft = await store.get_artifact_for_conversation(
+                principal, req.session_id, draft_id,
+            )
+            if draft.get("renderer") != "itinerary":
+                raise HotelChoiceInvalid("对应的景点分配卡片格式不正确")
+            draft_data = draft.get("data")
+            if not isinstance(draft_data, dict):
+                raise HotelChoiceInvalid("对应的景点分配卡片数据不完整")
+            route_id = provenance.get("route_artifact_id")
+            if not isinstance(route_id, str) or not route_id:
+                raise HotelChoiceInvalid("酒店卡片缺少对应的机票路线，请重新选择路线")
+            route_artifact = await store.get_artifact_for_conversation(
+                principal, req.session_id, route_id,
+            )
+            if route_artifact.get("renderer") != "route-compare":
+                raise HotelChoiceInvalid("对应的路线卡片格式不正确")
+            draft_provenance = draft.get("provenance")
+            draft_provenance = draft_provenance if isinstance(draft_provenance, dict) else {}
+            route_index = draft_provenance.get("route_index")
+            legs = _route_legs_for_order(
+                route_artifact.get("data"),
+                _itinerary_city_order(draft_data),
+                route_index if isinstance(route_index, int) else None,
+            )
+            final_plan = {
+                "itinerary": draft_data,
+                "itinerary_artifact_id": draft_id,
+                "itinerary_title": draft.get("title") or "",
+                "selected_hotels": selected_hotels,
+                "flights": legs,
+                "hotel_artifact_id": artifact["id"],
+                "route_artifact_id": route_id,
+            }
+            final_constraints = {
+                "itinerary_artifact_id": draft_id,
+                "hotel_artifact_id": artifact["id"],
+                "stay_count": len(selected_hotels),
+                "flight_count": len(legs),
+            }
+            final_call = {
+                "id": f"host_hotel_choice_{uuid.uuid4().hex[:12]}",
+                "name": "delegate_final_itinerary",
+                "arguments": json.dumps(
+                    {
+                        "request": "基于已确认的机票、景点和所选酒店生成最终行程",
+                        "constraints": final_constraints,
+                    },
+                    ensure_ascii=False,
+                ),
+            }
+            hotel_choice_action = (
+                artifact,
+                {
+                    "message": "已选定酒店，生成最终行程",
+                    "call": final_call,
+                    "final_plan": final_plan,
+                },
+            )
 
         if req.party is not None:
             artifact, new_data = party_action
@@ -1460,6 +1837,10 @@ async def agent_chat(
                 message = note or f"继续已暂停的任务：{resume_task['origin_text']}"
             elif route_choice_action is not None:
                 message = route_choice_action[1]["message"]
+            elif attraction_confirm_action is not None:
+                message = attraction_confirm_action[1]["message"]
+            elif hotel_choice_action is not None:
+                message = hotel_choice_action[1]["message"]
             else:
                 message = req.message.strip()
             turn = await store.begin_turn(principal, req.session_id, message)
@@ -1479,6 +1860,8 @@ async def agent_chat(
         skip_resolver = (
             confirm_resume is not None
             or route_choice_action is not None
+            or attraction_confirm_action is not None
+            or hotel_choice_action is not None
             or (resume_task is not None and not req.message)
         )
         resolver_error: BaseException | None = None
@@ -1824,7 +2207,12 @@ async def agent_chat(
             trace.record_memory("explicit", "skipped_resolver_paused", "SKIPPED")
             if forget_preview:
                 trace.record_memory("forget", "skipped_resolver_paused", "SKIPPED")
-        elif confirm_resume is None and route_choice_action is None:
+        elif (
+            confirm_resume is None
+            and route_choice_action is None
+            and attraction_confirm_action is None
+            and hotel_choice_action is None
+        ):
             try:
                 forget_outcome = await memory_store.apply_forget_requests(
                     principal, message,
@@ -2030,6 +2418,13 @@ async def agent_chat(
             }
             if route_choice_action is not None:
                 run_context["route_choice_call"] = route_choice_action[1]["call"]
+                run_context["route_choice_artifact_id"] = route_choice_action[0].get("id")
+                run_context["route_choice_route_index"] = req.route_choice.route_index
+            if attraction_confirm_action is not None:
+                run_context["hotel_recommend_call"] = attraction_confirm_action[1]["call"]
+            if hotel_choice_action is not None:
+                run_context["final_itinerary_call"] = hotel_choice_action[1]["call"]
+                run_context["final_plan"] = hotel_choice_action[1]["final_plan"]
 
         async def _persist_shielded(recorder_rows: list[dict[str, Any]]) -> bool:
             task = asyncio.create_task(

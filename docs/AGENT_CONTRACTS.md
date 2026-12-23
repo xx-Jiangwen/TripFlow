@@ -4,7 +4,7 @@
 >
 > **依据**：`docs/roadmaps/TripFlow_Agentic_Travel_Planning_Roadmap.md` Agent 0-6 工作项。
 >
-> **最近更新**：2026-12-23（多城市路线比价只查交通；酒店移到行程生成后按景点关键词查询）
+> **最近更新**：2026-12-23（多城市路线比价只查交通且不再展示攻略线索；景点分配→按景点选酒店→最终行程分阶段确认）
 >
 > **建立日期**：2026-11-03
 >
@@ -784,18 +784,22 @@ trace 写入不会创建用户。
 `scripts/metrics_report.py [--user USER] [--days N]`（省略用户时聚合所有用户）。
 `days` 允许 1–365；窗口按 UTC `started_at` 的滚动时长计算。
 
-### 7.10 多城市路线比价与行程酒店阶段（2026-12-23）
+### 7.10 多城市路线比价与分阶段行程（2026-12-23）
 
 多城市路线比价（`route-compare` artifact）**只比较交通参考价**：
 
-- 只并发查询机票、缺失航班后的火车兜底与城市攻略线索；不再查询酒店。
-- 方案只含 `legs` 与交通价格字段（`flight_cny` / `total_cny` / `partial_cny`；不含 `stays` / `hotel_cny`），`stats` 不含 `hotel_queries`。
-- 排序与 `complete` 只由航段/火车段状态决定；路线卡片不再展示或询问酒店缺失。
+- 只并发查询机票与缺失航班后的火车兜底，不再查询酒店，也不查询或展示攻略线索；攻略只在询问每城天数的选项来源（`option_sources`）中按需查询。
+- 方案只含 `legs` 与交通价格字段（`flight_cny` / `total_cny` / `partial_cny`；不含 `stays` / `hotel_cny`），`data` 不含 `guides`；`stats` 不含 `hotel_queries`。
+- 排序与 `complete` 只由航段/火车段状态决定；路线卡片不再展示或询问酒店与攻略缺失。
 
-选定路线（`route_choice`）生成逐日行程后，宿主在同一轮执行酒店阶段：
+选定路线后按三阶段推进，不再在最终行程面板里选酒店：
 
-- 先产出并保存 `itinerary` artifact，再按行程推导住宿日期（与路线候选停留日期一致），每城优先取行程当天首个 `poi` 名称作为 `check_hotel` 的 `keyword`（区域或地标）查询。
-- 关键词查询无有效报价时回退一次纯城市查询；鉴权/额度错误会短路剩余城市查询。酒店查询失败不使行程生成失败。
-- 新增 `hotel-list` artifact「行程酒店推荐」：`call_id` 为行程委托调用 id 加 `:hotels`，`data` 含 `stays[]`（`city/checkin/checkout/nights/anchor/anchor_matched/anchor_fallback/status/price_cny_per_night/total_cny/hotels[]/message`）、扁平 `hotels[]`（带 `city/checkin/checkout/stayKey`，匹配关键词的行带 `anchor`）与 `notes`。价格为参考价，总价取前 6 条有效报价中位数×晚数。
-- 行程报告摘要与工具内容追加酒店阶段摘要（含各城查询失败原因）；前端在行程详情面板保持打开，酒店页读取该 artifact 并按城市/日期分组，匹配到的景点锚点显示为「靠近 XX」。历史旧路线卡片仍可读取其原住宿数据。
-- 住宿与人数的关系：房间数仅记录在请求中，酒店阶段不按房间数放大总价，卡片注明参考价。
+1. **景点分配**：`route_choice` 预取 `delegate_attraction_planner`，按已确认路线生成逐日景点草案（`itinerary` artifact）。其 `provenance` 带 `stage="attraction"`、`stays[]`（城市/入住/退房/晚数）、`anchors`（每城首个 POI 名称）、`route_artifact_id` 与 `route_index`；本轮不查酒店。
+2. **按景点选酒店**：前端确认按钮发 `attraction_confirm`（`{session_id, attraction_confirm:{artifact_id}}`）。宿主预取 `delegate_hotel_planner`，按草案的住宿日期与景点锚点查询酒店，产出 `hotel-list` artifact「选择酒店」。其 `provenance` 带 `stage="hotel_options"`、`itinerary_artifact_id` 与 `route_artifact_id`；`data.stays[]` 每条带 `stayKey`（`城市|入住|退房`），每城优先用 `anchor` 作 `check_hotel` 关键词、无结果回退纯城市查询；鉴权/额度错误短路剩余城市。酒店查询失败不使草案失败，`notes` 如实说明。
+3. **最终行程**：前端在酒店选择卡片中为每个有候选的城市各选 1 家，发 `hotel_choice`（`{session_id, hotel_choice:{artifact_id, selections:[{stay_key, hotel_index}]}}`）。宿主校验分组/重复/越界与“每个有候选的住宿都必须选 1 家”，预取 `delegate_final_itinerary`，把已确认航班（来自路线 artifact 对应 `order`）、景点草案与所选酒店合成最终 `itinerary` artifact：`provenance.stage="final"`，标题追加「· 最终版」，`data.hotels` 为已确认酒店（扁平行，带 `city/checkin/checkout/nights/stayKey/anchor`），`data.flights` 为已确认航段；每日条目追加 `type="transport"`（`source="confirmed:flight"`）与 `type="stay"`（`source="confirmed:hotel"`）项。
+
+前端展示约定：
+
+- 景点草案在行程详情面板顶部展示「景点分配草案」横幅和「确认景点，去选酒店」按钮；酒店页提示下一步再推荐酒店，不显示候选选择。
+- 酒店选择由独立 `HotelOptionsCard` 展示（按住宿分组、显示靠近锚点、逐城单选），确认后生成最终行程。
+- 最终行程的酒店页只读展示已确认酒店，不提供选择/锁定按钮；机票页展示内嵌的已确认航班。历史旧路线卡片仍可读取其原住宿数据。

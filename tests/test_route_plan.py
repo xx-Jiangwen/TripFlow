@@ -929,40 +929,30 @@ def test_rank_keeps_index_order_and_withholds_labels_while_queries_are_pending()
     assert [route.rank for route in pending] == [None, None]
 
 
-def test_route_digest_lists_every_route_and_guide_within_limit():
+def test_route_digest_lists_every_route_within_limit_and_has_no_guides():
     routes = build_candidates(_draft(order=["北京", "上海", "广州"]))
     results = {
         (leg.origin, leg.dest, leg.date): RouteQueryResult(price_cny=500)
         for leg in routes[0].legs
     }
-    results.update({
-        (stay.city, stay.checkin, stay.checkout): RouteQueryResult(price_cny=300)
-        for stay in routes[0].stays
-    })
     ranked = rank(routes, results)
-    guides = [
-        {
-            "city": "北京",
-            "status": "ok",
-            "notes": [{"title": "笔记" * 500, "author": "作者"}],
-        },
-        {"city": "上海", "status": "empty", "notes": []},
-        {"city": "广州", "status": "empty", "notes": []},
-    ]
 
-    digest = route_digest(_draft(), ranked, guides)
+    digest = route_digest(_draft(), ranked)
 
     assert len(digest) <= 1800
-    assert digest.endswith("卡片已展示明细，不要逐条复述；攻略只能引用返回的笔记。")
-    assert "暂无采集攻略" in digest or "上海" in digest
+    assert digest.endswith("卡片已展示明细，不要逐条复述；价格以卡片为准。")
+    assert "交通参考价" in digest
+    assert "攻略" not in digest
+    assert "笔记" not in digest
 
 
-def test_route_digest_keeps_one_empty_guide_line_per_destination():
-    digest = route_digest(_draft(), [], [])
+def test_route_digest_with_no_routes_stays_compact_and_explicit():
+    digest = route_digest(_draft(), [])
 
-    assert "北京：暂无采集攻略" in digest
-    assert "上海：暂无采集攻略" in digest
-    assert "广州：暂无采集攻略" in digest
+    assert "没有可用路线" in digest
+    assert "攻略" not in digest
+    assert len(digest) <= 1800
+
 
 def test_parse_party_answer_reads_modal_summary_and_free_text():
     assert parse_party_answer("同行 3 人 · 2 间双床房") == {

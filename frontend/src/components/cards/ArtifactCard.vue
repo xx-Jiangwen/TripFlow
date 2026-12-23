@@ -13,6 +13,7 @@ import {
 } from '../../utils/tianyiArtifact'
 import FlightListCard from './FlightListCard.vue'
 import HotelListCard from './HotelListCard.vue'
+import HotelOptionsCard from './HotelOptionsCard.vue'
 import ItineraryCard from './ItineraryCard.vue'
 import MarkdownCard from './MarkdownCard.vue'
 import PoiListCard from './PoiListCard.vue'
@@ -27,6 +28,10 @@ const emit = defineEmits<{
   lock: [{ artifact_id: string; item_index: number }]
   party: [{ artifact_id: string; travelers: number; room_type: string }]
   'route-choice': [{ artifact_id: string; route_index: number; order: string[] }]
+  'hotel-choice': [payload: {
+    artifact_id: string
+    selections: Array<{ stay_key: string; hotel_index: number }>
+  }]
   map: [artifact: Artifact]
   open: [artifact: Artifact]
   refresh: [artifact: Artifact]
@@ -124,6 +129,11 @@ function temperatureRange(day: TianyiWeatherForecast): string {
         v-if="kind === 'route'"
         :data="artifact.data || {}"
         @choose-route="(value) => emit('route-choice', { artifact_id: artifact.id, ...value })"
+      />
+      <HotelOptionsCard
+        v-else-if="kind === 'hotel' && artifact.provenance?.stage === 'hotel_options'"
+        :artifact="artifact"
+        @hotel-choice="(payload) => emit('hotel-choice', payload)"
       />
       <FlightListCard
         v-else-if="kind === 'flight' || tianyiFlights.length"

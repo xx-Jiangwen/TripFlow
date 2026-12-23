@@ -17,9 +17,11 @@ from src.agent.route_itinerary import (
     RouteItineraryPlan,
     city_params,
     city_request,
+    compose_final_itinerary,
     hotel_stays,
     is_multi_city_request,
     itinerary_anchor_keywords,
+    itinerary_hotel_stays,
     merge_itineraries,
     resolve_plan,
 )
@@ -1147,3 +1149,192 @@ async def test_hotel_auth_failure_does_not_fail_itinerary_or_query_other_cities(
     assert len(host.calls) == 1
     assert "需要先连接授权" in outcome.content
     assert "酒店查询未完成" in " ".join(artifacts[1]["data"]["notes"])
+
+
+def test_itinerary_hotel_stays_and_anchors_work_from_serialized_artifact_data():
+    itinerary = Itinerary(
+        title="广州上海北京",
+        days=[
+            DayPlan(
+                day_index=1,
+                city="广州",
+                date="2026-12-22",
+                theme="广州",
+                items=[PlanItem(type="poi", name="广州塔", source="rag:test")],
+            ),
+            DayPlan(day_index=2, city="广州", date="2026-12-23", theme="广州"),
+            DayPlan(day_index=3, city="上海", date="2026-12-24", theme="上海"),
+            DayPlan(
+                day_index=4,
+                city="上海",
+                date="2026-12-25",
+                theme="上海",
+                items=[PlanItem(type="poi", name="外滩", source="rag:test")],
+            ),
+        ],
+    )
+    data = itinerary.model_dump()
+
+    assert itinerary_hotel_stays(data) == [
+        HotelStay("广州", "2026-12-22", "2026-12-24", 2),
+        HotelStay("上海", "2026-12-24", "2026-12-25", 1),
+    ]
+    assert itinerary_hotel_stays(data, return_to_origin=False) == [
+        HotelStay("广州", "2026-12-22", "2026-12-24", 2),
+        HotelStay("上海", "2026-12-24", "2026-12-26", 2),
+    ]
+    assert itinerary_anchor_keywords(data) == {"广州": "广州塔", "上海": "外滩"}
+
+
+def test_compose_final_itinerary_adds_flights_hotels_and_keeps_selected_rows():
+    draft = Itinerary(
+        title="广州→上海 · 3 天行程",
+        days=[
+            DayPlan(
+                day_index=1,
+                city="广州",
+                date="2026-12-23",
+                theme="广州",
+                items=[PlanItem(type="poi", name="广州塔", source="rag:test")],
+            ),
+            DayPlan(day_index=2, city="广州", date="2026-12-24", theme="广州"),
+            DayPlan(day_index=3, city="上海", date="2026-12-25", theme="上海"),
+        ],
+    )
+    selected = [
+        {
+            "city": "广州",
+            "checkin": "2026-12-23",
+            "checkout": "2026-12-25",
+            "nights": 2,
+            "stayKey": "广州|2026-12-23|2026-12-25",
+            "anchor": "广州塔",
+            "hotel": {
+                "name": "广州塔酒店",
+                "area": "海珠区",
+                "price_cny_per_night": 400,
+                "link": "https://example.test/hotel",
+                "tags": ["近地铁"],
+            },
+        },
+        {
+            "city": "上海",
+            "checkin": "2026-12-25",
+            "checkout": "2026-12-25",
+            "nights": 0,
+            "stayKey": "上海|2026-12-25|2026-12-25",
+            "hotel": {"name": "不该出现", "price_cny_per_night": 100},
+        },
+    ]
+    flights = [
+        {
+            "origin": "成都",
+            "dest": "广州",
+            "date": "2026-12-23",
+            "status": "ok",
+            "mode": "flight",
+            "carrier": "中国国航 CA1234",
+            "dep_time": "08:00",
+            "arr_time": "10:50",
+            "dep_place": "双流T2",
+            "arr_place": "白云T2",
+            "duration_min": 170,
+            "price_cny": 760,
+            "url": "https://example.test/flight",
+        },
+        {
+            "origin": "广州",
+            "dest": "上海",
+            "date": "2026-12-25",
+            "status": "empty",
+            "mode": "flight",
+        },
+    ]
+
+    final, hotels, flight_rows = compose_final_itinerary(
+        draft, selected_hotels=selected, flights=flights,
+    )
+
+    assert final.title == "广州→上海 · 3 天行程 · 最终版"
+    assert final.total_cost_estimate == 1560.0
+    assert final.days[0].items[0].type == "transport"
+    assert final.days[0].items[0].name == "中国国航 CA1234 成都→广州"
+    assert final.days[0].items[0].cost == 760
+    assert any(
+        item.type == "stay" and item.name == "广州塔酒店"
+        and item.source == "confirmed:hotel" and item.cost == 800
+        for item in final.days[0].items
+    )
+    assert all(item.name != "不该出现" for day in final.days for item in day.items)
+    assert hotels == [{
+        "name": "广州塔酒店",
+        "area": "海珠区",
+        "price_cny_per_night": 400,
+        "link": "https://example.test/hotel",
+        "tags": ["近地铁"],
+        "city": "广州",
+        "checkin": "2026-12-23",
+        "checkout": "2026-12-25",
+        "nights": 2,
+        "stayKey": "广州|2026-12-23|2026-12-25",
+        "anchor": "广州塔",
+        "total_cny": 800,
+    }]
+    assert flight_rows == [{
+        "airline": "中国国航 CA1234",
+        "depart": "08:00",
+        "arrive": "10:50",
+        "duration_min": 170,
+        "price_cny": 760,
+        "origin": "成都",
+        "dest": "广州",
+        "date": "2026-12-23",
+        "link": "https://example.test/flight",
+        "fromCity": "成都",
+        "toCity": "广州",
+    }]
+
+
+@pytest.mark.asyncio
+async def test_hotel_planner_returns_staged_options_artifact_with_ids():
+    host = HotelStageHost(lambda args: _mock_hotel_outcome("广州", [{
+        "name": "广州塔附近酒店",
+        "price_cny_per_night": 400,
+        "area": "广州塔",
+    }]))
+    runner = AgentRunner(ScriptedLLM([]), host, AgentConfig())
+    spec = DELEGATE_SPECS["hotel_planner"]
+    constraints = {
+        "itinerary_artifact_id": "attr-1",
+        "route_artifact_id": "route-1",
+        "stays": [{
+            "city": "广州",
+            "checkin": "2026-12-23",
+            "checkout": "2026-12-26",
+            "nights": 3,
+        }],
+        "anchors": {"广州": "广州塔"},
+    }
+    outcome, nested = await runner._run_hotel_planner(
+        spec,
+        {"request": "按景点推荐酒店", "constraints": constraints},
+        _context(),
+        "hotel-call",
+    )
+
+    assert outcome.status is ToolStatus.OK
+    assert outcome.artifact is not None
+    assert outcome.artifact.title == "选择酒店"
+    assert outcome.artifact.renderer == "hotel-list"
+    assert outcome.artifact.provenance["stage"] == "hotel_options"
+    assert outcome.artifact.provenance["itinerary_artifact_id"] == "attr-1"
+    assert outcome.artifact.provenance["route_artifact_id"] == "route-1"
+    artifact_event = next(data for event, data in nested if event == "artifact")
+    assert artifact_event["call_id"] == "hotel-call"
+    assert artifact_event["parent_call_id"] == "hotel-call"
+    stay = outcome.artifact.data["stays"][0]
+    assert stay["stayKey"] == "广州|2026-12-23|2026-12-26"
+    assert stay["hotels"][0]["name"] == "广州塔附近酒店"
+    report = outcome.extra["report"]
+    assert report["artifacts"] == [outcome.artifact.id]
+    assert "等待用户选择" in report["summary"]

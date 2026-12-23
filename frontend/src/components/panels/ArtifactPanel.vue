@@ -20,6 +20,10 @@ const emit = defineEmits<{
   lock: [{ artifact_id: string; item_index: number }]
   party: [{ artifact_id: string; travelers: number; room_type: string }]
   'route-choice': [{ artifact_id: string; route_index: number; order: string[] }]
+  'hotel-choice': [payload: {
+    artifact_id: string
+    selections: Array<{ stay_key: string; hotel_index: number }>
+  }]
   map: [artifact: Artifact]
   refresh: [artifact: Artifact]
 }>()
@@ -60,6 +64,7 @@ const emit = defineEmits<{
         @lock="emit('lock', $event)"
         @party="emit('party', $event)"
         @route-choice="emit('route-choice', $event)"
+        @hotel-choice="emit('hotel-choice', $event)"
         @map="emit('map', $event)"
         @refresh="emit('refresh', $event)"
       />

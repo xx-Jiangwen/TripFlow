@@ -1606,10 +1606,9 @@ def _clip(line: str, limit: int) -> str:
 def route_digest(
     draft: RouteDraft,
     routes: list[RouteCandidate],
-    guides: list[Any],
 ) -> str:
     """Render a compact model-facing summary within the 1800-character budget."""
-    footer = "卡片已展示明细，不要逐条复述；攻略只能引用返回的笔记。"
+    footer = "卡片已展示明细，不要逐条复述；价格以卡片为准。"
     route_lines: list[str] = []
     for position, route in enumerate(routes, start=1):
         order = "→".join(route.order)
@@ -1634,36 +1633,7 @@ def route_digest(
             f"{route.rank or position}. {order} | {price} | {detail}",
         )
 
-    guide_lines: list[str] = []
-    guide_cities: set[str] = set()
-    for guide in guides:
-        city = str(_value(guide, "city", "") or "")
-        guide_cities.add(city)
-        status = str(_value(guide, "status", "empty") or "empty")
-        notes = list(_value(guide, "notes", []) or [])
-        if status == "ok" and notes:
-            hints = []
-            for note in notes[:3]:
-                title = str(_value(note, "title", "") or "").strip()
-                author = str(_value(note, "author", "") or "").strip()
-                hints.append(f"《{title}》{f'（{author}）' if author else ''}")
-            guide_lines.append(f"{city}攻略线索：" + "、".join(hints))
-        elif status == "empty":
-            guide_lines.append(f"{city}：暂无采集攻略")
-        else:
-            reason = {
-                "timeout": "查询超时",
-                "error": "查询失败",
-                "unavailable": "来源不可用",
-            }.get(status, "查询失败")
-            guide_lines.append(f"{city}攻略：{reason}")
-
-    for city in draft.destinations or []:
-        if city not in guide_cities:
-            guide_lines.append(f"{city}：暂无采集攻略")
-    if not guide_lines:
-        guide_lines = ["暂无采集攻略"]
-    lines = [*route_lines, *guide_lines]
+    lines = route_lines or ["没有可用路线"]
     available = 1800 - len(footer) - len(lines)
     if available < len(lines):
         available = len(lines)

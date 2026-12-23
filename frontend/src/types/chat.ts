@@ -18,6 +18,12 @@ export interface Provenance {
   cached?: boolean
   cached_at?: string
   fetched_at?: string
+  stage?: string
+  itinerary_artifact_id?: string
+  route_artifact_id?: string
+  route_index?: number
+  stays?: unknown
+  anchors?: Record<string, string>
 }
 
 export interface Artifact {

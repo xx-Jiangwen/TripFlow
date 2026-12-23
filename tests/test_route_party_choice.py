@@ -511,7 +511,7 @@ def _route_choice_call_arguments(llm: ScriptedLLM) -> dict[str, dict]:
     for message in messages:
         for tool_call in message.get("tool_calls") or []:
             fn = tool_call.get("function") or {}
-            if fn.get("name") == "delegate_trip_planner":
+            if fn.get("name") == "delegate_attraction_planner":
                 calls[tool_call.get("id")] = json.loads(fn.get("arguments") or "{}")
     return calls
 
@@ -548,16 +548,17 @@ async def test_route_choice_end_to_end_uses_exact_constraints_and_single_itinera
         assert resp.status_code == 200
         events = parse_sse(resp.text)
         artifacts = [d for e, d in events if e == "artifact"]
-        assert len(artifacts) == 2
-        itinerary_artifact = next(a for a in artifacts if a["renderer"] == "itinerary")
-        hotel_artifact = next(a for a in artifacts if a["renderer"] == "hotel-list")
+        assert len(artifacts) == 1
+        itinerary_artifact = artifacts[0]
         assert itinerary_artifact["renderer"] == "itinerary"
-        assert hotel_artifact["title"] == "行程酒店推荐"
-        assert [stay["city"] for stay in hotel_artifact["data"]["stays"]] == [
+        assert itinerary_artifact["title"] == "广州→上海→北京 · 10 天行程"
+        provenance = itinerary_artifact["provenance"]
+        assert provenance["stage"] == "attraction"
+        assert provenance["route_artifact_id"] == "card-route"
+        assert [stay["city"] for stay in provenance["stays"]] == [
             "广州", "上海", "北京",
         ]
-        assert hotel_artifact["data"]["stays"][0]["anchor"] == "广州景点"
-        assert itinerary_artifact["title"] == "广州→上海→北京 · 10 天行程"
+        assert provenance["anchors"]["广州"] == "广州景点"
         days = itinerary_artifact["data"]["days"]
         assert len(days) == 10
         assert [d["city"] for d in days] == ["广州"] * 5 + ["上海"] * 2 + ["北京"] * 3
@@ -565,7 +566,7 @@ async def test_route_choice_end_to_end_uses_exact_constraints_and_single_itinera
         assert days[-1]["date"] == "2027-01-01"
         tool_calls = [d for e, d in events if e == "tool_call"]
         assert len(tool_calls) == 1
-        assert tool_calls[0]["tool"] == "delegate_trip_planner"
+        assert tool_calls[0]["tool"] == "delegate_attraction_planner"
 
         # Constraints passed by host are exact, independent of model rephrasing.
         main_llm = h.llms[-1]
@@ -601,7 +602,7 @@ async def test_route_choice_end_to_end_uses_exact_constraints_and_single_itinera
 
         # Persistence: one user message, final assistant reply, updated draft.
         users = [r for r in h.store.rows if r["role"] == "user"]
-        assert [r["content"] for r in users] == ["选择方案：广州→上海→北京，生成逐日行程"]
+        assert [r["content"] for r in users] == ["选择方案：广州→上海→北京，生成景点分配"]
         assert any(
             r["role"] == "assistant" and "已按你选择的路线生成 10 天行程" in r["content"]
             for r in h.store.rows
@@ -613,10 +614,10 @@ async def test_route_choice_end_to_end_uses_exact_constraints_and_single_itinera
         assert draft["pending_leg"] is None
         assert draft["pending_legs"] == []
         assert draft["pending_hotel_keys"] == []
-        # Route card remains stored once (same id), plus the single itinerary.
+        # Route card remains stored once (same id), plus the attraction draft.
         assert [a["renderer"] for a in h.store.artifacts].count("route-compare") == 1
         assert [a["renderer"] for a in h.store.artifacts].count("itinerary") == 1
-        assert [a["renderer"] for a in h.store.artifacts].count("hotel-list") == 1
+        assert [a["renderer"] for a in h.store.artifacts].count("hotel-list") == 0
         assert events[-1] == ("done", {"reason": "completed"})
 
 
@@ -738,7 +739,7 @@ async def test_route_choice_planner_timeout_is_reported_to_main_agent_without_fa
             extra={"summary": "多城行程生成超过本轮剩余时间，已取消"},
         ), []
 
-    monkeypatch.setattr(AgentRunner, "_run_trip_planner", timed_out)
+    monkeypatch.setattr(AgentRunner, "_run_attraction_planner", timed_out)
 
     async with route_harness() as h:
         seed_conversation(h.store)
@@ -847,3 +848,374 @@ async def test_route_choice_planner_failure_is_reported_to_main_agent_without_fa
             r["role"] == "assistant" and "行程生成失败" in r["content"]
             for r in h.store.rows
         )
+
+
+# ---------------------------------------------------------------------------
+# API: staged attraction confirm -> hotel options -> hotel choice -> final itinerary
+# ---------------------------------------------------------------------------
+
+
+def _seed_staged_artifacts(store: MemoryStore, *, user: str = "owner-a", cid: str = "s-route") -> None:
+    store.artifacts.append({
+        "id": "attr-1",
+        "conversation_id": cid,
+        "user_id": user,
+        "turn_index": 1,
+        "tool_call_id": "attr-call",
+        "renderer": "itinerary",
+        "title": "广州→上海 · 3 天行程",
+        "data": {
+            "title": "广州→上海 · 3 天行程",
+            "days": [
+                {
+                    "day_index": 1,
+                    "city": "广州",
+                    "date": "2026-12-23",
+                    "theme": "广州",
+                    "items": [{"type": "poi", "name": "广州塔", "source": "rag:test"}],
+                },
+                {
+                    "day_index": 2,
+                    "city": "上海",
+                    "date": "2026-12-24",
+                    "theme": "上海",
+                    "items": [{"type": "poi", "name": "外滩", "source": "rag:test"}],
+                },
+            ],
+        },
+        "provenance": {
+            "plugin": "trip_planner",
+            "tool": "attraction_plan",
+            "stage": "attraction",
+            "route_artifact_id": "card-route",
+            "route_index": 0,
+            "stays": [
+                {"city": "广州", "checkin": "2026-12-23", "checkout": "2026-12-24", "nights": 1},
+                {"city": "上海", "checkin": "2026-12-24", "checkout": "2026-12-25", "nights": 1},
+            ],
+            "anchors": {"广州": "广州塔", "上海": "外滩"},
+        },
+    })
+    store.artifacts.append({
+        "id": "hotels-1",
+        "conversation_id": cid,
+        "user_id": user,
+        "turn_index": 2,
+        "tool_call_id": "hotel-call",
+        "renderer": "hotel-list",
+        "title": "选择酒店",
+        "data": {
+            "stays": [
+                {
+                    "city": "广州",
+                    "checkin": "2026-12-23",
+                    "checkout": "2026-12-24",
+                    "nights": 1,
+                    "stayKey": "广州|2026-12-23|2026-12-24",
+                    "status": "ok",
+                    "anchor": "广州塔",
+                    "anchor_matched": True,
+                    "anchor_fallback": False,
+                    "price_cny_per_night": 400,
+                    "total_cny": 400,
+                    "message": "",
+                    "hotels": [
+                        {"name": "广州塔酒店", "area": "海珠区", "price_cny_per_night": 400},
+                        {"name": "珠江酒店", "area": "天河区", "price_cny_per_night": 300},
+                    ],
+                },
+                {
+                    "city": "上海",
+                    "checkin": "2026-12-24",
+                    "checkout": "2026-12-25",
+                    "nights": 1,
+                    "stayKey": "上海|2026-12-24|2026-12-25",
+                    "status": "ok",
+                    "anchor": "外滩",
+                    "anchor_matched": True,
+                    "anchor_fallback": False,
+                    "price_cny_per_night": 500,
+                    "total_cny": 500,
+                    "message": "",
+                    "hotels": [{"name": "外滩酒店", "area": "黄浦区", "price_cny_per_night": 500}],
+                },
+            ],
+            "hotels": [
+                {"name": "广州塔酒店", "area": "海珠区", "price_cny_per_night": 400},
+                {"name": "珠江酒店", "area": "天河区", "price_cny_per_night": 300},
+                {"name": "外滩酒店", "area": "黄浦区", "price_cny_per_night": 500},
+            ],
+            "notes": ["价格供参考"],
+        },
+        "provenance": {
+            "plugin": "test-hotel",
+            "tool": "recommend_hotels",
+            "stage": "hotel_options",
+            "itinerary_artifact_id": "attr-1",
+            "route_artifact_id": "card-route",
+        },
+    })
+
+
+@pytest.mark.asyncio
+async def test_staged_flow_confirm_attraction_options_and_final_itinerary(route_harness, monkeypatch):
+    from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus
+
+    async def fake_hotel_stage(
+        self, plan, itinerary, context, *, cfg, parent_call_id, deadline=None,
+        stays=None, anchors=None, itinerary_artifact_id=None, route_artifact_id=None,
+    ):
+        records = []
+        flat = []
+        for stay in stays or []:
+            key = f"{stay.city}|{stay.checkin}|{stay.checkout}"
+            name = f"{stay.city}景点酒店"
+            hotel = {
+                "name": name,
+                "area": stay.city,
+                "price_cny_per_night": 400,
+                "link": f"https://example.test/{stay.city}",
+                "city": stay.city,
+                "checkin": stay.checkin,
+                "checkout": stay.checkout,
+                "stayKey": key,
+            }
+            records.append({
+                "city": stay.city,
+                "checkin": stay.checkin,
+                "checkout": stay.checkout,
+                "nights": stay.nights,
+                "stayKey": key,
+                "status": "ok",
+                "anchor": (anchors or {}).get(stay.city, ""),
+                "anchor_matched": bool((anchors or {}).get(stay.city)),
+                "anchor_fallback": False,
+                "price_cny_per_night": 400,
+                "total_cny": 400 * stay.nights,
+                "hotels": [hotel],
+                "message": "",
+            })
+            flat.append(hotel)
+        artifact = Artifact(
+            id="hotel-test",
+            renderer="hotel-list",
+            title="选择酒店",
+            data={"stays": records, "hotels": flat, "notes": ["价格供参考"]},
+            provenance={
+                "plugin": "fake-hotel",
+                "tool": "recommend_hotels",
+                "demo": False,
+                "fallback": False,
+                "sources": ["fake-hotel"],
+                "stage": "hotel_options",
+                "itinerary_artifact_id": itinerary_artifact_id,
+                "route_artifact_id": route_artifact_id,
+            },
+        )
+        return artifact, [], "酒店推荐（测试）：已按景点推荐"
+
+    monkeypatch.setattr(AgentRunner, "_run_itinerary_hotel_stage", fake_hotel_stage)
+
+    async with route_harness() as h:
+        seed_conversation(h.store)
+        h.store.route_drafts["s-route"] = {
+            "origin": "成都",
+            "destinations": ["北京", "上海", "广州"],
+            "days_total": 9,
+            "start_date": "2026-12-23",
+            "end_date": "2026-12-31",
+            "preferences": "经典景点",
+            "days_per_city": [3, 2, 5],
+            "travelers": 1,
+            "room_type": "大床房",
+            "order": None,
+            "pending": "leg",
+            "pending_leg": "x",
+            "pending_legs": ["x"],
+            "pending_hotel_keys": [],
+        }
+
+        # 1) Route choice -> attraction allocation draft, not hotels.
+        h.script_agents(main=["景点分配已生成。"], orchestrator=lambda: FakePlanner([]))
+        resp = await h.post({
+            "session_id": "s-route",
+            "route_choice": {"artifact_id": "card-route", "route_index": 0},
+        })
+        assert resp.status_code == 200
+        events = parse_sse(resp.text)
+        draft = next(d for e, d in events if e == "artifact" and d["renderer"] == "itinerary")
+        assert draft["provenance"]["stage"] == "attraction"
+        assert not [d for e, d in events if e == "artifact" and d["renderer"] == "hotel-list"]
+
+        # 2) Confirm attractions -> hotel option card based on the draft.
+        h.script_agents(main=["已按景点推荐酒店，请选择。"])
+        resp = await h.post({
+            "session_id": "s-route",
+            "attraction_confirm": {"artifact_id": draft["id"]},
+        })
+        assert resp.status_code == 200
+        events = parse_sse(resp.text)
+        hotel = next(d for e, d in events if e == "artifact" and d["renderer"] == "hotel-list")
+        assert hotel["data"] and hotel["provenance"]["stage"] == "hotel_options"
+        assert hotel["provenance"]["itinerary_artifact_id"] == draft["id"]
+        assert hotel["provenance"]["route_artifact_id"] == "card-route"
+        assert [s["city"] for s in hotel["data"]["stays"]] == ["广州", "上海", "北京"]
+        assert all(s["stayKey"] for s in hotel["data"]["stays"])
+        tool_calls = [d for e, d in events if e == "tool_call"]
+        assert tool_calls[0]["tool"] == "delegate_hotel_planner"
+        assert any(
+            r["role"] == "user" and r["content"] == "确认景点分配，推荐酒店"
+            for r in h.store.rows
+        )
+
+        # 3) Select hotels -> final itinerary combining flights, attractions, hotels.
+        selections = [
+            {"stay_key": stay["stayKey"], "hotel_index": 0}
+            for stay in hotel["data"]["stays"]
+        ]
+        h.script_agents(main=["已生成最终行程，含机票、景点和所选酒店。"])
+        resp = await h.post({
+            "session_id": "s-route",
+            "hotel_choice": {
+                "artifact_id": hotel["id"],
+                "selections": selections,
+            },
+        })
+        assert resp.status_code == 200
+        events = parse_sse(resp.text)
+        artifacts = [d for e, d in events if e == "artifact"]
+        assert len(artifacts) == 1
+        final = artifacts[0]
+        assert final["renderer"] == "itinerary"
+        assert final["provenance"]["stage"] == "final"
+        assert final["title"].endswith("· 最终版")
+        assert final["provenance"]["itinerary_artifact_id"] == draft["id"]
+        assert final["provenance"]["hotel_artifact_id"] == hotel["id"]
+        assert len(final["data"]["days"]) == 10
+        assert [row["name"] for row in final["data"]["hotels"]] == [
+            "广州景点酒店", "上海景点酒店", "北京景点酒店",
+        ]
+        assert final["data"]["hotels"][0]["stayKey"] == "广州|2026-12-23|2026-12-28"
+        assert final["data"]["hotels"][0]["anchor"] == "广州景点"
+        assert len(final["data"]["flights"]) == 1
+        assert final["data"]["flights"][0]["origin"] == "成都"
+        assert final["data"]["flights"][0]["dest"] == "广州"
+        day_items = final["data"]["days"][0]["items"]
+        assert any(
+            item["type"] == "transport" and item["source"] == "confirmed:flight"
+            for item in day_items
+        )
+        assert any(
+            item["type"] == "stay" and item["name"] == "广州景点酒店"
+            and item["source"] == "confirmed:hotel"
+            for item in day_items
+        )
+        tool_calls = [d for e, d in events if e == "tool_call"]
+        assert tool_calls[0]["tool"] == "delegate_final_itinerary"
+        assert any(
+            r["role"] == "user" and r["content"] == "已选定酒店，生成最终行程"
+            for r in h.store.rows
+        )
+        assert [a["renderer"] for a in h.store.artifacts].count("itinerary") == 2
+        assert [a["renderer"] for a in h.store.artifacts].count("hotel-list") == 1
+        assert events[-1] == ("done", {"reason": "completed"})
+
+
+@pytest.mark.asyncio
+async def test_staged_action_validation_and_ownership(route_harness):
+    async with route_harness() as h:
+        seed_conversation(h.store)
+        _seed_staged_artifacts(h.store)
+        original_count = len(h.store.artifacts)
+
+        async def post(body):
+            return await h.post(body)
+
+        for body in (
+            {"attraction_confirm": {"artifact_id": "attr-1"}},
+            {"hotel_choice": {"artifact_id": "hotels-1", "selections": []}},
+            {
+                "session_id": "s-route",
+                "attraction_confirm": {"artifact_id": "attr-1"},
+                "message": "hi",
+            },
+            {
+                "session_id": "s-route",
+                "hotel_choice": {"artifact_id": "hotels-1", "selections": []},
+                "route_choice": {"artifact_id": "card-route", "route_index": 0},
+            },
+            {
+                "session_id": "s-route",
+                "hotel_choice": {"artifact_id": "hotels-1", "selections": "bad"},
+            },
+        ):
+            resp = await post(body)
+            assert resp.status_code == 422, body
+
+        cases = [
+            ({"session_id": "s-route", "attraction_confirm": {"artifact_id": "card-route"}}, 409, "artifact_renderer_mismatch"),
+            ({"session_id": "s-route", "hotel_choice": {"artifact_id": "attr-1", "selections": []}}, 409, "artifact_renderer_mismatch"),
+            ({"session_id": "s-route", "attraction_confirm": {"artifact_id": "hotels-1"}}, 409, "artifact_renderer_mismatch"),
+            ({"session_id": "s-route", "attraction_confirm": {"artifact_id": "missing"}}, 404, None),
+            ({"session_id": "s-route", "hotel_choice": {"artifact_id": "missing", "selections": []}}, 404, None),
+            # Missing a stay; unknown stay; duplicate; out of range.
+            ({"session_id": "s-route", "hotel_choice": {"artifact_id": "hotels-1", "selections": [
+                {"stay_key": "广州|2026-12-23|2026-12-24", "hotel_index": 0},
+            ]}}, 422, "hotel_choice_invalid"),
+            ({"session_id": "s-route", "hotel_choice": {"artifact_id": "hotels-1", "selections": [
+                {"stay_key": "广州|2026-12-23|2026-12-24", "hotel_index": 0},
+                {"stay_key": "未知", "hotel_index": 0},
+            ]}}, 422, "hotel_choice_invalid"),
+            ({"session_id": "s-route", "hotel_choice": {"artifact_id": "hotels-1", "selections": [
+                {"stay_key": "广州|2026-12-23|2026-12-24", "hotel_index": 0},
+                {"stay_key": "广州|2026-12-23|2026-12-24", "hotel_index": 1},
+            ]}}, 422, "hotel_choice_invalid"),
+            ({"session_id": "s-route", "hotel_choice": {"artifact_id": "hotels-1", "selections": [
+                {"stay_key": "广州|2026-12-23|2026-12-24", "hotel_index": 3},
+                {"stay_key": "上海|2026-12-24|2026-12-25", "hotel_index": 0},
+            ]}}, 422, "hotel_choice_invalid"),
+        ]
+        for body, status, code in cases:
+            resp = await post(body)
+            assert resp.status_code == status, (body, resp.text)
+            if code is not None:
+                assert resp.json()["error"]["code"] == code, (body, resp.text)
+
+        # Stage mismatch on a card with the right renderer.
+        h.store.artifacts.append({
+            **copy.deepcopy(h.store.artifacts[1]),
+            "id": "attr-not-ready",
+            "provenance": {"plugin": "trip_planner"},
+        })
+        resp = await post({
+            "session_id": "s-route",
+            "attraction_confirm": {"artifact_id": "attr-not-ready"},
+        })
+        assert resp.status_code == 422
+        assert resp.json()["error"]["code"] == "attraction_confirm_invalid"
+        h.store.artifacts.append({
+            **copy.deepcopy(h.store.artifacts[2]),
+            "id": "hotels-not-ready",
+            "provenance": {"plugin": "test-hotel", "stage": "legacy"},
+        })
+        resp = await post({
+            "session_id": "s-route",
+            "hotel_choice": {
+                "artifact_id": "hotels-not-ready",
+                "selections": [],
+            },
+        })
+        assert resp.status_code == 422
+        assert resp.json()["error"]["code"] == "hotel_choice_invalid"
+
+        # Cross-user/cross-conversation access is 404.
+        h.store.artifacts[1]["user_id"] = "other"
+        resp = await post({
+            "session_id": "s-route",
+            "attraction_confirm": {"artifact_id": "attr-1"},
+        })
+        assert resp.status_code == 404
+        h.store.artifacts[1]["user_id"] = "owner-a"
+
+        assert h.store.rows == []
+        assert len(h.store.artifacts) == original_count + 2

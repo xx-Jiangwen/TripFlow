@@ -110,10 +110,41 @@ DELEGATE_SPECS = {
         "delegate_route_planner",
         "route_planner",
         (
-            "比较多个游玩顺序的机票与酒店参考价，返回路线对比卡片和城市攻略线索。"
+            "比较不同游玩顺序的交通参考价，返回路线对比卡片。"
             "constraints 可用键：origin、destinations、days_total、start_date、"
             "days_per_city、order、return_to_origin、travelers；"
             "缺的就不要填，宿主会问用户。"
+        ),
+        "request",
+        "constraints",
+    ),
+    "attraction_planner": DelegateSpec(
+        "delegate_attraction_planner",
+        "attraction_planner",
+        (
+            "按已确认的多城路线、每城天数和日期生成景点分配草案（逐日景点），"
+            "不查酒店。constraints 需含 order、days_per_city、start_date、end_date、"
+            "days_total、travelers、return_to_origin。"
+        ),
+        "request",
+        "constraints",
+    ),
+    "hotel_planner": DelegateSpec(
+        "delegate_hotel_planner",
+        "hotel_planner",
+        (
+            "按已确认的景点分配（各城住宿日期和景点锚点）推荐酒店候选，"
+            "返回酒店选择卡片供用户选择；不生成最终行程。"
+        ),
+        "request",
+        "constraints",
+    ),
+    "final_itinerary": DelegateSpec(
+        "delegate_final_itinerary",
+        "final_itinerary",
+        (
+            "根据已确认的机票路线、景点分配和用户选定的酒店，"
+            "合成最终逐日行程（含机票、景点和已确认酒店）。"
         ),
         "request",
         "constraints",

@@ -64,8 +64,10 @@ from .resolver import parse_date_value, parse_route
 from .route_intent import parse_request as parse_route_request
 from .guide_images import enrich_itinerary_guides
 from .route_itinerary import (
+    HotelStay,
     city_params,
     city_request,
+    compose_final_itinerary,
     hotel_stays,
     is_multi_city_request,
     itinerary_anchor_keywords,
@@ -1353,7 +1355,15 @@ class AgentRunner:
     def _display(self, name: str) -> str:
         spec = next((s for s in DELEGATE_SPECS.values() if s.name == name), None)
         if spec is not None:
-            return spec.name
+            return {
+                "delegate_transport": "交通查询",
+                "delegate_research": "景点攻略",
+                "delegate_trip_planner": "行程规划",
+                "delegate_route_planner": "路线比价",
+                "delegate_attraction_planner": "景点分配",
+                "delegate_hotel_planner": "酒店推荐",
+                "delegate_final_itinerary": "最终行程",
+            }.get(spec.name, spec.name)
         entry = self.host.entry(name) if hasattr(self.host, "entry") else None
         return entry.display_name if entry is not None else name
 
@@ -2418,6 +2428,10 @@ class AgentRunner:
         cfg: AgentConfig,
         parent_call_id: str,
         deadline: float | None = None,
+        stays: list[HotelStay] | None = None,
+        anchors: dict[str, str] | None = None,
+        itinerary_artifact_id: str | None = None,
+        route_artifact_id: str | None = None,
     ) -> tuple[Artifact | None, list[ev.AgentEvent], str]:
         """Query hotels for the confirmed itinerary's stays after the guide.
 
@@ -2425,7 +2439,9 @@ class AgentRunner:
         falling back to a city-only query when the keyword finds nothing.
         Failure in this stage never fails the itinerary itself.
         """
-        stays = hotel_stays(plan)
+        if stays is None:
+            stays = hotel_stays(plan)
+        stays = list(stays)
         if not stays:
             return None, [], ""
         entries = await self._mount_entries("transport", context.get("user_id"))
@@ -2434,7 +2450,10 @@ class AgentRunner:
             return None, [], ""
         if deadline is not None and time.monotonic() >= deadline:
             return None, [], "酒店查询因本轮时间不足未执行。"
-        anchors = itinerary_anchor_keywords(itinerary)
+        if anchors is None:
+            anchors = itinerary_anchor_keywords(itinerary)
+        else:
+            anchors = dict(anchors)
         hotel_source = tool_plugin(hotel_tool)
         schedule = _RoutePluginSchedule(
             max_parallel=min(2, max(1, int(cfg.route_plugin_parallel))),
@@ -2541,6 +2560,7 @@ class AgentRunner:
                 "checkin": stay.checkin,
                 "checkout": stay.checkout,
                 "nights": stay.nights,
+                "stayKey": f"{stay.city}|{stay.checkin}|{stay.checkout}",
                 "status": status,
                 "anchor": anchor,
                 "anchor_matched": False,
@@ -2611,6 +2631,7 @@ class AgentRunner:
                     "checkin": stay.checkin,
                     "checkout": stay.checkout,
                     "nights": stay.nights,
+                    "stayKey": stay_key,
                     "status": "ok",
                     "anchor": anchor,
                     "anchor_matched": anchor_matched,
@@ -2683,16 +2704,33 @@ class AgentRunner:
             "酒店价格为参考价，实时变动，以预订链接页为准。",
             "酒店优先按行程主要景点附近关键词查询，附近无结果时改为城市推荐。",
         ]
+        staged = bool(itinerary_artifact_id)
+        if staged:
+            notes.append("请为每个城市选择 1 家酒店，确认后将结合机票、景点和酒店生成最终行程。")
         if any_demo:
             notes.append("演示数据 · 非真实报价，不可作为预订依据。")
         if rate_limited:
             notes.append(f"天翼出行{ROUTE_RATE_LIMIT_MESSAGE}。")
         if block_message is not None:
             notes.append(f"酒店查询未完成：{block_message[1]}。")
+        provenance = {
+            "plugin": hotel_source,
+            "tool": "recommend_hotels",
+            "demo": any_demo,
+            "fallback": False,
+            "sources": [hotel_source],
+        }
+        if staged:
+            provenance.update({
+                "stage": "hotel_options",
+                "itinerary_artifact_id": itinerary_artifact_id,
+            })
+            if isinstance(route_artifact_id, str) and route_artifact_id:
+                provenance["route_artifact_id"] = route_artifact_id
         hotel_artifact = Artifact(
             id=new_artifact_id(),
             renderer="hotel-list",
-            title="行程酒店推荐",
+            title="选择酒店" if staged else "行程酒店推荐",
             data={
                 "stays": stay_records,
                 "hotels": flat,
@@ -2701,13 +2739,7 @@ class AgentRunner:
                     ZoneInfo("Asia/Shanghai"),
                 ).isoformat(timespec="seconds"),
             },
-            provenance={
-                "plugin": hotel_source,
-                "tool": "recommend_hotels",
-                "demo": any_demo,
-                "fallback": False,
-                "sources": [hotel_source],
-            },
+            provenance=provenance,
         )
         lines: list[str] = []
         for record in stay_records:
@@ -2740,6 +2772,7 @@ class AgentRunner:
         parent_call_id: str,
         *,
         deadline: float | None = None,
+        draft_only: bool = False,
     ) -> tuple[ToolOutcome, list[ev.AgentEvent]]:
         started = time.monotonic()
         emitted: list[ev.AgentEvent] = []
@@ -2944,17 +2977,31 @@ class AgentRunner:
 
         enriched_merged = enrich_itinerary_guides(merged)
         artifact_id = new_artifact_id()
+        provenance: dict[str, Any] = {
+            "plugin": "trip_planner",
+            "tool": "attraction_plan" if draft_only else "route_plan",
+            "demo": False,
+            "fallback": False,
+        }
+        if draft_only:
+            provenance.update({
+                "stage": "attraction",
+                "stays": [dataclasses.asdict(stay) for stay in hotel_stays(plan)],
+                "anchors": itinerary_anchor_keywords(enriched_merged),
+                "return_to_origin": bool(plan.return_to_origin),
+            })
+            route_artifact_id = context.get("route_choice_artifact_id")
+            if isinstance(route_artifact_id, str) and route_artifact_id:
+                provenance["route_artifact_id"] = route_artifact_id
+            route_index = context.get("route_choice_route_index")
+            if isinstance(route_index, int) and not isinstance(route_index, bool):
+                provenance["route_index"] = route_index
         artifact = Artifact(
             id=artifact_id,
             renderer="itinerary",
             title=enriched_merged.title,
             data=enriched_merged.model_dump(),
-            provenance={
-                "plugin": "trip_planner",
-                "tool": "route_plan",
-                "demo": False,
-                "fallback": False,
-            },
+            provenance=provenance,
         )
         emitted.append((
             ev.ARTIFACT,
@@ -2964,6 +3011,24 @@ class AgentRunner:
                 "parent_call_id": parent_call_id,
             },
         ))
+        if draft_only:
+            status = "PARTIAL" if merged.status == "partial" else "OK"
+            report = SubAgentReport(
+                status=status,
+                summary=(
+                    f"已生成{plan.total_days}天景点分配"
+                    f"（{'→'.join(plan.order)}），等待确认后推荐酒店"
+                ),
+                artifacts=[artifact_id],
+            )
+            out = self._delegate_outcome(report)
+            out.duration_ms = _elapsed_ms(started)
+            out.artifact = artifact
+            out.extra["artifact_already_emitted"] = True
+            out.content = f"{out.content}\n\n{_itinerary_digest(enriched_merged)}"
+            self._call_state.route_itinerary_cities = list(plan.order)
+            return out, emitted
+
         hotel_artifact, hotel_events, hotel_digest = (
             await self._run_itinerary_hotel_stage(
                 plan,
@@ -3011,6 +3076,218 @@ class AgentRunner:
         if hotel_digest:
             out.content += f"\n\n{hotel_digest}"
         self._call_state.route_itinerary_cities = list(plan.order)
+        return out, emitted
+
+    async def _run_attraction_planner(
+        self,
+        spec: DelegateSpec,
+        args: dict[str, Any],
+        context: dict[str, Any],
+        parent_call_id: str,
+        *,
+        deadline: float | None = None,
+    ) -> tuple[ToolOutcome, list[ev.AgentEvent]]:
+        constraints = args.get(spec.context_name) or {}
+        return await self._run_route_itinerary(
+            spec,
+            args,
+            constraints,
+            context,
+            parent_call_id,
+            deadline=deadline,
+            draft_only=True,
+        )
+
+    async def _run_hotel_planner(
+        self,
+        spec: DelegateSpec,
+        args: dict[str, Any],
+        context: dict[str, Any],
+        parent_call_id: str,
+        *,
+        deadline: float | None = None,
+    ) -> tuple[ToolOutcome, list[ev.AgentEvent]]:
+        started = time.monotonic()
+        emitted: list[ev.AgentEvent] = []
+        constraints = args.get(spec.context_name) or {}
+        if not isinstance(constraints, dict):
+            return failure(
+                ToolStatus.ERROR,
+                "酒店推荐的约束必须是对象",
+                code="bad_constraints",
+                duration_ms=_elapsed_ms(started),
+            ), emitted
+        stays: list[HotelStay] = []
+        raw_stays = constraints.get("stays")
+        if isinstance(raw_stays, list):
+            for row in raw_stays:
+                if not isinstance(row, dict):
+                    continue
+                city = str(row.get("city") or "").strip()
+                checkin = str(row.get("checkin") or "").strip()
+                checkout = str(row.get("checkout") or "").strip()
+                nights = row.get("nights")
+                if not city or not checkin or not checkout or type(nights) is not int or nights <= 0:
+                    continue
+                stays.append(HotelStay(city=city, checkin=checkin, checkout=checkout, nights=nights))
+        if not stays:
+            return failure(
+                ToolStatus.ERROR,
+                "景点分配缺少可推荐酒店的住宿日期",
+                code="bad_constraints",
+                duration_ms=_elapsed_ms(started),
+            ), emitted
+        anchors_raw = constraints.get("anchors")
+        anchors = (
+            {str(city): str(keyword) for city, keyword in anchors_raw.items() if str(keyword).strip()}
+            if isinstance(anchors_raw, dict) else {}
+        )
+        itinerary_artifact_id = str(constraints.get("itinerary_artifact_id") or "").strip()
+        route_artifact_id = str(constraints.get("route_artifact_id") or "").strip() or None
+        cfg = AgentConfig.load("trip_planner")
+        hotel_artifact, stage_events, digest = await self._run_itinerary_hotel_stage(
+            None,
+            None,
+            context,
+            cfg=cfg,
+            parent_call_id=parent_call_id,
+            deadline=deadline,
+            stays=stays,
+            anchors=anchors,
+            itinerary_artifact_id=itinerary_artifact_id or None,
+            route_artifact_id=route_artifact_id,
+        )
+        emitted.extend(stage_events)
+        if hotel_artifact is None:
+            message = digest.strip() or "没有可用的酒店查询来源"
+            return failure(
+                ToolStatus.ERROR,
+                message,
+                code="hotel_recommend_failed",
+                duration_ms=_elapsed_ms(started),
+            ), emitted
+        emitted.append((
+            ev.ARTIFACT,
+            {
+                **hotel_artifact.to_event(),
+                "call_id": parent_call_id,
+                "parent_call_id": parent_call_id,
+            },
+        ))
+        records = hotel_artifact.data.get("stays") if isinstance(hotel_artifact.data, dict) else []
+        ok_count = sum(
+            1 for record in (records or [])
+            if isinstance(record, dict) and record.get("status") == "ok"
+        )
+        status = "OK" if ok_count == len(stays) else "PARTIAL"
+        report = SubAgentReport(
+            status=status,
+            summary=(
+                f"已按景点为{len(stays)}个城市推荐酒店候选"
+                f"（{ok_count} 个城市有结果），等待用户选择"
+            ),
+            artifacts=[hotel_artifact.id],
+        )
+        out = self._delegate_outcome(report)
+        out.duration_ms = _elapsed_ms(started)
+        out.artifact = hotel_artifact
+        out.extra["artifact_already_emitted"] = True
+        out.content = f"{out.content}\n\n{digest}"
+        return out, emitted
+
+    async def _run_final_itinerary_planner(
+        self,
+        spec: DelegateSpec,
+        args: dict[str, Any],
+        context: dict[str, Any],
+        parent_call_id: str,
+        *,
+        deadline: float | None = None,
+    ) -> tuple[ToolOutcome, list[ev.AgentEvent]]:
+        started = time.monotonic()
+        final_plan = context.get("final_plan")
+        if not isinstance(final_plan, dict):
+            return failure(
+                ToolStatus.ERROR,
+                "最终行程缺少已确认的机票、景点或酒店数据",
+                code="missing_final_plan",
+                duration_ms=_elapsed_ms(started),
+            ), []
+        draft = final_plan.get("itinerary")
+        selected_hotels = final_plan.get("selected_hotels")
+        flights = final_plan.get("flights")
+        try:
+            final_itinerary, final_hotels, final_flights = compose_final_itinerary(
+                draft,
+                selected_hotels=selected_hotels if isinstance(selected_hotels, list) else [],
+                flights=flights if isinstance(flights, list) else [],
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[agent] final itinerary compose failed: %s", type(exc).__name__)
+            return failure(
+                ToolStatus.ERROR,
+                "最终行程生成失败",
+                code="final_itinerary_failed",
+                duration_ms=_elapsed_ms(started),
+            ), []
+        artifact_id = new_artifact_id()
+        provenance: dict[str, Any] = {
+            "plugin": "trip_planner",
+            "tool": "final_itinerary",
+            "demo": False,
+            "fallback": False,
+            "stage": "final",
+        }
+        for key in ("itinerary_artifact_id", "hotel_artifact_id", "route_artifact_id"):
+            value = final_plan.get(key)
+            if isinstance(value, str) and value.strip():
+                provenance[key] = value.strip()
+        data = {
+            **final_itinerary.model_dump(),
+            "stage": "final",
+            "hotels": final_hotels,
+            "flights": final_flights,
+        }
+        artifact = Artifact(
+            id=artifact_id,
+            renderer="itinerary",
+            title=final_itinerary.title,
+            data=data,
+            provenance=provenance,
+        )
+        emitted: list[ev.AgentEvent] = [
+            (
+                ev.PROGRESS,
+                {
+                    "call_id": parent_call_id,
+                    "steps": [{
+                        "step": 0,
+                        "name": "合成最终行程",
+                        "desc": "已结合机票、景点和已选酒店",
+                        "status": "done",
+                    }],
+                },
+            ),
+            (
+                ev.ARTIFACT,
+                {
+                    **artifact.to_event(),
+                    "call_id": parent_call_id,
+                    "parent_call_id": parent_call_id,
+                },
+            ),
+        ]
+        status = "PARTIAL" if str(getattr(final_itinerary, "status", "ok")) == "partial" else "OK"
+        report = SubAgentReport(
+            status=status,
+            summary="已结合已确认的机票、景点和酒店生成最终行程",
+            artifacts=[artifact_id],
+        )
+        out = self._delegate_outcome(report)
+        out.duration_ms = _elapsed_ms(started)
+        out.artifact = artifact
+        out.extra["artifact_already_emitted"] = True
+        out.content = f"{out.content}\n\n{_itinerary_digest(final_itinerary)}"
         return out, emitted
 
     @staticmethod
@@ -3196,8 +3473,7 @@ class AgentRunner:
         steps: list[dict[str, Any]] = [
             {"step": 0, "name": "确认行程", "desc": "正在确认行程", "status": "active"},
             {"step": 1, "name": "查询机票", "desc": "等待查询", "status": "pending"},
-            {"step": 2, "name": "查询攻略", "desc": "等待查询", "status": "pending"},
-            {"step": 3, "name": "汇总排序", "desc": "等待汇总", "status": "pending"},
+            {"step": 2, "name": "汇总排序", "desc": "等待汇总", "status": "pending"},
         ]
         last_published: str | None = None
 
@@ -3391,12 +3667,6 @@ class AgentRunner:
                 duration_ms=_elapsed_ms(started),
             ), emitted
 
-        research_entries = await self._mount_entries("research", context.get("user_id"))
-        guide_available = any(
-            str(getattr(entry, "name", entry) if not isinstance(entry, dict) else entry.get("name") or "")
-            == _GUIDE_TOOL
-            for entry in research_entries
-        )
         steps[0]["desc"] = (
             f"已确认 {len(candidates)} 条候选路线、{draft.days_total - (1 if draft.return_to_origin else 0)} 晚"
         )
@@ -3428,53 +3698,26 @@ class AgentRunner:
 
         results: dict[Any, Any] = {}
 
-        guide_results: dict[str, dict[str, Any]] = {
-            city: {
-                "city": city,
-                "status": "unavailable",
-                "snapshot_date": "",
-                "notes": [],
-            }
-            for city in draft.destinations
-        }
-        if guide_available:
-            for city in draft.destinations:
-                specs.append(_RouteQuerySpec(
-                    kind="guide",
-                    key=(city,),
-                    tool=_GUIDE_TOOL,
-                    args={"city": city},
-                    source="guide-search",
-                    demo=False,
-                    mount="research",
-                ))
-
-        totals = {
-            kind: sum(spec.kind == kind for spec in specs)
-            for kind in ("flight", "guide")
-        }
-        completed = {kind: 0 for kind in totals}
-        failed = {kind: 0 for kind in totals}
+        totals = {"flight": sum(spec.kind == "flight" for spec in specs)}
+        completed = {"flight": 0}
+        failed = {"flight": 0}
 
         def refresh_query_steps() -> None:
-            for index, kind in ((1, "flight"), (2, "guide")):
-                total = totals[kind]
-                if total == 0:
-                    steps[index]["status"] = "done"
-                    steps[index]["desc"] = (
-                        "无可用攻略查询插件" if kind == "guide" else "无需查询"
-                    )
-                elif completed[kind] < total:
-                    steps[index]["status"] = "active"
-                    steps[index]["desc"] = f"已查 {completed[kind]}/{total}"
-                else:
-                    steps[index]["status"] = "done"
-                    desc = f"已查 {completed[kind]}/{total}"
-                    if failed[kind]:
-                        desc += f"，失败 {failed[kind]}"
-                    steps[index]["desc"] = desc
-            if steps[3]["status"] == "pending":
-                steps[3]["desc"] = "等待所有查询返回"
+            total = totals["flight"]
+            if total == 0:
+                steps[1]["status"] = "done"
+                steps[1]["desc"] = "无需查询"
+            elif completed["flight"] < total:
+                steps[1]["status"] = "active"
+                steps[1]["desc"] = f"已查 {completed['flight']}/{total}"
+            else:
+                steps[1]["status"] = "done"
+                desc = f"已查 {completed['flight']}/{total}"
+                if failed["flight"]:
+                    desc += f"，失败 {failed['flight']}"
+                steps[1]["desc"] = desc
+            if steps[2]["status"] == "pending":
+                steps[2]["desc"] = "等待所有查询返回"
 
         refresh_query_steps()
         publish_steps()
@@ -3491,16 +3734,6 @@ class AgentRunner:
             for marker in (marker_for(item) for item in specs)
             if marker is not None
         }
-        pending_guides: set[str] = {
-            spec_item.key[0] for spec_item in specs if spec_item.kind == "guide"
-        }
-        for city in pending_guides:
-            guide_results[city] = {
-                "city": city,
-                "status": "pending",
-                "snapshot_date": "",
-                "notes": [],
-            }
         train_specs: list[_RouteQuerySpec] = []
         rate_limited_queries = False
         start = draft.start_date
@@ -3530,7 +3763,7 @@ class AgentRunner:
         def route_notes_for(*, auth_failed: bool = False) -> list[str]:
             notes = [
                 "交通价格为参考价，实时变动，以预订链接页为准。",
-                "住宿将在确认路线并生成行程后，按行程景点位置单独查询推荐。",
+                "确认路线后先生成景点分配，再按景点位置推荐住宿并生成最终行程。",
             ]
             if auth_failed:
                 notes.append("天翼出行鉴权失败，请更新天翼出行的 Key 后重试。")
@@ -3559,7 +3792,6 @@ class AgentRunner:
 
         def build_route_data(
             ranked_now: list[RouteCandidate],
-            guides_now: list[dict[str, Any]],
             *,
             auth_failed: bool = False,
         ) -> dict[str, Any]:
@@ -3582,7 +3814,6 @@ class AgentRunner:
             return {
                 "request": request_payload,
                 "routes": route_payload_now,
-                "guides": guides_now,
                 "stats": {
                     "flight_queries": len(plan.flights),
                     "train_queries": len(train_specs),
@@ -3621,10 +3852,7 @@ class AgentRunner:
             partial_ranked = rank(
                 candidates, results, pending=pending_markers,
             )
-            partial_guides = [
-                guide_results[city] for city in draft.destinations
-            ]
-            artifact.data = build_route_data(partial_ranked, partial_guides)
+            artifact.data = build_route_data(partial_ranked)
             artifact.provenance = route_provenance()
             emit_event(ev.ARTIFACT, {
                 **artifact.to_event(),
@@ -3697,11 +3925,7 @@ class AgentRunner:
             status = result.get("status") if isinstance(result, dict) else getattr(result, "status", "error")
             if status != "ok":
                 failed[spec_item.kind] += 1
-            if spec_item.kind == "guide":
-                pending_guides.discard(spec_item.key[0])
-                guide_results[spec_item.key[0]] = result
-            else:
-                results[spec_item.key] = result
+            results[spec_item.key] = result
 
         try:
             while active:
@@ -3723,28 +3947,17 @@ class AgentRunner:
                         continue
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("[route] query worker failed: %s", type(exc).__name__)
-                        if spec_item.kind == "guide":
-                            result = {
-                                "city": spec_item.key[0],
-                                "status": "error",
-                                "snapshot_date": "",
-                                "notes": [],
-                            }
-                        else:
-                            result = RouteQueryResult(
-                                status="error",
-                                source=spec_item.source,
-                                demo=spec_item.demo,
-                                message="查询异常",
-                            )
+                        result = RouteQueryResult(
+                            status="error",
+                            source=spec_item.source,
+                            demo=spec_item.demo,
+                            message="查询异常",
+                        )
                     accept_result(spec_item, result)
                     refresh_query_steps()
                     publish_steps()
-                guide_updated = any(
-                    task_specs[task].kind == "guide" for task in done
-                ) if done else False
                 if streaming and done:
-                    emit_stream_snapshot(force=guide_updated)
+                    emit_stream_snapshot()
         except asyncio.CancelledError:
             for task in task_specs:
                 if not task.done():
@@ -3760,25 +3973,17 @@ class AgentRunner:
                 marker = (spec_item.kind, spec_item.key)
                 if marker in processed:
                     continue
-                if spec_item.kind == "guide":
-                    timed_out: Any = {
-                        "city": spec_item.key[0],
-                        "status": "error",
-                        "snapshot_date": "",
-                        "notes": [],
-                    }
-                else:
-                    timed_out = RouteQueryResult(
-                        status="timeout",
-                        source=spec_item.source,
-                        demo=spec_item.demo,
-                        message="查询超时",
-                    )
+                timed_out = RouteQueryResult(
+                    status="timeout",
+                    source=spec_item.source,
+                    demo=spec_item.demo,
+                    message="查询超时",
+                )
                 accept_result(spec_item, timed_out)
 
         # Missing flights may still have a usable train fallback. Query only
         # those legs (plus legs the user explicitly chose to switch to train),
-        # after the normal flight/guide wave so healthy routes never pay for it.
+        # after the normal flight wave so healthy routes never pay for it.
         train_specs = []
         if capabilities.train:
             for origin, dest, travel_date in plan.flights:
@@ -3880,17 +4085,16 @@ class AgentRunner:
                         message="查询超时",
                     ))
         refresh_query_steps()
-        steps[3]["desc"] = "正在汇总参考价并排序"
-        steps[3]["status"] = "active"
+        steps[2]["desc"] = "正在汇总参考价并排序"
+        steps[2]["status"] = "active"
         publish_steps()
 
         ranked = rank(candidates, results)
-        guides = [guide_results[city] for city in draft.destinations]
         if ranked:
-            steps[3]["desc"] = f"已汇总 {len(ranked)} 条路线，交通参考价已生成"
+            steps[2]["desc"] = f"已汇总 {len(ranked)} 条路线，交通参考价已生成"
         else:
-            steps[3]["desc"] = "没有可展示的路线"
-        steps[3]["status"] = "done"
+            steps[2]["desc"] = "没有可展示的路线"
+        steps[2]["status"] = "done"
         publish_steps()
 
         question: Question | None = None
@@ -4035,10 +4239,10 @@ class AgentRunner:
             draft.pending_hotel_keys = []
 
         artifact.data = build_route_data(
-            ranked, guides, auth_failed=auth_failed,
+            ranked, auth_failed=auth_failed,
         )
         artifact.provenance = route_provenance()
-        digest = route_digest(draft, ranked, guides)
+        digest = route_digest(draft, ranked)
         if auth_failed:
             digest += "\n天翼出行鉴权失败，请更新天翼出行的 Key 后重试；本轮不再查询。"
         if rate_limited_queries:
@@ -4338,6 +4542,18 @@ class AgentRunner:
                     )
                 elif spec.target == "route_planner":
                     outcome, nested = await self._run_route_planner(
+                        spec, args, context, call["id"], deadline=deadline,
+                    )
+                elif spec.target == "attraction_planner":
+                    outcome, nested = await self._run_attraction_planner(
+                        spec, args, context, call["id"], deadline=deadline,
+                    )
+                elif spec.target == "hotel_planner":
+                    outcome, nested = await self._run_hotel_planner(
+                        spec, args, context, call["id"], deadline=deadline,
+                    )
+                elif spec.target == "final_itinerary":
+                    outcome, nested = await self._run_final_itinerary_planner(
                         spec, args, context, call["id"], deadline=deadline,
                     )
                 else:
@@ -4907,24 +5123,36 @@ class AgentRunner:
             prefetched = False
             prefetch_call: dict[str, str] | None = None
             is_main_agent = self.mount == "main" and agent_name == "main"
-            route_choice_present = is_main_agent and "route_choice_call" in context
-            route_choice_raw = context.get("route_choice_call") if is_main_agent else None
-            if route_choice_present:
+            host_action_key = next(
+                (
+                    key for key in (
+                        "route_choice_call",
+                        "hotel_recommend_call",
+                        "final_itinerary_call",
+                    )
+                    if is_main_agent and key in context
+                ),
+                None,
+            )
+            if host_action_key is not None:
+                raw_action_call = context.get(host_action_key)
                 if (
-                    isinstance(route_choice_raw, dict)
-                    and route_choice_raw.get("name") == "delegate_trip_planner"
-                    and isinstance(route_choice_raw.get("id"), str)
-                    and route_choice_raw.get("id")
-                    and isinstance(route_choice_raw.get("arguments"), str)
+                    isinstance(raw_action_call, dict)
+                    and isinstance(raw_action_call.get("name"), str)
+                    and raw_action_call.get("name")
+                    and isinstance(raw_action_call.get("id"), str)
+                    and raw_action_call.get("id")
+                    and isinstance(raw_action_call.get("arguments"), str)
                 ):
                     prefetch_call = {
-                        "id": route_choice_raw["id"],
-                        "name": "delegate_trip_planner",
-                        "arguments": route_choice_raw["arguments"],
+                        "id": raw_action_call["id"],
+                        "name": raw_action_call["name"],
+                        "arguments": raw_action_call["arguments"],
                     }
                 else:
                     logger.warning(
-                        "[agent] ignoring malformed route_choice_call in context",
+                        "[agent] ignoring malformed %s in context",
+                        host_action_key,
                     )
             else:
                 route_resume_call = (

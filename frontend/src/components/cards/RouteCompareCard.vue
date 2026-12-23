@@ -47,24 +47,9 @@ interface RouteView {
   legs: LegView[]
 }
 
-interface GuideNoteView {
-  title: string
-  author: string
-  url: string
-  likes: number | null
-}
-
-interface GuideView {
-  city: string
-  status: string
-  snapshotDate: string
-  notes: GuideNoteView[]
-}
-
 interface PayloadView {
   request: RequestView
   routes: RouteView[]
-  guides: GuideView[]
   droppedRoutes: number
   generatedAt: string
   notes: string[]
@@ -154,20 +139,6 @@ function normalizeRoute(raw: Shape, travelers: number): RouteView {
   }
 }
 
-function normalizeGuide(raw: Shape): GuideView {
-  return {
-    city: text(raw.city),
-    status: text(raw.status).toLowerCase(),
-    snapshotDate: text(raw.snapshot_date),
-    notes: records(raw.notes).map((note) => ({
-      title: text(note.title),
-      author: text(note.author),
-      url: text(note.url),
-      likes: numberValue(note.likes),
-    })),
-  }
-}
-
 const payload = computed<PayloadView>(() => {
   const root = record(props.data)
   const request = record(root.request)
@@ -187,7 +158,6 @@ const payload = computed<PayloadView>(() => {
       roomType: text(request.room_type) || '大床房',
     },
     routes: records(root.routes).map((raw) => normalizeRoute(raw, travelers)),
-    guides: records(root.guides).map(normalizeGuide),
     droppedRoutes: numberValue(stats.dropped_routes) ?? 0,
     generatedAt: text(root.generated_at),
     notes: texts(root.notes),
@@ -340,18 +310,6 @@ function clockRange(leg: LegView): string {
 function placeRange(leg: LegView): string {
   if (leg.depPlace && leg.arrPlace) return `${leg.depPlace} → ${leg.arrPlace}`
   return leg.depPlace || leg.arrPlace
-}
-
-function guideFallback(guide: GuideView): string {
-  if (guide.status === 'error') return '攻略查询失败，请稍后再试'
-  if (guide.status === 'unavailable') return '攻略暂不可用'
-  return '暂无采集攻略'
-}
-
-function guideStatus(guide: GuideView): string {
-  if (guide.status === 'error') return '查询失败'
-  if (guide.status === 'unavailable') return '暂不可用'
-  return ''
 }
 
 function routePending(route: RouteView): boolean {
@@ -558,65 +516,6 @@ function toggleRoute(index: number) {
       </div>
     </section>
 
-    <section class="guide-section" aria-label="城市攻略线索">
-      <header class="section-heading">
-        <div>
-          <h4>城市攻略线索</h4>
-          <span>来自已采集的笔记</span>
-        </div>
-        <span>{{ payload.guides.length }} 城</span>
-      </header>
-      <p v-if="!payload.guides.length" class="empty-copy">暂无采集攻略。</p>
-      <div v-else class="guide-grid">
-        <article
-          v-for="(guide, guideIndex) in payload.guides"
-          :key="guideIndex"
-          class="guide-card"
-          :class="{ placeholder: guide.status === 'pending' }"
-        >
-          <template v-if="guide.status === 'pending'">
-            <header>
-              <div>
-                <strong>{{ guide.city || '城市未注明' }}</strong>
-              </div>
-            </header>
-            <div class="guide-skeleton" role="status" aria-label="攻略加载中">
-              <span class="skeleton-bar wide" aria-hidden="true" />
-              <span class="skeleton-bar wide" aria-hidden="true" />
-              <span class="skeleton-bar narrow" aria-hidden="true" />
-            </div>
-          </template>
-          <template v-else>
-            <header>
-              <div>
-                <strong>{{ guide.city || '城市未注明' }}</strong>
-                <span v-if="guide.snapshotDate">采集于 {{ fullDate(guide.snapshotDate) }}</span>
-              </div>
-              <span v-if="guideStatus(guide)" class="guide-status">{{ guideStatus(guide) }}</span>
-            </header>
-            <ul v-if="guide.notes.length" class="note-list">
-              <li v-for="(note, noteIndex) in guide.notes" :key="noteIndex">
-                <a
-                  v-if="safeHref(note.url)"
-                  :href="safeHref(note.url)!"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <span>{{ note.title || '未命名攻略' }}</span>
-                  <ExternalLink :size="11" />
-                </a>
-                <strong v-else>{{ note.title || '未命名攻略' }}</strong>
-                <small>
-                  {{ note.author || '作者未注明' }}<template v-if="note.likes !== null"> · {{ note.likes }} 赞</template>
-                </small>
-              </li>
-            </ul>
-            <p v-else class="guide-empty">{{ guideFallback(guide) }}</p>
-          </template>
-        </article>
-      </div>
-    </section>
-
     <footer class="reference-footer">
       <p>{{ REFERENCE_NOTE }}</p>
       <p v-for="(note, noteIndex) in extraNotes" :key="noteIndex">{{ note }}</p>
@@ -720,7 +619,6 @@ function toggleRoute(index: number) {
 .summary-price .skeleton-total { display: flex; justify-content: flex-end; }
 .skeleton-total .skeleton-bar { width: 88px; height: 18px; }
 .cheapest-tag { padding: 1px 6px; border-radius: var(--app-radius-pill); background: var(--app-brand); color: var(--app-text-inverse); font-size: 9px; font-weight: 700; white-space: nowrap; }
-.guide-skeleton { display: grid; gap: 6px; margin-top: 8px; }
 @keyframes skeleton-shimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
 .route-summary-copy { display: grid; min-width: 0; gap: 3px; }
 .route-order { overflow-wrap: anywhere; font-size: 12px; font-weight: 650; line-height: 1.45; }
@@ -768,24 +666,7 @@ function toggleRoute(index: number) {
 .leg-message.user-note { background: var(--app-demo-soft); color: var(--app-demo); }
 .leg-actions { display: grid; min-width: 64px; justify-items: end; gap: 5px; }
 .item-price { font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.leg-actions a, .note-list a { display: inline-flex; align-items: center; gap: 3px; color: var(--app-link); font-size: 10px; text-decoration: none; }
-.leg-actions a:hover, .note-list a:hover { text-decoration: underline; }
 .no-link { color: var(--app-text-tertiary); font-size: 9px; white-space: nowrap; }
-.guide-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--app-border-subtle); }
-.guide-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 7px; }
-.guide-card { min-width: 0; padding: 9px; border: 1px solid var(--app-border-subtle); border-radius: var(--app-radius-lg); background: var(--app-bg-card); }
-.guide-card > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
-.guide-card > header > div { display: flex; min-width: 0; align-items: baseline; gap: 6px; flex-wrap: wrap; }
-.guide-card > header strong { font-size: 11px; }
-.guide-card > header span { color: var(--app-text-tertiary); font-size: 9px; }
-.guide-card .guide-status { flex: none; color: var(--app-warning); }
-.guide-card .guide-status.pending { color: var(--app-brand-deep); }
-.note-list { margin-top: 7px; }
-.note-list li { display: grid; gap: 2px; padding: 6px 0 0; border-top: 1px solid var(--app-border-subtle); }
-.note-list a, .note-list strong { align-items: flex-start; overflow-wrap: anywhere; font-size: 10.5px; font-weight: 600; line-height: 1.4; }
-.note-list a svg { flex: none; margin-top: 2px; }
-.note-list small { color: var(--app-text-tertiary); font-size: 9px; }
-.guide-empty { margin: 8px 0 0; padding-top: 7px; border-top: 1px solid var(--app-border-subtle); color: var(--app-text-tertiary); font-size: 10px; }
 .reference-footer { margin-top: 14px; padding: 9px 10px; border-radius: var(--app-radius-lg); background: var(--app-bg-hover); color: var(--app-text-tertiary); font-size: 9.5px; line-height: 1.5; }
 .reference-footer p { margin: 0; }
 .reference-footer p + p { margin-top: 2px; }

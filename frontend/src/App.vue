@@ -136,7 +136,6 @@ const detailExpanded = ref(false)
 const mapArtifact = ref<Artifact | null>(null)
 const detailTab = ref<DetailTab>('itinerary')
 const detailPanelKey = ref(0)
-const selectedHotelKey = ref<string | null>(null)
 const toast = ref('')
 const toastTone = ref<'neutral' | 'error'>('neutral')
 let interruptRestart = false
@@ -189,13 +188,11 @@ const optionSourceQuestion = computed(() => {
   return question.optionSources?.length ? question : null
 })
 const sourceOptionIndex = ref<number | null>(0)
-const optionSourceExpanded = ref(false)
 
 watch(
   () => optionSourceQuestion.value?.id ?? null,
   () => {
     sourceOptionIndex.value = 0
-    optionSourceExpanded.value = false
     if (optionSourceQuestion.value) detailExpanded.value = false
   },
 )
@@ -208,7 +205,10 @@ function latestArtifact(state = chatState.value): Artifact | null {
       ? item.artifact
       : item.kind === 'tool' ? item.step.artifact : null
     if (!artifact) continue
-    if (artifact.renderer === 'hotel-list') {
+    if (
+      artifact.renderer === 'hotel-list'
+      && artifact.provenance?.stage !== 'hotel_options'
+    ) {
       hotelFallback ??= artifact
       continue
     }
@@ -296,7 +296,6 @@ function handleUnauthorized() {
   pluginOpen.value = false
   detailArtifact.value = null
   mapArtifact.value = null
-  selectedHotelKey.value = null
 }
 
 async function logout() {
@@ -314,7 +313,6 @@ async function logout() {
   queuedMessages.value = []
   queuePaused = false
   detailArtifact.value = null
-  selectedHotelKey.value = null
 }
 
 function newTask() {
@@ -329,7 +327,6 @@ function newTask() {
   locked.value = {}
   detailArtifact.value = null
   mapArtifact.value = null
-  selectedHotelKey.value = null
 }
 
 async function openConversation(id: string) {
@@ -342,7 +339,6 @@ async function openConversation(id: string) {
   currentId.value = id
   detailArtifact.value = null
   mapArtifact.value = null
-  selectedHotelKey.value = null
   try {
     const detail = await apiRequest<ConversationDetail>(`/api/agent/conversations/${encodeURIComponent(id)}`)
     conversationTitle.value = detail.topics?.[0]?.title || detail.title || '对话'
@@ -537,7 +533,12 @@ async function runStream(
         if (message.event === 'error') streamError = true
         if (message.event === 'artifact') {
           const artifact = data as unknown as Artifact
-          if (!(artifact.renderer === 'hotel-list' && detailArtifact.value?.renderer === 'itinerary')) {
+          const hotelOptions = artifact.renderer === 'hotel-list'
+            && artifact.provenance?.stage === 'hotel_options'
+          if (hotelOptions) {
+            detailArtifact.value = artifact
+            detailExpanded.value = false
+          } else if (!(artifact.renderer === 'hotel-list' && detailArtifact.value?.renderer === 'itinerary')) {
             detailArtifact.value = artifact
             if (artifact.renderer === 'itinerary') detailTab.value = 'itinerary'
           }
@@ -691,8 +692,7 @@ async function resendAfterRollback(payload: { text: string; turnIndex?: number }
     )
     detailArtifact.value = latestArtifact(chatState.value)
     mapArtifact.value = null
-    selectedHotelKey.value = null
-    queuedMessages.value = []
+      queuedMessages.value = []
     queuePaused = false
     rolledBack = true
   } catch (exc) {
@@ -790,12 +790,40 @@ async function chooseRoute(value: {
   const sessionId = currentId.value || chatState.value.sessionId
   if (!sessionId || chatState.value.busy) return
   const order = Array.isArray(value.order) ? value.order.filter(Boolean) : []
-  const localUser = `选择方案：${order.join('→')}，生成逐日行程`
+  const localUser = `选择方案：${order.join('→')}，生成景点分配`
   await settleRun(await executeTurn(
     {
       route_choice: {
         artifact_id: value.artifact_id,
         route_index: value.route_index,
+      },
+    },
+    { localUser },
+  ))
+}
+
+async function confirmAttraction(artifactId: string) {
+  const sessionId = currentId.value || chatState.value.sessionId
+  if (!sessionId || chatState.value.busy) return
+  const localUser = '确认景点分配，推荐酒店'
+  await settleRun(await executeTurn(
+    { attraction_confirm: { artifact_id: artifactId } },
+    { localUser },
+  ))
+}
+
+async function chooseHotels(value: {
+  artifact_id: string
+  selections: Array<{ stay_key: string; hotel_index: number }>
+}) {
+  const sessionId = currentId.value || chatState.value.sessionId
+  if (!sessionId || chatState.value.busy) return
+  const localUser = '已选定酒店，生成最终行程'
+  await settleRun(await executeTurn(
+    {
+      hotel_choice: {
+        artifact_id: value.artifact_id,
+        selections: value.selections,
       },
     },
     { localUser },
@@ -1130,8 +1158,8 @@ onUnmounted(() => {
           :key="optionSourceQuestion.id"
           :question="optionSourceQuestion"
           :selected-index="sourceOptionIndex"
-          :expanded="optionSourceExpanded"
-          @toggle-expand="optionSourceExpanded = !optionSourceExpanded"
+          :expanded="detailExpanded"
+          @toggle-expand="detailExpanded = !detailExpanded"
         />
         <TripDetailPanel
           v-else-if="detailArtifact && !mapArtifact && detailArtifact.renderer === 'itinerary'"
@@ -1141,10 +1169,9 @@ onUnmounted(() => {
           :flights="tripFlights"
           :initial-tab="detailTab"
           :expanded="detailExpanded"
-          :selected-hotel-key="selectedHotelKey"
           @toggle-expand="detailExpanded = !detailExpanded"
           @close="closeDetailPanel"
-          @select-hotel="selectedHotelKey = $event"
+          @confirm-attraction="confirmAttraction"
           @notify="showToast"
         />
         <ArtifactPanel
@@ -1157,6 +1184,7 @@ onUnmounted(() => {
           @lock="lockArtifact"
           @party="editRouteParty"
           @route-choice="chooseRoute"
+          @hotel-choice="chooseHotels"
           @map="openArtifactMap"
           @refresh="refreshArtifact"
         />

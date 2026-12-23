@@ -338,7 +338,6 @@ async def _plan(
 @pytest.mark.asyncio
 async def test_route_delegate_builds_one_complete_card_and_hides_raw_query_artifacts():
     host = RouteHost(delay=0.003)
-    host.empty_guides.add("广州")
 
     outcome, nested = await _plan(host)
 
@@ -359,14 +358,14 @@ async def test_route_delegate_builds_one_complete_card_and_hides_raw_query_artif
         "tool": "compare_routes",
         "demo": True,
         "fallback": False,
-        "sources": ["flight-hotel-mock", "guide-search"],
+        "sources": ["flight-hotel-mock"],
     }
     artifacts = [data for event, data in nested if event == "artifact"]
     assert len(artifacts) == 1 and artifacts[0]["renderer"] == "route-compare"
     progress = [data for event, data in nested if event == "progress"]
     assert progress[-1]["steps"][-1]["status"] == "done"
     assert [item["name"] for item in progress[-1]["steps"]] == [
-        "确认行程", "查询机票", "查询攻略", "汇总排序",
+        "确认行程", "查询机票", "汇总排序",
     ]
     assert progress[-1]["steps"][1]["desc"].startswith("已查 18/18")
 
@@ -375,7 +374,7 @@ async def test_route_delegate_builds_one_complete_card_and_hides_raw_query_artif
     guide_calls = [call for call in host.calls if call[0] == GUIDE]
     assert len(flight_calls) == 18
     assert len(hotel_calls) == 0
-    assert len(guide_calls) == 3
+    assert len(guide_calls) == 0
     assert len({tuple(sorted(args.items())) for _, args, _ in flight_calls}) == 18
     assert host.peak <= 4
     assert host.plugin_peak.get("flight_hotel_mock", 0) <= 2
@@ -390,12 +389,10 @@ async def test_route_delegate_builds_one_complete_card_and_hides_raw_query_artif
         assert "hotel_cny" not in route
         assert "stays" not in route
         assert route["complete"] is True
-    by_city = {guide["city"]: guide for guide in card["guides"]}
-    assert by_city["北京"]["status"] == "ok"
-    assert by_city["广州"]["status"] == "empty"
-    assert "暂无采集攻略" in outcome.content
+    assert "guides" not in card
+    assert "攻略" not in outcome.content
     assert len(outcome.content) <= 1800
-    assert outcome.content.endswith("卡片已展示明细，不要逐条复述；攻略只能引用返回的笔记。")
+    assert outcome.content.endswith("卡片已展示明细，不要逐条复述；价格以卡片为准。")
 
 
 @pytest.mark.asyncio

@@ -69,7 +69,6 @@ const props = withDefaults(defineProps<{
   flights?: FlightRow[]
   initialTab?: DetailTab
   expanded?: boolean
-  selectedHotelKey?: string | null
 }>(), {
   flights: () => [],
   initialTab: 'itinerary',
@@ -78,7 +77,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   close: []
   'toggle-expand': []
-  'select-hotel': [key: string]
+  'confirm-attraction': [artifactId: string]
   notify: [message: string, tone?: 'neutral' | 'error']
 }>()
 
@@ -120,10 +119,33 @@ const preview = ref<ImagePreview | null>(null)
 const exportOpen = ref(false)
 const exportWrap = ref<HTMLElement | null>(null)
 const exportBusy = ref(false)
-const localSelectedHotelKey = ref<string | null>(props.selectedHotelKey ?? null)
 
-const flightGroups = computed<FlightGroup[]>(() => groupFlightRows(props.flights))
-const hotelGroups = computed<HotelGroup[]>(() => groupHotelRows(props.hotels))
+const stage = computed(() => {
+  const provenance = object(props.artifact.provenance)
+  const data = object(props.artifact.data)
+  return text(provenance?.stage) || text(data?.stage) || ''
+})
+const isAttractionDraft = computed(() => stage.value === 'attraction')
+const isFinal = computed(() => stage.value === 'final')
+
+function embeddedRows<T>(key: 'hotels' | 'flights'): T[] {
+  const data = object(props.artifact.data)
+  return Array.isArray(data?.[key]) ? data![key] as T[] : []
+}
+
+const displayHotels = computed<HotelRow[]>(() => {
+  if (isAttractionDraft.value) return []
+  if (isFinal.value) return embeddedRows<HotelRow>('hotels')
+  return props.hotels
+})
+const displayFlights = computed<FlightRow[]>(() => {
+  const rows = embeddedRows<FlightRow>('flights')
+  if (isFinal.value && Array.isArray(object(props.artifact.data)?.flights)) return rows
+  return props.flights
+})
+
+const flightGroups = computed<FlightGroup[]>(() => groupFlightRows(displayFlights.value))
+const hotelGroups = computed<HotelGroup[]>(() => groupHotelRows(displayHotels.value))
 
 function object(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -415,32 +437,6 @@ function hideImagePreview() {
   preview.value = null
 }
 
-function hotelKey(hotel: HotelRow, group: HotelGroup): string {
-  return [
-    group.city || hotel.city || '',
-    group.checkin || hotel.checkin || '',
-    group.checkout || hotel.checkout || '',
-    hotel.name || '',
-    hotel.link || '',
-  ].join('|')
-}
-
-function selectedHotelIndex(group: HotelGroup): number | undefined {
-  const key = localSelectedHotelKey.value
-  if (!key) return undefined
-  const index = group.hotels.findIndex((hotel) => hotelKey(hotel, group) === key)
-  return index >= 0 ? index : undefined
-}
-
-function selectHotel(group: HotelGroup, index: number) {
-  const hotel = group.hotels[index]
-  if (!hotel) return
-  const key = hotelKey(hotel, group)
-  localSelectedHotelKey.value = key
-  emit('select-hotel', key)
-  emit('notify', `已选定酒店：${hotel.name || '酒店'}`)
-}
-
 function onDocumentClick(event: MouseEvent) {
   if (!exportOpen.value) return
   const node = event.target as Node | null
@@ -516,12 +512,6 @@ async function downloadHtml() {
   }
 }
 
-watch(
-  () => props.selectedHotelKey,
-  (value) => {
-    if (value !== undefined) localSelectedHotelKey.value = value ?? null
-  },
-)
 </script>
 
 <template>
@@ -606,7 +596,26 @@ watch(
     >
       <div class="trip-heading">
         <h2 :title="artifact.title">{{ artifact.title }}</h2>
+        <span v-if="isAttractionDraft" class="stage-pill">景点分配</span>
+        <span v-else-if="isFinal" class="stage-pill final">最终版</span>
       </div>
+      <section
+        v-if="isAttractionDraft"
+        class="stage-banner"
+        aria-label="确认景点分配"
+      >
+        <div class="stage-banner-copy">
+          <strong>景点分配草案</strong>
+          <p>确认景点后，下一步按景点位置推荐酒店；选好酒店再生成最终行程。</p>
+        </div>
+        <button
+          type="button"
+          class="stage-action confirm-attraction"
+          @click="emit('confirm-attraction', artifact.id)"
+        >
+          确认景点，去选酒店
+        </button>
+      </section>
       <div
         v-if="showCitySegments"
         class="city-chips itinerary-city-chips"
@@ -876,8 +885,8 @@ watch(
       aria-labelledby="trip-tab-flights"
     >
       <div class="hotel-scroll">
-        <h2>{{ flights.length }} 个航班可查看</h2>
-        <template v-if="flights.length">
+        <h2>{{ displayFlights.length }} 个航班可查看</h2>
+        <template v-if="displayFlights.length">
           <section
             v-for="group in flightGroups"
             :key="group.key"
@@ -906,32 +915,41 @@ watch(
       aria-labelledby="trip-tab-hotels"
     >
       <div class="hotel-scroll">
-        <h2>{{ hotels.length }} 家酒店可探索</h2>
-        <template v-if="hotels.length">
-          <section
-            v-for="group in hotelGroups"
-            :key="group.key"
-            class="result-group hotel-group"
-          >
-            <header
-              v-if="group.city || group.checkin || group.checkout || group.anchor || hotelGroups.length > 1"
-              class="result-group-header"
-            >
-              <strong>{{ group.city || '酒店列表' }}</strong>
-              <span v-if="stayDateLabel(group)" class="result-group-date">{{ stayDateLabel(group) }}</span>
-              <span v-if="group.anchor" class="result-group-anchor">靠近 {{ group.anchor }}</span>
-              <small>{{ group.hotels.length }} 家酒店</small>
-            </header>
-            <HotelListCard
-              :hotels="group.hotels"
-              :locked-index="selectedHotelIndex(group)"
-              lock-label="选定该酒店"
-              locked-label="已选定"
-              @lock="selectHotel(group, $event)"
-            />
-          </section>
+        <template v-if="isAttractionDraft">
+          <h2>酒店</h2>
+          <p class="stage-hint">确认景点分配后，会按景点位置推荐酒店供你选择，再生成最终行程。</p>
         </template>
-        <p v-else class="empty-copy hotel-empty">本轮对话还没有酒店结果。</p>
+        <template v-else>
+          <h2 v-if="isFinal">
+            {{ displayHotels.length ? `${displayHotels.length} 家已确认酒店` : '还没有确认酒店' }}
+          </h2>
+          <h2 v-else>{{ displayHotels.length }} 家酒店可探索</h2>
+          <template v-if="displayHotels.length">
+            <section
+              v-for="group in hotelGroups"
+              :key="group.key"
+              class="result-group hotel-group"
+            >
+              <header
+                v-if="group.city || group.checkin || group.checkout || group.anchor || hotelGroups.length > 1"
+                class="result-group-header"
+              >
+                <strong>{{ group.city || '酒店列表' }}</strong>
+                <span v-if="stayDateLabel(group)" class="result-group-date">{{ stayDateLabel(group) }}</span>
+                <span v-if="group.anchor" class="result-group-anchor">靠近 {{ group.anchor }}</span>
+                <small>{{ isFinal ? '已确认' : `${group.hotels.length} 家酒店` }}</small>
+              </header>
+              <HotelListCard
+                :hotels="group.hotels"
+                hide-lock
+                :locked-index="isFinal ? 0 : undefined"
+              />
+            </section>
+          </template>
+          <p v-else class="empty-copy hotel-empty">
+            {{ isFinal ? '最终行程还没有确认酒店。' : '本轮对话还没有酒店结果。' }}
+          </p>
+        </template>
       </div>
     </section>
   </aside>
@@ -963,12 +981,13 @@ watch(
   background: var(--app-bg-content);
 }
 .trip-detail-panel.expanded { width: auto; max-width: none; flex: 1 1 0; }
-.panel-toolbar { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 14px 10px; }
-.trip-tabs { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 13px; background: var(--app-bg-hover); }
-.trip-tab { display: inline-flex; min-height: 31px; align-items: center; gap: 5px; padding: 0 12px; border-radius: 10px; background: transparent; color: var(--app-text-secondary); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.panel-toolbar { display: flex; min-width: 0; flex: none; align-items: center; justify-content: space-between; gap: 6px; padding: 10px 10px 8px 12px; }
+.trip-tabs { display: inline-flex; min-width: 0; flex: 0 1 auto; align-items: center; gap: 2px; padding: 3px; overflow-x: auto; border-radius: 13px; background: var(--app-bg-hover); scrollbar-width: none; }
+.trip-tabs::-webkit-scrollbar { display: none; }
+.trip-tab { display: inline-flex; min-height: 31px; flex: none; align-items: center; gap: 4px; padding: 0 9px; border-radius: 10px; background: transparent; color: var(--app-text-secondary); font-size: 12px; font-weight: 500; white-space: nowrap; }
 .trip-tab:hover { color: var(--app-text-primary); }
 .trip-tab.selected { background: var(--app-bg-card); color: var(--app-text-primary); box-shadow: var(--app-shadow-sm); font-weight: 600; }
-.panel-actions { display: inline-flex; flex: none; align-items: center; gap: 2px; }
+.panel-actions { display: inline-flex; flex: none; align-items: center; gap: 1px; }
 .export-wrap { position: relative; }
 .panel-export { display: inline-flex; min-height: 30px; align-items: center; gap: 4px; padding: 0 7px; border-radius: 9px; background: transparent; color: var(--app-text-secondary); font-size: 11px; font-weight: 550; white-space: nowrap; }
 .panel-export:hover, .panel-export.active { background: var(--app-bg-hover); color: var(--app-text-primary); }
@@ -983,8 +1002,17 @@ watch(
 .panel-close:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
 .trip-view { min-height: 0; flex: 1; }
 .itinerary-view { display: flex; flex-direction: column; }
-.trip-heading { flex: none; padding: 7px 18px 4px; }
-.trip-heading h2, .hotel-scroll h2 { margin: 0; overflow: hidden; color: var(--app-text-primary); font-size: 19px; font-weight: 650; letter-spacing: -.015em; text-overflow: ellipsis; white-space: nowrap; }
+.trip-heading { display: flex; flex: none; align-items: center; gap: 8px; padding: 7px 18px 4px; }
+.stage-pill { flex: none; padding: 1px 7px; border-radius: var(--app-radius-pill); background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 10px; font-weight: 600; }
+.stage-pill.final { background: color-mix(in srgb, var(--app-success) 14%, var(--app-bg-card)); color: var(--app-success); }
+.stage-banner { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 10px; margin: 8px 18px 4px; padding: 10px 11px; border: 1px solid color-mix(in srgb, var(--app-brand) 35%, var(--app-border)); border-radius: var(--app-radius-lg); background: color-mix(in srgb, var(--app-brand-soft) 62%, var(--app-bg-card)); }
+.stage-banner-copy { min-width: 0; }
+.stage-banner-copy strong { display: block; color: var(--app-text-primary); font-size: 12px; font-weight: 650; }
+.stage-banner-copy p { margin: 3px 0 0; color: var(--app-text-secondary); font-size: 11px; line-height: 1.5; }
+.stage-action { flex: none; min-height: 30px; padding: 0 10px; border: 1px solid var(--app-brand); border-radius: var(--app-radius-lg); background: var(--app-brand); color: #fff; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.stage-action:hover { filter: brightness(1.04); }
+.stage-hint { margin: 0; color: var(--app-text-secondary); font-size: 12px; line-height: 1.7; }
+.trip-heading h2, .hotel-scroll h2 { min-width: 0; margin: 0; overflow: hidden; color: var(--app-text-primary); font-size: 19px; font-weight: 650; letter-spacing: -.015em; text-overflow: ellipsis; white-space: nowrap; }
 .day-chips { display: flex; gap: 7px; overflow-x: auto; scrollbar-width: none; }
 .day-chips::-webkit-scrollbar { display: none; }
 .city-chips { display: flex; gap: 7px; overflow-x: auto; scrollbar-width: none; }

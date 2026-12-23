@@ -316,30 +316,33 @@ describe('TripDetailPanel', () => {
       .toBe('这一天没有带坐标的地点。')
   })
 
-  it('shows hotel images and lets the user select one hotel in the aggregated list', async () => {
-    const onSelectHotel = vi.fn()
-    const onNotify = vi.fn()
-    const hotels = [
-      {
-        name: '滨江酒店',
-        link: 'https://example.test/hotel',
-        image: 'https://example.test/hotel.jpg',
-        summary: '步行到地铁站',
-        tags: ['含早餐', '近地铁'],
-        city: '成都',
-        checkin: '2026-12-23',
-        checkout: '2026-12-25',
-      },
-      {
-        name: '天府酒店',
-        link: 'https://example.test/hotel-2',
-        city: '成都',
-        checkin: '2026-12-23',
-        checkout: '2026-12-25',
-        tags: [],
-      },
-    ]
-    const root = mount({ hotels }, { onSelectHotel, onNotify })
+  it('shows hotel images and details read-only in the itinerary panel', async () => {
+    const root = mount({
+      hotels: [
+        {
+          name: '滨江酒店',
+          area: '春熙路',
+          rating: 4.8,
+          star: 4,
+          price_cny_per_night: 420,
+          link: 'https://example.test/hotel',
+          image: 'https://example.test/hotel.jpg',
+          summary: '步行到地铁站',
+          tags: ['含早餐'],
+          city: '成都',
+          checkin: '2026-12-23',
+          checkout: '2026-12-25',
+        },
+        {
+          name: '天府酒店',
+          link: 'https://example.test/hotel-2',
+          city: '成都',
+          checkin: '2026-12-23',
+          checkout: '2026-12-25',
+          tags: [],
+        },
+      ],
+    })
 
     buttonByText(root, '酒店').click()
     await nextTick()
@@ -355,51 +358,80 @@ describe('TripDetailPanel', () => {
     expect(rows[0].textContent).toContain('含早餐')
     expect(rows[1].querySelector('.thumb')).toBeNull()
     expect(root.textContent).not.toContain('用这个')
-
-    let buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('.actions button'))
-    expect(buttons.map((button) => button.textContent?.trim()))
-      .toEqual(['选定该酒店', '选定该酒店'])
-
-    buttons[0].click()
-    await nextTick()
-    buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('.actions button'))
-    expect(buttons[0].textContent?.trim()).toBe('已选定')
-    expect(buttons[0].disabled).toBe(true)
-    expect(buttons[1].textContent?.trim()).toBe('选定该酒店')
-    expect(rows[0].classList.contains('selected')).toBe(true)
-    expect(rows[1].classList.contains('selected')).toBe(false)
-    expect(onSelectHotel).toHaveBeenCalledWith('成都|2026-12-23|2026-12-25|滨江酒店|https://example.test/hotel')
-    expect(onNotify).toHaveBeenCalledWith('已选定酒店：滨江酒店')
-
-    buttons[1].click()
-    await nextTick()
-    buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('.actions button'))
-    expect(buttons[0].textContent?.trim()).toBe('选定该酒店')
-    expect(buttons[1].textContent?.trim()).toBe('已选定')
-    expect(rows[0].classList.contains('selected')).toBe(false)
-    expect(rows[1].classList.contains('selected')).toBe(true)
-    expect(onSelectHotel).toHaveBeenLastCalledWith('成都|2026-12-23|2026-12-25|天府酒店|https://example.test/hotel-2')
+    expect(root.querySelectorAll('.actions button')).toHaveLength(0)
+    expect(root.querySelector('#trip-panel-hotels h2')?.textContent).toBe('2 家酒店可探索')
   })
 
-  it('shows a preselected hotel as selected from the selectedHotelKey prop', async () => {
-    const root = mount({
-      hotels: [{
-        name: '滨江酒店',
-        city: '成都',
-        checkin: '2026-12-23',
-        checkout: '2026-12-25',
-        tags: [],
-      }],
-      selectedHotelKey: '成都|2026-12-23|2026-12-25|滨江酒店|',
-    })
+  it('shows a confirm stage banner for an attraction draft and asks to pick hotels', async () => {
+    const onConfirmAttraction = vi.fn()
+    const artifact = itinerary()
+    artifact.provenance = { plugin: 'trip_planner', stage: 'attraction' }
+    artifact.data = { ...artifact.data, stage: 'attraction' }
+    const root = mount({ artifact }, { onConfirmAttraction })
+
+    expect(root.querySelector('.stage-pill')?.textContent).toBe('景点分配')
+    expect(root.querySelector('.stage-banner')?.textContent).toContain('景点分配草案')
+    const button = root.querySelector<HTMLButtonElement>('.confirm-attraction')!
+    expect(button.textContent?.trim()).toBe('确认景点，去选酒店')
+    button.click()
+    await nextTick()
+    expect(onConfirmAttraction).toHaveBeenCalledWith('trip')
 
     buttonByText(root, '酒店').click()
     await nextTick()
+    expect(root.querySelector('#trip-panel-hotels h2')?.textContent).toBe('酒店')
+    expect(root.querySelector('.stage-hint')?.textContent).toContain('确认景点分配后')
+    expect(root.querySelectorAll('.hotel-row')).toHaveLength(0)
+    expect(root.querySelector('.confirm-attraction')).toBeNull()
+  })
 
-    const button = root.querySelector<HTMLButtonElement>('.actions button')!
-    expect(button.textContent?.trim()).toBe('已选定')
-    expect(button.disabled).toBe(true)
+  it('renders final embedded hotels read-only and marks the final stage', async () => {
+    const artifact = itinerary()
+    artifact.provenance = { plugin: 'trip_planner', stage: 'final' }
+    artifact.data = {
+      ...artifact.data,
+      stage: 'final',
+      hotels: [{
+        name: '广州塔酒店',
+        city: '广州',
+        checkin: '2026-12-23',
+        checkout: '2026-12-25',
+        nights: 2,
+        price_cny_per_night: 400,
+        link: 'https://example.test/hotel',
+        anchor: '广州塔',
+      }],
+      flights: [{
+        airline: '中国国航 CA1234',
+        origin: '成都',
+        dest: '广州',
+        date: '2026-12-23',
+        depart: '08:00',
+        arrive: '10:50',
+        price_cny: 760,
+      }],
+    }
+    const root = mount({
+      artifact,
+      hotels: [{ name: '旧候选酒店', city: '成都' }],
+      flights: [],
+    })
+
+    expect(root.querySelector('.stage-pill.final')?.textContent).toBe('最终版')
+    expect(root.querySelector('.stage-banner')).toBeNull()
+    buttonByText(root, '酒店').click()
+    await nextTick()
+    expect(root.querySelector('#trip-panel-hotels h2')?.textContent).toBe('1 家已确认酒店')
+    expect(root.querySelector('#trip-panel-hotels')?.textContent).toContain('广州塔酒店')
+    expect(root.querySelector('#trip-panel-hotels')?.textContent).not.toContain('旧候选酒店')
+    expect(root.querySelector('.result-group-anchor')?.textContent).toBe('靠近 广州塔')
     expect(root.querySelector('.hotel-row')?.classList.contains('selected')).toBe(true)
+    expect(root.querySelectorAll('.actions button')).toHaveLength(0)
+
+    buttonByText(root, '机票').click()
+    await nextTick()
+    expect(root.querySelector('#trip-panel-flights h2')?.textContent).toBe('1 个航班可查看')
+    expect(root.querySelector('#trip-panel-flights')?.textContent).toContain('中国国航 CA1234')
   })
 
   it('keeps hotel lock controls enabled by default for chat cards', () => {

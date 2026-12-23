@@ -182,7 +182,7 @@ describe('route card actions in App', () => {
       session_id: 'c-route',
       route_choice: { artifact_id: 'card-route', route_index: 0 },
     })
-    expect(target.textContent).toContain('选择方案：北京→上海，生成逐日行程')
+    expect(target.textContent).toContain('选择方案：北京→上海，生成景点分配')
     expect(target.textContent).toContain('已按你选择的路线生成逐日行程。')
   })
 
@@ -322,6 +322,8 @@ describe('route card actions in App', () => {
     await flush()
     const expandedPanel = target.querySelector('.option-source-panel')!
     expect(expandedPanel.classList.contains('expanded')).toBe(true)
+    const conversation = target.querySelector<HTMLElement>('.conversation-view')!
+    expect(conversation.style.display).toBe('none')
     const collapse = expandedPanel.querySelector<HTMLButtonElement>('.panel-expand')!
     expect(collapse.getAttribute('aria-label')).toBe('显示对话')
     expect(collapse.getAttribute('aria-expanded')).toBe('true')
@@ -329,6 +331,7 @@ describe('route card actions in App', () => {
     collapse.click()
     await flush()
     expect(target.querySelector('.option-source-panel')!.classList.contains('expanded')).toBe(false)
+    expect(conversation.style.display).not.toBe('none')
 
     const options = target.querySelectorAll<HTMLButtonElement>('.question-dock [role="radio"]')
     options[1].click()
@@ -713,5 +716,207 @@ describe('route card actions in App', () => {
     await flush()
     expect(target.querySelector('#trip-panel-hotels')?.textContent).toContain('故宫附近酒店')
     expect(target.querySelector('.result-group-anchor')?.textContent).toBe('靠近 故宫')
+  })
+
+  it('walks through attraction confirm, hotel options, and final itinerary in the right panel', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const draftArtifact = {
+      id: 'card-draft',
+      renderer: 'itinerary',
+      title: '广州→上海 · 2 天行程',
+      provenance: { plugin: 'trip_planner', tool: 'attraction_plan', stage: 'attraction' },
+      data: {
+        days: [
+          {
+            day_index: 1,
+            city: '广州',
+            date: '2026-12-23',
+            theme: '广州',
+            items: [{ type: 'poi', name: '广州塔', time: '09:00' }],
+          },
+          {
+            day_index: 2,
+            city: '上海',
+            date: '2026-12-24',
+            theme: '上海',
+            items: [{ type: 'poi', name: '外滩', time: '09:00' }],
+          },
+        ],
+      },
+    }
+    const hotelArtifact = {
+      id: 'card-hotels',
+      renderer: 'hotel-list',
+      title: '选择酒店',
+      provenance: {
+        plugin: 'fake-hotel',
+        tool: 'recommend_hotels',
+        stage: 'hotel_options',
+        itinerary_artifact_id: 'card-draft',
+        route_artifact_id: 'card-route',
+      },
+      data: {
+        stays: [
+          {
+            city: '广州',
+            checkin: '2026-12-23',
+            checkout: '2026-12-24',
+            nights: 1,
+            stayKey: '广州|2026-12-23|2026-12-24',
+            status: 'ok',
+            anchor: '广州塔',
+            anchor_matched: true,
+            anchor_fallback: false,
+            message: '',
+            hotels: [{ name: '广州塔酒店', area: '海珠区', price_cny_per_night: 400 }],
+          },
+          {
+            city: '上海',
+            checkin: '2026-12-24',
+            checkout: '2026-12-25',
+            nights: 1,
+            stayKey: '上海|2026-12-24|2026-12-25',
+            status: 'ok',
+            anchor: '外滩',
+            anchor_matched: true,
+            anchor_fallback: false,
+            message: '',
+            hotels: [{ name: '外滩酒店', area: '黄浦区', price_cny_per_night: 500 }],
+          },
+        ],
+        hotels: [],
+        notes: ['价格供参考'],
+      },
+    }
+    const finalArtifact = {
+      id: 'card-final',
+      renderer: 'itinerary',
+      title: '广州→上海 · 2 天行程 · 最终版',
+      provenance: {
+        plugin: 'trip_planner',
+        tool: 'final_itinerary',
+        stage: 'final',
+        itinerary_artifact_id: 'card-draft',
+        hotel_artifact_id: 'card-hotels',
+      },
+      data: {
+        days: draftArtifact.data.days,
+        stage: 'final',
+        hotels: [
+          {
+            name: '广州塔酒店',
+            city: '广州',
+            checkin: '2026-12-23',
+            checkout: '2026-12-24',
+            price_cny_per_night: 400,
+            anchor: '广州塔',
+          },
+          {
+            name: '外滩酒店',
+            city: '上海',
+            checkin: '2026-12-24',
+            checkout: '2026-12-25',
+            price_cny_per_night: 500,
+            anchor: '外滩',
+          },
+        ],
+        flights: [{
+          airline: '中国国航 CA1234',
+          origin: '成都',
+          dest: '广州',
+          date: '2026-12-23',
+          depart: '08:00',
+          arrive: '10:50',
+          price_cny: 760,
+          link: 'https://example.test/flight',
+        }],
+      },
+    }
+    const detail = conversationDetail({
+      messages: [
+        { id: 1, role: 'user', text: '比较路线', turn_index: 1, seq: 0 },
+        {
+          id: 2,
+          role: 'tool',
+          text: '',
+          summary: '',
+          turn_index: 1,
+          seq: 1,
+          tool_steps: [{
+            call_id: 'attr-1',
+            tool: 'delegate_attraction_planner',
+            display_name: '景点分配',
+            status: 'OK',
+            summary: '景点分配草案',
+            artifact: draftArtifact,
+          }],
+        },
+      ],
+    })
+    let turn = 0
+    const fetchMock = baseFetch(chatBodies, detail, () => {
+      turn += 1
+      if (turn === 1) {
+        return sseResponse([
+          { event: 'session', data: { session_id: 'c-route' } },
+          { event: 'artifact', data: { ...hotelArtifact, call_id: 'hotel-1' } },
+          { event: 'text_delta', data: { agent: 'main', delta: '已按景点推荐酒店，请选择。' } },
+          { event: 'done', data: { reason: 'completed' } },
+        ])
+      }
+      return sseResponse([
+        { event: 'session', data: { session_id: 'c-route' } },
+        { event: 'artifact', data: { ...finalArtifact, call_id: 'final-1' } },
+        { event: 'text_delta', data: { agent: 'main', delta: '最终行程已生成。' } },
+        { event: 'done', data: { reason: 'completed' } },
+      ])
+    })
+
+    const target = await mountApp(fetchMock)
+    expect(target.querySelector('aside.trip-detail-panel')).toBeTruthy()
+    expect(target.querySelector('.confirm-attraction')?.textContent?.trim())
+      .toBe('确认景点，去选酒店')
+    target.querySelector<HTMLButtonElement>('.confirm-attraction')!.click()
+    await flush()
+
+    expect(chatBodies[0]).toEqual({
+      session_id: 'c-route',
+      attraction_confirm: { artifact_id: 'card-draft' },
+    })
+    expect(target.querySelector('aside.trip-detail-panel')).toBeNull()
+    expect(target.querySelector('aside.artifact-panel .hotel-options-card')).toBeTruthy()
+    expect(target.querySelector('.hotel-options-card')?.textContent).toContain('广州塔酒店')
+
+    const selectButtons = Array.from(
+      target.querySelectorAll<HTMLButtonElement>('.hotel-options-card .select-hotel'),
+    )
+    expect(selectButtons).toHaveLength(2)
+    selectButtons[0].click()
+    selectButtons[1].click()
+    await flush()
+    target.querySelector<HTMLButtonElement>('.confirm-hotel-choice')!.click()
+    await flush()
+
+    expect(chatBodies[1]).toEqual({
+      session_id: 'c-route',
+      hotel_choice: {
+        artifact_id: 'card-hotels',
+        selections: [
+          { stay_key: '广州|2026-12-23|2026-12-24', hotel_index: 0 },
+          { stay_key: '上海|2026-12-24|2026-12-25', hotel_index: 0 },
+        ],
+      },
+    })
+    expect(target.querySelector('aside.artifact-panel')).toBeNull()
+    expect(target.querySelector('.trip-detail-panel .stage-pill.final')?.textContent)
+      .toBe('最终版')
+    const hotelsTab = Array.from(target.querySelectorAll<HTMLButtonElement>('.trip-tab'))
+      .find((tab) => tab.textContent?.trim() === '酒店')!
+    hotelsTab.click()
+    await flush()
+    expect(target.querySelector('#trip-panel-hotels h2')?.textContent).toBe('2 家已确认酒店')
+    expect(target.querySelector('#trip-panel-hotels')?.textContent).toContain('广州塔酒店')
+    expect(target.querySelector('#trip-panel-hotels')?.textContent).toContain('外滩酒店')
+    expect(target.querySelectorAll('#trip-panel-hotels .actions button')).toHaveLength(0)
   })
 })
