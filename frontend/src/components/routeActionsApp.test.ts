@@ -316,6 +316,21 @@ describe('route card actions in App', () => {
     expect(panel!.textContent).toContain('北京五日慢游笔记')
     expect(panel!.textContent).toContain('慢逛五天')
     expect(panel!.textContent).not.toContain('上海两日经典路线')
+    const expand = panel!.querySelector<HTMLButtonElement>('.panel-expand')!
+    expect(expand.getAttribute('aria-label')).toBe('展开选项来源')
+    expect(expand.getAttribute('aria-expanded')).toBe('false')
+    expect(panel!.classList.contains('expanded')).toBe(false)
+    expand.click()
+    await flush()
+    const expandedPanel = target.querySelector('.option-source-panel')!
+    expect(expandedPanel.classList.contains('expanded')).toBe(true)
+    const collapse = expandedPanel.querySelector<HTMLButtonElement>('.panel-expand')!
+    expect(collapse.getAttribute('aria-label')).toBe('显示对话')
+    expect(collapse.getAttribute('aria-expanded')).toBe('true')
+    expect(collapse.textContent).toContain('显示对话')
+    collapse.click()
+    await flush()
+    expect(target.querySelector('.option-source-panel')!.classList.contains('expanded')).toBe(false)
 
     const options = target.querySelectorAll<HTMLButtonElement>('.question-dock [role="radio"]')
     options[1].click()

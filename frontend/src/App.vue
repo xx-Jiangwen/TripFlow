@@ -189,11 +189,13 @@ const optionSourceQuestion = computed(() => {
   return question.optionSources?.length ? question : null
 })
 const sourceOptionIndex = ref<number | null>(0)
+const optionSourceExpanded = ref(false)
 
 watch(
   () => optionSourceQuestion.value?.id ?? null,
   () => {
     sourceOptionIndex.value = 0
+    optionSourceExpanded.value = false
     if (optionSourceQuestion.value) detailExpanded.value = false
   },
 )
@@ -1118,6 +1120,8 @@ onUnmounted(() => {
           :key="optionSourceQuestion.id"
           :question="optionSourceQuestion"
           :selected-index="sourceOptionIndex"
+          :expanded="optionSourceExpanded"
+          @toggle-expand="optionSourceExpanded = !optionSourceExpanded"
         />
         <TripDetailPanel
           v-else-if="detailArtifact && !mapArtifact && detailArtifact.renderer === 'itinerary'"

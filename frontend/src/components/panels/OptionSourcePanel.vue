@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { ExternalLink } from '@lucide/vue'
+import {
+  ExternalLink,
+  MessageSquare,
+  PanelRightOpen,
+} from '@lucide/vue'
 import type { ChatItem } from '../../types/chat'
 import { safeHref } from '../../utils/links'
 import { parseQuestionOptions } from '../../utils/questionOptions'
@@ -10,9 +14,14 @@ type NeedInputQuestion = Extract<ChatItem, { kind: 'need_input' }>
 const props = withDefaults(defineProps<{
   question: NeedInputQuestion
   selectedIndex?: number | null
+  expanded?: boolean
 }>(), {
   selectedIndex: 0,
+  expanded: false,
 })
+const emit = defineEmits<{
+  'toggle-expand': []
+}>()
 
 const parsedOptions = computed(() => parseQuestionOptions(props.question.options || []))
 const activeIndex = computed(() => {
@@ -34,12 +43,26 @@ const optionPosition = computed(() => (
 </script>
 
 <template>
-  <aside class="option-source-panel" aria-label="选项依据来源">
+  <aside class="option-source-panel" :class="{ expanded }" aria-label="选项依据来源">
     <header>
       <div class="header-copy">
         <span>OPTION SOURCES</span>
         <h2>{{ question.question }}</h2>
         <p>来自已采集的攻略笔记</p>
+      </div>
+      <div class="panel-actions">
+        <button
+          type="button"
+          class="panel-expand"
+          :aria-label="expanded ? '显示对话' : '展开选项来源'"
+          :aria-expanded="expanded"
+          :title="expanded ? '显示对话' : '展开'"
+          @click="emit('toggle-expand')"
+        >
+          <MessageSquare v-if="expanded" :size="15" aria-hidden="true" />
+          <PanelRightOpen v-else :size="15" aria-hidden="true" />
+          <span>{{ expanded ? '显示对话' : '展开' }}</span>
+        </button>
       </div>
     </header>
     <div class="source-panel-body">
@@ -104,6 +127,7 @@ const optionPosition = computed(() => (
   border-left: 1px solid var(--app-border-subtle);
   background: var(--app-bg-content);
 }
+.option-source-panel.expanded { width: auto; max-width: none; flex: 1 1 0; }
 header {
   display: flex;
   flex: none;
@@ -114,6 +138,9 @@ header {
   border-bottom: 1px solid var(--app-border-subtle);
 }
 .header-copy { min-width: 0; }
+.panel-actions { display: inline-flex; flex: none; align-items: center; gap: 4px; }
+.panel-expand { display: inline-flex; min-height: 30px; align-items: center; gap: 5px; padding: 0 8px; border-radius: 9px; background: transparent; color: var(--app-text-secondary); font-size: 11px; font-weight: 550; white-space: nowrap; }
+.panel-expand:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
 .header-copy > span { color: var(--app-brand-deep); font-size: 9px; font-weight: 600; letter-spacing: .1em; }
 h2 { margin: 4px 0; font-size: 14px; font-weight: 600; line-height: 1.45; }
 header p { margin: 0; color: var(--app-text-tertiary); font-size: 10px; }
@@ -176,5 +203,6 @@ header p { margin: 0; color: var(--app-text-tertiary); font-size: 10px; }
 }
 @media (max-width: 860px) {
   .option-source-panel { position: fixed; z-index: 70; inset: 0; width: 100%; }
+  .panel-expand { display: none; }
 }
 </style>
