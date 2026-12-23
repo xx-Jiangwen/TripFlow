@@ -44,6 +44,9 @@ interface HotelView {
   star: number | null
   area: string
   url: string
+  image: string
+  summary: string
+  tags: string[]
 }
 
 interface StayView {
@@ -100,8 +103,35 @@ const emit = defineEmits<{
 }>()
 
 const REFERENCE_NOTE = '价格为参考价，实时变动，以预订链接页为准。'
+const HOTEL_PREVIEW_COUNT = 3
 const moneyFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 const expandedRoutes = ref<number[]>([0])
+const expandedStays = ref<string[]>([])
+
+function stayExpandKey(routeIndex: number, stayIndex: number): string {
+  return `${routeIndex}:${stayIndex}`
+}
+
+function isStayExpanded(routeIndex: number, stayIndex: number): boolean {
+  return expandedStays.value.includes(stayExpandKey(routeIndex, stayIndex))
+}
+
+function toggleStay(routeIndex: number, stayIndex: number): void {
+  const key = stayExpandKey(routeIndex, stayIndex)
+  expandedStays.value = expandedStays.value.includes(key)
+    ? expandedStays.value.filter((item) => item !== key)
+    : [...expandedStays.value, key]
+}
+
+function visibleStayHotels(
+  routeIndex: number,
+  stayIndex: number,
+  stay: StayView,
+): HotelView[] {
+  return isStayExpanded(routeIndex, stayIndex)
+    ? stay.hotels
+    : stay.hotels.slice(0, HOTEL_PREVIEW_COUNT)
+}
 
 function record(value: unknown): Shape {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Shape : {}
@@ -154,6 +184,9 @@ function normalizeHotel(raw: Shape): HotelView {
     star: numberValue(raw.star),
     area: text(raw.area),
     url: text(raw.url) || text(raw.link),
+    image: text(raw.image),
+    summary: text(raw.summary),
+    tags: texts(raw.tags).slice(0, 4),
   }
 }
 
@@ -635,22 +668,51 @@ function toggleRoute(index: number) {
                     {{ failureDetail(stay.status, stay.message) || '住宿报价未能取得，未计入总价。' }}
                   </p>
                   <ul v-else-if="stay.hotels.length" class="hotel-list">
-                    <li v-for="(hotel, hotelIndex) in stay.hotels.slice(0, 3)" :key="hotelIndex">
+                    <li
+                      v-for="(hotel, hotelIndex) in visibleStayHotels(routeIndex, stayIndex, stay)"
+                      :key="hotelIndex"
+                      class="hotel-row"
+                    >
+                      <img
+                        v-if="safeHref(hotel.image)"
+                        :src="safeHref(hotel.image)!"
+                        :alt="hotel.name || '酒店图片'"
+                        class="hotel-thumb"
+                        loading="lazy"
+                        width="60"
+                        height="46"
+                      />
                       <div class="hotel-copy">
+                        <strong>{{ hotel.name || '酒店名称未注明' }}</strong>
+                        <span v-if="hotelFacts(hotel)" class="hotel-facts">{{ hotelFacts(hotel) }}</span>
+                        <small v-if="hotel.summary" class="hotel-summary">{{ hotel.summary }}</small>
+                        <div v-if="hotel.tags.length" class="hotel-tags">
+                          <span v-for="tag in hotel.tags" :key="tag">{{ tag }}</span>
+                        </div>
+                      </div>
+                      <div class="hotel-side">
+                        <strong v-if="hotel.priceCnyPerNight !== null" class="hotel-price">
+                          {{ formatMoney(hotel.priceCnyPerNight) }}<small>/晚</small>
+                        </strong>
                         <a
                           v-if="safeHref(hotel.url)"
+                          class="hotel-link"
                           :href="safeHref(hotel.url)!"
                           target="_blank"
                           rel="noopener noreferrer"
                         >
-                          {{ hotel.name || '酒店名称未注明' }} <ExternalLink :size="11" />
+                          查看预订 <ExternalLink :size="10" />
                         </a>
-                        <strong v-else>{{ hotel.name || '酒店名称未注明' }}</strong>
-                        <span v-if="hotelFacts(hotel)">{{ hotelFacts(hotel) }}</span>
                       </div>
-                      <strong v-if="hotel.priceCnyPerNight !== null" class="hotel-price">
-                        {{ formatMoney(hotel.priceCnyPerNight) }}<small>/晚</small>
-                      </strong>
+                    </li>
+                    <li v-if="stay.hotels.length > HOTEL_PREVIEW_COUNT" class="hotel-more">
+                      <button type="button" @click="toggleStay(routeIndex, stayIndex)">
+                        {{
+                          isStayExpanded(routeIndex, stayIndex)
+                            ? '收起酒店'
+                            : `展开全部 ${stay.hotels.length} 家酒店`
+                        }}
+                      </button>
                     </li>
                   </ul>
                   <p v-else class="stay-message">暂无酒店明细。</p>
@@ -890,12 +952,28 @@ function toggleRoute(index: number) {
 .stay-cost strong { font-size: 10.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .stay-message { margin-top: 7px; }
 .hotel-list { margin-top: 7px; border-top: 1px solid var(--app-border-subtle); }
-.hotel-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0 0; }
-.hotel-copy { display: grid; min-width: 0; gap: 1px; }
-.hotel-copy strong { overflow-wrap: anywhere; font-size: 10.5px; font-weight: 550; }
-.hotel-copy span { overflow: hidden; color: var(--app-text-tertiary); font-size: 9.5px; text-overflow: ellipsis; white-space: nowrap; }
-.hotel-price { flex: none; font-size: 10.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hotel-list li { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 7px 0 0; }
+.hotel-thumb { width: 60px; height: 46px; flex: none; border-radius: 8px; object-fit: cover; background: var(--app-bg-hover); }
+.hotel-copy { display: grid; min-width: 0; flex: 1; gap: 2px; }
+.hotel-copy strong { overflow-wrap: anywhere; font-size: 10.5px; font-weight: 600; line-height: 1.35; }
+.hotel-facts { overflow: hidden; color: var(--app-text-tertiary); font-size: 9.5px; text-overflow: ellipsis; white-space: nowrap; }
+.hotel-summary {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--app-text-secondary);
+  font-size: 9.5px;
+  line-height: 1.4;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.hotel-tags { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 1px; }
+.hotel-tags span { padding: 0 5px; border-radius: var(--app-radius-pill); background: var(--app-bg-hover); color: var(--app-text-secondary); font-size: 8.5px; line-height: 1.5; }
+.hotel-side { display: grid; flex: none; justify-items: end; gap: 3px; }
+.hotel-price { font-size: 10.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .hotel-price small { color: var(--app-text-tertiary); font-size: 8.5px; font-weight: 400; }
+.hotel-link { display: inline-flex; align-items: center; gap: 2px; color: var(--app-link); font-size: 9.5px; text-decoration: none; white-space: nowrap; }
+.hotel-link:hover { text-decoration: underline; }
+.hotel-more button { padding: 3px 0; background: transparent; color: var(--app-link); font-size: 10px; }
 .guide-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--app-border-subtle); }
 .guide-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 7px; }
 .guide-card { min-width: 0; padding: 9px; border: 1px solid var(--app-border-subtle); border-radius: var(--app-radius-lg); background: var(--app-bg-card); }
@@ -918,6 +996,7 @@ function toggleRoute(index: number) {
 .fetched-at time { font-variant-numeric: tabular-nums; }
 @media (max-width: 520px) {
   .route-compare { padding-right: 9px; padding-left: 9px; }
+  .hotel-thumb { width: 48px; height: 38px; }
   .trip-summary { align-items: start; }
   .route-toggle { grid-template-columns: 25px minmax(0, 1fr) 15px; }
   .route-cost { grid-column: 2; grid-row: 2; justify-items: start; text-align: left; }

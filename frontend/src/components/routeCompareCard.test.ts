@@ -267,6 +267,57 @@ describe('route compare card', () => {
     expect(root.querySelector('.route-details')).toBeTruthy()
   })
 
+  it('shows hotel photos, facts, summaries, tags, booking links and extra hotels on demand', async () => {
+    const data = completeData()
+    Object.assign(data.routes[0].stays[0].hotels[0], {
+      image: 'https://example.test/hotel/photo.jpg',
+      summary: '近地铁，步行可达商圈',
+      tags: ['免费停车', '含早餐', '近地铁'],
+    })
+    const root = mountArtifact(data)
+    const first = root.querySelector<HTMLElement>('.hotel-row')!
+
+    expect(first.querySelector('img.hotel-thumb')?.getAttribute('src'))
+      .toBe('https://example.test/hotel/photo.jpg')
+    expect(first.textContent).toContain('北京酒店 1')
+    expect(first.textContent).toContain('4 星 · 评分 4.6 · 东城区')
+    expect(first.textContent).toContain('近地铁，步行可达商圈')
+    expect([...first.querySelectorAll('.hotel-tags span')].map((tag) => tag.textContent))
+      .toEqual(['免费停车', '含早餐', '近地铁'])
+    expect(first.querySelector<HTMLAnchorElement>('a.hotel-link')?.getAttribute('href'))
+      .toBe('https://example.test/hotel/1')
+    expect(first.querySelector<HTMLAnchorElement>('a.hotel-link')?.rel)
+      .toBe('noopener noreferrer')
+
+    expect(root.textContent).not.toContain('北京酒店 4')
+    const toggle = root.querySelector<HTMLButtonElement>('.hotel-more button')!
+    expect(toggle.textContent?.trim()).toBe('展开全部 4 家酒店')
+    toggle.click()
+    await nextTick()
+    expect(root.textContent).toContain('北京酒店 4')
+    expect(root.querySelectorAll('.hotel-row')).toHaveLength(6)
+    expect(root.querySelector<HTMLButtonElement>('.hotel-more button')?.textContent?.trim())
+      .toBe('收起酒店')
+    root.querySelector<HTMLButtonElement>('.hotel-more button')!.click()
+    await nextTick()
+    expect(root.textContent).not.toContain('北京酒店 4')
+  })
+
+  it('drops unsafe hotel image and booking URLs before rendering', () => {
+    const data = completeData()
+    Object.assign(data.routes[0].stays[0].hotels[0], {
+      image: 'javascript:alert(1)',
+      url: 'javascript:alert(2)',
+      summary: '安全测试',
+    })
+    const root = mountArtifact(data)
+    const first = root.querySelector<HTMLElement>('.hotel-row')!
+
+    expect(first.querySelector('img.hotel-thumb')).toBeNull()
+    expect(first.querySelector('a.hotel-link')).toBeNull()
+    expect(first.textContent).toContain('安全测试')
+  })
+
   it('keeps empty, failed, and timed-out legs distinct and shows only the known partial price', () => {
     const data = completeData()
     const route = data.routes[0]
