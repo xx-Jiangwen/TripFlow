@@ -178,7 +178,11 @@ onUnmounted(() => resizeObserver?.disconnect())
           </section>
         </template>
         <AssistantMessage v-if="showThinkingBlock" text="">
-          <div class="thinking"><span /><span /><span /></div>
+          <template #header-extra>
+            <div class="thinking header-thinking" role="status" aria-label="正在思考">
+              <span /><span /><span />
+            </div>
+          </template>
         </AssistantMessage>
         <div v-else-if="state.busy" class="thinking"><span /><span /><span /></div>
       </div>
@@ -212,6 +216,7 @@ onUnmounted(() => resizeObserver?.disconnect())
 .undo-line { display: flex; align-items: center; gap: 7px; margin: -8px 0 20px 34px; color: var(--app-text-tertiary); font-size: 11px; }
 .undo-line button { padding: 2px 5px; background: transparent; color: var(--app-link); font-size: 11px; }
 .thinking { display: flex; gap: 4px; margin-left: 34px; padding: 5px 0 12px; }
+.thinking.header-thinking { align-self: center; margin-left: 2px; padding: 0; }
 .thinking span { width: 5px; height: 5px; border-radius: 50%; background: var(--app-text-tertiary); animation: blink 1.1s infinite; }
 .thinking span:nth-child(2) { animation-delay: 0.15s; }
 .thinking span:nth-child(3) { animation-delay: 0.3s; }

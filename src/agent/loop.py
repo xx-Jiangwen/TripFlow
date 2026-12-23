@@ -1370,11 +1370,15 @@ class AgentRunner:
         entries = await self._mount_entries("transport", context.get("user_id"))
         if resolve_capabilities(entries) is None:
             return None
+        serializable = {
+            key: value.isoformat() if isinstance(value, (date, datetime)) else value
+            for key, value in constraints.items()
+        }
         return {
             "id": f"host_route_{uuid.uuid4().hex[:12]}",
             "name": "delegate_route_planner",
             "arguments": json.dumps(
-                {"request": text, "constraints": constraints},
+                {"request": text, "constraints": serializable},
                 ensure_ascii=False,
             ),
         }

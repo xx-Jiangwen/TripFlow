@@ -179,6 +179,7 @@ describe('assistant tool grouping', () => {
 
     expect(root.querySelectorAll('.assistant-message')).toHaveLength(1)
     expect(root.querySelector('.assistant-message .thinking')).toBeTruthy()
+    expect(root.querySelector('.assistant-message header .thinking')).toBeTruthy()
     expect(root.querySelector('.assistant-message .markdown-card')).toBeNull()
     expect(root.querySelector('.messages-inner > .thinking')).toBeNull()
   })

@@ -24,7 +24,10 @@ async function copy() {
   <article class="assistant-message">
     <div class="assistant-avatar" aria-hidden="true"><Sparkles :size="13" /></div>
     <div class="assistant-body">
-      <header><strong>TripFlow</strong><span>旅行助手</span></header>
+      <header>
+        <strong>TripFlow</strong><span>旅行助手</span>
+        <slot name="header-extra" />
+      </header>
       <slot />
       <MarkdownCard v-if="text" :markdown="text" />
       <div v-if="text || createdAt" class="assistant-meta">

@@ -1008,6 +1008,29 @@ async def test_route_prefetch_does_not_trigger_without_an_origin(text):
 
 
 @pytest.mark.asyncio
+async def test_route_prefetch_serializes_parsed_dates_as_iso_strings():
+    host = RouteHost()
+    runner = AgentRunner(ScriptedLLM([]), host, AgentConfig())
+
+    call = await runner._route_prefetch_call({
+        "user_id": "u1",
+        "conversation_id": "c1",
+        "today": date(2027, 9, 30),
+        "user_text": "成都出发，想去北京 上海 广州，12月21号出发，12月30号回来",
+    })
+
+    assert call is not None
+    assert call["name"] == "delegate_route_planner"
+    args = json.loads(call["arguments"])
+    assert args["constraints"]["origin"] == "成都"
+    assert args["constraints"]["destinations"] == ["北京", "上海", "广州"]
+    assert args["constraints"]["start_date"] == "2027-12-21"
+    assert args["constraints"]["end_date"] == "2027-12-30"
+    assert args["constraints"]["days_total"] == 10
+    assert host.calls == []
+
+
+@pytest.mark.asyncio
 async def test_main_run_injects_route_delegate_once_and_asks_for_missing_date():
     host = RouteHost()
     llm = ScriptedLLM([])
