@@ -19,8 +19,12 @@ const props = withDefaults(defineProps<{
   hotels: Hotel[]
   lockedIndex?: number
   hideLock?: boolean
+  lockLabel?: string
+  lockedLabel?: string
 }>(), {
   hideLock: false,
+  lockLabel: '用这个',
+  lockedLabel: '已锁定',
 })
 const emit = defineEmits<{ lock: [index: number] }>()
 const expanded = ref(false)
@@ -29,8 +33,21 @@ const rows = computed(() => (expanded.value ? props.hotels : props.hotels.slice(
 
 <template>
   <div>
-    <article v-for="(hotel, index) in rows" :key="index" class="hotel-row">
-      <img v-if="safeHref(hotel.image)" :src="safeHref(hotel.image)!" alt="" class="thumb" />
+    <article
+      v-for="(hotel, index) in rows"
+      :key="index"
+      class="hotel-row"
+      :class="{ selected: lockedIndex === index }"
+    >
+      <img
+        v-if="safeHref(hotel.image)"
+        :src="safeHref(hotel.image)!"
+        :alt="hotel.name || '酒店图片'"
+        class="thumb"
+        loading="lazy"
+        width="72"
+        height="56"
+      />
       <div class="hotel-copy">
         <strong>{{ hotel.name || '酒店' }}</strong>
         <p>
@@ -54,7 +71,7 @@ const rows = computed(() => (expanded.value ? props.hotels : props.hotels.slice(
             :disabled="lockedIndex === index"
             @click="emit('lock', index)"
           >
-            {{ lockedIndex === index ? '已锁定' : '用这个' }}
+            {{ lockedIndex === index ? lockedLabel : lockLabel }}
           </button>
         </div>
       </div>
@@ -72,7 +89,8 @@ const rows = computed(() => (expanded.value ? props.hotels : props.hotels.slice(
 .hotel-copy { min-width: 0; flex: 1; }
 .hotel-row p { display: flex; gap: 7px; margin: 4px 0 0; flex-wrap: wrap; color: var(--app-text-tertiary); font-size: 10.5px; }
 .hotel-copy > small { display: block; margin-top: 4px; overflow: hidden; color: var(--app-text-tertiary); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-.thumb { width: 58px; height: 46px; flex: none; border-radius: var(--app-radius-lg); object-fit: cover; background: var(--app-bg-hover); }
+.thumb { width: 72px; height: 56px; flex: none; border-radius: 10px; object-fit: cover; background: var(--app-bg-hover); }
+.hotel-row.selected .hotel-copy strong { color: var(--app-brand-deep); }
 .tags { display: flex; gap: 4px; margin-top: 5px; flex-wrap: wrap; }
 .tags span { padding: 1px 5px; border-radius: var(--app-radius-pill); background: var(--app-bg-hover); color: var(--app-text-secondary); font-size: 9px; }
 .side { display: flex; flex: none; flex-direction: column; align-items: flex-end; gap: 6px; }
@@ -85,7 +103,7 @@ const rows = computed(() => (expanded.value ? props.hotels : props.hotels.slice(
 .actions button:disabled { color: var(--app-brand-deep); border-color: var(--app-brand); }
 .expand { margin-top: 4px; padding: 5px 0; background: transparent; color: var(--app-link); font-size: 12px; }
 @media (max-width: 520px) {
-  .thumb { display: none; }
+  .thumb { width: 52px; height: 42px; }
   .tags span:nth-child(n+3) { display: none; }
 }
 </style>

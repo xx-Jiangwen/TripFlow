@@ -390,6 +390,17 @@ function routeCompareHotelRows(artifact: Artifact): HotelRow[] {
           : typeof row.link === 'string' ? row.link.trim() : ''
         if (!name && !link) continue
         const area = typeof row.area === 'string' ? row.area.trim() : ''
+        const image = [
+          row.image,
+          row.image_url,
+          row.cover_image,
+          row.coverImage,
+          row.picture_url,
+        ].map(cleanText).find(Boolean) || ''
+        const summary = (cleanText(row.summary) || cleanText(row.recReason))
+        const tags = Array.isArray(row.tags)
+          ? row.tags.map(cleanText).filter(Boolean).slice(0, 4)
+          : []
         hotels.push({
           name,
           link,
@@ -409,6 +420,9 @@ function routeCompareHotelRows(artifact: Artifact): HotelRow[] {
             && Number.isFinite(row.price_cny_per_night)
               ? row.price_cny_per_night
               : undefined,
+          ...(image ? { image } : {}),
+          ...(summary ? { summary } : {}),
+          ...(tags.length ? { tags } : {}),
         })
       }
     }

@@ -1740,6 +1740,21 @@ class AgentRunner:
             ):
                 if row.get(source_key) is not None:
                     item[target_key] = row[source_key]
+            image = row.get("image")
+            if isinstance(image, str) and image.strip().lower().startswith(
+                ("http://", "https://"),
+            ):
+                item["image"] = image.strip()
+            summary = row.get("summary")
+            if isinstance(summary, str) and summary.strip():
+                item["summary"] = summary.strip()
+            tags = row.get("tags")
+            if isinstance(tags, list):
+                clean_tags = [
+                    str(tag).strip() for tag in tags if str(tag).strip()
+                ][:4]
+                if clean_tags:
+                    item["tags"] = clean_tags
             public_hotels.append(item)
         return RouteQueryResult(
             status="ok",

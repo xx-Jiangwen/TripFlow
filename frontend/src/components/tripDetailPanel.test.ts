@@ -6,6 +6,13 @@ import type { Artifact } from '../types/chat'
 import HotelListCard from './cards/HotelListCard.vue'
 import TripDetailPanel from './panels/TripDetailPanel.vue'
 
+const exportMocks = vi.hoisted(() => ({
+  printItinerary: vi.fn(),
+  copyItineraryForNotes: vi.fn(),
+  downloadItineraryHtml: vi.fn(),
+}))
+vi.mock('../utils/itineraryExport', () => exportMocks)
+
 const mounted: Array<ReturnType<typeof createApp>> = []
 
 function itinerary(): Artifact {
@@ -127,6 +134,9 @@ afterEach(async () => {
   await new Promise((resolve) => setTimeout(resolve, 40))
   while (mounted.length) mounted.pop()!.unmount()
   document.body.innerHTML = ''
+  exportMocks.printItinerary.mockReset()
+  exportMocks.copyItineraryForNotes.mockReset()
+  exportMocks.downloadItineraryHtml.mockReset()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -306,18 +316,90 @@ describe('TripDetailPanel', () => {
       .toBe('这一天没有带坐标的地点。')
   })
 
-  it('hides hotel lock controls in the aggregated hotel list', async () => {
+  it('shows hotel images and lets the user select one hotel in the aggregated list', async () => {
+    const onSelectHotel = vi.fn()
+    const onNotify = vi.fn()
+    const hotels = [
+      {
+        name: '滨江酒店',
+        link: 'https://example.test/hotel',
+        image: 'https://example.test/hotel.jpg',
+        summary: '步行到地铁站',
+        tags: ['含早餐', '近地铁'],
+        city: '成都',
+        checkin: '2026-12-23',
+        checkout: '2026-12-25',
+      },
+      {
+        name: '天府酒店',
+        link: 'https://example.test/hotel-2',
+        city: '成都',
+        checkin: '2026-12-23',
+        checkout: '2026-12-25',
+        tags: [],
+      },
+    ]
+    const root = mount({ hotels }, { onSelectHotel, onNotify })
+
+    buttonByText(root, '酒店').click()
+    await nextTick()
+
+    const rows = Array.from(root.querySelectorAll<HTMLElement>('.hotel-row'))
+    expect(rows).toHaveLength(2)
+    expect(rows[0].querySelector('.actions a')?.textContent).toContain('查看')
+    const thumb = rows[0].querySelector<HTMLImageElement>('.thumb')
+    expect(thumb?.getAttribute('src')).toBe('https://example.test/hotel.jpg')
+    expect(thumb?.getAttribute('alt')).toBe('滨江酒店')
+    expect(thumb?.getAttribute('loading')).toBe('lazy')
+    expect(rows[0].textContent).toContain('步行到地铁站')
+    expect(rows[0].textContent).toContain('含早餐')
+    expect(rows[1].querySelector('.thumb')).toBeNull()
+    expect(root.textContent).not.toContain('用这个')
+
+    let buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('.actions button'))
+    expect(buttons.map((button) => button.textContent?.trim()))
+      .toEqual(['选定该酒店', '选定该酒店'])
+
+    buttons[0].click()
+    await nextTick()
+    buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('.actions button'))
+    expect(buttons[0].textContent?.trim()).toBe('已选定')
+    expect(buttons[0].disabled).toBe(true)
+    expect(buttons[1].textContent?.trim()).toBe('选定该酒店')
+    expect(rows[0].classList.contains('selected')).toBe(true)
+    expect(rows[1].classList.contains('selected')).toBe(false)
+    expect(onSelectHotel).toHaveBeenCalledWith('成都|2026-12-23|2026-12-25|滨江酒店|https://example.test/hotel')
+    expect(onNotify).toHaveBeenCalledWith('已选定酒店：滨江酒店')
+
+    buttons[1].click()
+    await nextTick()
+    buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('.actions button'))
+    expect(buttons[0].textContent?.trim()).toBe('选定该酒店')
+    expect(buttons[1].textContent?.trim()).toBe('已选定')
+    expect(rows[0].classList.contains('selected')).toBe(false)
+    expect(rows[1].classList.contains('selected')).toBe(true)
+    expect(onSelectHotel).toHaveBeenLastCalledWith('成都|2026-12-23|2026-12-25|天府酒店|https://example.test/hotel-2')
+  })
+
+  it('shows a preselected hotel as selected from the selectedHotelKey prop', async () => {
     const root = mount({
-      hotels: [{ name: '滨江酒店', link: 'https://example.test/hotel', tags: [] }],
+      hotels: [{
+        name: '滨江酒店',
+        city: '成都',
+        checkin: '2026-12-23',
+        checkout: '2026-12-25',
+        tags: [],
+      }],
+      selectedHotelKey: '成都|2026-12-23|2026-12-25|滨江酒店|',
     })
 
     buttonByText(root, '酒店').click()
     await nextTick()
 
-    expect(root.querySelector('.hotel-row')).toBeTruthy()
-    expect(root.querySelector('.actions a')?.textContent).toContain('查看')
-    expect(root.querySelector('.actions button')).toBeNull()
-    expect(root.textContent).not.toContain('用这个')
+    const button = root.querySelector<HTMLButtonElement>('.actions button')!
+    expect(button.textContent?.trim()).toBe('已选定')
+    expect(button.disabled).toBe(true)
+    expect(root.querySelector('.hotel-row')?.classList.contains('selected')).toBe(true)
   })
 
   it('keeps hotel lock controls enabled by default for chat cards', () => {
@@ -443,7 +525,7 @@ describe('TripDetailPanel', () => {
     expect(root.querySelector('.day-date')).toBeNull()
   })
 
-  it('renders item descriptions and at most two guide images with attribution and safe links', async () => {
+  it('renders inline citations in headings and cross-referenced copy with safe links', async () => {
     const artifact: Artifact = {
       id: 'trip-guide',
       renderer: 'itinerary',
@@ -454,33 +536,47 @@ describe('TripDetailPanel', () => {
           city: '北京',
           date: '2026-12-23',
           theme: '皇城',
-          items: [{
-            time: '09:00',
-            name: '故宫',
-            type: '景点',
-            lat: 39.9163,
-            lng: 116.3972,
-            description: '红墙金瓦，适合清晨游览。\n建议从午门进入。',
-            images: [
-              {
-                url: '/api/knowledge/xhs-image?path=a.webp',
-                alt: '故宫 · 故宫攻略',
-                source: '小红书《故宫攻略》（作者A）',
-                source_url: 'https://www.xiaohongshu.com/explore/abc',
-              },
-              {
-                url: '/api/knowledge/xhs-image?path=b.webp',
-                source: '小红书《角楼》',
-                source_url: 'javascript:alert(1)',
-              },
-              {
-                url: '/api/knowledge/xhs-image?path=c.webp',
-                alt: '第三张',
-                source: '小红书《第三篇》',
-                source_url: 'https://example.test/3',
-              },
-            ],
-          }],
+          items: [
+            {
+              time: '09:00',
+              name: '故宫',
+              type: '景点',
+              lat: 39.9163,
+              lng: 116.3972,
+              description: '红墙金瓦，适合清晨游览。\n建议从午门进入。',
+              images: [
+                {
+                  url: '/api/knowledge/xhs-image?path=a.webp',
+                  alt: '故宫 · 故宫攻略',
+                  source: '小红书《故宫攻略》（作者A）',
+                  source_url: 'https://www.xiaohongshu.com/explore/abc',
+                },
+                {
+                  url: '/api/knowledge/xhs-image?path=b.webp',
+                  source: '小红书《角楼》',
+                  source_url: 'javascript:alert(1)',
+                },
+                {
+                  url: '/api/knowledge/xhs-image?path=c.webp',
+                  alt: '第三张',
+                  source: '小红书《第三篇》',
+                  source_url: 'https://example.test/3',
+                },
+              ],
+            },
+            {
+              time: '11:00',
+              name: '天安门广场',
+              type: '景点',
+              notes: '从故宫南门出来，步行到天安门广场，可参考故宫攻略。',
+              images: [{
+                url: '/api/knowledge/xhs-image?path=tam.webp',
+                alt: '天安门广场 · 攻略',
+                source: '小红书《天安门》',
+                source_url: 'https://example.test/tam',
+              }],
+            },
+          ],
         }],
       },
     }
@@ -488,29 +584,38 @@ describe('TripDetailPanel', () => {
 
     expect(root.querySelector('.stop-desc')?.textContent)
       .toBe('红墙金瓦，适合清晨游览。\n建议从午门进入。')
-    const images = Array.from(root.querySelectorAll<HTMLImageElement>('.stop-image'))
-    expect(images).toHaveLength(2)
-    expect(images[0].getAttribute('src')).toBe('/api/knowledge/xhs-image?path=a.webp')
-    expect(images[0].getAttribute('alt')).toBe('故宫 · 故宫攻略')
-    expect(images[0].getAttribute('loading')).toBe('lazy')
-    expect(images[0].getAttribute('width')).toBe('160')
-    expect(images[0].getAttribute('height')).toBe('120')
-    expect(images[1].getAttribute('src')).toBe('/api/knowledge/xhs-image?path=b.webp')
-    expect(images[1].getAttribute('alt')).toBe('故宫')
+    const headingLinks = Array.from(
+      root.querySelectorAll<HTMLAnchorElement>('.item-heading .inline-citation'),
+    )
+    expect(headingLinks).toHaveLength(2)
+    expect(headingLinks[0].textContent?.trim()).toBe('故宫')
+    expect(headingLinks[0].getAttribute('href')).toBe('https://www.xiaohongshu.com/explore/abc')
+    expect(headingLinks[0].getAttribute('target')).toBe('_blank')
+    expect(headingLinks[0].getAttribute('rel')).toBe('noopener noreferrer')
+    const firstThumb = headingLinks[0].querySelector<HTMLImageElement>('.inline-citation-thumb')
+    expect(firstThumb?.getAttribute('src')).toBe('/api/knowledge/xhs-image?path=a.webp')
+    expect(firstThumb?.getAttribute('alt')).toBe('故宫')
+    expect(firstThumb?.getAttribute('loading')).toBe('lazy')
+    expect(firstThumb?.getAttribute('width')).toBe('22')
+    expect(firstThumb?.getAttribute('height')).toBe('22')
+    expect(headingLinks[1].textContent?.trim()).toBe('天安门广场')
+    expect(headingLinks[1].getAttribute('href')).toBe('https://example.test/tam')
 
-    const cards = Array.from(root.querySelectorAll('.stop-image-card'))
-    expect(cards).toHaveLength(2)
-    const firstSource = cards[0].querySelector('.image-source')!
-    expect(firstSource.textContent).toContain('配图来源：')
-    expect(firstSource.textContent).toContain('小红书《故宫攻略》（作者A）')
-    const link = firstSource.querySelector('a')!
-    expect(link.getAttribute('href')).toBe('https://www.xiaohongshu.com/explore/abc')
-    expect(link.getAttribute('target')).toBe('_blank')
-    expect(link.getAttribute('rel')).toBe('noopener noreferrer')
-    const secondSource = cards[1].querySelector('.image-source')!
-    expect(secondSource.querySelector('a')).toBeNull()
-    expect(secondSource.textContent).toContain('小红书《角楼》')
+    const noteLinks = Array.from(
+      root.querySelectorAll<HTMLAnchorElement>('.item-notes .inline-citation'),
+    )
+    expect(noteLinks.map((link) => link.textContent?.trim()))
+      .toEqual(['故宫', '天安门广场', '故宫攻略'])
+    expect(noteLinks[0].getAttribute('href')).toBe('https://www.xiaohongshu.com/explore/abc')
+    expect(noteLinks[0].querySelector('.inline-citation-thumb')?.getAttribute('src'))
+      .toBe('/api/knowledge/xhs-image?path=a.webp')
+    expect(noteLinks[1].getAttribute('href')).toBe('https://example.test/tam')
+    expect(noteLinks[2].getAttribute('href')).toBe('https://www.xiaohongshu.com/explore/abc')
+    expect(root.querySelector('.stop-images')).toBeNull()
+    expect(root.querySelector('.stop-image-card')).toBeNull()
+    expect(root.querySelector('.image-source')).toBeNull()
     expect(root.innerHTML).not.toContain('javascript:')
+    expect(root.innerHTML).not.toContain('b.webp')
     expect(root.innerHTML).not.toContain('c.webp')
     expect(root.innerHTML).not.toContain('第三篇')
 
@@ -519,7 +624,7 @@ describe('TripDetailPanel', () => {
     expect(root.querySelectorAll('.stop-strip .stop-chip')).toHaveLength(1)
   })
 
-  it('filters unsafe image urls and hides broken images after load errors', async () => {
+  it('filters unsafe image urls and hides broken thumbnails after load errors', async () => {
     const artifact: Artifact = {
       id: 'trip-broken-images',
       renderer: 'itinerary',
@@ -554,34 +659,61 @@ describe('TripDetailPanel', () => {
               type: '景点',
               images: [{ url: 'javascript:void(0)' }, { url: '' }],
             },
+            {
+              time: '13:00',
+              name: '前门大街',
+              type: '景点',
+              images: [{
+                url: '/api/knowledge/xhs-image?path=qianmen.webp',
+                source: '小红书《前门》',
+                source_url: 'javascript:alert(1)',
+              }],
+            },
           ],
         }],
       },
     }
     const root = mount({ artifact })
 
-    let images = Array.from(root.querySelectorAll<HTMLImageElement>('.stop-image'))
-    expect(images).toHaveLength(2)
+    const citations = Array.from(root.querySelectorAll<HTMLElement>('.item-heading .inline-citation'))
+    expect(citations).toHaveLength(2)
+    expect(citations[0].tagName).toBe('A')
+    expect(citations[0].getAttribute('href')).toBe('https://example.test/post')
+    expect(citations[1].tagName).toBe('SPAN')
+    expect(citations[1].classList.contains('preview-only')).toBe(true)
+    expect(citations[1].getAttribute('tabindex')).toBe('0')
+    expect(citations[1].hasAttribute('href')).toBe(false)
+    let images = Array.from(root.querySelectorAll<HTMLImageElement>('.inline-citation-thumb'))
     expect(images.map((image) => image.getAttribute('src'))).toEqual([
       '/api/knowledge/xhs-image?path=ok.webp',
-      'http://example.test/pic.png',
+      '/api/knowledge/xhs-image?path=qianmen.webp',
     ])
-    expect(root.querySelectorAll('.stop-images')).toHaveLength(1)
     expect(root.innerHTML).not.toContain('javascript:')
     expect(root.innerHTML).not.toContain('//evil.example')
     expect(root.innerHTML).not.toContain('not-a-url')
+    expect(root.innerHTML).not.toContain('pic.png')
 
     images[0].dispatchEvent(new Event('error'))
     await nextTick()
-    images = Array.from(root.querySelectorAll<HTMLImageElement>('.stop-image'))
-    expect(images).toHaveLength(1)
-    expect(images[0].getAttribute('src')).toBe('http://example.test/pic.png')
-    expect(root.querySelectorAll('.stop-image-card')).toHaveLength(2)
+    images = Array.from(root.querySelectorAll<HTMLImageElement>('.inline-citation-thumb'))
+    expect(images.map((image) => image.getAttribute('src'))).toEqual([
+      '/api/knowledge/xhs-image?path=qianmen.webp',
+    ])
+    expect(root.querySelectorAll('.item-heading .inline-citation')).toHaveLength(2)
+    expect(root.querySelector('.item-heading .inline-citation')?.textContent?.trim()).toBe('故宫')
 
     images[0].dispatchEvent(new Event('error'))
     await nextTick()
-    expect(root.querySelectorAll('.stop-image')).toHaveLength(0)
-    expect(root.querySelectorAll('.stop-image-card')).toHaveLength(2)
+    expect(root.querySelectorAll('.inline-citation-thumb')).toHaveLength(0)
+    expect(root.querySelectorAll('.item-heading .inline-citation')).toHaveLength(2)
+
+    citations[1].dispatchEvent(new Event('mouseenter'))
+    await nextTick()
+    const popover = document.querySelector<HTMLElement>('.image-preview-popover')
+    expect(popover?.querySelector('img')?.getAttribute('src'))
+      .toBe('/api/knowledge/xhs-image?path=qianmen.webp')
+    expect(popover?.querySelector('.image-preview-copy strong')?.textContent).toBe('前门大街')
+    expect(root.innerHTML).not.toContain('javascript:')
   })
 
   it('renders item type tags in Chinese and hides unknown English types', () => {
@@ -706,7 +838,7 @@ describe('TripDetailPanel', () => {
     expect(root.querySelectorAll('.hotel-row')).toHaveLength(3)
   })
 
-  it('shows a teleported image preview on source link hover and hides it on leave', async () => {
+  it('shows a teleported image preview on inline citation hover and hides it on leave', async () => {
     const artifact: Artifact = {
       id: 'trip-preview',
       renderer: 'itinerary',
@@ -731,8 +863,10 @@ describe('TripDetailPanel', () => {
       },
     }
     const root = mount({ artifact })
-    const link = root.querySelector<HTMLAnchorElement>('.image-source a')!
+    const link = root.querySelector<HTMLAnchorElement>('.item-heading .inline-citation')!
     expect(link).toBeTruthy()
+    expect(link.getAttribute('href')).toBe('https://www.xiaohongshu.com/explore/beihai')
+    expect(link.textContent?.trim()).toBe('北海公园')
     expect(document.querySelector('.image-preview-popover')).toBeNull()
 
     link.dispatchEvent(new Event('mouseenter'))
@@ -743,11 +877,10 @@ describe('TripDetailPanel', () => {
     expect(popover!.getAttribute('role')).toBe('tooltip')
     const image = popover!.querySelector<HTMLImageElement>('img')
     expect(image?.getAttribute('src')).toBe('/api/knowledge/xhs-image?path=beihai.webp')
-    expect(image?.getAttribute('alt')).toBe('北海公园白塔')
-    expect(popover!.querySelector('.image-preview-copy strong')?.textContent).toBe('北海公园白塔')
+    expect(image?.getAttribute('alt')).toBe('北海公园')
+    expect(popover!.querySelector('.image-preview-copy strong')?.textContent).toBe('北海公园')
     expect(popover!.querySelector('.image-preview-copy span')?.textContent)
       .toBe('点击查看图片和详情')
-    expect(link.getAttribute('href')).toBe('https://www.xiaohongshu.com/explore/beihai')
 
     link.dispatchEvent(new Event('mouseleave'))
     await nextTick()
@@ -759,5 +892,67 @@ describe('TripDetailPanel', () => {
     root.querySelector<HTMLElement>('.itinerary-scroll')!.dispatchEvent(new Event('scroll'))
     await nextTick()
     expect(document.querySelector('.image-preview-popover')).toBeNull()
+
+    link.dispatchEvent(new Event('focus'))
+    await nextTick()
+    expect(document.querySelector('.image-preview-popover')).toBeTruthy()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await nextTick()
+    expect(document.querySelector('.image-preview-popover')).toBeNull()
+  })
+
+  it('opens the export menu and exports as PDF, notes copy, or HTML download', async () => {
+    const onNotify = vi.fn()
+    exportMocks.printItinerary.mockResolvedValue(undefined)
+    exportMocks.copyItineraryForNotes.mockResolvedValue('rich')
+    exportMocks.downloadItineraryHtml.mockResolvedValue('北京行程.html')
+    const root = mount({}, { onNotify })
+    const button = root.querySelector<HTMLButtonElement>('.panel-export')!
+    expect(button.getAttribute('aria-expanded')).toBe('false')
+    expect(root.querySelector('.export-menu')).toBeNull()
+
+    button.click()
+    await nextTick()
+    expect(button.getAttribute('aria-expanded')).toBe('true')
+    expect(Array.from(root.querySelectorAll<HTMLButtonElement>('.export-item'))
+      .map((item) => item.textContent?.trim()))
+      .toEqual(['导出 PDF', '复制到备忘录', '下载 HTML'])
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await nextTick()
+    expect(root.querySelector('.export-menu')).toBeNull()
+
+    button.click()
+    await nextTick()
+    expect(root.querySelector('.export-menu')).toBeTruthy()
+    document.body.click()
+    await nextTick()
+    expect(root.querySelector('.export-menu')).toBeNull()
+
+    const choose = async (label: string) => {
+      button.click()
+      await nextTick()
+      const item = Array.from(root.querySelectorAll<HTMLButtonElement>('.export-item'))
+        .find((node) => node.textContent?.trim() === label)!
+      expect(item).toBeTruthy()
+      item.click()
+      await nextTick()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await nextTick()
+      expect(root.querySelector('.export-menu')).toBeNull()
+    }
+
+    await choose('导出 PDF')
+    expect(exportMocks.printItinerary).toHaveBeenCalledOnce()
+    expect(exportMocks.printItinerary.mock.calls[0][0]).toMatchObject({ id: 'trip' })
+    expect(onNotify).toHaveBeenCalledWith('已打开打印窗口，可选择“另存为 PDF”')
+
+    await choose('复制到备忘录')
+    expect(exportMocks.copyItineraryForNotes).toHaveBeenCalledOnce()
+    expect(onNotify).toHaveBeenCalledWith('已复制行程，可直接粘贴到备忘录')
+
+    await choose('下载 HTML')
+    expect(exportMocks.downloadItineraryHtml).toHaveBeenCalledOnce()
+    expect(onNotify).toHaveBeenCalledWith('已下载 北京行程.html')
   })
 })

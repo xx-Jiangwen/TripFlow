@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   BedDouble,
+  ClipboardCopy,
   ClipboardList,
+  Download,
+  FileText,
   Map as MapIcon,
   MessageSquare,
   PanelRightClose,
   PanelRightOpen,
   Plane,
+  Printer,
 } from '@lucide/vue'
 import type { Artifact } from '../../types/chat'
 import {
@@ -24,6 +28,11 @@ import {
   type MapStop,
 } from '../../utils/mapRoute'
 import { safeHref } from '../../utils/links'
+import {
+  copyItineraryForNotes,
+  downloadItineraryHtml,
+  printItinerary,
+} from '../../utils/itineraryExport'
 import FlightListCard from '../cards/FlightListCard.vue'
 import HotelListCard from '../cards/HotelListCard.vue'
 import TripMap from './TripMap.vue'
@@ -60,12 +69,18 @@ const props = withDefaults(defineProps<{
   flights?: FlightRow[]
   initialTab?: DetailTab
   expanded?: boolean
+  selectedHotelKey?: string | null
 }>(), {
   flights: () => [],
   initialTab: 'itinerary',
   expanded: false,
 })
-const emit = defineEmits<{ close: []; 'toggle-expand': [] }>()
+const emit = defineEmits<{
+  close: []
+  'toggle-expand': []
+  'select-hotel': [key: string]
+  notify: [message: string, tone?: 'neutral' | 'error']
+}>()
 
 const tabs = [
   { value: 'itinerary', label: '行程', icon: ClipboardList },
@@ -89,7 +104,23 @@ interface ImagePreview {
   width: number
 }
 
+interface CitationTarget {
+  key: string
+  label: string
+  aliases: string[]
+  image: ItineraryImage
+}
+
+interface CitationSegment {
+  text: string
+  citation?: CitationTarget
+}
+
 const preview = ref<ImagePreview | null>(null)
+const exportOpen = ref(false)
+const exportWrap = ref<HTMLElement | null>(null)
+const exportBusy = ref(false)
+const localSelectedHotelKey = ref<string | null>(props.selectedHotelKey ?? null)
 
 const flightGroups = computed<FlightGroup[]>(() => groupFlightRows(props.flights))
 const hotelGroups = computed<HotelGroup[]>(() => groupHotelRows(props.hotels))
@@ -226,10 +257,6 @@ function dayLabel(dayIndex: number, day: ItineraryDay): string {
   return shortDate(rawDate) ? `${label} ${rawDate}` : label
 }
 
-function visibleImages(item: ItineraryItem): ItineraryImage[] {
-  return (item.images || []).slice(0, 2)
-}
-
 function isImageFailed(url: string): boolean {
   return failedImages.value.includes(url)
 }
@@ -240,8 +267,113 @@ function markImageFailed(url: string) {
   }
 }
 
-function imageSourceLabel(image: ItineraryImage): string {
-  return image.source || image.source_url || ''
+const GENERIC_CITATION_LABELS = new Set([
+  '午餐', '晚餐', '早餐', '住宿', '酒店', '交通', '景点', '自由活动',
+  '休息', '返程', '出发', '行程', '地铁', '公交', '打车', '步行',
+])
+
+function addCitationAlias(aliases: string[], value: string | undefined) {
+  const trimmed = (value || '').trim()
+  if (trimmed.length < 2 || GENERIC_CITATION_LABELS.has(trimmed)) return
+  if (!aliases.includes(trimmed)) aliases.push(trimmed)
+}
+
+function citationTitleAliases(title: string): string[] {
+  const aliases: string[] = []
+  addCitationAlias(aliases, title)
+  addCitationAlias(aliases, title.replace(/[（(][^）)]*[）)]/g, ''))
+  if (/[：:]/.test(title)) addCitationAlias(aliases, title.split(/[：:]/).pop())
+  return aliases.sort((left, right) => right.length - left.length)
+}
+
+function citationImageAliases(image: ItineraryImage): string[] {
+  const aliases: string[] = []
+  const sourceMatch = (image.source || '').match(/《([^《》]+)》/)
+  if (sourceMatch) addCitationAlias(aliases, sourceMatch[1])
+  const altParts = (image.alt || '').split(/\s*[·•]\s*/)
+  if (altParts.length > 1) {
+    addCitationAlias(aliases, altParts[altParts.length - 1])
+  }
+  return aliases
+}
+
+const citationByItem = computed(() => {
+  const map = new Map<ItineraryItem, CitationTarget>()
+  days.value.forEach((day, dayIndex) => {
+    day.items.forEach((item, itemIndex) => {
+      const image = (item.images || [])[0]
+      if (!image) return
+      const titleAliases = citationTitleAliases(itemTitle(item))
+      if (!titleAliases.length) return
+      const aliases = [...titleAliases]
+      for (const alias of citationImageAliases(image)) {
+        if (!aliases.includes(alias)) aliases.push(alias)
+      }
+      aliases.sort((left, right) => right.length - left.length)
+      map.set(item, {
+        key: `d${dayIndex}-i${itemIndex}`,
+        label: titleAliases[0],
+        aliases,
+        image,
+      })
+    })
+  })
+  return map
+})
+
+const citationTargets = computed(() => Array.from(citationByItem.value.values()))
+
+function itemCitation(item: ItineraryItem): CitationTarget | null {
+  return citationByItem.value.get(item) || null
+}
+
+function citationHref(target: CitationTarget | null): string | null {
+  return target ? safeHref(target.image.source_url) : null
+}
+
+function splitCitationText(
+  value: string,
+  targets: readonly CitationTarget[],
+): CitationSegment[] {
+  const segments: CitationSegment[] = []
+  let cursor = 0
+  while (cursor < value.length) {
+    let best: { index: number; alias: string; target: CitationTarget } | null = null
+    for (const target of targets) {
+      for (const alias of target.aliases) {
+        const index = value.indexOf(alias, cursor)
+        if (index < 0) continue
+        if (
+          !best
+          || index < best.index
+          || (index === best.index && alias.length > best.alias.length)
+        ) {
+          best = { index, alias, target }
+        }
+      }
+    }
+    if (!best) {
+      segments.push({ text: value.slice(cursor) })
+      break
+    }
+    if (best.index > cursor) {
+      segments.push({ text: value.slice(cursor, best.index) })
+    }
+    segments.push({ text: best.alias, citation: best.target })
+    cursor = best.index + best.alias.length
+  }
+  return segments
+}
+
+function citationSegments(value: string | undefined, item: ItineraryItem): CitationSegment[] {
+  if (!value) return []
+  const own = itemCitation(item)
+  const targets: CitationTarget[] = []
+  if (own) targets.push(own)
+  for (const target of citationTargets.value) {
+    if (target.key !== own?.key) targets.push(target)
+  }
+  return splitCitationText(value, targets)
 }
 
 function groupDateLabel(value?: string): string {
@@ -254,13 +386,13 @@ function stayDateLabel(group: HotelGroup): string {
   return group.checkin || group.checkout || ''
 }
 
-function showImagePreview(
+function showCitationPreview(
   event: MouseEvent | FocusEvent,
-  image: ItineraryImage,
-  itemName: string,
+  target: CitationTarget | null,
 ) {
-  const target = event.currentTarget as HTMLElement | null
-  const rect = target?.getBoundingClientRect?.()
+  if (!target) return
+  const anchor = event.currentTarget as HTMLElement | null
+  const rect = anchor?.getBoundingClientRect?.()
   const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1024
   const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 768
   const width = Math.min(260, Math.max(200, viewportWidth - 32))
@@ -270,8 +402,8 @@ function showImagePreview(
     ? rect.top - estimatedHeight - 10
     : Math.min((rect?.bottom ?? 20) + 10, Math.max(12, viewportHeight - estimatedHeight - 12))
   preview.value = {
-    url: image.url,
-    title: image.alt?.trim() || itemName || imageSourceLabel(image) || '配图',
+    url: target.image.url,
+    title: target.label || target.image.alt?.trim() || '配图',
     subtitle: '点击查看图片和详情',
     x: left,
     y: top,
@@ -282,6 +414,114 @@ function showImagePreview(
 function hideImagePreview() {
   preview.value = null
 }
+
+function hotelKey(hotel: HotelRow, group: HotelGroup): string {
+  return [
+    group.city || hotel.city || '',
+    group.checkin || hotel.checkin || '',
+    group.checkout || hotel.checkout || '',
+    hotel.name || '',
+    hotel.link || '',
+  ].join('|')
+}
+
+function selectedHotelIndex(group: HotelGroup): number | undefined {
+  const key = localSelectedHotelKey.value
+  if (!key) return undefined
+  const index = group.hotels.findIndex((hotel) => hotelKey(hotel, group) === key)
+  return index >= 0 ? index : undefined
+}
+
+function selectHotel(group: HotelGroup, index: number) {
+  const hotel = group.hotels[index]
+  if (!hotel) return
+  const key = hotelKey(hotel, group)
+  localSelectedHotelKey.value = key
+  emit('select-hotel', key)
+  emit('notify', `已选定酒店：${hotel.name || '酒店'}`)
+}
+
+function onDocumentClick(event: MouseEvent) {
+  if (!exportOpen.value) return
+  const node = event.target as Node | null
+  if (node && exportWrap.value?.contains(node)) return
+  exportOpen.value = false
+}
+
+function onWindowKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return
+  if (exportOpen.value) exportOpen.value = false
+  hideImagePreview()
+}
+
+onMounted(() => {
+  document.addEventListener('click', onDocumentClick)
+  window.addEventListener('keydown', onWindowKeydown)
+})
+
+onUnmounted(() => {
+  document.removeEventListener('click', onDocumentClick)
+  window.removeEventListener('keydown', onWindowKeydown)
+})
+
+function toggleExportMenu() {
+  if (exportBusy.value) return
+  exportOpen.value = !exportOpen.value
+}
+
+async function exportPdf() {
+  if (exportBusy.value) return
+  exportOpen.value = false
+  exportBusy.value = true
+  try {
+    await printItinerary(props.artifact)
+    emit('notify', '已打开打印窗口，可选择“另存为 PDF”')
+  } catch (error) {
+    emit('notify', error instanceof Error ? error.message : 'PDF 导出失败', 'error')
+  } finally {
+    exportBusy.value = false
+  }
+}
+
+async function copyForNotes() {
+  if (exportBusy.value) return
+  exportOpen.value = false
+  exportBusy.value = true
+  try {
+    const result = await copyItineraryForNotes(props.artifact)
+    emit(
+      'notify',
+      result === 'rich'
+        ? '已复制行程，可直接粘贴到备忘录'
+        : '已复制纯文本，可直接粘贴到备忘录',
+    )
+  } catch (error) {
+    emit('notify', error instanceof Error ? error.message : '复制失败', 'error')
+  } finally {
+    exportBusy.value = false
+  }
+}
+
+async function downloadHtml() {
+  if (exportBusy.value) return
+  exportOpen.value = false
+  exportBusy.value = true
+  try {
+    const filename = await downloadItineraryHtml(props.artifact)
+    emit('notify', `已下载 ${filename}`)
+  } catch (error) {
+    emit('notify', error instanceof Error ? error.message : '导出 HTML 失败', 'error')
+  } finally {
+    exportBusy.value = false
+  }
+}
+
+watch(
+  () => props.selectedHotelKey,
+  (value) => {
+    if (value !== undefined) localSelectedHotelKey.value = value ?? null
+  },
+)
 </script>
 
 <template>
@@ -306,6 +546,33 @@ function hideImagePreview() {
         </button>
       </div>
       <div class="panel-actions">
+        <div ref="exportWrap" class="export-wrap">
+          <button
+            type="button"
+            class="panel-export"
+            :class="{ active: exportOpen }"
+            aria-label="导出"
+            aria-haspopup="menu"
+            :aria-expanded="exportOpen"
+            title="导出"
+            :disabled="exportBusy"
+            @click="toggleExportMenu"
+          >
+            <Download :size="15" aria-hidden="true" />
+            <span>导出</span>
+          </button>
+          <div v-if="exportOpen" class="export-menu" role="menu" aria-label="导出行程">
+            <button type="button" class="export-item" role="menuitem" @click="exportPdf">
+              <Printer :size="14" aria-hidden="true" />导出 PDF
+            </button>
+            <button type="button" class="export-item" role="menuitem" @click="copyForNotes">
+              <ClipboardCopy :size="14" aria-hidden="true" />复制到备忘录
+            </button>
+            <button type="button" class="export-item" role="menuitem" @click="downloadHtml">
+              <FileText :size="14" aria-hidden="true" />下载 HTML
+            </button>
+          </div>
+        </div>
         <button
           type="button"
           class="panel-expand"
@@ -387,43 +654,162 @@ function hideImagePreview() {
           <ol v-if="day.items.length">
             <li v-for="(item, itemIndex) in day.items" :key="itemIndex">
               <div class="item-heading">
-                <strong>{{ item.time || '—' }} · {{ itemTitle(item) }}</strong>
-                <span v-if="itemTypeText(item)" class="item-type">{{ itemTypeText(item) }}</span>
-              </div>
-              <p v-if="item.notes" class="item-notes">{{ item.notes }}</p>
-              <p v-if="item.description" class="stop-desc">{{ item.description }}</p>
-              <div v-if="visibleImages(item).length" class="stop-images">
-                <div
-                  v-for="(image, imageIndex) in visibleImages(item)"
-                  :key="`${image.url}-${imageIndex}`"
-                  class="stop-image-card"
-                >
-                  <img
-                    v-if="!isImageFailed(image.url)"
-                    class="stop-image"
-                    :src="image.url"
-                    :alt="image.alt || itemTitle(item)"
-                    loading="lazy"
-                    width="160"
-                    height="120"
-                    @error="markImageFailed(image.url)"
-                  />
-                  <p v-if="imageSourceLabel(image)" class="image-source">
-                    配图来源：
+                <strong>
+                  {{ item.time || '—' }} ·
+                  <template v-if="itemCitation(item)">
                     <a
-                      v-if="safeHref(image.source_url)"
-                      :href="safeHref(image.source_url)!"
+                      v-if="citationHref(itemCitation(item))"
+                      class="inline-citation"
+                      :href="citationHref(itemCitation(item)) || undefined"
                       target="_blank"
                       rel="noopener noreferrer"
-                      @mouseenter="showImagePreview($event, image, itemTitle(item))"
+                      @mouseenter="showCitationPreview($event, itemCitation(item))"
                       @mouseleave="hideImagePreview"
-                      @focus="showImagePreview($event, image, itemTitle(item))"
+                      @focus="showCitationPreview($event, itemCitation(item))"
                       @blur="hideImagePreview"
-                    >{{ imageSourceLabel(image) }}</a>
-                    <span v-else>{{ imageSourceLabel(image) }}</span>
-                  </p>
-                </div>
+                    >
+                      <img
+                        v-if="!isImageFailed(itemCitation(item)?.image.url || '')"
+                        class="inline-citation-thumb"
+                        :src="itemCitation(item)?.image.url"
+                        :alt="itemTitle(item)"
+                        loading="lazy"
+                        width="22"
+                        height="22"
+                        @error="markImageFailed(itemCitation(item)?.image.url || '')"
+                      />
+                      <span>{{ itemTitle(item) }}</span>
+                    </a>
+                    <span
+                      v-else
+                      class="inline-citation preview-only"
+                      tabindex="0"
+                      @mouseenter="showCitationPreview($event, itemCitation(item))"
+                      @mouseleave="hideImagePreview"
+                      @focus="showCitationPreview($event, itemCitation(item))"
+                      @blur="hideImagePreview"
+                    >
+                      <img
+                        v-if="!isImageFailed(itemCitation(item)?.image.url || '')"
+                        class="inline-citation-thumb"
+                        :src="itemCitation(item)?.image.url"
+                        :alt="itemTitle(item)"
+                        loading="lazy"
+                        width="22"
+                        height="22"
+                        @error="markImageFailed(itemCitation(item)?.image.url || '')"
+                      />
+                      <span>{{ itemTitle(item) }}</span>
+                    </span>
+                  </template>
+                  <template v-else>{{ itemTitle(item) }}</template>
+                </strong>
+                <span v-if="itemTypeText(item)" class="item-type">{{ itemTypeText(item) }}</span>
               </div>
+              <p v-if="item.notes" class="item-notes">
+                <template
+                  v-for="(segment, segmentIndex) in citationSegments(item.notes, item)"
+                  :key="`note-${segmentIndex}`"
+                >
+                  <a
+                    v-if="segment.citation && citationHref(segment.citation)"
+                    class="inline-citation"
+                    :href="citationHref(segment.citation) || undefined"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    @mouseenter="showCitationPreview($event, segment.citation || null)"
+                    @mouseleave="hideImagePreview"
+                    @focus="showCitationPreview($event, segment.citation || null)"
+                    @blur="hideImagePreview"
+                  >
+                    <img
+                      v-if="!isImageFailed(segment.citation?.image.url || '')"
+                      class="inline-citation-thumb"
+                      :src="segment.citation?.image.url"
+                      :alt="segment.text"
+                      loading="lazy"
+                      width="22"
+                      height="22"
+                      @error="markImageFailed(segment.citation?.image.url || '')"
+                    />
+                    <span>{{ segment.text }}</span>
+                  </a>
+                  <span
+                    v-else-if="segment.citation"
+                    class="inline-citation preview-only"
+                    tabindex="0"
+                    @mouseenter="showCitationPreview($event, segment.citation)"
+                    @mouseleave="hideImagePreview"
+                    @focus="showCitationPreview($event, segment.citation)"
+                    @blur="hideImagePreview"
+                  >
+                    <img
+                      v-if="!isImageFailed(segment.citation.image.url)"
+                      class="inline-citation-thumb"
+                      :src="segment.citation.image.url"
+                      :alt="segment.text"
+                      loading="lazy"
+                      width="22"
+                      height="22"
+                      @error="markImageFailed(segment.citation.image.url)"
+                    />
+                    <span>{{ segment.text }}</span>
+                  </span>
+                  <template v-else>{{ segment.text }}</template>
+                </template>
+              </p>
+              <p v-if="item.description" class="stop-desc">
+                <template
+                  v-for="(segment, segmentIndex) in citationSegments(item.description, item)"
+                  :key="`desc-${segmentIndex}`"
+                >
+                  <a
+                    v-if="segment.citation && citationHref(segment.citation)"
+                    class="inline-citation"
+                    :href="citationHref(segment.citation) || undefined"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    @mouseenter="showCitationPreview($event, segment.citation || null)"
+                    @mouseleave="hideImagePreview"
+                    @focus="showCitationPreview($event, segment.citation || null)"
+                    @blur="hideImagePreview"
+                  >
+                    <img
+                      v-if="!isImageFailed(segment.citation?.image.url || '')"
+                      class="inline-citation-thumb"
+                      :src="segment.citation?.image.url"
+                      :alt="segment.text"
+                      loading="lazy"
+                      width="22"
+                      height="22"
+                      @error="markImageFailed(segment.citation?.image.url || '')"
+                    />
+                    <span>{{ segment.text }}</span>
+                  </a>
+                  <span
+                    v-else-if="segment.citation"
+                    class="inline-citation preview-only"
+                    tabindex="0"
+                    @mouseenter="showCitationPreview($event, segment.citation)"
+                    @mouseleave="hideImagePreview"
+                    @focus="showCitationPreview($event, segment.citation)"
+                    @blur="hideImagePreview"
+                  >
+                    <img
+                      v-if="!isImageFailed(segment.citation.image.url)"
+                      class="inline-citation-thumb"
+                      :src="segment.citation.image.url"
+                      :alt="segment.text"
+                      loading="lazy"
+                      width="22"
+                      height="22"
+                      @error="markImageFailed(segment.citation.image.url)"
+                    />
+                    <span>{{ segment.text }}</span>
+                  </span>
+                  <template v-else>{{ segment.text }}</template>
+                </template>
+              </p>
             </li>
           </ol>
           <p v-else class="empty-copy">这一天还没有具体安排。</p>
@@ -537,7 +923,10 @@ function hideImagePreview() {
             </header>
             <HotelListCard
               :hotels="group.hotels"
-              hide-lock
+              :locked-index="selectedHotelIndex(group)"
+              lock-label="选定该酒店"
+              locked-label="已选定"
+              @lock="selectHotel(group, $event)"
             />
           </section>
         </template>
@@ -578,7 +967,15 @@ function hideImagePreview() {
 .trip-tab { display: inline-flex; min-height: 31px; align-items: center; gap: 5px; padding: 0 12px; border-radius: 10px; background: transparent; color: var(--app-text-secondary); font-size: 12px; font-weight: 500; white-space: nowrap; }
 .trip-tab:hover { color: var(--app-text-primary); }
 .trip-tab.selected { background: var(--app-bg-card); color: var(--app-text-primary); box-shadow: var(--app-shadow-sm); font-weight: 600; }
-.panel-actions { display: inline-flex; flex: none; align-items: center; gap: 4px; }
+.panel-actions { display: inline-flex; flex: none; align-items: center; gap: 2px; }
+.export-wrap { position: relative; }
+.panel-export { display: inline-flex; min-height: 30px; align-items: center; gap: 4px; padding: 0 7px; border-radius: 9px; background: transparent; color: var(--app-text-secondary); font-size: 11px; font-weight: 550; white-space: nowrap; }
+.panel-export:hover, .panel-export.active { background: var(--app-bg-hover); color: var(--app-text-primary); }
+.panel-export:disabled { opacity: .5; }
+.export-menu { position: absolute; z-index: 80; top: calc(100% + 6px); right: 0; display: grid; min-width: 148px; padding: 5px; border: 1px solid var(--app-border); border-radius: 12px; background: var(--app-bg-card); box-shadow: var(--app-shadow-md); }
+.export-item { display: flex; width: 100%; min-height: 32px; align-items: center; gap: 7px; padding: 0 9px; border-radius: 8px; background: transparent; color: var(--app-text-primary); font-size: 12px; text-align: left; white-space: nowrap; }
+.export-item:hover, .export-item:focus-visible { background: var(--app-bg-hover); }
+.export-item svg { color: var(--app-text-secondary); }
 .panel-expand { display: inline-flex; min-height: 30px; align-items: center; gap: 5px; padding: 0 8px; border-radius: 9px; background: transparent; color: var(--app-text-secondary); font-size: 11px; font-weight: 550; white-space: nowrap; }
 .panel-expand:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
 .panel-close { display: grid; width: 30px; height: 30px; flex: none; place-items: center; border-radius: 9px; background: transparent; color: var(--app-text-tertiary); }
@@ -616,20 +1013,16 @@ function hideImagePreview() {
 .item-type { padding: 2px 8px; border-radius: 6px; background: var(--app-bg-hover); color: var(--app-text-secondary); font-size: 10.5px; font-weight: 550; line-height: 1.45; }
 .item-notes { margin: 4px 0 0; color: var(--app-text-tertiary); font-size: 12px; line-height: 1.6; }
 .stop-desc { margin: 5px 0 0; color: var(--app-text-secondary); font-size: 13px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
-.stop-images { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 9px; max-width: 440px; }
-.stop-image-card { display: grid; min-width: 0; gap: 5px; }
-.stop-image { display: block; width: 100%; height: auto; aspect-ratio: 4 / 3; border-radius: 11px; background: var(--app-bg-hover); object-fit: cover; }
-.image-source { margin: 0; color: var(--app-text-tertiary); font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere; }
-.image-source a { color: var(--app-link); text-decoration: none; }
-.image-source a:hover, .image-source a:focus-visible { text-decoration: underline; }
+.inline-citation { color: var(--app-link); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; overflow-wrap: anywhere; }
+.inline-citation:hover, .inline-citation:focus-visible { border-radius: 5px; background: color-mix(in srgb, var(--app-info) 9%, transparent); }
+.item-heading .inline-citation { font-weight: inherit; }
+.inline-citation-thumb { display: inline-block; width: 22px; height: 22px; margin-right: 4px; border-radius: 6px; background: var(--app-bg-hover); object-fit: cover; vertical-align: -5px; }
+.inline-citation.preview-only { cursor: default; }
 .image-preview-popover { position: fixed; z-index: 900; overflow: hidden; border: 1px solid var(--app-border); border-radius: 14px; background: var(--app-bg-card); box-shadow: var(--app-shadow-md); pointer-events: none; }
 .image-preview-popover img { display: block; width: 100%; height: 132px; background: var(--app-bg-hover); object-fit: cover; }
 .image-preview-copy { display: grid; gap: 3px; padding: 10px 12px 11px; }
 .image-preview-copy strong { overflow: hidden; color: var(--app-text-primary); font-size: 13px; font-weight: 650; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
 .image-preview-copy span { color: var(--app-text-tertiary); font-size: 11px; line-height: 1.4; }
-@media (max-width: 560px) {
-  .stop-images { max-width: none; }
-}
 .empty-copy { margin: 0; color: var(--app-text-tertiary); font-size: 12px; line-height: 1.6; }
 .itinerary-empty { padding: 30px 0; }
 .map-view { position: relative; display: flex; overflow: hidden; }
@@ -648,6 +1041,9 @@ function hideImagePreview() {
 .result-group-date { color: var(--app-text-secondary); font-size: 11.5px; }
 .result-group-header small { margin-left: auto; color: var(--app-text-tertiary); font-size: 11px; }
 .hotel-empty { padding: 30px 0; }
+@media (max-width: 1100px) {
+  .panel-export span { display: none; }
+}
 @media (max-width: 860px) {
   .trip-detail-panel { position: fixed; z-index: 70; inset: 0; width: 100%; }
   .panel-expand { display: none; }

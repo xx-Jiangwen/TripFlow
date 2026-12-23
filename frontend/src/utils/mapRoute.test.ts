@@ -294,6 +294,56 @@ describe('conversationHotels', () => {
       stayKey: '北京|2026-12-23|2026-12-26',
     })
   })
+
+  it('passes hotel images, summaries, and up to four tags from route stays', () => {
+    const routeCard = artifact('route-card', 'route-compare', {
+      routes: [{
+        stays: [{
+          city: '北京',
+          checkin: '2026-12-23',
+          checkout: '2026-12-26',
+          hotels: [
+            {
+              name: '图片酒店',
+              link: 'https://example.test/hotel-image',
+              image: 'https://example.test/hotel.jpg',
+              summary: '步行到地铁站',
+              tags: ['含早餐', '近地铁', ' ', '可取消', '健身'],
+            },
+            {
+              name: '备用字段酒店',
+              link: 'https://example.test/hotel-fallback',
+              coverImage: 'https://example.test/fallback.jpg',
+              recReason: '近商圈',
+            },
+            {
+              name: '纯文本酒店',
+              link: 'https://example.test/hotel-text',
+            },
+          ],
+        }],
+      }],
+    })
+
+    const rows = conversationHotels([{ id: 'one', kind: 'artifact', artifact: routeCard }])
+
+    expect(rows[0]).toMatchObject({
+      name: '图片酒店',
+      image: 'https://example.test/hotel.jpg',
+      summary: '步行到地铁站',
+      tags: ['含早餐', '近地铁', '可取消', '健身'],
+    })
+    expect(rows[1]).toMatchObject({
+      name: '备用字段酒店',
+      image: 'https://example.test/fallback.jpg',
+      summary: '近商圈',
+    })
+    expect(rows[1].tags).toBeUndefined()
+    expect(rows[2]).toMatchObject({ name: '纯文本酒店' })
+    expect(rows[2].image).toBeUndefined()
+    expect(rows[2].summary).toBeUndefined()
+    expect(rows[2].tags).toBeUndefined()
+  })
 })
 
 describe('itemTypeLabel', () => {

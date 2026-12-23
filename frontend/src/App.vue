@@ -135,6 +135,7 @@ const detailExpanded = ref(false)
 const mapArtifact = ref<Artifact | null>(null)
 const detailTab = ref<DetailTab>('itinerary')
 const detailPanelKey = ref(0)
+const selectedHotelKey = ref<string | null>(null)
 const toast = ref('')
 const toastTone = ref<'neutral' | 'error'>('neutral')
 let interruptRestart = false
@@ -284,6 +285,7 @@ function handleUnauthorized() {
   pluginOpen.value = false
   detailArtifact.value = null
   mapArtifact.value = null
+  selectedHotelKey.value = null
 }
 
 async function logout() {
@@ -301,6 +303,7 @@ async function logout() {
   queuedMessages.value = []
   queuePaused = false
   detailArtifact.value = null
+  selectedHotelKey.value = null
 }
 
 function newTask() {
@@ -315,6 +318,7 @@ function newTask() {
   locked.value = {}
   detailArtifact.value = null
   mapArtifact.value = null
+  selectedHotelKey.value = null
 }
 
 async function openConversation(id: string) {
@@ -327,6 +331,7 @@ async function openConversation(id: string) {
   currentId.value = id
   detailArtifact.value = null
   mapArtifact.value = null
+  selectedHotelKey.value = null
   try {
     const detail = await apiRequest<ConversationDetail>(`/api/agent/conversations/${encodeURIComponent(id)}`)
     conversationTitle.value = detail.topics?.[0]?.title || detail.title || '对话'
@@ -1064,8 +1069,11 @@ onUnmounted(() => {
           :flights="tripFlights"
           :initial-tab="detailTab"
           :expanded="detailExpanded"
+          :selected-hotel-key="selectedHotelKey"
           @toggle-expand="detailExpanded = !detailExpanded"
           @close="closeDetailPanel"
+          @select-hotel="selectedHotelKey = $event"
+          @notify="showToast"
         />
         <ArtifactPanel
           v-else-if="detailArtifact && !mapArtifact"

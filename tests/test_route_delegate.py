@@ -278,7 +278,13 @@ class TianyiPriceHost(RouteHost):
                     title="天翼出行 · 查酒店",
                     provenance={"plugin": "tianyi-travel", "tool": "check_hotel"},
                     data={"data": {"hotelList": [
-                        {"hotelName": f"酒店{index}", "memberLowestRoomPrice": price}
+                        {
+                            "hotelName": f"酒店{index}",
+                            "memberLowestRoomPrice": price,
+                            "coverImage": f"https://example.test/hotel-{index}.jpg",
+                            "summary": f"近地铁 {index}",
+                            "tagList": ["含早餐", "近地铁"],
+                        }
                         for index, price in enumerate((100, 200, 300, 400, 500, 600, 700))
                     ]}},
                 ),
@@ -446,6 +452,10 @@ async def test_tianyi_rows_use_cheapest_economy_fare_and_six_hotel_median():
     assert all(leg["duration_min"] == 130 for leg in route["legs"])
     assert route["stays"][0]["price_cny_per_night"] == 350
     assert len(route["stays"][0]["hotels"]) == 6
+    first_hotel = route["stays"][0]["hotels"][0]
+    assert first_hotel["image"] == "https://example.test/hotel-0.jpg"
+    assert first_hotel["summary"] == "近地铁 0"
+    assert first_hotel["tags"] == ["含早餐", "近地铁"]
     assert route["flight_cny"] == 410 * 2 * 2
     assert route["hotel_cny"] == 350
     assert route["total_cny"] == 410 * 2 * 2 + 350
