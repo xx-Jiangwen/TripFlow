@@ -471,4 +471,64 @@ describe('route card actions in App', () => {
     )
     expect(dock.querySelector<HTMLInputElement>('.answer-row input')?.value).toBe('')
   })
+
+  it('sends a preference-card date change with its pending field and renders host feedback', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const detail = conversationDetail({
+      pending_need_input: {
+        question: '这次更想怎么玩？',
+        options: [
+          '经典景点｜第一次去，标志性景点都想看',
+          '美食优先｜吃和逛并重',
+        ],
+        slot: 'route_preferences',
+        input_type: 'text',
+      },
+    })
+    const fetchMock = baseFetch(chatBodies, detail, () => sseResponse([
+      { event: 'session', data: { session_id: 'c-route' } },
+      {
+        event: 'text_delta',
+        data: {
+          agent: 'host',
+          delta: '已把返程日期改为 2027年12月29日，行程共 9 天。',
+        },
+      },
+      {
+        event: 'need_input',
+        data: {
+          question: '这次更想怎么玩？',
+          options: [
+            '经典景点｜第一次去，标志性景点都想看',
+            '美食优先｜吃和逛并重',
+          ],
+          field: 'route_preferences',
+          input_type: 'text',
+        },
+      },
+      { event: 'done', data: { reason: 'need_input' } },
+    ]))
+
+    const target = await mountApp(fetchMock)
+    const input = target.querySelector<HTMLInputElement>(
+      '.question-dock .answer-row input',
+    )!
+    input.value = '等等我要改成29号回来'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+    target.querySelector<HTMLButtonElement>('.question-dock .decision-submit')!.click()
+    await flush()
+
+    expect(chatBodies).toHaveLength(1)
+    expect(chatBodies[0]).toEqual({
+      session_id: 'c-route',
+      message: '等等我要改成29号回来',
+      answer_to: 'route_preferences',
+    })
+    expect(target.textContent).toContain('已把返程日期改为 2027年12月29日，行程共 9 天')
+    const dock = target.querySelector('.question-dock')!
+    expect(dock.querySelector('.decision-question')?.textContent).toContain(
+      '这次更想怎么玩？',
+    )
+  })
 })

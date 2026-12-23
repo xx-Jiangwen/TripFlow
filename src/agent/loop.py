@@ -1494,22 +1494,26 @@ class AgentRunner:
         today = _route_today(context)
         context.pop("route_answer_feedback", None)
         answer = parse_route_answer(draft, text, _route_today(context))
+        answer_feedback = ""
+        if isinstance(answer, dict):
+            raw_feedback = answer.pop("answer_feedback", None)
+            if isinstance(raw_feedback, str):
+                answer_feedback = raw_feedback.strip()
         if answer is None:
             checked = check_date_answer(draft, text, today)
             feedback = checked.feedback if checked is not None else None
-            error_field = "date_error"
+            pending = (draft.pending or "").removeprefix("route_")
+            error_field = (
+                "date_error"
+                if pending in {"date_range", "start_date", "end_date"}
+                else "answer_error"
+            )
             if feedback is None:
                 feedback = self._route_date_retry_feedback(
                     draft,
                     context.get("answer_to"),
                     text,
                     today,
-                )
-                pending = (draft.pending or "").removeprefix("route_")
-                error_field = (
-                    "date_error"
-                    if pending in {"date_range", "start_date", "end_date"}
-                    else "answer_error"
                 )
             if feedback:
                 updates: dict[str, Any] = {
@@ -1544,6 +1548,8 @@ class AgentRunner:
         # the planner's responsibility.
         context["route_draft"] = merged.model_dump(mode="json")
         context["route_refresh_keys"] = refresh_keys
+        if answer_feedback:
+            context["route_answer_feedback"] = answer_feedback
         return {
             "id": f"host_route_resume_{uuid.uuid4().hex[:12]}",
             "name": "delegate_route_planner",

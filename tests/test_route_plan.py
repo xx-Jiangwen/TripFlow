@@ -254,6 +254,104 @@ def test_preferences_are_asked_before_split_and_answers_keep_the_option_label():
     assert next_question(with_preference, TODAY).kind == "days_per_city"
 
 
+def test_preferences_free_text_date_change_updates_dates_and_recalculates_days():
+    today = date(2026, 12, 23)
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海", "广州"],
+        days_total=10,
+        start_date=date(2027, 12, 21),
+        pending="preferences",
+    )
+    answer = parse_answer(draft, "等等我要改成29号回来", today)
+
+    assert answer is not None
+    assert answer["start_date"] == date(2027, 12, 21)
+    assert answer["end_date"] == date(2027, 12, 29)
+    assert answer["days_total"] == 9
+    assert answer["answer_feedback"] == "已把返程日期改为 2027年12月29日，行程共 9 天"
+    assert "preferences" not in answer
+    merged = RouteDraft.model_validate({
+        **draft.model_dump(mode="json"),
+        "pending": None,
+        "start_date": answer["start_date"],
+        "end_date": answer["end_date"],
+        "days_total": answer["days_total"],
+    })
+    assert merged.end_date == date(2027, 12, 29)
+    assert merged.days_total == 9
+    question = next_question(merged, today)
+    assert question is not None
+    assert question.kind == "preferences"
+
+    start_change = parse_answer(draft, "改成25号出发", today)
+    assert start_change is not None
+    assert start_change["start_date"] == date(2027, 12, 25)
+    assert start_change["end_date"] == date(2027, 12, 30)
+    assert start_change["days_total"] == 6
+    assert start_change["answer_feedback"] == "已把出发日期改为 2027年12月25日，行程共 6 天"
+
+    cross_year = parse_answer(draft, "改成1月2号回来", today)
+    assert cross_year is not None
+    assert cross_year["end_date"] == date(2028, 1, 2)
+    assert cross_year["days_total"] == 13
+
+    both = parse_answer(draft, "改成25号出发，29号回来", today)
+    assert both is not None
+    assert both["start_date"] == date(2027, 12, 25)
+    assert both["end_date"] == date(2027, 12, 29)
+    assert both["days_total"] == 5
+
+
+@pytest.mark.parametrize(
+    ("text", "feedback"),
+    [
+        ("改成2月30号回来", "「2月30号」不是有效日期，请重新输入"),
+        ("改成20号回来", "返程日期不能早于出发日期"),
+        (
+            "改成2月20号回来",
+            "从 2027-12-21 到 2028-02-20 是 62 天，超过了 30 天，请缩短",
+        ),
+        (
+            "改成29号",
+            "没认出要改出发日期还是返程日期，请重新输入，"
+            "例如「改成29号回来」或「改成25号出发」",
+        ),
+    ],
+)
+def test_invalid_date_change_from_preferences_is_not_saved_as_preference(text, feedback):
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海", "广州"],
+        days_total=10,
+        start_date=date(2027, 12, 21),
+        pending="preferences",
+    )
+
+    assert parse_answer(draft, text, date(2026, 12, 23)) is None
+    checked = check_date_answer(draft, text, date(2026, 12, 23))
+    assert checked is not None
+    assert checked.answer is None
+    assert checked.feedback == feedback
+
+
+def test_preferences_without_date_change_intent_still_keep_free_text():
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京", "上海", "广州"],
+        days_total=10,
+        start_date=date(2027, 12, 21),
+        pending="preferences",
+    )
+
+    assert parse_answer(draft, "11号公路拍照", date(2026, 12, 23)) == {
+        "preferences": "11号公路拍照",
+    }
+    assert parse_answer(draft, "孩子喜欢动物，节奏慢一点", date(2026, 12, 23)) == {
+        "preferences": "孩子喜欢动物，节奏慢一点",
+    }
+
+
 def test_days_and_travelers_boundaries_are_validated():
     assert next_question(
         _draft(days_total=31, days_per_city=None),

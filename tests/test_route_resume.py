@@ -594,6 +594,143 @@ async def test_route_retry_emits_host_explanation_before_need_input(
     assert llm.calls == []
 
 
+@pytest.mark.asyncio
+async def test_preferences_date_change_persists_dates_and_reasks_preferences(monkeypatch):
+    draft = RouteDraft.model_validate({
+        "origin": "成都",
+        "destinations": ["北京", "上海", "广州"],
+        "days_total": 10,
+        "start_date": "2027-12-21",
+        "pending": "preferences",
+    })
+    context = {
+        "today": date(2026, 12, 23),
+        "user_text": "等等我要改成29号回来",
+        "answer_to": "route_preferences",
+        "route_draft": draft.model_dump(mode="json"),
+    }
+
+    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+
+    assert call is not None
+    constraints = json.loads(call["arguments"])["constraints"]
+    assert constraints["start_date"] == "2027-12-21"
+    assert constraints["end_date"] == "2027-12-29"
+    assert constraints["days_total"] == 9
+    assert constraints["pending"] is None
+    assert constraints["preferences"] is None
+    assert context["route_answer_feedback"] == "已把返程日期改为 2027年12月29日，行程共 9 天"
+    question = next_question(
+        RouteDraft.model_validate(constraints),
+        date(2026, 12, 23),
+    )
+    assert question is not None
+    assert question.kind == "preferences"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "feedback"),
+    [
+        ("改成2月30号回来", "「2月30号」不是有效日期，请重新输入"),
+        ("改成20号回来", "返程日期不能早于出发日期"),
+        (
+            "改成29号",
+            "没认出要改出发日期还是返程日期，请重新输入，"
+            "例如「改成29号回来」或「改成25号出发」",
+        ),
+    ],
+)
+async def test_invalid_preferences_date_change_keeps_preferences_question(
+    monkeypatch, text, feedback,
+):
+    draft = RouteDraft.model_validate({
+        "origin": "成都",
+        "destinations": ["北京", "上海", "广州"],
+        "days_total": 10,
+        "start_date": "2027-12-21",
+        "pending": "preferences",
+    })
+    context = {
+        "today": date(2026, 12, 23),
+        "user_text": text,
+        "answer_to": "route_preferences",
+        "route_draft": draft.model_dump(mode="json"),
+    }
+
+    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+
+    assert call is not None
+    constraints = json.loads(call["arguments"])["constraints"]
+    assert constraints["pending"] is None
+    assert constraints["preferences"] is None
+    assert constraints["answer_error"] == feedback
+    assert constraints["date_error"] is None
+    assert constraints["start_date"] == "2027-12-21"
+    assert constraints["end_date"] == "2027-12-30"
+    assert context["route_answer_feedback"] == feedback
+    question = next_question(
+        RouteDraft.model_validate(constraints),
+        date(2026, 12, 23),
+    )
+    assert question is not None
+    assert question.kind == "preferences"
+    assert feedback in question.question
+
+
+@pytest.mark.asyncio
+async def test_route_date_change_from_preferences_emits_explanation_then_need_input():
+    host = RouteResumeHost()
+    llm = ScriptedLLM([])
+    runner = AgentRunner(llm, host, AgentConfig())
+    draft = RouteDraft.model_validate({
+        "origin": "成都",
+        "destinations": ["北京", "上海", "广州"],
+        "days_total": 10,
+        "start_date": "2027-12-21",
+        "pending": "preferences",
+    })
+    context = {
+        "user_id": "route-date-change",
+        "conversation_id": "route-date-change",
+        "today": date(2026, 12, 23),
+        "user_text": "等等我要改成29号回来",
+        "answer_to": "route_preferences",
+        "route_draft": draft.model_dump(mode="json"),
+    }
+
+    events = [
+        item async for item in runner.run(
+            [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": context["user_text"]},
+            ],
+            TurnRecorder(),
+            context=context,
+        )
+    ]
+    names = [name for name, _ in events]
+    text_index = names.index("text_delta")
+    need_index = names.index("need_input")
+    explanation = "".join(
+        str(data.get("delta") or "")
+        for name, data in events
+        if name == "text_delta" and data.get("agent") == "host"
+    )
+    need = dict(events)["need_input"]
+
+    assert text_index < need_index
+    assert explanation == "已把返程日期改为 2027年12月29日，行程共 9 天。"
+    assert need["field"] == "route_preferences"
+    assert need["question"] == "这次更想怎么玩？"
+    assert context["route_draft"]["start_date"] == "2027-12-21"
+    assert context["route_draft"]["end_date"] == "2027-12-29"
+    assert context["route_draft"]["days_total"] == 9
+    assert context["route_draft"]["preferences"] is None
+    assert context["route_draft"]["pending"] == "preferences"
+    assert llm.calls == []
+
+
 @pytest.mark.parametrize(
     ("pending", "answer_to", "text", "expected"),
     [
@@ -1044,6 +1181,75 @@ async def test_api_asks_date_range_reports_invalid_range_then_collects_dates_and
             assert artifact["data"]["request"]["preferences"] == "自然风光，慢一点"
             assert artifact["data"]["request"]["travelers"] == 2
             assert artifact["data"]["request"]["room_type"] == "双床房"
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_api_preferences_date_change_updates_route_draft_and_reasks_preferences():
+    store = MemoryStore()
+    host = RouteResumeHost()
+    runners = [
+        AgentRunner(ScriptedLLM([]), host, AgentConfig(max_steps=4)),
+        AgentRunner(ScriptedLLM([]), host, AgentConfig(max_steps=4)),
+        AgentRunner(ScriptedLLM([]), host, AgentConfig(max_steps=4)),
+    ]
+    today = date.today()
+    start = date(today.year, 12, 21)
+    if start < today:
+        start = date(today.year + 1, 12, 21)
+    original_end = date(start.year, 12, 30)
+    changed_end = date(start.year, 12, 29)
+    app.dependency_overrides[get_principal] = lambda: "api-pref-date-owner"
+    app.dependency_overrides[get_conversation_store] = lambda: store
+    app.dependency_overrides[get_agent_runner] = lambda: runners.pop(0)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            first = await client.post(
+                "/api/agent/chat",
+                json={"message": "我有10天假期，想去北京上海广州玩一下，成都出发"},
+                headers=HEADERS,
+            )
+            first_events = parse_sse(first.text)
+            sid = dict(first_events)["session"]["session_id"]
+            assert dict(first_events)["need_input"]["field"] == "route_start_date"
+
+            second = await client.post(
+                "/api/agent/chat",
+                json={"session_id": sid, "message": start.isoformat()},
+                headers=HEADERS,
+            )
+            second_events = parse_sse(second.text)
+            preference = dict(second_events)["need_input"]
+            assert preference["field"] == "route_preferences"
+            assert store.route_drafts[sid]["end_date"] == original_end.isoformat()
+
+            changed = await client.post(
+                "/api/agent/chat",
+                json={"session_id": sid, "message": "等等我要改成29号回来"},
+                headers=HEADERS,
+            )
+            changed_events = parse_sse(changed.text)
+            need = dict(changed_events)["need_input"]
+            explanation = "".join(
+                str(data.get("delta") or "")
+                for event, data in changed_events
+                if event == "text_delta"
+            )
+            assert need["field"] == "route_preferences"
+            assert need["question"] == "这次更想怎么玩？"
+            assert (
+                f"已把返程日期改为 {changed_end.year}年{changed_end.month}月"
+                f"{changed_end.day}日，行程共 9 天"
+            ) in explanation
+            assert store.route_drafts[sid]["start_date"] == start.isoformat()
+            assert store.route_drafts[sid]["end_date"] == changed_end.isoformat()
+            assert store.route_drafts[sid]["days_total"] == 9
+            assert store.route_drafts[sid]["preferences"] is None
+            assert store.route_drafts[sid]["pending"] == "preferences"
     finally:
         app.dependency_overrides.clear()
 

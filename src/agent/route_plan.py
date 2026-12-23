@@ -672,7 +672,240 @@ def check_date_answer(
                 **checked.answer,
             })
         return checked
+    if kind in _DATE_CHANGE_KINDS:
+        return _parse_date_change_answer(draft, raw, today)
     return None
+
+
+_DATE_CHANGE_KINDS = frozenset({
+    "origin", "destinations", "too_many", "days_total", "too_few_days",
+    "preferences", "days_per_city", "days_mismatch",
+})
+_DATE_CHANGE_TOKEN = re.compile(
+    r"(?<!\d)(?:"
+    r"(?P<iso_year>20\d{2})[-/.](?P<iso_month>\d{1,2})[-/.](?P<iso_day>\d{1,2})"
+    r"|(?:(?P<cn_year>20\d{2})\s*年\s*)?"
+    r"(?P<cn_month>\d{1,2})\s*月\s*(?P<cn_day>\d{1,2})\s*[日号]"
+    r"|(?P<day_only>\d{1,2})\s*[日号]"
+    r")(?!\d)"
+)
+_DATE_CHANGE_MARKERS = (
+    "改成", "改为", "改到", "改一下", "改回", "换成", "换到",
+    "调整", "变更", "修改", "变成", "推迟", "提前", "延后", "晚点", "早点", "改",
+)
+_DATE_ROLE_MARKERS = (
+    ("end", ("回来", "返程", "回程", "返回", "回去", "回城", "返")),
+    ("start", ("出发", "启程", "去程", "动身")),
+)
+
+
+def _format_route_date(value: date) -> str:
+    return f"{value.year}年{value.month}月{value.day}日"
+
+
+def _date_token_role(raw: str, start: int, end: int) -> str | None:
+    delimiters = "，,。；;、\n"
+    seg_start = 0
+    for index in range(start - 1, -1, -1):
+        if raw[index] in delimiters:
+            seg_start = index + 1
+            break
+    seg_end = len(raw)
+    for index in range(end, len(raw)):
+        if raw[index] in delimiters:
+            seg_end = index
+            break
+    segment = raw[seg_start:seg_end]
+    token_start = start - seg_start
+    token_end = end - seg_start
+    best: tuple[int, int, str] | None = None
+    for role, markers in _DATE_ROLE_MARKERS:
+        for marker in markers:
+            pos = segment.find(marker)
+            while pos != -1:
+                if pos + len(marker) <= token_start:
+                    distance = token_start - (pos + len(marker))
+                    direction = 1
+                elif pos >= token_end:
+                    distance = pos - token_end
+                    direction = 0
+                else:
+                    distance = 0
+                    direction = 0
+                candidate = (distance, direction, role)
+                if best is None or candidate < best:
+                    best = candidate
+                pos = segment.find(marker, pos + 1)
+    return best[2] if best is not None else None
+
+
+def _date_change_tokens(raw: str) -> list[dict[str, Any]] | None:
+    matches = list(_DATE_CHANGE_TOKEN.finditer(raw))
+    if not matches:
+        return None
+    has_change = any(marker in raw for marker in _DATE_CHANGE_MARKERS)
+    tokens: list[dict[str, Any]] = []
+    for match in matches:
+        if match.group("iso_year") is not None:
+            year: int | None = int(match.group("iso_year"))
+            month: int | None = int(match.group("iso_month"))
+            day = int(match.group("iso_day"))
+        elif match.group("cn_month") is not None:
+            cn_year = match.group("cn_year")
+            year = int(cn_year) if cn_year is not None else None
+            month = int(match.group("cn_month"))
+            day = int(match.group("cn_day"))
+        else:
+            year = None
+            month = None
+            day = int(match.group("day_only"))
+        tokens.append({
+            "raw": match.group(0),
+            "role": _date_token_role(raw, match.start(), match.end()),
+            "year": year,
+            "month": month,
+            "day": day,
+        })
+    if not has_change and not any(token["role"] for token in tokens):
+        return None
+    return tokens
+
+
+def _resolve_date_change_token(
+    token: Mapping[str, Any],
+    draft: RouteDraft,
+    today: date,
+) -> date | None:
+    role = token.get("role")
+    year = token.get("year")
+    month = token.get("month")
+    day = int(token.get("day") or 0)
+    if month is not None:
+        if year is not None:
+            try:
+                return date(int(year), int(month), day)
+            except ValueError:
+                return None
+        anchor = (
+            draft.start_date if role == "start"
+            else draft.end_date if role == "end"
+            else None
+        ) or draft.start_date or today
+        try:
+            candidate = date(anchor.year, int(month), day)
+        except ValueError:
+            return None
+        minimum = (
+            today if role == "start"
+            else (draft.start_date or today) if role == "end"
+            else today
+        )
+        for _ in range(8):
+            if candidate >= minimum:
+                return candidate
+            try:
+                candidate = date(candidate.year + 1, int(month), day)
+            except ValueError:
+                return None
+        return candidate if candidate >= minimum else None
+    anchor = (
+        draft.start_date if role == "start"
+        else draft.end_date if role == "end"
+        else None
+    ) or draft.start_date or draft.end_date or today
+    try:
+        return date(anchor.year, anchor.month, day)
+    except ValueError:
+        return None
+
+
+def _parse_date_change_answer(
+    draft: RouteDraft,
+    text: str,
+    today: date,
+) -> DateAnswerCheck | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    tokens = _date_change_tokens(raw)
+    if tokens is None:
+        return None
+    invalid = invalid_date_token_feedback(raw, today)
+    if invalid:
+        return DateAnswerCheck(feedback=invalid)
+    ambiguous = (
+        "没认出要改出发日期还是返程日期，请重新输入，"
+        "例如「改成29号回来」或「改成25号出发」"
+    )
+    start_token = next((token for token in tokens if token["role"] == "start"), None)
+    end_token = next((token for token in tokens if token["role"] == "end"), None)
+    unknown = [token for token in tokens if token["role"] is None]
+    if start_token is None and end_token is None:
+        if len(tokens) == 2:
+            start_token, end_token = tokens
+        else:
+            return DateAnswerCheck(feedback=ambiguous)
+    elif start_token is None and unknown:
+        start_token = unknown[0]
+    elif end_token is None and unknown:
+        end_token = unknown[0]
+    resolved_start = (
+        _resolve_date_change_token(start_token, draft, today)
+        if start_token is not None else draft.start_date
+    )
+    resolved_end = (
+        _resolve_date_change_token(end_token, draft, today)
+        if end_token is not None else draft.end_date
+    )
+    if start_token is not None and resolved_start is None:
+        return DateAnswerCheck(
+            feedback=f"「{start_token['raw']}」不是有效日期，请重新输入",
+        )
+    if end_token is not None and resolved_end is None:
+        return DateAnswerCheck(
+            feedback=f"「{end_token['raw']}」不是有效日期，请重新输入",
+        )
+    if resolved_start is None:
+        return DateAnswerCheck(feedback="还缺出发日期，请把出发和返程日期一起告诉我")
+    if resolved_end is None:
+        return DateAnswerCheck(feedback="还缺返程日期，请把出发和返程日期一起告诉我")
+    checked = _validate_date_pair(
+        resolved_start,
+        resolved_end,
+        list(draft.destinations or []),
+        today,
+    )
+    if checked.answer is None:
+        return DateAnswerCheck(feedback=checked.feedback)
+    total = int(checked.answer["days_total"])
+    old_start = draft.start_date
+    old_end = draft.end_date
+    if old_start == resolved_start and old_end == resolved_end:
+        feedback = (
+            f"日期没有变化，仍是 {_format_route_date(resolved_start)} 出发、"
+            f"{_format_route_date(resolved_end)} 返程，共 {total} 天"
+        )
+    elif old_start == resolved_start:
+        feedback = (
+            f"已把返程日期改为 {_format_route_date(resolved_end)}，"
+            f"行程共 {total} 天"
+        )
+    elif old_end == resolved_end:
+        feedback = (
+            f"已把出发日期改为 {_format_route_date(resolved_start)}，"
+            f"行程共 {total} 天"
+        )
+    else:
+        feedback = (
+            f"已把行程改为 {_format_route_date(resolved_start)} 出发、"
+            f"{_format_route_date(resolved_end)} 返程，共 {total} 天"
+        )
+    return DateAnswerCheck(answer={
+        "start_date": resolved_start,
+        "end_date": resolved_end,
+        "days_total": total,
+        "answer_feedback": feedback,
+    })
 
 
 def parse_days_per_city(text: str, destinations: list[str]) -> list[int] | None:
@@ -802,6 +1035,10 @@ def parse_answer(draft: RouteDraft, text: str, today: date) -> dict[str, Any] | 
     if not kind or not raw:
         return None
 
+    if kind in _DATE_CHANGE_KINDS:
+        changed = _parse_date_change_answer(draft, raw, today)
+        if changed is not None:
+            return changed.answer
     if kind == "origin":
         origin, _, invalid = _answer_cities(raw)
         return {"origin": origin} if origin and not invalid else None
