@@ -17,11 +17,11 @@ class RouteDeps:
     host: Any
     llm: Any
     subagent_llms: dict[str, Any]
-    orchestrator_factory: Any
+    planner_factory: Any
     call_state: Any
     mount_entries: Callable[..., Any]
     delegate_outcome: Callable[[Any], Any]
-    new_planner_orchestrator: Callable[[Any], Any]
+    new_planner: Callable[[Any], Any]
     load_config: Callable[[str], Any]
 
 

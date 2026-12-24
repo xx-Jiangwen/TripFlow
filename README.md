@@ -11,8 +11,8 @@
 | 查机票、火车、酒店 | 天翼出行远程 MCP，在插件面板填 API Key 后可用 | 真实 |
 | 演示机酒 | 内置演示插件，卡片强制标注"演示数据" | 演示 |
 | 景点 | OSM Nominatim + Overpass，多镜像容错；全部失败时降级并标注"降级数据" | 真实或降级 |
-| 攻略 | 规划器内部的本地攻略库 RAG | 真实 |
-| 行程规划 | LangGraph 编排：解析 → 检索 → 规划 → 校验 → 修订 | — |
+| 攻略 | 只读小红书采集快照；按城市检索，无需向量库 | 真实 |
+| 行程规划 | 宿主轻量 planner：约束归一化 → 景点/攻略并行检索 → 生成 → 校验 → 有限修订 | — |
 | 记忆 | 显式说出的偏好立即生效并可撤销；模型抽取的只进待确认列表；全局与行程两种作用域；过期自动归档、可恢复或彻底删除 | — |
 | 我的行程 | 在对话里确认后保存；行程卡片可锁机酒 | — |
 | 插件 | 内置 5 个；用户自定义只支持远程 MCP（表单创建、SSRF 校验、导出） | — |
@@ -32,7 +32,7 @@
 │  主 Agent：工具循环；追问、确认、授权三道门由宿主强制      │
 │    ├─ delegate_transport   → 交通子 Agent               │
 │    ├─ delegate_research    → 研究子 Agent               │
-│    └─ delegate_trip_planner → LangGraph 行程规划         │
+│    └─ delegate_trip_planner → 宿主 HostTripPlanner       │
 │  插件宿主：WorkBuddy A 类包 + ai.TripFlow 扩展           │
 │    ├─ 天翼出行（远程 MCP，真实）                          │
 │    ├─ 携程问道（远程 MCP，默认关闭）                      │
@@ -52,7 +52,7 @@
 4. **会话由用户控制。** 系统不切换、不拆分会话；同一会话里的多个话题由 Turn Resolver 区分，切换时由用户选择"替换"还是"另开"。
 5. **插件兼容 WorkBuddy 包格式，扩展单独放。** TripFlow 自己的字段放在 `ai.TripFlow/plugin.json`，不写进 `plugin.json` 的 extensions。用户自定义插件只允许远程 MCP，避免本地代码执行；每次连接都做 SSRF 校验并锁定已验证的 IP。
 6. **第三方工具输出是不可信数据。** 它只作为工具消息进入上下文，其中的指令不执行；记忆内容不发给第三方插件（评测为 0 次）。
-7. **行程规划保留原有的 LangGraph 编排**，作为子 Agent 被主 Agent 调用；交通检索在对话链路里改由交通子 Agent 走插件。
+7. **行程规划由宿主轻量 planner 接管。** 单城与多城逐城规划共用确定性的约束归一化、景点/攻略并行检索、LLM 生成、现有校验/机酒边界兜底与有限修订；运行期不依赖 LangGraph、LangChain 或 Chroma，暂停恢复使用进程内请求级 checkpoint。交通检索在对话链路里仍由交通子 Agent 走插件。
 
 ## 记忆
 
@@ -128,24 +128,22 @@ cp .env.example .env        # 填 DASHSCOPE_API_KEY
 ## 测试与评测
 
 ```bash
-.venv/bin/python -m pytest tests -q            # 后端全量测试
+TRIPFLOW_XHS_DIR=/Users/xiaoxin/Developer/TripFlow/data/xhs_travel_dataset \
+  .venv/bin/python -m pytest tests -q          # 后端全量测试
 cd frontend && npm test && npm run build       # 前端：229 个测试
 
 .venv/bin/python -m evals.run_step3b_evals     # 离线评测（录制的模型响应，不花钱）
-.venv/bin/python -m evals.run_evals_multiagent # 多 Agent 场景
-.venv/bin/python -m evals.run_evals            # 旧机酒比价链路基线
 ```
 
 2026-12-24 在本机 MySQL / Elasticsearch 可用、未配置真实模型 Key 的环境中，将
-`TRIPFLOW_XHS_DIR` 挂载到主仓库完整攻略快照
-`/Users/xiaoxin/Developer/TripFlow/data/xhs_travel_dataset` 后，后端全量实测为
-**1744 通过、3 失败、23 跳过**。3 个失败全部位于
-`tests/test_route_party_choice.py`；在基线 `main`（`2f393b4`）挂载同一快照时也能
-复现同样 3 个失败，属于既有问题，不是本轮回归。前端 40 个测试文件共 229 项通过。
+`TRIPFLOW_XHS_DIR` 挂载到主仓库完整攻略快照后，迁移前基线（`e9cf6ab`）为
+**1744 通过、3 失败、23 跳过**。移除旧 LangGraph 链路及其专用测试/评测后，
+当前全量为 **1531 通过、3 失败、9 跳过**（共收集 1543 项）。3 个失败仍全部位于
+`tests/test_route_party_choice.py`，与迁移前基线一致，属于既有 route-choice
+问题；本轮迁移没有新增失败。前端未改动，仍为 40 个测试文件共 229 项通过。
 
-若不挂载攻略快照，测试环境只会加载两个城市，还会额外出现一批既有的旧路线/评测
-失败（参考：本 worktree 未挂快照时为 1607 通过、97 失败、66 跳过）；验收时请优先
-挂载完整快照，并以 **1744 通过、3 失败、23 跳过** 为准。
+攻略快照是验收环境的一部分：未挂载时目的地与攻略数据相关用例会跳过或因缺少
+资料而降级；请使用上面的 `TRIPFLOW_XHS_DIR` 命令复现当前口径。
 
 真实 token 基准（会消耗模型额度，禁止放进 CI）：`.venv/bin/python scripts/bench_turns.py --base-url http://127.0.0.1:8010 --cleanup`
 离线提示词预算对照（不调用模型）：`.venv/bin/python scripts/prompt_budget_report.py`
@@ -153,10 +151,6 @@ cd frontend && npm test && npm run build       # 前端：229 个测试
 2026-12-24 在挂载上述完整攻略快照的环境中，`run_step3b_evals` 所有 gate 通过：
 路由 15/15、话题归属 100%、出发地与目的地 15/15、歧义处理 6/6、已确认字段被误改
 0 次、记忆范围错误率 0.0%、带记忆内容的插件调用 0 次。
-
-`run_evals_multiagent`：5/5。信息不足时规划器会带选项追问，不生成行程。
-
-`run_evals` 是旧机酒比价链路的基线，2/4；它不在对话链路里，失败原因与当前产品无关。
 
 ## 实测（真实模型）
 
@@ -181,10 +175,10 @@ src/plugin_host/   插件清单、注册、运行时、鉴权、用户插件、S
 src/memory/        记忆抽取、规则、检索、存储
 src/trips/         行程工作区
 src/auth/          登录与会话
-src/orchestrator.py, src/agents/, src/providers/, src/validation/   LangGraph 行程规划
+src/agent/planner/, src/providers/, src/validation/   宿主轻量行程规划、景点检索与确定性校验
 plugins/builtin/   内置插件包
 frontend/          Vue 3 + Vite + TypeScript
-evals/             离线评测
+evals/             memory / step3b 离线评测
 scripts/           启动、迁移、指标报表
 docs/superpowers/  设计稿、实施方案、报告与截图
 ```

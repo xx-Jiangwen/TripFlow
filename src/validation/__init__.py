@@ -11,6 +11,7 @@ from src.validation.checks import (
     unconfirmed_booking_kind,
     validate_itinerary,
 )
+from src.validation.evidence import SEARCH_EVIDENCE_KINDS, is_search_evidence
 from src.validation.issues import (
     REASK_FIELDS,
     REMEDY_BY_CODE,
@@ -26,6 +27,7 @@ from src.validation.issues import (
 __all__ = [
     "REASK_FIELDS",
     "REMEDY_BY_CODE",
+    "SEARCH_EVIDENCE_KINDS",
     "Remedy",
     "Severity",
     "ValidationIssue",
@@ -34,6 +36,7 @@ __all__ = [
     "dominant_remedy",
     "useful_retrieval_nodes",
     "haversine_km",
+    "is_search_evidence",
     "normalize_costs",
     "strip_unconfirmed_booking_items",
     "unconfirmed_booking_kind",

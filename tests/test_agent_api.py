@@ -53,12 +53,12 @@ class Harness:
         return self
 
     def script_agents(self, *, main: list, transport: list | None = None,
-                      research: list | None = None, orchestrator=None) -> "Harness":
+                      research: list | None = None, planner_factory=None) -> "Harness":
         self.scripts.append({
             "main": main,
             "transport": transport,
             "research": research,
-            "orchestrator": orchestrator,
+            "planner_factory": planner_factory,
         })
         return self
 
@@ -74,7 +74,7 @@ class Harness:
         return AgentRunner(
             llm, PluginHost(self.registry), self.config,
             subagent_llms=children,
-            orchestrator_factory=spec.get("orchestrator"),
+            planner_factory=spec.get("planner_factory"),
         )
 
     def install(self):
@@ -225,11 +225,11 @@ async def test_answer_to_is_forwarded_with_message_and_rejected_for_other_action
 async def test_acceptance_parallel_transport_and_planner_delegation_sse(harness):
     from src.llm import LLMResponse, ToolCall
     from src.models import DayPlan, Itinerary
-    from src.state.trip_state import TripState
+    from src.agent.planner import PlannerResult
 
     class Planner:
         async def run(self, query, **kwargs):
-            return TripState(
+            return PlannerResult(
                 request_id=kwargs["request_id"], raw_query=query,
                 itinerary=Itinerary(title="东京四日", days=[DayPlan(day_index=1, theme="浅草")]),
             )
@@ -245,7 +245,7 @@ async def test_acceptance_parallel_transport_and_planner_delegation_sse(harness)
         transport=[call("flight_hotel_mock__search_flights",
                         {"origin": "上海", "dest": "东京"}, "transport-call"),
                    json.dumps({"status": "OK", "summary": "找到演示航班", "artifacts": [], "issues": []})],
-        orchestrator=lambda: Planner(),
+        planner_factory=lambda: Planner(),
     )
     response = await harness.post({"message": "下周六上海去东京，帮我看机票再排 4 天行程"})
     events = parse_sse(response.text)
@@ -533,12 +533,12 @@ async def test_second_turn_context_is_assembled_from_stored_history(harness):
 @pytest.mark.asyncio
 async def test_need_input_is_persisted_and_next_message_resumes(harness):
     from src.models import ParamResult
-    from src.state.trip_state import TripState
+    from src.agent.planner import PlannerResult
 
     class IncompletePlanner:
         async def run(self, query, **kwargs):
             from src.state.travel_state import MissingInfo, TravelState
-            return TripState(
+            return PlannerResult(
                 request_id=kwargs["request_id"], raw_query=query,
                 param_result=ParamResult(complete=False, reply="请问什么时候出发？"),
                 travel_state=TravelState(missing=[MissingInfo(field="start_date", question="请问什么时候出发？")]),
@@ -546,7 +546,7 @@ async def test_need_input_is_persisted_and_next_message_resumes(harness):
 
     harness.script_agents(
         main=[call("delegate_trip_planner", {"request": "排四天", "constraints": {}}, "plan-1")],
-        orchestrator=lambda: IncompletePlanner(),
+        planner_factory=lambda: IncompletePlanner(),
     ).script(["那就 12 月 20 日出发。"])
     first = parse_sse((await harness.post({"message": "帮我排四天"})).text)
     assert ("need_input", {

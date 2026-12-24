@@ -1,7 +1,7 @@
 import pytest
 
 from src.models import ParsedConstraint, PlanItem, DayPlan, Itinerary
-from src.state.trip_state import TripState
+from src.agent.planner import PlannerResult
 
 
 def test_parsed_constraint_defaults():
@@ -24,21 +24,19 @@ def test_itinerary_status_default():
     assert it.days == []
 
 
-def test_trip_state_errors_default():
-    state = TripState(request_id="r1", raw_query="test")
-    assert state.errors == []
+def test_planner_result_errors_default():
+    result = PlannerResult(request_id="r1", raw_query="test")
+    assert result.errors == []
 
 # ---------------------------------------------------------------------------
 # 约束的代码级归一化
 #
-# 这三条（days 1–30 / members 枚举 / start_date 格式）此前**只写在提示词里**：
-# `param_extract` 的 TRAVEL_PLAN_TOOL 描述、`parse_agent` 的 Schema 说明。
+# 这三条（days 1–30 / members 枚举 / start_date 格式）此前只写在提示词里，
+# 现在在 ParsedConstraint 自身统一校验。
 # 实测 `ParsedConstraint(dest="东京", days=99999, members=["外星人"])` 可以
 # 毫无阻碍地构造出来——提示词是建议，模型可以不遵守。
 #
-# 归一化放在**模型自身**而不是各个构造点，是因为构造点有三个
-# （parse_agent / param_extract_node / TravelState.to_parsed_constraint），
-# 任何一处漏做就回到原状态。这与目的地判定那次"三条路走同一个约束"同源。
+# 归一化放在模型自身而不是各个构造点，避免宿主参数归一化与多城构造发生漂移。
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(

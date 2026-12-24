@@ -14,8 +14,6 @@
   不能因为"拿不到证据"就判 FAIL。
 """
 
-import pytest
-
 from src.models import DayPlan, Itinerary, PlanItem, TaskOutcome, TaskReport
 from src.validation import Severity, validate_itinerary
 
@@ -89,7 +87,7 @@ def test_search_evidence_present_allows_search_claims():
 def test_flights_and_hotels_are_not_search_evidence():
     """机酒检索命中**不再**替 ``search:*`` 作证。
 
-    证据源已按数据类别重定义（``src/retrieval.SEARCH_EVIDENCE_KINDS``），
+    证据源已按数据类别重定义（``src.validation.evidence.SEARCH_EVIDENCE_KINDS``），
     只剩 ``attractions``。理由是新路线已不做机酒检索，而机酒结果本身描述的是
     "可订的机票酒店"，与行程里的景点条目不是同一类事实——拿它作证等于让
     一个正在退役的数据源继续为整份行程背书。
@@ -111,26 +109,20 @@ def test_evidence_set_is_defined_by_data_kind_not_node_name():
     退役机酒检索就必须同步改校验器，两处漂移会产生静默错误。现在集合里只有
     数据类别，新增/退役节点都不需要动它。
     """
-    from src.retrieval import SEARCH_EVIDENCE_KINDS, node_data_kind
+    from src.validation import SEARCH_EVIDENCE_KINDS, is_search_evidence
 
     assert SEARCH_EVIDENCE_KINDS == frozenset({"attractions"})
-    for kind in SEARCH_EVIDENCE_KINDS:
-        assert not kind.startswith("search_"), (
-            f"证据集合里出现了节点名 {kind!r}——它会随任务清单改名而失效"
-        )
-    assert node_data_kind("search_attractions") == "attractions"
+    assert is_search_evidence(_search("search_attractions", "ok", 3))
+    assert not is_search_evidence(_search("rag", "ok", 5))
 
 
-def test_unregistered_branch_is_not_evidence_rather_than_unknown_kind():
-    """图上的分支必须都登记数据类别；未登记**不**静默当作"非证据"。
+def test_retired_transport_branches_are_not_search_evidence():
+    """机酒检索已退出宿主 planner，历史报告名也不能替景点来源作证。"""
 
-    "未登记"（新分支忘了登记类别）与"已登记但类别不作证"是两件事。前者会让
-    新分支既不报错也不作证，退役/新增过程中的回归因此不可见。
-    """
-    from src.retrieval import all_nodes, node_data_kind
+    from src.validation import is_search_evidence
 
-    for node in all_nodes():
-        assert node_data_kind(node) is not None, f"分支 {node} 未登记数据类别"
+    assert not is_search_evidence(_search("search_flights", "ok", 3))
+    assert not is_search_evidence(_search("search_hotels", "ok", 3))
 
 
 def test_timeout_is_not_evidence():
@@ -215,35 +207,8 @@ def test_fully_verified_itinerary_has_no_provenance_issues():
     report = validate_itinerary(it, retrieval=[_search("search_attractions", "ok", 3)])
     assert "unverified_provenance" not in _codes(report)
     assert "unverified_claim" not in _codes(report)
-
-
 def test_confirmed_booking_with_coords_is_not_flagged():
     """已确认预订是事实，不该被当成"推断未核实"。"""
     it = _itinerary([_item("新宿酒店", source="confirmed:hotel", type="stay")])
     report = validate_itinerary(it, retrieval=[_search("search_flights", "ok", 3)])
     assert "unverified_claim" not in _codes(report)
-
-
-# --- 端到端：真实的忽略场景 ---
-
-@pytest.mark.asyncio
-async def test_chengdu_scenario_flags_fabricated_search_sources():
-    """成都场景：结构化检索全空但行程标注 search:*，必须被判为假来源。
-
-    这是本工作项存在的原因。改造前该场景 ``validation_passed=True`` 且
-    问题码为空——校验器把伪造的来源认证成了干净。
-    """
-    from evals.harness.runner import run_scenario
-    from evals.harness.scenarios import SCENARIO_DIR, load_scenario
-
-    r = await run_scenario(load_scenario(SCENARIO_DIR / "unbooked-chengdu-4d.yaml"))
-    assert r.error is None, r.error
-    # 前提：检索确实全空，行程却声称有搜索来源
-    branch = {b["name"]: b["status"] for b in r.retrieval_branches}
-    assert branch["search_flights"] == "empty"
-    assert branch["search_hotels"] == "empty"
-    assert branch["search_attractions"] == "empty"
-    assert r.item_sources.get("search", 0) > 0, "前提失效：行程没有 search 来源"
-    # 结论：流水线必须抓到，而不是认证为通过
-    assert r.validation_passed is False
-    assert "unverified_provenance" in r.validation_issue_codes

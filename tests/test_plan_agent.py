@@ -3,7 +3,7 @@ import json
 import os
 from types import SimpleNamespace
 import pytest
-from src.agents.plan_agent import plan_agent, SYSTEM_PROMPT
+from src.agent.planner.plan_agent import plan_agent, SYSTEM_PROMPT
 from src.models import ParsedConstraint, Itinerary
 
 

@@ -144,20 +144,10 @@ def test_prefilter_passes_all_b_paraphrases_and_reports_c_d_rates():
     assert parse_prefilter("我对海鲜不过敏") is False
 
 
-def test_prefilter_does_not_trigger_on_any_of_the_42_eval_fixture_turns():
-    import glob
+def test_prefilter_does_not_trigger_on_retained_live_eval_fixture_turns():
     from pathlib import Path
 
-    import yaml
-
     messages: list[str] = []
-    for pattern in ("evals/scenarios/*.yaml", "evals/scenarios_multiagent/*.yaml"):
-        for path in glob.glob(str(Path(__file__).resolve().parents[1] / pattern)):
-            data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-            for turn in data.get("turns") or []:
-                messages.append(
-                    turn if isinstance(turn, str) else str(turn.get("message") or ""),
-                )
     for rel in (
         "evals/fixtures_step3b/intent_memory.json",
         "evals/fixtures_step3b/routing.json",
@@ -168,14 +158,10 @@ def test_prefilter_does_not_trigger_on_any_of_the_42_eval_fixture_turns():
         for script in data.get("scripts") or []:
             messages.extend(turn["message"] for turn in script.get("turns") or [])
         messages.extend(case["message"] for case in data.get("cases") or [])
-    for path in glob.glob(str(
-        Path(__file__).resolve().parents[1] / "evals/fixtures_multiagent/*.llm.json"
-    )):
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        if isinstance(data.get("query_rewrite"), str):
-            messages.append(data["query_rewrite"])
 
-    assert len(messages) == 42
+    # Old planning/multi-agent fixtures were retired with the LangGraph chain;
+    # the retained memory/step3b corpus remains a regression guard for the rule.
+    assert len(messages) == 28
     triggered = [
         message for message in messages if parse_trigger_clauses(message)
     ]

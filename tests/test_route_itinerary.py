@@ -28,7 +28,7 @@ from src.agent.route_itinerary import (
 from src.agent.subagents import DELEGATE_SPECS
 from src.llm import ToolCall
 from src.models import DayPlan, Itinerary, ParamResult, PlanItem
-from src.state.trip_state import TripState
+from src.agent.planner import PlannerResult
 from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus
 from types import SimpleNamespace
 from src.progress import get_progress, init_progress
@@ -400,7 +400,7 @@ class FakeCityPlanner:
     def __init__(self, shared: SharedPlannerState):
         self.shared = shared
 
-    async def run(self, query: str, **kwargs: Any) -> TripState:
+    async def run(self, query: str, **kwargs: Any) -> PlannerResult:
         params = kwargs.get("accumulated_params") or {}
         dest = str(params.get("dest") or "未知")
         self.shared.calls.append({
@@ -430,7 +430,7 @@ class FakeCityPlanner:
         if behavior == "raise":
             raise RuntimeError(f"{dest} planner boom")
         if behavior == "incomplete":
-            return TripState(
+            return PlannerResult(
                 request_id=kwargs["request_id"],
                 raw_query=query,
                 param_result=ParamResult(
@@ -438,7 +438,7 @@ class FakeCityPlanner:
                 ),
             )
         if behavior == "error_status":
-            return TripState(
+            return PlannerResult(
                 request_id=kwargs["request_id"],
                 raw_query=query,
                 itinerary=_city_itinerary(dest, int(params.get("days") or 1), status="error"),
@@ -447,7 +447,7 @@ class FakeCityPlanner:
         if behavior == "bad_days":
             days = max(0, days - 1)
         status = "partial" if behavior == "partial" else "ok"
-        return TripState(
+        return PlannerResult(
             request_id=kwargs["request_id"],
             raw_query=query,
             itinerary=_city_itinerary(dest, days, cost=100 * days, status=status),
@@ -495,7 +495,7 @@ async def test_runner_multi_city_emits_one_card_and_main_sees_digest_with_cities
         main,
         FakeHost(),
         AgentConfig(max_steps=3),
-        orchestrator_factory=_factory(shared),
+        planner_factory=_factory(shared),
     )
     events = [
         item async for item in runner.run(
@@ -558,7 +558,7 @@ async def test_multi_city_orchestrators_run_in_parallel_with_independent_context
         ScriptedLLM([]),
         FakeHost(),
         AgentConfig(),
-        orchestrator_factory=_factory(shared),
+        planner_factory=_factory(shared),
     )
     spec = DELEGATE_SPECS["trip_planner"]
     outcome, nested = await runner._run_trip_planner(
@@ -636,7 +636,7 @@ async def test_multi_city_fills_from_confirmed_route_draft_when_only_order_given
         main,
         FakeHost(),
         AgentConfig(max_steps=3),
-        orchestrator_factory=_factory(shared),
+        planner_factory=_factory(shared),
     )
     events = [
         item async for item in runner.run(
@@ -674,7 +674,7 @@ async def test_route_order_single_city_shape_triggers_full_route_merge():
         ScriptedLLM([]),
         FakeHost(),
         AgentConfig(),
-        orchestrator_factory=_factory(shared),
+        planner_factory=_factory(shared),
     )
     spec = DELEGATE_SPECS["trip_planner"]
     outcome, nested = await runner._run_trip_planner(
@@ -711,7 +711,7 @@ async def test_multi_city_failure_is_explicit_without_artifact_and_cleans_progre
         ScriptedLLM([]),
         FakeHost(),
         AgentConfig(),
-        orchestrator_factory=_factory(shared),
+        planner_factory=_factory(shared),
     )
     spec = DELEGATE_SPECS["trip_planner"]
     outcome, nested = await runner._run_trip_planner(
@@ -742,7 +742,7 @@ async def test_multi_city_timeout_cancels_city_tasks_and_emits_no_artifact():
         ScriptedLLM([]),
         FakeHost(),
         AgentConfig(),
-        orchestrator_factory=_factory(shared),
+        planner_factory=_factory(shared),
     )
     spec = DELEGATE_SPECS["trip_planner"]
     started = time.monotonic()
@@ -772,7 +772,7 @@ async def test_bad_multi_city_constraints_return_error_without_calling_planner()
         ScriptedLLM([]),
         FakeHost(),
         AgentConfig(),
-        orchestrator_factory=_factory(shared),
+        planner_factory=_factory(shared),
     )
     spec = DELEGATE_SPECS["trip_planner"]
     constraints = copy.deepcopy(FULL_CONSTRAINTS)
@@ -816,7 +816,7 @@ async def test_same_turn_duplicate_trip_planner_call_is_skipped_but_new_turn_all
         main,
         FakeHost(),
         AgentConfig(max_steps=6),
-        orchestrator_factory=_factory(shared),
+        planner_factory=_factory(shared),
     )
     recorder = TurnRecorder()
     events = [
@@ -1017,7 +1017,7 @@ async def test_multi_city_itinerary_queries_hotels_by_itinerary_landmark_with_ci
         ScriptedLLM([]),
         host,
         AgentConfig(),
-        orchestrator_factory=_factory(shared),
+        planner_factory=_factory(shared),
     )
 
     outcome, nested = await runner._run_trip_planner(
@@ -1128,7 +1128,7 @@ async def test_hotel_auth_failure_does_not_fail_itinerary_or_query_other_cities(
         ScriptedLLM([]),
         host,
         AgentConfig(),
-        orchestrator_factory=_factory(shared),
+        planner_factory=_factory(shared),
     )
 
     outcome, nested = await runner._run_trip_planner(

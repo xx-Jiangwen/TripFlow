@@ -19,7 +19,7 @@ from src.agent.route_plan import (
 )
 from src.api import app
 from src.models import DayPlan, Itinerary, PlanItem
-from src.state.trip_state import TripState
+from src.agent.planner import PlannerResult
 from tests.agent_fakes import MemoryStore, ScriptedLLM, parse_sse
 from tests.test_agent_api import Harness
 
@@ -481,7 +481,7 @@ class FakePlanner:
         })
         days = int(params.get("days") or 1)
         city = str(params.get("dest") or "城市")
-        return TripState(
+        return PlannerResult(
             request_id=kwargs["request_id"],
             raw_query=query,
             itinerary=Itinerary(
@@ -538,7 +538,7 @@ async def test_route_choice_end_to_end_uses_exact_constraints_and_single_itinera
         planner_calls: list[dict] = []
         h.script_agents(
             main=["已按你选择的路线生成 10 天行程。"],
-            orchestrator=lambda: FakePlanner(planner_calls),
+            planner_factory=lambda: FakePlanner(planner_calls),
         )
         resp = await h.post({
             "session_id": "s-route",
@@ -632,7 +632,7 @@ async def test_route_choice_after_party_edit_uses_updated_travelers(route_harnes
         planner_calls: list[dict] = []
         h.script_agents(
             main=["已生成行程。"],
-            orchestrator=lambda: FakePlanner(planner_calls),
+            planner_factory=lambda: FakePlanner(planner_calls),
         )
         resp = await h.post({
             "session_id": "s-route",
@@ -826,7 +826,7 @@ async def test_route_choice_planner_failure_is_reported_to_main_agent_without_fa
 
         h.script_agents(
             main=["行程生成失败，请稍后再试。"],
-            orchestrator=lambda: BrokenPlanner(),
+            planner_factory=lambda: BrokenPlanner(),
         )
         resp = await h.post({
             "session_id": "s-route",
@@ -1035,7 +1035,7 @@ async def test_staged_flow_confirm_attraction_options_and_final_itinerary(route_
         }
 
         # 1) Route choice -> attraction allocation draft, not hotels.
-        h.script_agents(main=["景点分配已生成。"], orchestrator=lambda: FakePlanner([]))
+        h.script_agents(main=["景点分配已生成。"], planner_factory=lambda: FakePlanner([]))
         resp = await h.post({
             "session_id": "s-route",
             "route_choice": {"artifact_id": "card-route", "route_index": 0},

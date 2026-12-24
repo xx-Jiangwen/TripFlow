@@ -19,7 +19,7 @@ import re
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from src.retrieval import SEARCH_EVIDENCE_KINDS, is_search_evidence
+from src.validation.evidence import SEARCH_EVIDENCE_KINDS, is_search_evidence
 from src.validation.issues import Severity, ValidationIssue, ValidationReport
 
 if TYPE_CHECKING:  # 仅用于类型标注，避免与 src.models 形成循环导入

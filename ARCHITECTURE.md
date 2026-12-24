@@ -27,7 +27,7 @@ JSON / SSE API 通信；后端用 MySQL 保存业务事实，用 Elasticsearch �
 | 插件宿主 | `src/plugin_host/` | WorkBuddy 清单、注册、MCP 运行时、凭据、SSRF 防护、额度与缓存 |
 | 记忆 | `src/memory/` | 规则与模型辅助、MySQL 写入、ES 检索与 outbox、维护任务 |
 | 行程工作区 | `src/trips/` | 行程 CRUD、版本冲突、锁定项和生命周期 |
-| 规划器 | `src/orchestrator.py`, `src/agents/`, `src/providers/`, `src/validation/` | LangGraph 行程规划、工具 Agent、检索和修订 |
+| 规划器 | `src/agent/planner/`, `src/providers/`, `src/validation/` | 宿主轻量 planner：约束归一化、并行景点/攻略检索、生成、校验与有限修订 |
 | 中立基础 | `src/token_estimate.py`, `src/json_utils.py`, `src/errors.py`, `src/lifecycle.py`, `src/expiry.py`, `src/embedding.py`, `src/observability/trace.py` | 不反向依赖业务层的共享能力 |
 
 依赖方向由 `tests/test_import_boundaries.py` 用 AST 守卫：不得出现模块级循环，
@@ -46,7 +46,7 @@ Browser
                  ├─ AgentRunner 工具循环
                  │    ├─ 主 Agent 直接调用已挂载插件工具
                  │    ├─ delegate_transport / delegate_research 子 Agent
-                 │    ├─ delegate_trip_planner → LangGraph Orchestrator
+                 │    ├─ delegate_trip_planner → HostTripPlanner（单城）
                  │    └─ 多城市 route workflow（查价、分配、酒店、最终行程）
                  └─ PluginHost → 进程内 MCP 或受控远程 MCP
 ```
@@ -57,10 +57,13 @@ Browser
 ## 4. 行程规划与工具
 
 主 Agent 只看到直接可调用的工具与 delegate 能力。transport/research 子 Agent
-有独立的、有界 LLM 工具循环；`trip_planner` 适配 LangGraph，按阶段进行解析、
-按需检索、聚合、规划、确定性校验与有限修订。多城市比较走 route 工作流，
-先确认日期/人数/分配，再查交通价格、选择景点和酒店，最后输出唯一行程；
-每一步仍从宿主状态恢复，不依赖模型记忆。
+有独立的、有界 LLM 工具循环；`trip_planner` 与多城逐城规划共用
+`src/agent/planner/HostTripPlanner`：确定性归一化宿主 constraints，并行检索
+景点与小红书攻略快照，调用 `plan_agent` 生成，再走确定性校验、机酒边界兜底与
+有限修订。多城市比较走 route 工作流，先确认日期/人数/分配，再查交通价格、
+选择景点和酒店，最后输出唯一行程。行程规划不依赖 LangGraph 或进程内向量库；
+每一步仍由宿主状态驱动，不依赖模型记忆。决策与恢复语义见
+[`ADR-001`](docs/technical/ADR-001-host-trip-planner.md)。
 
 插件分内置与用户自定义两类。内置包可提供进程内或远程 MCP；用户自定义只允许
 远程 MCP。远程调用每次重新解析并固定已验证公网 IP，校验重定向，凭据使用
@@ -101,7 +104,7 @@ src/                  Python 后端与共享基础模块
 plugins/builtin/      内置 WorkBuddy 兼容插件包
 frontend/             Vue 3 对话工作台
 data/                 本地攻略与运行数据（部分不入库）
-evals/                离线评测与录制响应
+evals/                memory / step3b 等当前离线评测与录制响应
 scripts/              启动、迁移、索引重建和指标脚本
 docs/product/         产品边界与计划
 docs/technical/       技术设计
@@ -117,7 +120,8 @@ cp .env.example .env
 ./scripts/dev_up.sh
 ./scripts/start_all.sh
 
-/Users/xiaoxin/Developer/TripFlow/.venv/bin/python -m pytest tests -q
+TRIPFLOW_XHS_DIR=/Users/xiaoxin/Developer/TripFlow/data/xhs_travel_dataset \
+  /Users/xiaoxin/Developer/TripFlow/.venv/bin/python -m pytest tests -q
 /Users/xiaoxin/Developer/TripFlow/.venv/bin/python -m pytest tests/test_import_boundaries.py -q
 /Users/xiaoxin/Developer/TripFlow/.venv/bin/python -m evals.run_step3b_evals
 cd frontend && PATH="$HOME/.local/node/bin:$PATH" npm test

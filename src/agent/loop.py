@@ -37,7 +37,8 @@ from typing import Any
 
 import yaml
 
-from src.state.trip_state import TripState
+from src.agent.planner import HostTripPlanner, PlannerResult
+from src.agent.planner.service import PlannerCheckpointMissing
 from src.plugin_host.outcome import ToolOutcome, ToolStatus, failure
 from src.plugin_host.registry import SkillEntry
 from src.plugin_host.runtime import new_artifact_id
@@ -1023,7 +1024,7 @@ class AgentRunner:
     def __init__(self, llm: Any, host: Any, config: AgentConfig | None = None, *, mount: str = "main",
                  subagent_llms: dict[str, Any] | None = None,
                  llm_factory: Any = None,
-                 orchestrator_factory: Any = None,
+                 planner_factory: Any = None,
                  resolver_llm: Any = None,
                  artifact_getter: Any = None,
                  artifact_lister: Any = None,
@@ -1038,7 +1039,7 @@ class AgentRunner:
         self.mount = mount
         self.subagent_llms = subagent_llms or {}
         self.llm_factory = llm_factory
-        self.orchestrator_factory = orchestrator_factory
+        self.planner_factory = planner_factory
         self.resolver_llm = resolver_llm
         self.artifact_getter = artifact_getter
         self.artifact_lister = artifact_lister
@@ -1051,11 +1052,11 @@ class AgentRunner:
             host=host,
             llm=llm,
             subagent_llms=self.subagent_llms,
-            orchestrator_factory=orchestrator_factory,
+            planner_factory=planner_factory,
             call_state=self._call_state,
             mount_entries=self._mount_entries,
             delegate_outcome=self._delegate_outcome,
-            new_planner_orchestrator=self._new_planner_orchestrator,
+            new_planner=self._new_planner,
             load_config=AgentConfig.load,
         ))
 
@@ -1380,7 +1381,7 @@ class AgentRunner:
         ]
         recorder = TurnRecorder()
         child = AgentRunner(self._delegate_llm(target), self.host, cfg, mount=target,
-                            orchestrator_factory=self.orchestrator_factory,
+                            planner_factory=self.planner_factory,
                             artifact_getter=self.artifact_getter,
                             artifact_lister=self.artifact_lister,
                             call_state=self._call_state,
@@ -1440,8 +1441,8 @@ class AgentRunner:
         outcome.duration_ms = _elapsed_ms(started)
         return outcome, emitted
 
-    def _new_planner_orchestrator(self, cfg: AgentConfig) -> Any:
-        factory = self.orchestrator_factory
+    def _new_planner(self, cfg: AgentConfig) -> Any:
+        factory = self.planner_factory
         if factory is not None:
             parameters = inspect.signature(factory).parameters
             accepts_flag = (
@@ -1455,9 +1456,7 @@ class AgentRunner:
                 factory(disable_thinking=cfg.disable_thinking)
                 if accepts_flag else factory()
             )
-        return __import__(
-            "src.orchestrator", fromlist=["Orchestrator"],
-        ).Orchestrator(disable_thinking=cfg.disable_thinking)
+        return HostTripPlanner(disable_thinking=cfg.disable_thinking)
 
     @staticmethod
     def _delegate_outcome(report: SubAgentReport) -> ToolOutcome:
@@ -1536,7 +1535,7 @@ class AgentRunner:
                 spec, args, constraints, context, parent_call_id,
                 deadline=deadline,
             )
-        orch = self._new_planner_orchestrator(cfg)
+        planner = self._new_planner(cfg)
         previous_itinerary = context.get("previous_itinerary")
         if isinstance(resume_snapshot, dict) and resume_snapshot.get("previous_itinerary"):
             previous_itinerary = resume_snapshot["previous_itinerary"]
@@ -1576,8 +1575,8 @@ class AgentRunner:
             holder.clear()
             holder.update(copy.deepcopy(snapshot))
 
-        async def run_fresh(query_text: str) -> TripState:
-            return await orch.run(
+        async def run_fresh(query_text: str) -> PlannerResult:
+            return await planner.run(
                 query_text,
                 accumulated_params=constraints,
                 previous_itinerary=previous_itinerary,
@@ -1589,22 +1588,20 @@ class AgentRunner:
                 thread_id=thread_id,
             )
 
-        async def run_planner() -> TripState:
-            if resume_requested and callable(getattr(orch, "resume", None)):
+        async def run_planner() -> PlannerResult:
+            if resume_requested and callable(getattr(planner, "resume", None)):
                 try:
                     resume_kwargs = {
                         "thread_id": thread_id,
                         "note": str(resume_note) if resume_note else None,
                     }
-                    params = inspect.signature(orch.resume).parameters
+                    params = inspect.signature(planner.resume).parameters
                     if "request_id" in params or any(
                         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
                     ):
                         resume_kwargs["request_id"] = rid
-                    return await orch.resume(**resume_kwargs)
+                    return await planner.resume(**resume_kwargs)
                 except Exception as exc:
-                    from src.orchestrator import PlannerCheckpointMissing
-
                     if not isinstance(exc, PlannerCheckpointMissing):
                         raise
                     trace = get_current_trace()

@@ -9,8 +9,6 @@ from typing import Any, AsyncIterator
 
 import pytest
 import pytest_asyncio
-from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.graph import StateGraph
 
 from src.agent import events as ev
 from src.agent.intent import TurnIntent
@@ -32,8 +30,8 @@ from src.agent.turns import (
     TaskConflict,
 )
 from src.models import DayPlan, Itinerary
-from src.state.trip_state import TripState
-from src.orchestrator import Orchestrator, PlannerCheckpointMissing
+from src.agent.planner import PlannerResult
+from src.agent.planner.service import PlannerCheckpointMissing
 from src.state import TravelState
 from src.trips.errors import NotFound
 from tests.agent_fakes import ScriptedLLM, call, parse_sse
@@ -571,7 +569,6 @@ async def test_failed_registry_open_returns_claimed_task_to_suspended(
     events = await _events(response)
     assert events[-1] == (ev.DONE, {"reason": "completed"})
 
-
 @pytest.mark.asyncio
 async def test_resume_cas_stale_version_limit_expiry_discard_and_ownership(trip_pool):
     store = MySQLConversationStore(trip_pool)
@@ -797,9 +794,7 @@ async def test_resumed_turn_paused_again_at_limit_marks_task_failed(trip_pool):
 @pytest.mark.asyncio
 async def test_repausing_after_planner_finishes_clears_snapshot(trip_pool):
     store = MySQLConversationStore(trip_pool)
-    orch, counters, _, contexts, _ = _checkpoint_graph(block_first=False)
     thread_id = "finished-planner-thread"
-    await orch.run("已完成规划", thread_id=thread_id)
     snapshot = {
         "thread_id": thread_id,
         "request": "已完成规划",
@@ -810,12 +805,29 @@ async def test_repausing_after_planner_finishes_clears_snapshot(trip_pool):
         "disable_thinking": True,
     }
     cid, task = await _seed_conversation(store, planner=snapshot)
+
+    class CompletedPlanner:
+        def __init__(self):
+            self.resume_calls = 0
+
+        async def resume(self, **kwargs):
+            self.resume_calls += 1
+            return PlannerResult(
+                request_id=kwargs["request_id"],
+                raw_query="已完成规划",
+                itinerary=Itinerary(
+                    title="恢复后的行程",
+                    days=[DayPlan(day_index=1, theme="恢复")],
+                ),
+            )
+
+    completed = CompletedPlanner()
     answer_llm = _BlockingAnswerLLM()
     resuming = AgentRunner(
         answer_llm,
         SimpleNamespace(),
         AgentConfig(max_steps=2),
-        orchestrator_factory=lambda: orch,
+        planner_factory=lambda: completed,
     )
     response = await _call(
         {
@@ -830,7 +842,7 @@ async def test_repausing_after_planner_finishes_clears_snapshot(trip_pool):
     )
     collector = asyncio.create_task(_events(response))
     await asyncio.wait_for(answer_llm.started.wait(), 2)
-    assert counters["plan"] == 1  # the seeded checkpoint already completed planning
+    assert completed.resume_calls == 1
 
     inserted = await _call(
         {"session_id": cid, "message": "插入", "pause": True},
@@ -855,7 +867,7 @@ async def test_repausing_after_planner_finishes_clears_snapshot(trip_pool):
         llm,
         SimpleNamespace(),
         AgentConfig(max_steps=2),
-        orchestrator_factory=planner_factory,
+        planner_factory=planner_factory,
     )
     final = await _call(
         {
@@ -913,148 +925,87 @@ async def test_resumed_turn_superseded_cancels_task(trip_pool):
     assert (await store.get_task(USER, cid, task["task_id"]))["status"] == "CANCELED"
 
 
-def _checkpoint_graph(*, block_first: bool = True, block_times: int = 1):
-    counters = {"first": 0, "wait": 0, "plan": 0}
-    started = asyncio.Event()
-    contexts: list[str | None] = []
-    queries: list[str] = []
+class _CheckpointPlanner:
+    """宿主 checkpoint 协议替身：可阻塞前 N 次调用以便测试取消。"""
 
-    async def first(state: TripState):
-        counters["first"] += 1
-        return {}
+    def __init__(self, *, block_times: int = 0):
+        self.block_times = block_times
+        self.started = asyncio.Event()
+        self.blocks = 0
+        self.run_calls: list[tuple[str, dict[str, Any]]] = []
+        self.resume_calls: list[dict[str, Any]] = []
 
-    async def wait(state: TripState):
-        counters["wait"] += 1
-        if block_first and counters["wait"] <= block_times:
-            started.set()
+    async def run(self, query: str, **kwargs: Any):
+        self.run_calls.append((query, dict(kwargs)))
+        if self.blocks < self.block_times:
+            self.blocks += 1
+            self.started.set()
             await asyncio.sleep(60)
-        return {}
-
-    async def plan(state: TripState):
-        counters["plan"] += 1
-        contexts.append(state.context)
-        queries.append(state.raw_query)
-        return {
-            "itinerary": Itinerary(
+        return PlannerResult(
+            request_id=kwargs["request_id"],
+            raw_query=query,
+            itinerary=Itinerary(
                 title="恢复后的行程",
                 days=[DayPlan(day_index=1, theme="恢复")],
             ),
-        }
+        )
 
-    builder = StateGraph(TripState)
-    builder.add_node("first", first)
-    builder.add_node("wait", wait)
-    builder.add_node("plan", plan)
-    builder.set_entry_point("first")
-    builder.add_edge("first", "wait")
-    builder.add_edge("wait", "plan")
-    builder.add_edge("plan", "__end__")
-    graph = builder.compile(checkpointer=InMemorySaver())
-    orchestrator = Orchestrator.__new__(Orchestrator)
-    orchestrator.disable_thinking = True
-    orchestrator.graph = graph
-    return orchestrator, counters, started, contexts, queries
-
-
-@pytest.mark.asyncio
-async def test_orchestrator_resume_skips_finished_nodes_and_applies_note():
-    orch, counters, started, contexts, _ = _checkpoint_graph()
-    thread_id = "checkpoint-direct"
-    task = asyncio.create_task(orch.run("成都三天", thread_id=thread_id))
-    await asyncio.wait_for(started.wait(), 2)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert counters == {"first": 1, "wait": 1, "plan": 0}
-
-    result = await orch.resume(
-        thread_id=thread_id,
-        note="加入亲子活动",
-        request_id="resume-progress-id",
-    )
-
-    assert counters == {"first": 1, "wait": 2, "plan": 1}
-    assert result.itinerary is not None
-    assert result.request_id == "resume-progress-id"
-    assert contexts == ["用户补充：加入亲子活动"]
-    with pytest.raises(PlannerCheckpointMissing):
-        await orch.resume(thread_id="missing-thread")
-
-
-@pytest.mark.asyncio
-async def test_resume_note_is_not_appended_twice_after_second_pause():
-    orch, counters, started, contexts, _ = _checkpoint_graph(block_times=2)
-    thread_id = "checkpoint-note-once"
-    original = asyncio.create_task(orch.run("成都三天", thread_id=thread_id))
-    await asyncio.wait_for(started.wait(), 2)
-    original.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await original
-
-    started.clear()
-    first_resume = asyncio.create_task(orch.resume(
-        thread_id=thread_id,
-        note="加入亲子活动",
-        request_id="resume-note-one",
-    ))
-    await asyncio.wait_for(started.wait(), 2)
-    first_resume.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await first_resume
-
-    result = await orch.resume(
-        thread_id=thread_id,
-        note="加入亲子活动",
-        request_id="resume-note-two",
-    )
-
-    assert counters["first"] == 1
-    assert counters["wait"] == 3
-    assert counters["plan"] == 1
-    assert contexts == ["用户补充：加入亲子活动"]
-    assert result.context == "用户补充：加入亲子活动"
+    async def resume(self, **kwargs: Any):
+        self.resume_calls.append(dict(kwargs))
+        if self.blocks < self.block_times:
+            self.blocks += 1
+            self.started.set()
+            await asyncio.sleep(60)
+        return PlannerResult(
+            request_id=kwargs.get("request_id") or "resumed",
+            raw_query="恢复行程",
+            itinerary=Itinerary(
+                title="恢复后的行程",
+                days=[DayPlan(day_index=1, theme="恢复")],
+            ),
+        )
 
 
 @pytest.mark.asyncio
 async def test_paused_planner_reuses_resume_note_without_duplicating_it():
-    orch, counters, started, contexts, _ = _checkpoint_graph(block_times=2)
-    thread_holder: dict[str, Any] = {}
+    first_planner = _CheckpointPlanner(block_times=1)
+    holder: dict[str, Any] = {}
     first_runner = AgentRunner(
         ScriptedLLM([
             call(
                 "delegate_trip_planner",
-                {"request": "成都亲子三天", "constraints": {"days": 3}},
+                {"request": "北京一天", "constraints": {"dest": "北京", "days": 1}},
                 "plan-original",
             ),
         ]),
         SimpleNamespace(),
         AgentConfig(max_steps=2),
-        orchestrator_factory=lambda: orch,
+        planner_factory=lambda: first_planner,
     )
-    first = asyncio.create_task(_agent_events(first_runner.run(
-        [{"role": "user", "content": "成都亲子三天"}],
+    running = asyncio.create_task(_agent_events(first_runner.run(
+        [{"role": "user", "content": "北京一天"}],
         TurnRecorder(),
         context={
             "user_id": USER,
             "conversation_id": "checkpoint-note-job",
-            "planner_checkpoint": thread_holder,
+            "planner_checkpoint": holder,
         },
     )))
-    await asyncio.wait_for(started.wait(), 2)
-    first.cancel()
+    await asyncio.wait_for(first_planner.started.wait(), 2)
+    running.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await first
-    original_snapshot = dict(thread_holder)
+        await running
+    original_snapshot = dict(holder)
 
+    resume_planner = _CheckpointPlanner(block_times=1)
     resume_holder: dict[str, Any] = {}
-    resume_runner = AgentRunner(
+    resumed_runner = AgentRunner(
         ScriptedLLM(["这条不应出现"]),
         SimpleNamespace(),
         AgentConfig(max_steps=2),
-        orchestrator_factory=lambda: orch,
+        planner_factory=lambda: resume_planner,
     )
-    started.clear()
-    resumed = asyncio.create_task(_agent_events(resume_runner.run(
+    resumed = asyncio.create_task(_agent_events(resumed_runner.run(
         [{"role": "user", "content": "增加一天"}],
         TurnRecorder(),
         context={
@@ -1062,26 +1013,26 @@ async def test_paused_planner_reuses_resume_note_without_duplicating_it():
             "conversation_id": "checkpoint-note-job",
             "resume_task": {
                 "task_id": "task-note",
-                "origin_text": "成都亲子三天",
+                "origin_text": "北京一天",
                 "note": "增加一天",
                 "planner": original_snapshot,
             },
             "planner_checkpoint": resume_holder,
         },
     )))
-    await asyncio.wait_for(started.wait(), 2)
+    await asyncio.wait_for(resume_planner.started.wait(), 2)
     resumed.cancel()
     with pytest.raises(asyncio.CancelledError):
         await resumed
     paused_snapshot = dict(resume_holder)
     assert paused_snapshot["resume_note"] == "增加一天"
 
-    final_llm = ScriptedLLM(["已经恢复并完成规划。"])
+    final_planner = _CheckpointPlanner()
     final_runner = AgentRunner(
-        final_llm,
+        ScriptedLLM(["已经恢复并完成规划。"]),
         SimpleNamespace(),
         AgentConfig(max_steps=2),
-        orchestrator_factory=lambda: orch,
+        planner_factory=lambda: final_planner,
     )
     events = await _agent_events(final_runner.run(
         [{"role": "user", "content": "继续"}],
@@ -1091,40 +1042,39 @@ async def test_paused_planner_reuses_resume_note_without_duplicating_it():
             "conversation_id": "checkpoint-note-job",
             "resume_task": {
                 "task_id": "task-note",
-                "origin_text": "成都亲子三天",
+                "origin_text": "北京一天",
                 "note": None,
                 "planner": paused_snapshot,
             },
             "planner_checkpoint": {},
         },
     ))
-
-    assert counters == {"first": 1, "wait": 3, "plan": 1}
-    assert contexts == ["用户补充：增加一天"]
-    assert len(final_llm.calls) == 1
+    assert resume_planner.resume_calls[0]["note"] == "增加一天"
+    assert final_planner.run_calls == []
+    assert final_planner.resume_calls[0]["note"] == "增加一天"
+    assert any(name == ev.ARTIFACT for name, _ in events)
     assert events[-1] == (ev.DONE, {"reason": "completed"})
 
 
 @pytest.mark.asyncio
 async def test_cancelled_planner_captures_snapshot_and_resumed_turn_host_resumes_it():
-    orch, counters, started, contexts, _ = _checkpoint_graph()
+    planner = _CheckpointPlanner(block_times=1)
     holder: dict[str, Any] = {}
-    first_llm = ScriptedLLM([
-        call(
-            "delegate_trip_planner",
-            {"request": "成都亲子三天", "constraints": {"days": 3}},
-            "plan-original",
-        ),
-        "这条不应出现",
-    ])
     first_runner = AgentRunner(
-        first_llm,
+        ScriptedLLM([
+            call(
+                "delegate_trip_planner",
+                {"request": "北京一天", "constraints": {"dest": "北京", "days": 1}},
+                "plan-original",
+            ),
+            "这条不应出现",
+        ]),
         SimpleNamespace(),
         AgentConfig(max_steps=2),
-        orchestrator_factory=lambda: orch,
+        planner_factory=lambda: planner,
     )
     running = asyncio.create_task(_agent_events(first_runner.run(
-        [{"role": "user", "content": "成都亲子三天"}],
+        [{"role": "user", "content": "北京一天"}],
         TurnRecorder(),
         context={
             "user_id": USER,
@@ -1133,22 +1083,24 @@ async def test_cancelled_planner_captures_snapshot_and_resumed_turn_host_resumes
             "planner_checkpoint": holder,
         },
     )))
-    await asyncio.wait_for(started.wait(), 2)
+    await asyncio.wait_for(planner.started.wait(), 2)
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
         await running
-    assert holder["thread_id"]
-    assert holder["request"] == "成都亲子三天"
-    assert holder["constraints"] == {"days": 3}
-    assert holder["skip_transport"] is True
-    assert counters == {"first": 1, "wait": 1, "plan": 0}
 
-    resume_llm = ScriptedLLM(["已经恢复并继续规划。"])
+    assert holder["thread_id"]
+    assert holder["request"] == "北京一天"
+    assert holder["constraints"] == {"dest": "北京", "days": 1}
+    assert holder["skip_transport"] is True
+    assert planner.run_calls
+    assert planner.resume_calls == []
+
+    resume_planner = _CheckpointPlanner()
     resume_runner = AgentRunner(
-        resume_llm,
+        ScriptedLLM(["已经恢复并继续规划。"]),
         SimpleNamespace(),
         AgentConfig(max_steps=2),
-        orchestrator_factory=lambda: orch,
+        planner_factory=lambda: resume_planner,
     )
     events = await _agent_events(resume_runner.run(
         [{"role": "user", "content": "补充"}],
@@ -1158,140 +1110,32 @@ async def test_cancelled_planner_captures_snapshot_and_resumed_turn_host_resumes
             "conversation_id": "checkpoint-conversation",
             "resume_task": {
                 "task_id": "task-1",
-                "origin_text": "成都亲子三天",
+                "origin_text": "北京一天",
                 "note": "增加一天",
                 "planner": dict(holder),
             },
             "planner_checkpoint": {},
         },
     ))
-
-    assert counters == {"first": 1, "wait": 2, "plan": 1}
-    assert contexts == ["用户补充：增加一天"]
-    assert len(resume_llm.calls) == 1
+    assert resume_planner.run_calls == []
+    assert resume_planner.resume_calls[0]["thread_id"] == holder["thread_id"]
+    assert resume_planner.resume_calls[0]["note"] == "增加一天"
     assert any(name == ev.ARTIFACT for name, _ in events)
     assert events[-1] == (ev.DONE, {"reason": "completed"})
 
 
 @pytest.mark.asyncio
-async def test_paused_turn_cancels_planner_and_resume_uses_checkpoint(trip_pool):
-    class FakePlanner:
-        def __init__(self):
-            self.started = asyncio.Event()
-            self.cancelled = asyncio.Event()
-            self.finished = asyncio.Event()
-            self.run_calls: list[tuple[str, dict[str, Any]]] = []
-            self.resume_calls: list[dict[str, Any]] = []
-
-        async def run(self, query: str, **kwargs: Any):
-            self.run_calls.append((query, dict(kwargs)))
-            self.started.set()
-            try:
-                await asyncio.sleep(0.45)
-            except asyncio.CancelledError:
-                self.cancelled.set()
-                raise
-            self.finished.set()
-            return TripState(
-                request_id=kwargs["request_id"],
-                raw_query=query,
-                itinerary=Itinerary(
-                    title="不应完成",
-                    days=[DayPlan(day_index=1, theme="不应完成")],
-                ),
-            )
-
+async def test_missing_planner_checkpoint_falls_back_to_fresh_run_and_records_trace():
+    class MissingPlanner(_CheckpointPlanner):
         async def resume(self, **kwargs: Any):
             self.resume_calls.append(dict(kwargs))
-            return TripState(
-                request_id=kwargs.get("request_id") or "resumed",
-                raw_query="恢复行程",
-                itinerary=Itinerary(
-                    title="恢复后的行程",
-                    days=[DayPlan(day_index=1, theme="恢复")],
-                ),
-            )
+            raise PlannerCheckpointMissing(kwargs["thread_id"])
 
-    store = MySQLConversationStore(trip_pool)
-    first_planner = FakePlanner()
-    first_runner = AgentRunner(
-        ScriptedLLM([
-            call(
-                "delegate_trip_planner",
-                {"request": "成都三天", "constraints": {"days": 3}},
-                "plan-original",
-            ),
-            "这条不应出现",
-        ]),
-        SimpleNamespace(),
-        AgentConfig(max_steps=2),
-        orchestrator_factory=lambda: first_planner,
-    )
-    response = await _call({"message": "成都三天"}, store, first_runner)
-    iterator = response.body_iterator
-    first = parse_sse(await anext(iterator))[0]
-    cid = first[1]["session_id"]
-    collector = asyncio.create_task(_events(iterator))
-    await asyncio.wait_for(first_planner.started.wait(), 2)
-
-    running = TURN_REGISTRY.get(cid)
-    assert running is not None
-    holder = running.planner_checkpoint
-    assert holder["thread_id"] == first_planner.run_calls[0][1]["thread_id"]
-    assert holder["request"] == "成都三天"
-
-    inserted = await _call(
-        {"session_id": cid, "message": "先插入一轮", "pause": True},
-        store,
-        _Runner(),
-    )
-    inserted_events = await _events(inserted)
-    old_events = [first, *await asyncio.wait_for(collector, 2)]
-    assert old_events[-1] == (ev.DONE, {"reason": "paused"})
-    assert first_planner.cancelled.is_set()
-    assert not first_planner.finished.is_set()
-
-    paused_task = inserted_events[-1][1]["paused_task"]
-    task = await store.get_task(USER, cid, paused_task["task_id"])
-    assert task["origin_text"] == "成都三天"
-    assert task["planner"]["thread_id"] == holder["thread_id"]
-
-    resume_planner = FakePlanner()
-    resume_runner = AgentRunner(
-        ScriptedLLM(["已经继续完成。"]),
-        SimpleNamespace(),
-        AgentConfig(max_steps=2),
-        orchestrator_factory=lambda: resume_planner,
-    )
-    resumed = await _call(
-        {
-            "session_id": cid,
-            "resume": {
-                "task_id": task["task_id"],
-                "version": task["version"],
-            },
-        },
-        store,
-        resume_runner,
-    )
-    resumed_events = await _events(resumed)
-    assert resumed_events[-1] == (ev.DONE, {"reason": "completed"})
-    assert resume_planner.run_calls == []
-    assert len(resume_planner.resume_calls) == 1
-    assert resume_planner.resume_calls[0]["thread_id"] == holder["thread_id"]
-    assert (await store.get_task(USER, cid, task["task_id"]))["status"] == "COMPLETED"
-
-    await asyncio.sleep(0.5)
-    assert not first_planner.finished.is_set()
-
-
-@pytest.mark.asyncio
-async def test_missing_planner_checkpoint_falls_back_to_fresh_run_and_records_trace():
-    orch, counters, _, _, queries = _checkpoint_graph(block_first=False)
+    planner = MissingPlanner()
     snapshot = {
         "thread_id": "gone-after-restart",
-        "request": "成都三天",
-        "constraints": {"days": 3},
+        "request": "北京一天",
+        "constraints": {"dest": "北京", "days": 1},
         "previous_itinerary": None,
         "travel_state": None,
         "skip_transport": True,
@@ -1302,7 +1146,7 @@ async def test_missing_planner_checkpoint_falls_back_to_fresh_run_and_records_tr
         llm,
         SimpleNamespace(),
         AgentConfig(max_steps=2),
-        orchestrator_factory=lambda: orch,
+        planner_factory=lambda: planner,
     )
     trace = TurnTrace(USER, "message")
     with use_trace(trace):
@@ -1314,7 +1158,7 @@ async def test_missing_planner_checkpoint_falls_back_to_fresh_run_and_records_tr
                 "conversation_id": "fallback-conversation",
                 "resume_task": {
                     "task_id": "task-gone",
-                    "origin_text": "成都三天",
+                    "origin_text": "北京一天",
                     "note": "加入博物馆",
                     "planner": snapshot,
                 },
@@ -1322,8 +1166,9 @@ async def test_missing_planner_checkpoint_falls_back_to_fresh_run_and_records_tr
             },
         ))
 
-    assert counters == {"first": 1, "wait": 1, "plan": 1}
-    assert "用户补充：加入博物馆" in queries[0]
+    assert len(planner.resume_calls) == 1
+    assert len(planner.run_calls) == 1
+    assert "用户补充：加入博物馆" in planner.run_calls[0][0]
     assert "trip_planner_checkpoint_missing" in {
         span["name"] for span in trace.summarize()["spans"]
     }

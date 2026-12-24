@@ -45,14 +45,14 @@ class Planner:
 
     async def run(self, query, **kwargs):
         from src.models import DayPlan, IntentResult, IntentType, Itinerary, ParamResult
-        from src.state.trip_state import TripState
+        from src.agent.planner import PlannerResult
 
         self.calls.append({"query": query, **kwargs})
         init_progress(kwargs["request_id"])
         set_step_active(kwargs["request_id"], 3, "正在规划逐日行程")
         await asyncio.sleep(0.08)
         if not self.complete:
-            return TripState(
+            return PlannerResult(
                 request_id=kwargs["request_id"], raw_query=query,
                 intent_result=IntentResult(intent=IntentType.TRAVEL, reply=""),
                 param_result=ParamResult(complete=False, reply="还需要出发日期"),
@@ -62,7 +62,7 @@ class Planner:
             days=[DayPlan(day_index=1, theme="浅草")],
             status="error" if self.error else "ok",
         )
-        return TripState(
+        return PlannerResult(
             request_id=kwargs["request_id"], raw_query=query,
             intent_result=IntentResult(intent=IntentType.TRAVEL, reply=""),
             itinerary=itinerary,
@@ -90,7 +90,7 @@ async def test_parallel_delegates_emit_nested_tools_and_planner_progress():
     runner = AgentRunner(
         main_llm, PluginHost(registry), AgentConfig(max_steps=3, max_parallel_tool_calls=2),
         subagent_llms={"transport": transport},
-        orchestrator_factory=lambda: planner,
+        planner_factory=lambda: planner,
     )
     recorder = TurnRecorder()
     events = [item async for item in runner.run(
@@ -139,7 +139,7 @@ async def test_planner_need_input_ends_turn_in_host_code():
         "这条回复不应出现",
     ])
     runner = AgentRunner(main, PluginHost(await PluginRegistry().load()), AgentConfig(max_steps=3),
-                         orchestrator_factory=lambda: Planner(complete=False))
+                         planner_factory=lambda: Planner(complete=False))
     events = [item async for item in runner.run([{"role": "user", "content": "排四天"}], TurnRecorder())]
     assert ("need_input", {
         "question": "还需要出发日期", "options": [], "input_type": "text",
@@ -153,7 +153,7 @@ async def test_planner_error_itinerary_is_error_not_success():
     main = ScriptedLLM([call("delegate_trip_planner", {"request": "排四天", "constraints": {}}, "plan-1"),
                         "规划失败"])
     runner = AgentRunner(main, PluginHost(await PluginRegistry().load()), AgentConfig(max_steps=3),
-                         orchestrator_factory=lambda: Planner(error=True))
+                         planner_factory=lambda: Planner(error=True))
     events = [item async for item in runner.run([{"role": "user", "content": "排四天"}], TurnRecorder())]
     result = next(d for e, d in events if e == "tool_result" and d["call_id"] == "plan-1")
     assert result["status"] == "ERROR"
@@ -163,11 +163,11 @@ async def test_planner_error_itinerary_is_error_not_success():
 @pytest.mark.asyncio
 async def test_planner_result_includes_compact_itinerary_digest():
     from src.models import DayPlan, Itinerary, PlanItem
-    from src.state.trip_state import TripState
+    from src.agent.planner import PlannerResult
 
     class DigestPlanner:
         async def run(self, query, **kwargs):
-            return TripState(
+            return PlannerResult(
                 request_id=kwargs["request_id"],
                 raw_query=query,
                 itinerary=Itinerary(
@@ -218,7 +218,7 @@ async def test_planner_result_includes_compact_itinerary_digest():
         main,
         PluginHost(await PluginRegistry().load()),
         AgentConfig(max_steps=3),
-        orchestrator_factory=lambda: DigestPlanner(),
+        planner_factory=lambda: DigestPlanner(),
     )
     recorder = TurnRecorder()
     events = [

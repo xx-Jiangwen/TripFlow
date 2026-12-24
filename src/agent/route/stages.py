@@ -470,8 +470,8 @@ class RouteStagesMixin:
                 city_thread: str = thread_id,
             ) -> Any:
                 with use_model_purpose("planner"):
-                    orch = self._deps.new_planner_orchestrator(cfg)
-                    return await orch.run(
+                    planner = self._deps.new_planner(cfg)
+                    return await planner.run(
                         city_request(plan, seg),
                         accumulated_params=city_params(plan, seg),
                         previous_itinerary=None,

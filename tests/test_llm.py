@@ -159,7 +159,7 @@ async def test_planner_prefers_chat_json(monkeypatch):
 
     锁住"长生成走流式"这个决定：若有人改回只用 `llm.chat`，长行程又会随机失败。
     """
-    from src.agents import plan_agent as mod
+    from src.agent.planner import plan_agent as mod
     from src.models import ParsedConstraint
 
     called = {"json": 0, "plain": 0}
@@ -188,7 +188,7 @@ async def test_planner_falls_back_when_chat_json_absent(monkeypatch):
     全打挂了**（17 项测试失败，报 `'_TimedLLM' object has no attribute
     'chat_json'`）——接口新增能力时不能要求所有既有实现方同时升级。
     """
-    from src.agents import plan_agent as mod
+    from src.agent.planner import plan_agent as mod
     from src.models import ParsedConstraint
 
     used = {"plain": 0}

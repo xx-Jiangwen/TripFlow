@@ -1,4 +1,4 @@
-"""行程规划 Agent — 使用 PlanAct 范式生成结构化逐日行程"""
+"""宿主 planner 的行程生成 Agent — 使用 PlanAct 范式生成结构化逐日行程。"""
 
 import json
 import logging

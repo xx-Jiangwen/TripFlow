@@ -176,13 +176,13 @@ def _assert_no_edges(source: str, forbidden: tuple[str, ...]) -> None:
 def test_llm_is_below_business_layers() -> None:
     _assert_no_edges("src.llm", (
         "src.agent", "src.memory", "src.trips", "src.auth",
-        "src.plugin_host", "src.agents", "src.orchestrator",
+        "src.plugin_host",
     ))
 
 
 def test_memory_does_not_depend_on_upper_or_sibling_packages() -> None:
     graph = _graph()
-    forbidden = ("src.agent", "src.agents", "src.auth", "src.plugin_host", "src.api")
+    forbidden = ("src.agent", "src.auth", "src.plugin_host", "src.api")
     violations = {
         module: sorted(
             target for target in targets
@@ -197,8 +197,7 @@ def test_memory_does_not_depend_on_upper_or_sibling_packages() -> None:
 def test_trips_package_keeps_service_boundaries() -> None:
     graph = _graph()
     forbidden = (
-        "src.memory", "src.agent", "src.agents", "src.plugin_host",
-        "src.llm", "src.orchestrator", "src.api",
+        "src.memory", "src.agent", "src.plugin_host", "src.llm", "src.api",
     )
     violations = {
         module: sorted(
@@ -214,7 +213,7 @@ def test_trips_package_keeps_service_boundaries() -> None:
 def test_plugin_host_does_not_depend_on_business_layers() -> None:
     graph = _graph()
     forbidden = (
-        "src.memory", "src.agent", "src.agents", "src.llm", "src.orchestrator",
+        "src.memory", "src.agent", "src.llm",
     )
     violations = {
         module: sorted(
@@ -241,6 +240,22 @@ def test_agent_route_parsing_boundaries() -> None:
     assert "src.agent.route_plan" not in graph["src.agent.guide_intent"]
     assert "src.agent.resolver" not in graph["src.agent.route_plan"]
     assert "src.agent.route_plan" not in graph["src.agent.resolver"]
+
+
+def test_host_planner_is_isolated_from_host_shell() -> None:
+    """Planner is a lower capability and must not import the host loop/router."""
+
+    graph = _graph()
+    forbidden = ("src.agent.loop", "src.agent.router", "src.agent.route")
+    violations = {
+        module: sorted(
+            target for target in targets
+            if any(_package(target, package) for package in forbidden)
+        )
+        for module, targets in graph.items()
+        if _package(module, "src.agent.planner")
+    }
+    assert not {module: targets for module, targets in violations.items() if targets}
 
 
 def test_plugin_registry_runtime_boundaries() -> None:

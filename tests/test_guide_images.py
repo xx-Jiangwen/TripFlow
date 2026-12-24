@@ -22,7 +22,7 @@ from src.agent.loop import AgentConfig, AgentRunner
 from src.api import app
 from src.agent.subagents import DELEGATE_SPECS
 from src.models import DayPlan, Itinerary, PlanImage, PlanItem
-from src.state.trip_state import TripState
+from src.agent.planner import PlannerResult
 from src.plugin_host.outcome import ToolStatus
 from src.trips.router import get_principal
 from tests.agent_fakes import ScriptedLLM
@@ -567,7 +567,7 @@ async def test_xhs_image_endpoint_maps_path_errors_to_explicit_codes(tmp_path, m
 
 class _SingleCityPlanner:
     async def run(self, query, **kwargs):
-        return TripState(
+        return PlannerResult(
             request_id=kwargs["request_id"],
             raw_query=query,
             itinerary=Itinerary(
@@ -611,7 +611,7 @@ async def test_single_city_itinerary_artifact_gets_guide_images_and_keeps_fields
         ScriptedLLM([]),
         FakeHost(),
         AgentConfig(),
-        orchestrator_factory=lambda: _SingleCityPlanner(),
+        planner_factory=lambda: _SingleCityPlanner(),
     )
     outcome, _ = await runner._run_trip_planner(
         DELEGATE_SPECS["trip_planner"],
@@ -676,7 +676,7 @@ async def test_multi_city_itinerary_artifact_gets_guide_images_and_keeps_fields(
         ScriptedLLM([]),
         FakeHost(),
         AgentConfig(),
-        orchestrator_factory=_factory(shared),
+        planner_factory=_factory(shared),
     )
     outcome, nested = await runner._run_trip_planner(
         DELEGATE_SPECS["trip_planner"],

@@ -4,13 +4,13 @@
 >
 > **依据**：`docs/roadmaps/TripFlow_Agentic_Travel_Planning_Roadmap.md` Agent 0-6 工作项。
 >
-> **最近更新**：2026-12-24（移除旧 HTTP 规划端点与进程内会话；多城市路线比价只查交通且不再展示攻略线索；景点分配→按景点选酒店→最终行程分阶段确认）
+> **最近更新**：2026-12-24（宿主轻量 planner 接管单城与多城逐城规划，移除旧 LangGraph/agents/向量库链路；多城市路线与酒店契约不变）
 >
 > **建立日期**：2026-11-03
 >
-> **数据来源**：`evals/results/baseline.json`（离线模式，可复现命令见文末）。
-
-本文描述的是**当前真实行为**，不是目标设计。目标设计见路线文档。
+> **历史说明**：§2–§6 保留的是旧 LangGraph 规划链和已删除离线场景集的历史
+> 记录，不再是可运行契约。当前行程规划契约见 §7.13；§7.1–§7.10 的对话、轮次、
+> 观测、多城路线与酒店契约继续有效。
 
 > **2026-12-11 插件默认值**：默认真实机酒插件为天翼出行（`tianyi-travel`）；携程问道（`ctrip-wendao`）保留，但默认关闭，并按用户账户记录显式启用状态。
 
@@ -29,7 +29,7 @@ uv pip install -e ".[dev]"
 
 ---
 
-## 2. 当前 LangGraph 流程
+## 2. 历史：旧 LangGraph 流程（已移除）
 
 `src/orchestrator.py` 构建的图：意图与阶段路由后进入**按阶段裁剪的并行检索**。
 
@@ -106,7 +106,7 @@ memory → query_rewrite → intent → param_extract → travel_state
 
 ---
 
-## 3. Agent 契约
+## 3. 历史：旧 Agent/节点契约（已移除）
 
 | Agent | 文件 | 输入 | 输出 | 失败策略 |
 |---|---|---|---|---|
@@ -285,7 +285,7 @@ plan → validate ─┬─ passed ───────────────
 
 ---
 
-## 4. 共享状态字段
+## 4. 历史：旧 TripState 字段（已移除）
 
 `TripState`（`src/models.py:75`）当前字段：
 
@@ -362,7 +362,7 @@ plan → validate ─┬─ passed ───────────────
 
 ---
 
-## 5. 离线场景集与基线
+## 5. 历史：旧规划离线场景集与基线（已移除）
 
 ### 5.1 场景
 
@@ -483,7 +483,7 @@ unbooked-chengdu-4d             | unbooked | 4→4 | 3375/6000 | 检索 0.39/0.3
 
 ---
 
-## 6. M0 质量门槛（已完成）
+## 6. 历史：M0 质量门槛与旧测试分布（已移除）
 
 > **编号说明**：本节标题中的 `M0` 指**旧路线**的 M0（质量门槛恢复），源自
 > `docs/roadmaps/TripFlow_Agentic_Travel_Planning_Roadmap.md`。该路线已于 2026-11-04 被
@@ -804,3 +804,87 @@ trace 写入不会创建用户。
 - 景点草案在行程详情面板顶部展示「景点分配草案」横幅和「确认景点，去选酒店」按钮；酒店页提示下一步再推荐酒店，不显示候选选择。
 - 酒店选择由独立 `HotelOptionsCard` 展示（按住宿分组、显示靠近锚点、逐城单选），确认后生成最终行程。
 - 最终行程的酒店页只读展示已确认酒店，不提供选择/锁定按钮；机票页展示内嵌的已确认航班。历史旧路线卡片仍可读取其原住宿数据。
+
+### 7.13 宿主轻量行程规划器（2026-12-24，替代 LangGraph）
+
+`delegate_trip_planner` 的单城调用和 route workflow 的多城逐城调用统一进入
+`src/agent/planner/service.py::HostTripPlanner`。规划链不再由 LangGraph 图、
+`src/agents/`、`TripState` 或 `RAGStore` 驱动；架构决策见
+[`ADR-001`](technical/ADR-001-host-trip-planner.md)。
+
+**输入与结果**
+
+- `HostTripPlanner.run(query, accumulated_params=constraints, ...)` 是唯一入口；
+  `resume(thread_id, note=..., request_id=...)` 用于暂停后的请求级重放。
+- 参数由 `normalize_constraints` 确定性归一化：接受 `dest`/`city` 别名、天数、
+  出发日期、出发地、预算、成员、兴趣、偏好与附加约束；目的地和可解析的来源地
+  走 `src/destinations.py` 的同一份城市判定。
+- 缺目的地、缺合法 1–30 天、或目的地不受支持时，返回
+  `ParamResult(complete=False, reply=..., field=..., options=...)`，且不调用
+  provider、攻略检索或 LLM。宿主将 `complete=False` 转成既有 `NEED_INPUT`；
+  单城不再做 `query_rewrite` / `intent_agent` / `param_extract` 二次 LLM 解析。
+- 宿主只消费 `PlannerResult`：`request_id`、`raw_query`、`param_result`、
+  `itinerary`、`errors`、`travel_state`、`parsed`、`validation_history`、
+  `retrieval_reports`。成功结果也保留结构化报告供排障。
+
+**并行检索与证据**
+
+- 两条分支并行执行，各自用 `TRIPFLOW_RETRIEVAL_TIMEOUT_S`（默认 20 秒）计时，
+  异常与超时互相隔离：
+  - `search_attractions` 调用
+    `src.providers.select_provider().search_attractions(dest, interests)`；
+  - `rag` 调用 `src.knowledge.search.search_guides(dest, topic=None, top_k=5)`，
+    只读配置的小红书采集快照（`TRIPFLOW_XHS_DIR` 可覆盖）。
+- 每条分支产出 `TaskReport(name, status, n_results, elapsed_s, started_at, ended_at)`：
+  有结果为 `OK`，正常无结果为 `EMPTY`，后者不写错误；异常/超时为 `ERROR` /
+  `TIMEOUT`，写 `errors` 且不阻断另一分支或整体生成。存在降级检索时最终行程
+  标 `partial`。
+- `src/validation/evidence.py` 只把非空 `OK` 的 `search_attractions` 报告认作
+  `search:*` 证据。`rag`/knowledge、`EMPTY`、`TIMEOUT`、`ERROR` 以及已退役的
+  `search_flights`/`search_hotels` 都不能作证。
+- planner 永不调用航班或酒店检索；`skip_transport` 只为调用签名兼容，行为始终
+  等价于不查机酒。
+
+**生成、校验与修订**
+
+- `plan_agent` 从 `src/agent/planner/plan_agent.py` 提供，继续优先 `chat_json`
+  （流式），实现方缺该能力时回退 `chat`；JSON 解析错误最多尝试 3 次，传输层
+  错误立即上抛，由 planner 转成 `Itinerary(status="error")` 与 `errors`。
+- 生成异常、未确认机酒边界、锁定项与定向修订 prompt 语义保持不变。每轮先
+  校验模型原始输出以记录 `detected_codes`，再执行
+  `strip_unconfirmed_booking_items` 与 `normalize_costs`，最后以修正后的交付物
+  复校并写 `validation_history[round]`（含 `passed`、`codes`、`error_codes`、
+  `detected_codes`、`stripped`、`cost_fixed`）。
+- ERROR 按 `src/validation` 的既有处置分流：
+  - `REASK`：返回 `ParamResult(complete=False, field=...)` 和作答模板，保留当前
+    itinerary 与报告，不静默交付不合格行程；
+  - `RETRIEVE`：只重跑 `timeout`/`error` 的景点或攻略分支，再用新数据生成；
+    没有失败分支时直接如实返回；
+  - `REVISE`：把 `report.errors` 与当前 draft 交给 `plan_agent` 做最小改动修订；
+  - 达到 `TRIPFLOW_MAX_REVISION_ROUNDS`（默认 2）或 ERROR code 集合相对上一轮
+    无变化时停止，行程标 `partial`，并保留未解决问题。修订异常保留上一稿。
+- 校验器自身异常不会炸掉规划，会写入 `validation_history.validation_error` 与
+  `errors` 并返回部分结果。
+
+**checkpoint / resume**
+
+- `thread_id` 非空时，`run` 在开始处把原始 query、constraints、
+  `previous_itinerary`、`travel_state`、context、用户/会话 id 与
+  `skip_transport` 放入进程内 checkpoint 表；正常完成清理，取消时保留。
+- `resume` 从 checkpoint 重建，不依赖节点进度；它使用原始请求/约束并追加一次
+  `用户补充：{note}`，然后重新执行完整链路。同一 note 反复 pause/resume 仍只
+  出现一次。相同 note 不重复追加，旧的 note 会随暂停快照继续传递。
+- 未知 `thread_id` 抛 `PlannerCheckpointMissing`。宿主捕获后记录既有
+  `trip_planner_checkpoint_missing` trace span，并把补充写入原始 request 后
+  fresh run。checkpoint 仅进程内有效；重启后的语义就是安全回退。
+
+**边界与兼容**
+
+- 多城 route workflow 的 `_run_route_itinerary` 对每城调用同一个 planner，并
+  传入宿主生成的完整 `city_params`；多城合并、酒店选择、最终合成、retry 与
+  §7.10/前文路线契约不变。
+- 进度仍初始化 4 步（参数、景点、攻略、生成/校验），由宿主轮询和 cleanup；
+  deadline、artifact、SSE 事件名与字段不变。
+- `pyproject.toml` 不再声明 `langgraph`、`langchain-core`、`chromadb`。源码与
+  测试的导入边界由 `tests/test_import_boundaries.py` 和
+  `tests/test_declared_dependencies.py` 守卫。

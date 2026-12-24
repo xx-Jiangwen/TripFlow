@@ -20,8 +20,7 @@ from src.agent.transcript import TurnRecorder
 from src.api import app
 from src.llm import LLMResponse, ToolCall
 from src.models import DayPlan, Itinerary
-from src.state.trip_state import TripState
-from src.orchestrator import Orchestrator
+from src.agent.planner import PlannerResult
 from src.plugin_host.registry import PluginRegistry
 from src.plugin_host.runtime import PluginHost
 from tests.agent_fakes import ScriptedLLM, call, parse_sse
@@ -78,23 +77,6 @@ async def test_disable_thinking_reaches_every_planner_llm_method(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_orchestrator_propagates_planner_thinking_flag_to_graph_state():
-    class CapturingGraph:
-        def __init__(self):
-            self.initial = None
-
-        async def ainvoke(self, initial):
-            self.initial = initial
-            return initial.model_dump()
-
-    orchestrator = Orchestrator.__new__(Orchestrator)
-    orchestrator.disable_thinking = True
-    orchestrator.graph = CapturingGraph()
-    await orchestrator.run("成都3天")
-    assert orchestrator.graph.initial.disable_thinking is True
-
-
-@pytest.mark.asyncio
 async def test_slow_planner_cancels_at_deadline_and_trace_records_deadline():
     class SlowPlanner:
         cancelled = False
@@ -115,7 +97,7 @@ async def test_slow_planner_cancels_at_deadline_and_trace_records_deadline():
         ]),
         FakeHost(),
         AgentConfig(turn_deadline_s=0.15, max_steps=2),
-        orchestrator_factory=lambda: planner,
+        planner_factory=lambda: planner,
     )
     trace = TurnTrace("deadline-user", "message")
     started = time.monotonic()
@@ -156,7 +138,7 @@ async def test_router_persists_deadline_trace_for_cancelled_planner(api_db):
         ]),
         PluginHost(await PluginRegistry().load()),
         AgentConfig(turn_deadline_s=0.15, max_steps=2),
-        orchestrator_factory=lambda: SlowPlanner(),
+        planner_factory=lambda: SlowPlanner(),
     )
     app.dependency_overrides[get_agent_runner] = lambda: runner
     user = "router-deadline-trace"
@@ -186,7 +168,7 @@ async def test_planner_inside_deadline_completes():
     class FastPlanner:
         async def run(self, query, **kwargs):
             await asyncio.sleep(0.03)
-            return TripState(
+            return PlannerResult(
                 request_id=kwargs["request_id"],
                 raw_query=query,
                 itinerary=Itinerary(
@@ -204,7 +186,7 @@ async def test_planner_inside_deadline_completes():
         ]),
         FakeHost(),
         AgentConfig(turn_deadline_s=1.0, max_steps=2),
-        orchestrator_factory=lambda: FastPlanner(),
+        planner_factory=lambda: FastPlanner(),
     )
     with use_trace(trace):
         events = [
@@ -239,7 +221,7 @@ async def test_planner_exception_outcome_reports_elapsed_duration():
         ]),
         FakeHost(),
         AgentConfig(max_steps=2),
-        orchestrator_factory=lambda: BrokenPlanner(),
+        planner_factory=lambda: BrokenPlanner(),
     )
     events = [
         item async for item in runner.run(
