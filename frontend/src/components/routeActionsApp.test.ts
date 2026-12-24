@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { createApp } from 'vue'
+import { createApp, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from '../App.vue'
 
@@ -71,8 +71,53 @@ function routeArtifact() {
   }
 }
 
-function conversationDetail(extra: Record<string, unknown> = {}) {
-  const artifact = routeArtifact()
+function hotelArtifact(
+  stays = [{
+    city: '广州',
+    checkin: '2026-12-23',
+    checkout: '2026-12-27',
+    nights: 4,
+    stayKey: '广州|2026-12-23|2026-12-27',
+    status: 'ok',
+    anchor: '广州塔',
+    anchor_matched: true,
+    anchor_fallback: false,
+    message: '',
+    hotels: [
+      { name: '珠江酒店', price_cny_per_night: 400 },
+      { name: '越秀酒店', price_cny_per_night: 360 },
+    ],
+  }],
+) {
+  return {
+    id: 'hotel-options-card',
+    renderer: 'hotel-list',
+    title: '选择酒店',
+    provenance: {
+      plugin: 'fake-hotel',
+      tool: 'recommend_hotels',
+      stage: 'hotel_options',
+      itinerary_artifact_id: 'draft-card',
+      route_artifact_id: 'card-route',
+    },
+    data: {
+      stays,
+      hotels: stays.flatMap((stay) => stay.hotels.map((hotel) => ({
+        ...hotel,
+        city: stay.city,
+        checkin: stay.checkin,
+        checkout: stay.checkout,
+        stayKey: stay.stayKey,
+      }))),
+      notes: [],
+    },
+  }
+}
+
+function conversationDetail(
+  extra: Record<string, unknown> = {},
+  artifact: Record<string, unknown> = routeArtifact(),
+) {
   return {
     id: 'c-route',
     title: '路线讨论',
@@ -158,6 +203,96 @@ afterEach(() => {
 })
 
 describe('route card actions in App', () => {
+  it('sends a structured route_retry payload from a route card with missing legs', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const artifact = routeArtifact()
+    Object.assign(artifact.data.routes[0], {
+      complete: false,
+      missing: ['北京-上海-2026-12-25'],
+      legs: [{
+        origin: '北京',
+        dest: '上海',
+        date: '2026-12-25',
+        mode: 'flight',
+        status: 'empty',
+        price_cny: null,
+      }],
+    })
+    const detail = conversationDetail({}, artifact)
+    const fetchMock = baseFetch(chatBodies, detail, () => sseResponse([
+      { event: 'session', data: { session_id: 'c-route' } },
+      {
+        event: 'text_delta',
+        data: { agent: 'host', delta: '已重试缺失航段，路线参考价已更新。' },
+      },
+      { event: 'done', data: { reason: 'completed' } },
+    ]))
+
+    const target = await mountApp(fetchMock)
+    target.querySelector<HTMLButtonElement>('aside.artifact-panel .route-retry')!.click()
+    await flush()
+
+    expect(chatBodies).toEqual([{
+      session_id: 'c-route',
+      route_retry: { artifact_id: 'card-route' },
+    }])
+    expect(target.textContent).toContain('重试缺失航段')
+    expect(target.textContent).toContain('路线参考价已更新')
+  })
+
+  it('sends route_retry from a final itinerary with a missing flight', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const finalArtifact = {
+      id: 'final-card',
+      renderer: 'itinerary',
+      title: '北京→上海 · 最终版',
+      provenance: {
+        plugin: 'trip_planner',
+        tool: 'final_itinerary',
+        stage: 'final',
+      },
+      data: {
+        stage: 'final',
+        title: '北京→上海 · 最终版',
+        days: [{
+          city: '北京',
+          date: '2026-12-25',
+          theme: '出发',
+          items: [{ name: '故宫', type: 'poi' }],
+        }],
+        flights: [{
+          airline: '待补航段',
+          price_cny: null,
+          status: 'empty',
+          origin: '北京',
+          dest: '上海',
+        }],
+        hotels: [],
+      },
+    }
+    const detail = conversationDetail({}, finalArtifact)
+    const fetchMock = baseFetch(chatBodies, detail, () => sseResponse([
+      { event: 'session', data: { session_id: 'c-route' } },
+      {
+        event: 'text_delta',
+        data: { agent: 'host', delta: '最终行程已重新生成。' },
+      },
+      { event: 'done', data: { reason: 'completed' } },
+    ]))
+
+    const target = await mountApp(fetchMock)
+    const retry = target.querySelector<HTMLButtonElement>('.trip-detail-panel .route-retry')
+    expect(retry?.textContent?.trim()).toBe('重试缺失航段')
+    retry!.click()
+    await flush()
+
+    expect(chatBodies).toEqual([{
+      session_id: 'c-route',
+      route_retry: { artifact_id: 'final-card' },
+    }])
+    expect(target.textContent).toContain('最终行程已重新生成')
+  })
+
   it('sends route_choice payloads with matching local user text from the card', async () => {
     const chatBodies: Array<Record<string, unknown>> = []
     const fetchMock = baseFetch(chatBodies, conversationDetail(), () => sseResponse([
@@ -186,6 +321,271 @@ describe('route card actions in App', () => {
     expect(target.textContent).toContain('已按你选择的路线生成逐日行程。')
   })
 
+  it('shows route selection pending immediately, blocks repeat clicks, and opens the generated attraction draft', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    let resolveChat!: (response: Response) => void
+    const fetchMock = baseFetch(
+      chatBodies,
+      conversationDetail(),
+      () => new Promise<Response>((resolve) => { resolveChat = resolve }),
+    )
+    const target = await mountApp(fetchMock)
+    const choose = target.querySelector<HTMLButtonElement>('aside.artifact-panel .choose-route')!
+
+    choose.click()
+    await nextTick()
+    await Promise.resolve()
+
+    expect(chatBodies).toHaveLength(1)
+    expect(choose.disabled).toBe(true)
+    expect(choose.textContent?.trim()).toBe('已选择 · 正在生成景点分配…')
+    expect(target.querySelector('.route-item.selected .selected-status')?.textContent?.trim())
+      .toBe('正在生成景点分配')
+    choose.click()
+    await flush()
+    expect(chatBodies).toHaveLength(1)
+
+    resolveChat(sseResponse([
+      { event: 'session', data: { session_id: 'c-route', turn_index: 2 } },
+      {
+        event: 'artifact',
+        data: {
+          id: 'attraction-draft',
+          renderer: 'itinerary',
+          title: '成都→北京→上海 · 景点分配',
+          data: {
+            title: '成都→北京→上海',
+            days: [{
+              date: '2026-12-23',
+              city: '北京',
+              items: [{ type: 'poi', name: '故宫' }],
+            }],
+          },
+          provenance: {
+            stage: 'attraction',
+            route_artifact_id: 'card-route',
+            route_index: 0,
+          },
+        },
+      },
+      { event: 'text_delta', data: { agent: 'main', delta: '景点分配已生成。' } },
+      { event: 'done', data: { reason: 'completed' } },
+    ]))
+    await flush()
+
+    expect(target.querySelector('.trip-detail-panel')?.textContent).toContain('景点分配')
+    expect(target.querySelector('aside.artifact-panel .route-compare')).toBeNull()
+    expect(target.textContent).toContain('景点分配已生成。')
+  })
+
+  it('clears a failed route selection so the route card can be used again', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const fetchMock = baseFetch(
+      chatBodies,
+      conversationDetail(),
+      () => Promise.resolve({
+        ok: false,
+        status: 422,
+        json: async () => ({
+          error: { code: 'route_choice_invalid', message: '路线方案已不可用，请重试' },
+        }),
+      } as Response),
+    )
+    const target = await mountApp(fetchMock)
+    const choose = target.querySelector<HTMLButtonElement>('aside.artifact-panel .choose-route')!
+
+    choose.click()
+    await flush()
+    await flush()
+
+    expect(chatBodies).toHaveLength(1)
+    const recovered = target.querySelector<HTMLButtonElement>('aside.artifact-panel .choose-route')!
+    expect(recovered.disabled).toBe(false)
+    expect(recovered.textContent?.trim()).toBe('用这个方案做行程')
+    expect(target.querySelector('.route-item.selected')).toBeNull()
+    expect(target.querySelector('.notice-line.error')?.textContent)
+      .toContain('路线方案已不可用，请重试')
+  })
+
+  it('recovers from an SSE route-selection error without leaving a pending state', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const fetchMock = baseFetch(
+      chatBodies,
+      conversationDetail(),
+      () => sseResponse([
+        { event: 'session', data: { session_id: 'c-route', turn_index: 2 } },
+        {
+          event: 'error',
+          data: { code: 'route_choice_failed', message: '生成景点分配失败，请稍后重试' },
+        },
+      ]),
+    )
+    const target = await mountApp(fetchMock)
+    target.querySelector<HTMLButtonElement>('aside.artifact-panel .choose-route')!.click()
+    await flush()
+    await flush()
+
+    expect(chatBodies).toHaveLength(1)
+    const recovered = target.querySelector<HTMLButtonElement>('aside.artifact-panel .choose-route')!
+    expect(recovered.disabled).toBe(false)
+    expect(recovered.textContent?.trim()).toBe('用这个方案做行程')
+    expect(target.textContent).toContain('生成景点分配失败，请稍后重试')
+  })
+
+  it('restores a read-only route selection from historical feed artifacts', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const detail = conversationDetail()
+    detail.messages = [
+      detail.messages[0],
+      {
+        id: 2,
+        role: 'tool',
+        text: '',
+        summary: '',
+        turn_index: 2,
+        seq: 1,
+        tool_steps: [{
+          call_id: 'attraction-call',
+          tool: 'delegate_attraction_planner',
+          display_name: '景点分配',
+          status: 'OK',
+          summary: '',
+          artifact: {
+            id: 'attraction-draft',
+            renderer: 'itinerary',
+            title: '景点分配',
+            data: { title: '景点分配', days: [] },
+            provenance: {
+              stage: 'attraction',
+              route_artifact_id: 'card-route',
+              route_index: 0,
+            },
+          },
+        }],
+      },
+      detail.messages[1],
+    ]
+    const fetchMock = baseFetch(
+      chatBodies,
+      detail,
+      () => sseResponse([{ event: 'done', data: { reason: 'completed' } }]),
+    )
+    const target = await mountApp(fetchMock)
+
+    expect(target.querySelector('aside.artifact-panel .route-compare')).toBeTruthy()
+    expect(target.querySelector('.route-item.selected')).toBeTruthy()
+    expect(target.querySelector('.selected-status')?.textContent?.trim()).toBe('已选择')
+    const choose = target.querySelector<HTMLButtonElement>('aside.artifact-panel .choose-route')!
+    expect(choose.disabled).toBe(true)
+    expect(choose.textContent?.trim()).toBe('已选择')
+    choose.click()
+    await flush()
+    expect(chatBodies).toHaveLength(0)
+  })
+
+  it('sends hotel_split with the matching local user message and keeps the updated card open', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const original = hotelArtifact()
+    const splitStays = [
+      {
+        ...original.data.stays[0],
+        checkout: '2026-12-25',
+        nights: 2,
+        stayKey: '广州|2026-12-23|2026-12-25',
+        anchor: '广州塔',
+      },
+      {
+        ...original.data.stays[0],
+        checkin: '2026-12-25',
+        nights: 2,
+        stayKey: '广州|2026-12-25|2026-12-27',
+        anchor: '越秀公园',
+      },
+    ]
+    const updated = hotelArtifact(splitStays)
+    const fetchMock = baseFetch(chatBodies, conversationDetail({}, original), () => sseResponse([
+      { event: 'session', data: { session_id: 'c-route', turn_index: 2 } },
+      { event: 'artifact', data: updated },
+      { event: 'text_delta', data: { agent: 'host', delta: '已拆分住宿段并更新酒店推荐。' } },
+      { event: 'done', data: { reason: 'completed' } },
+    ]))
+    const target = await mountApp(fetchMock)
+
+    target.querySelector<HTMLButtonElement>('aside.artifact-panel .split-stay')!.click()
+    await flush()
+    const select = target.querySelector<HTMLSelectElement>('aside.artifact-panel .split-date')!
+    expect([...select.options].map((option) => option.value))
+      .toEqual(['2026-12-24', '2026-12-25', '2026-12-26'])
+    select.value = '2026-12-25'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    await flush()
+    target.querySelector<HTMLButtonElement>('aside.artifact-panel .split-confirm')!.click()
+    await flush()
+    await flush()
+
+    expect(chatBodies).toEqual([{
+      session_id: 'c-route',
+      hotel_split: {
+        artifact_id: 'hotel-options-card',
+        stay_key: '广州|2026-12-23|2026-12-27',
+        split_date: '2026-12-25',
+      },
+    }])
+    expect(target.textContent).toContain('拆分住宿并更新酒店推荐')
+    expect(target.textContent).toContain('已拆分住宿段并更新酒店推荐')
+    const panel = target.querySelector('aside.artifact-panel')!
+    expect(panel.textContent).toContain('广州')
+    expect(panel.querySelectorAll('.stay-group')).toHaveLength(2)
+    expect(panel.textContent).toContain('2026-12-23 至 2026-12-25 · 2 晚')
+    expect(panel.textContent).toContain('靠近 越秀公园')
+    expect(panel.querySelector('.split-editor')).toBeNull()
+  })
+
+  it('sends hotel_merge from a contiguous same-city segment and refreshes the same panel card', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const base = hotelArtifact().data.stays[0]
+    const artifact = hotelArtifact([
+      {
+        ...base,
+        checkout: '2026-12-25',
+        nights: 2,
+        stayKey: '广州|2026-12-23|2026-12-25',
+      },
+      {
+        ...base,
+        checkin: '2026-12-25',
+        nights: 2,
+        stayKey: '广州|2026-12-25|2026-12-27',
+      },
+    ])
+    const merged = hotelArtifact()
+    const fetchMock = baseFetch(chatBodies, conversationDetail({}, artifact), () => sseResponse([
+      { event: 'session', data: { session_id: 'c-route', turn_index: 2 } },
+      { event: 'artifact', data: merged },
+      { event: 'text_delta', data: { agent: 'host', delta: '已合并住宿段并更新酒店推荐。' } },
+      { event: 'done', data: { reason: 'completed' } },
+    ]))
+    const target = await mountApp(fetchMock)
+
+    const merge = target.querySelectorAll<HTMLButtonElement>('aside.artifact-panel .merge-stay')[1]
+    merge.click()
+    await flush()
+    await flush()
+
+    expect(chatBodies).toEqual([{
+      session_id: 'c-route',
+      hotel_merge: {
+        artifact_id: 'hotel-options-card',
+        stay_key: '广州|2026-12-25|2026-12-27',
+      },
+    }])
+    expect(target.textContent).toContain('合并住宿段并更新酒店推荐')
+    expect(target.textContent).toContain('已合并住宿段并更新酒店推荐')
+    const panel = target.querySelector('aside.artifact-panel')!
+    expect(panel.querySelectorAll('.stay-group')).toHaveLength(1)
+    expect(panel.textContent).toContain('2026-12-23 至 2026-12-27 · 4 晚')
+  })
+
   it('confirms travelers and room type in a modal and sends the modal answer', async () => {
     const chatBodies: Array<Record<string, unknown>> = []
     const detail = conversationDetail({
@@ -203,7 +603,7 @@ describe('route card actions in App', () => {
       { event: 'session', data: { session_id: 'c-route' } },
       {
         event: 'text_delta',
-        data: { agent: 'host', delta: '已按 2 人双床房查询路线。' },
+        data: { agent: 'host', delta: '已按 2 人双床房继续查询酒店。' },
       },
       { event: 'done', data: { reason: 'completed' } },
     ]))
@@ -233,7 +633,7 @@ describe('route card actions in App', () => {
     })
     expect(document.querySelector('.party-modal')).toBeNull()
     expect(target.textContent).toContain('同行 2 人 · 1 间双床房')
-    expect(target.textContent).toContain('已按 2 人双床房查询路线。')
+    expect(target.textContent).toContain('已按 2 人双床房继续查询酒店。')
   })
 
   it('dismisses the party modal without sending a chat turn', async () => {

@@ -101,42 +101,69 @@ def _field(value: Any, name: str, default: Any = None) -> Any:
     return getattr(value, name, default)
 
 
+def _anchor_keyword_for_day(day: Any) -> str:
+    items = _field(day, "items") or []
+    for item in items:
+        if str(_field(item, "type", "") or "").strip().lower() != "poi":
+            continue
+        name = str(_field(item, "name", "") or "").strip()
+        if name:
+            return name[:40]
+    for item in items:
+        item_type = str(_field(item, "type", "") or "").strip().lower()
+        if item_type in {"transport", "meal", "stay"}:
+            continue
+        name = str(_field(item, "name", "") or "").strip()
+        if name:
+            return name[:40]
+    return ""
+
+
+def _itinerary_days(itinerary: Any) -> list[Any]:
+    if isinstance(itinerary, Mapping) and isinstance(itinerary.get("days"), list):
+        return list(itinerary.get("days") or [])
+    return list(getattr(itinerary, "days", None) or [])
+
+
 def itinerary_anchor_keywords(itinerary: Any) -> dict[str, str]:
     """Pick one deterministic landmark keyword per city from the itinerary.
 
     Prefers the first poi item's name on the city's first day; falls back to
     the first non-transport/meal/stay item when no poi exists.
     """
-    if isinstance(itinerary, Mapping) and isinstance(itinerary.get("days"), list):
-        days = itinerary.get("days") or []
-    else:
-        days = getattr(itinerary, "days", None) or []
     anchors: dict[str, str] = {}
-    for day in days:
+    for day in _itinerary_days(itinerary):
         city = _normalize_city(_field(day, "city"))
         if not city or city in anchors:
             continue
-        items = _field(day, "items") or []
-        keyword = ""
-        for item in items:
-            if str(_field(item, "type", "") or "").strip().lower() != "poi":
-                continue
-            name = str(_field(item, "name", "") or "").strip()
-            if name:
-                keyword = name
-                break
-        if not keyword:
-            for item in items:
-                item_type = str(_field(item, "type", "") or "").strip().lower()
-                if item_type in {"transport", "meal", "stay"}:
-                    continue
-                name = str(_field(item, "name", "") or "").strip()
-                if name:
-                    keyword = name
-                    break
+        keyword = _anchor_keyword_for_day(day)
         if keyword:
-            anchors[city] = keyword[:40]
+            anchors[city] = keyword
     return anchors
+
+
+def itinerary_anchor_keyword_for_stay(
+    itinerary: Any,
+    city: str,
+    checkin: str,
+    checkout: str,
+) -> str:
+    """Pick the first usable landmark within one stay's half-open dates."""
+    normalized_city = _normalize_city(city)
+    start = _parse_date(checkin)
+    end = _parse_date(checkout)
+    if not normalized_city or start is None or end is None or start >= end:
+        return ""
+    for day in _itinerary_days(itinerary):
+        if _normalize_city(_field(day, "city")) != normalized_city:
+            continue
+        day_date = _parse_date(_field(day, "date"))
+        if day_date is None or not (start <= day_date < end):
+            continue
+        keyword = _anchor_keyword_for_day(day)
+        if keyword:
+            return keyword
+    return ""
 
 
 def itinerary_hotel_stays(

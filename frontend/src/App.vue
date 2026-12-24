@@ -57,10 +57,12 @@ import {
   type ChatItem,
   type ConversationDetail,
   type ConversationSummary,
+  type RouteSelection,
 } from './types/chat'
 import { artifactMapPoints } from './utils/map'
 import { conversationFlights, conversationHotels } from './utils/mapRoute'
 import { buildNeedInputAnswer } from './utils/needInputAnswer'
+import { deriveRouteSelection } from './utils/routeSelection'
 
 type View = 'home' | 'conversation' | 'preferences' | 'trips'
 type DetailTab = 'itinerary' | 'map' | 'flights' | 'hotels'
@@ -77,6 +79,7 @@ interface StreamOptions {
   localUser?: string
   lock?: { artifact_id: string; item_index: number }
   kind?: RunKind
+  onRequestSettled?: () => void
 }
 
 const initialTheme = (): 'light' | 'dark' => {
@@ -132,6 +135,7 @@ const initialSidebarCollapsed = (): boolean => {
 }
 const sidebarCollapsed = ref(initialSidebarCollapsed())
 const detailArtifact = ref<Artifact | null>(null)
+const routePending = ref<RouteSelection | null>(null)
 const detailExpanded = ref(false)
 const mapArtifact = ref<Artifact | null>(null)
 const detailTab = ref<DetailTab>('itinerary')
@@ -217,6 +221,12 @@ function latestArtifact(state = chatState.value): Artifact | null {
   return hotelFallback
 }
 const previewArtifact = computed(() => latestArtifact(chatState.value))
+const detailRouteSelection = computed<RouteSelection | null>(() => {
+  const artifact = detailArtifact.value
+  if (!artifact || artifact.renderer !== 'route-compare') return null
+  if (routePending.value?.artifact_id === artifact.id) return routePending.value
+  return deriveRouteSelection(chatState.value.feed, artifact)
+})
 
 function reopenPreview() {
   const artifact = latestArtifact(chatState.value)
@@ -480,6 +490,12 @@ async function runStream(
     currentId.value || chatState.value.sessionId || sessionId,
   )
   let completed = false
+  let requestSettled = false
+  const settleRequest = () => {
+    if (requestSettled) return
+    requestSettled = true
+    options.onRequestSettled?.()
+  }
   try {
     const body: Record<string, unknown> = { ...action }
     if (sessionId) body.session_id = sessionId
@@ -491,6 +507,7 @@ async function runStream(
       signal: entry.controller.signal,
     })
     if (!response.ok) {
+      settleRequest()
       const payload = await response.json().catch(() => ({}))
       const error = new ApiError(response.status, payload)
       if (error.code === 'task_already_suspended') {
@@ -546,6 +563,7 @@ async function runStream(
         setChatState(reduceChatEvent(chatState.value, message.event, data, { resume: resumeRun }))
       }
     })
+    settleRequest()
     completed = true
     if (options.lock) locked.value = { ...locked.value, [options.lock.artifact_id]: options.lock.item_index }
     if (streamError) {
@@ -562,6 +580,7 @@ async function runStream(
     }
     return result
   } catch (exc) {
+    settleRequest()
     if (exc instanceof DOMException && exc.name === 'AbortError') {
       if (entry.abortReason === 'dispose') return 'stopped'
       if (entry.abortReason === 'interrupt') {
@@ -582,6 +601,7 @@ async function runStream(
     }
     return 'error'
   } finally {
+    settleRequest()
     if (entry.abortReason !== 'dispose') {
       if (chatState.value.sessionId) {
         currentId.value = chatState.value.sessionId
@@ -788,18 +808,42 @@ async function chooseRoute(value: {
   order: string[]
 }) {
   const sessionId = currentId.value || chatState.value.sessionId
-  if (!sessionId || chatState.value.busy) return
+  if (!sessionId || chatState.value.busy || routePending.value) return
   const order = Array.isArray(value.order) ? value.order.filter(Boolean) : []
   const localUser = `选择方案：${order.join('→')}，生成景点分配`
-  await settleRun(await executeTurn(
-    {
-      route_choice: {
-        artifact_id: value.artifact_id,
-        route_index: value.route_index,
+  const pending: RouteSelection = {
+    artifact_id: value.artifact_id,
+    route_index: value.route_index,
+    order: [...order],
+    pending: true,
+  }
+  const clearPending = () => {
+    const current = routePending.value
+    if (
+      current?.artifact_id === pending.artifact_id
+      && current.route_index === pending.route_index
+      && current.pending
+    ) {
+      routePending.value = null
+    }
+  }
+  routePending.value = pending
+  try {
+    await settleRun(await executeTurn(
+      {
+        route_choice: {
+          artifact_id: value.artifact_id,
+          route_index: value.route_index,
+        },
       },
-    },
-    { localUser },
-  ))
+      {
+        localUser,
+        onRequestSettled: clearPending,
+      },
+    ))
+  } finally {
+    clearPending()
+  }
 }
 
 async function confirmAttraction(artifactId: string) {
@@ -808,6 +852,17 @@ async function confirmAttraction(artifactId: string) {
   const localUser = '确认景点分配，推荐酒店'
   await settleRun(await executeTurn(
     { attraction_confirm: { artifact_id: artifactId } },
+    { localUser },
+  ))
+}
+
+async function retryRoute(value: string | { artifact_id: string }) {
+  const artifactId = typeof value === 'string' ? value : value?.artifact_id
+  const sessionId = currentId.value || chatState.value.sessionId
+  if (!sessionId || !artifactId || chatState.value.busy) return
+  const localUser = '重试缺失航段'
+  await settleRun(await executeTurn(
+    { route_retry: { artifact_id: artifactId } },
     { localUser },
   ))
 }
@@ -824,6 +879,44 @@ async function chooseHotels(value: {
       hotel_choice: {
         artifact_id: value.artifact_id,
         selections: value.selections,
+      },
+    },
+    { localUser },
+  ))
+}
+
+async function splitHotelStay(value: {
+  artifact_id: string
+  stay_key: string
+  split_date: string
+}) {
+  const sessionId = currentId.value || chatState.value.sessionId
+  if (!sessionId || chatState.value.busy) return
+  const localUser = '拆分住宿并更新酒店推荐'
+  await settleRun(await executeTurn(
+    {
+      hotel_split: {
+        artifact_id: value.artifact_id,
+        stay_key: value.stay_key,
+        split_date: value.split_date,
+      },
+    },
+    { localUser },
+  ))
+}
+
+async function mergeHotelStay(value: {
+  artifact_id: string
+  stay_key: string
+}) {
+  const sessionId = currentId.value || chatState.value.sessionId
+  if (!sessionId || chatState.value.busy) return
+  const localUser = '合并住宿段并更新酒店推荐'
+  await settleRun(await executeTurn(
+    {
+      hotel_merge: {
+        artifact_id: value.artifact_id,
+        stay_key: value.stay_key,
       },
     },
     { localUser },
@@ -1172,19 +1265,25 @@ onUnmounted(() => {
           @toggle-expand="detailExpanded = !detailExpanded"
           @close="closeDetailPanel"
           @confirm-attraction="confirmAttraction"
+          @route-retry="retryRoute"
           @notify="showToast"
         />
         <ArtifactPanel
           v-else-if="detailArtifact && !mapArtifact"
           :artifact="detailArtifact"
           :locked-index="locked[detailArtifact.id]"
+          :route-selection="detailRouteSelection"
+          :busy="chatState.busy"
           :expanded="detailExpanded"
           @toggle-expand="detailExpanded = !detailExpanded"
           @close="closeDetailPanel"
           @lock="lockArtifact"
           @party="editRouteParty"
           @route-choice="chooseRoute"
+          @route-retry="retryRoute"
           @hotel-choice="chooseHotels"
+          @hotel-split="splitHotelStay"
+          @hotel-merge="mergeHotelStay"
           @map="openArtifactMap"
           @refresh="refreshArtifact"
         />

@@ -344,6 +344,78 @@ describe('conversationHotels', () => {
     expect(rows[2].summary).toBeUndefined()
     expect(rows[2].tags).toBeUndefined()
   })
+
+  it('keeps same-city segments with the same hotel separate and appends rows that miss route focus', () => {
+    const routeCard = artifact('route-card', 'route-compare', {
+      routes: [{
+        order: ['广州', '北京'],
+        stays: [{
+          city: '广州',
+          checkin: '2026-12-23',
+          checkout: '2026-12-27',
+          hotels: [],
+        }],
+      }],
+    })
+    const itinerary = artifact('draft', 'itinerary', {
+      days: [
+        { city: '广州', date: '2026-12-23' },
+        { city: '北京', date: '2026-12-27' },
+      ],
+    })
+    const hotelCard = artifact('hotels', 'hotel-list', {
+      hotels: [
+        {
+          name: '珠江酒店',
+          link: 'https://example.test/same',
+          city: '广州',
+          checkin: '2026-12-23',
+          checkout: '2026-12-25',
+          stayKey: '广州|2026-12-23|2026-12-25',
+          anchor: '广州塔',
+        },
+        {
+          name: '珠江酒店',
+          link: 'https://example.test/same',
+          city: '广州',
+          checkin: '2026-12-25',
+          checkout: '2026-12-27',
+          stayKey: '广州|2026-12-25|2026-12-27',
+          anchor: '越秀公园',
+        },
+        {
+          name: '北京酒店',
+          link: 'https://example.test/bj',
+          city: '北京',
+          checkin: '2026-12-27',
+          checkout: '2026-12-29',
+          stayKey: '北京|2026-12-27|2026-12-29',
+          anchor: '故宫',
+        },
+      ],
+    })
+    const feed: ChatItem[] = [
+      { id: 'route', kind: 'artifact', artifact: routeCard },
+      { id: 'draft', kind: 'artifact', artifact: itinerary },
+      { id: 'hotels', kind: 'artifact', artifact: hotelCard },
+    ]
+
+    const rows = conversationHotels(feed)
+    expect(rows.map((hotel) => [
+      hotel.name, hotel.city, hotel.checkin, hotel.checkout, hotel.anchor,
+    ])).toEqual([
+      ['珠江酒店', '广州', '2026-12-23', '2026-12-25', '广州塔'],
+      ['珠江酒店', '广州', '2026-12-25', '2026-12-27', '越秀公园'],
+      ['北京酒店', '北京', '2026-12-27', '2026-12-29', '故宫'],
+    ])
+    expect(groupHotelRows(rows).map((group) => [
+      group.city, group.checkin, group.checkout, group.anchor, group.hotels.length,
+    ])).toEqual([
+      ['广州', '2026-12-23', '2026-12-25', '广州塔', 1],
+      ['广州', '2026-12-25', '2026-12-27', '越秀公园', 1],
+      ['北京', '2026-12-27', '2026-12-29', '故宫', 1],
+    ])
+  })
 })
 
 describe('itemTypeLabel', () => {
@@ -448,7 +520,7 @@ describe('conversationHotelGroups', () => {
     return { id, renderer, title: id, data, provenance: { plugin: 'demo' } }
   }
 
-  it('keeps selected route stays, normalizes city names, and groups hotels by city and stay dates', () => {
+  it('orders selected route stays, normalizes city names, and appends unmatched hotels by stay dates', () => {
     const routeCard = artifact('route-card', 'route-compare', {
       request: { origin: '成都', destinations: ['北京', '上海'], start_date: '2026-12-23', days_total: 5 },
       routes: [
@@ -500,12 +572,13 @@ describe('conversationHotelGroups', () => {
 
     const rows = conversationHotels(feed)
     expect(rows.map((hotel) => hotel.name)).toEqual([
-      '上海酒店 1', '上海酒店 2', '北京酒店 1',
+      '上海酒店 1', '上海酒店 2', '北京酒店 1', '北京旧酒店',
     ])
     const groups = groupHotelRows(rows)
     expect(groups.map((group) => [group.city, group.checkin, group.checkout, group.hotels.length])).toEqual([
       ['上海', '2026-12-23', '2026-12-25', 2],
       ['北京', '2026-12-25', '2026-12-28', 1],
+      ['北京', '2026-12-23', '2026-12-26', 1],
     ])
   })
 

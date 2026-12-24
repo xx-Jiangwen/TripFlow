@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { ChevronDown, ExternalLink, PanelRightOpen, RefreshCw } from '@lucide/vue'
-import type { Artifact } from '../../types/chat'
+import type { Artifact, RouteSelection } from '../../types/chat'
 import { cardKindForRenderer } from '../../types/chat'
 import {
   tianyiFlightRows,
@@ -19,19 +19,27 @@ import MarkdownCard from './MarkdownCard.vue'
 import PoiListCard from './PoiListCard.vue'
 import RouteCompareCard from './RouteCompareCard.vue'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   artifact: Artifact
   lockedIndex?: number
   hideHeader?: boolean
-}>()
+  routeSelection?: RouteSelection | null
+  busy?: boolean
+}>(), {
+  routeSelection: null,
+  busy: false,
+})
 const emit = defineEmits<{
   lock: [{ artifact_id: string; item_index: number }]
   party: [{ artifact_id: string; travelers: number; room_type: string }]
   'route-choice': [{ artifact_id: string; route_index: number; order: string[] }]
+  'route-retry': [{ artifact_id: string }]
   'hotel-choice': [payload: {
     artifact_id: string
     selections: Array<{ stay_key: string; hotel_index: number }>
   }]
+  'hotel-split': [{ artifact_id: string; stay_key: string; split_date: string }]
+  'hotel-merge': [{ artifact_id: string; stay_key: string }]
   map: [artifact: Artifact]
   open: [artifact: Artifact]
   refresh: [artifact: Artifact]
@@ -62,6 +70,17 @@ const source = computed(() => {
   return names[plugin] || plugin
 })
 const demo = computed(() => Boolean(props.artifact.provenance?.demo))
+const canRetryFinal = computed(() => {
+  if (props.artifact.provenance?.stage !== 'final') return false
+  const flights = props.artifact.data?.flights
+  return Array.isArray(flights) && flights.some((flight) => {
+    if (!flight || typeof flight !== 'object') return false
+    const row = flight as Record<string, unknown>
+    const status = String(row.status || '').toLowerCase()
+    if (status && status !== 'ok') return true
+    return !(typeof row.price_cny === 'number' && Number.isFinite(row.price_cny) && row.price_cny > 0)
+  })
+})
 const cached = computed(() => Boolean(props.artifact.provenance?.cached))
 const cacheAge = computed(() => {
   const fetched = props.artifact.provenance?.fetched_at
@@ -128,12 +147,18 @@ function temperatureRange(day: TianyiWeatherForecast): string {
       <RouteCompareCard
         v-if="kind === 'route'"
         :data="artifact.data || {}"
+        :route-selection="routeSelection?.artifact_id === artifact.id ? routeSelection : null"
+        :busy="busy"
         @choose-route="(value) => emit('route-choice', { artifact_id: artifact.id, ...value })"
+        @retry-route="emit('route-retry', { artifact_id: artifact.id })"
       />
       <HotelOptionsCard
         v-else-if="kind === 'hotel' && artifact.provenance?.stage === 'hotel_options'"
         :artifact="artifact"
+        :busy="busy"
         @hotel-choice="(payload) => emit('hotel-choice', payload)"
+        @hotel-split="emit('hotel-split', $event)"
+        @hotel-merge="emit('hotel-merge', $event)"
       />
       <FlightListCard
         v-else-if="kind === 'flight' || tianyiFlights.length"
@@ -193,7 +218,9 @@ function temperatureRange(day: TianyiWeatherForecast): string {
       <ItineraryCard
         v-else-if="kind === 'itinerary'"
         :data="artifact.data || {}"
+        :retry-available="canRetryFinal"
         @map="emit('map', artifact)"
+        @retry-route="emit('route-retry', { artifact_id: artifact.id })"
       />
       <MarkdownCard v-else-if="markdown" :markdown="markdown" />
       <pre v-else class="artifact-json">{{ structuredFallback }}</pre>

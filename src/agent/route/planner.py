@@ -451,6 +451,7 @@ class RoutePlannerMixin:
                     "travelers", "room_type", "party_confirmed",
                     "leg_overrides", "pending", "pending_leg", "pending_legs",
                     "pending_hotel_keys", "asked_legs", "many_legs_asked",
+                    "pending_attraction_artifact_id", "pending_hotel_constraints",
                     "hotel_question_asked", "suppress_missing_questions",
                     "date_error", "destination_error",
                 ):
@@ -491,15 +492,15 @@ class RoutePlannerMixin:
             )
             return False
 
+        if not run.draft.party_confirmed:
+            run.draft = RouteDraft.model_validate({
+                **run.draft.model_dump(mode="json"),
+                "travelers": 1,
+                "room_type": "大床房",
+            })
         question = next_question(run.draft, run.today)
         if question is not None and question.kind == "days_per_city":
             question = await self._route_split_question(run.draft, question, run.context)
-        if question is None and not run.draft.party_confirmed:
-            question = with_route_feedback(Question(
-                kind="party",
-                question="确认同行人数和房型",
-                input_type="party",
-            ), run.draft)
         if question is None:
             run.draft.pending = None
             run.draft.pending_leg = None
@@ -649,6 +650,7 @@ class RoutePlannerMixin:
             "travelers": draft.travelers,
             "rooms": math.ceil(draft.travelers / 2),
             "room_type": draft.room_type,
+            "party_confirmed": draft.party_confirmed,
         }
         run.artifact = Artifact(
             id=new_artifact_id(),

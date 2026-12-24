@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import uuid
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -18,6 +19,8 @@ from ..route_itinerary import (
     itinerary_hotel_stays,
     resolve_plan,
 )
+
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 class PartyEditAction(BaseModel):
@@ -53,6 +56,24 @@ class HotelChoiceAction(BaseModel):
     artifact_id: str = Field(min_length=1, max_length=128)
     selections: list[HotelSelection] = Field(default_factory=list, max_length=16)
 
+
+class HotelSplitAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    artifact_id: str = Field(min_length=1, max_length=128)
+    stay_key: str = Field(min_length=1, max_length=200)
+    split_date: str = Field(min_length=1, max_length=32)
+
+
+class HotelMergeAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    artifact_id: str = Field(min_length=1, max_length=128)
+    stay_key: str = Field(min_length=1, max_length=200)
+
+
+class RouteRetryAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    artifact_id: str = Field(min_length=1, max_length=128)
+
 class ArtifactRendererMismatch(TripError):
     code = "artifact_renderer_mismatch"
     http_status = 409
@@ -71,6 +92,21 @@ class AttractionConfirmInvalid(TripError):
 
 class HotelChoiceInvalid(TripError):
     code = "hotel_choice_invalid"
+    http_status = 422
+
+
+class HotelSplitInvalid(TripError):
+    code = "hotel_split_invalid"
+    http_status = 422
+
+
+class HotelMergeInvalid(TripError):
+    code = "hotel_merge_invalid"
+    http_status = 422
+
+
+class RouteRetryInvalid(TripError):
+    code = "route_retry_invalid"
     http_status = 422
 
 def _agent_today() -> date:
@@ -190,6 +226,7 @@ def _prepare_route_choice(
         "days_per_city": {city: days_by_city[city] for city in order},
         "preferences": preferences.strip() if isinstance(preferences, str) and preferences.strip() else None,
         "travelers": travelers,
+        "party_confirmed": request.get("party_confirmed") is True,
         "return_to_origin": raw_return,
     }
     plan, errors = resolve_plan(constraints, None, today)
@@ -220,6 +257,7 @@ def _prepare_route_choice(
         "message": message,
         "call": call,
         "room_type": room_type,
+        "party_confirmed": request.get("party_confirmed") is True,
     }
 
 def _clean_city(value: Any) -> str:
@@ -229,6 +267,308 @@ def _clean_city(value: Any) -> str:
     if city.endswith("市"):
         city = city[:-1].strip()
     return city
+
+
+def _parse_iso_date(value: Any) -> date | None:
+    if not isinstance(value, str) or not _ISO_DATE.fullmatch(value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _validated_hotel_stays(
+    data: Any,
+    error_type: type[TripError],
+) -> list[dict[str, Any]]:
+    if not isinstance(data, dict):
+        raise error_type("酒店选择卡片数据不完整")
+    raw_stays = data.get("stays")
+    if not isinstance(raw_stays, list) or not raw_stays:
+        raise error_type("酒店选择卡片缺少住宿分组")
+
+    records: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for raw in raw_stays:
+        if not isinstance(raw, dict):
+            raise error_type("酒店选择卡片的住宿分组格式不正确")
+        raw_city = str(raw.get("city") or "").strip()
+        city = _clean_city(raw_city)
+        checkin = raw.get("checkin")
+        checkout = raw.get("checkout")
+        checkin_date = _parse_iso_date(checkin)
+        checkout_date = _parse_iso_date(checkout)
+        if not city or checkin_date is None or checkout_date is None:
+            raise error_type("酒店选择卡片的住宿城市或日期不合法")
+        if checkout_date <= checkin_date:
+            raise error_type("酒店选择卡片的退房日期必须晚于入住日期")
+        actual_nights = (checkout_date - checkin_date).days
+        raw_nights = raw.get("nights")
+        if raw_nights is None:
+            nights = actual_nights
+        elif type(raw_nights) is not int or raw_nights != actual_nights:
+            raise error_type("酒店选择卡片的住宿晚数与日期不一致")
+        else:
+            nights = raw_nights
+        key_value = raw.get("stayKey")
+        if not isinstance(key_value, str) or not key_value.strip():
+            raise error_type("酒店选择卡片的住宿段标识不完整")
+        key = key_value.strip()
+        parts = key.split("|")
+        if (
+            len(parts) != 3
+            or parts[0] not in {raw_city, city}
+            or parts[1] != checkin
+            or parts[2] != checkout
+        ):
+            raise error_type("酒店选择卡片的住宿段标识与日期不一致")
+        if key in seen_keys:
+            raise error_type("酒店选择卡片存在重复的住宿段标识")
+        seen_keys.add(key)
+        records.append({
+            "raw": copy.deepcopy(raw),
+            "city": city,
+            "checkin": checkin,
+            "checkout": checkout,
+            "checkin_date": checkin_date,
+            "checkout_date": checkout_date,
+            "nights": nights,
+            "key": key,
+        })
+
+    by_city: dict[str, list[dict[str, Any]]] = {}
+    for record in records:
+        by_city.setdefault(record["city"], []).append(record)
+    for city_records in by_city.values():
+        if len(city_records) > 4:
+            raise error_type("每个城市最多拆分 4 段住宿")
+        ordered = sorted(
+            city_records,
+            key=lambda item: (item["checkin_date"], item["checkout_date"]),
+        )
+        for previous, current in zip(ordered, ordered[1:]):
+            if previous["checkout_date"] != current["checkin_date"]:
+                raise error_type("同城住宿段日期必须连续且不能重叠")
+    return records
+
+
+def _stay_fallback_anchors(
+    records: list[dict[str, Any]],
+    *,
+    city: str,
+    primary_keys: list[str],
+) -> list[str]:
+    ordered = [
+        *(record for key in primary_keys for record in records if record["key"] == key),
+        *(
+            record for record in records
+            if record["city"] == city and record["key"] not in primary_keys
+        ),
+    ]
+    anchors: list[str] = []
+    for record in ordered:
+        anchor = record["raw"].get("anchor")
+        if isinstance(anchor, str):
+            cleaned = anchor.strip()[:40]
+            if cleaned and cleaned not in anchors:
+                anchors.append(cleaned)
+    return anchors
+
+
+def _hotel_stay_base(
+    city: str,
+    checkin: date,
+    checkout: date,
+) -> dict[str, Any]:
+    checkin_text = checkin.isoformat()
+    checkout_text = checkout.isoformat()
+    return {
+        "city": city,
+        "checkin": checkin_text,
+        "checkout": checkout_text,
+        "nights": (checkout - checkin).days,
+        "stayKey": f"{city}|{checkin_text}|{checkout_text}",
+    }
+
+
+def _prepare_hotel_split(
+    data: Any,
+    stay_key: str,
+    split_date: str,
+) -> dict[str, Any]:
+    """Validate and deterministically split one hotel stay."""
+    records = _validated_hotel_stays(data, HotelSplitInvalid)
+    target_index = next(
+        (index for index, record in enumerate(records) if record["key"] == stay_key),
+        None,
+    )
+    if target_index is None:
+        raise HotelSplitInvalid("所选住宿段不存在")
+    target = records[target_index]
+    same_city = [record for record in records if record["city"] == target["city"]]
+    if len(same_city) >= 4:
+        raise HotelSplitInvalid("每个城市最多拆分 4 段住宿")
+    boundary = _parse_iso_date(split_date)
+    if boundary is None:
+        raise HotelSplitInvalid("拆分日期格式不正确")
+    if not (target["checkin_date"] < boundary < target["checkout_date"]):
+        raise HotelSplitInvalid(
+            "拆分日期必须在入住和退房日期之间，且前后各至少住 1 晚",
+        )
+    left = _hotel_stay_base(target["city"], target["checkin_date"], boundary)
+    right = _hotel_stay_base(target["city"], boundary, target["checkout_date"])
+    existing_keys = {record["key"] for record in records if record["key"] != stay_key}
+    if left["stayKey"] in existing_keys or right["stayKey"] in existing_keys:
+        raise HotelSplitInvalid("拆分后的住宿段标识与现有住宿段重复")
+
+    stays = [copy.deepcopy(record["raw"]) for record in records[:target_index]]
+    stays.extend([copy.deepcopy(left), copy.deepcopy(right)])
+    stays.extend(copy.deepcopy(record["raw"]) for record in records[target_index + 1:])
+    return {
+        "kind": "split",
+        "city": target["city"],
+        "stays": stays,
+        "affected_stays": [left, right],
+        "affected_keys": [left["stayKey"], right["stayKey"]],
+        "source_keys": [target["key"]],
+        "fallback_anchors": _stay_fallback_anchors(
+            records,
+            city=target["city"],
+            primary_keys=[target["key"]],
+        ),
+    }
+
+
+def _prepare_hotel_merge(data: Any, stay_key: str) -> dict[str, Any]:
+    """Validate and merge a stay with its previous or next same-city stay."""
+    records = _validated_hotel_stays(data, HotelMergeInvalid)
+    target_index = next(
+        (index for index, record in enumerate(records) if record["key"] == stay_key),
+        None,
+    )
+    if target_index is None:
+        raise HotelMergeInvalid("所选住宿段不存在")
+    target = records[target_index]
+    previous: tuple[int, dict[str, Any]] | None = None
+    for index in range(target_index - 1, -1, -1):
+        candidate = records[index]
+        if (
+            candidate["city"] == target["city"]
+            and candidate["checkout_date"] == target["checkin_date"]
+        ):
+            previous = (index, candidate)
+            break
+    following: tuple[int, dict[str, Any]] | None = None
+    if previous is None:
+        for index in range(target_index + 1, len(records)):
+            candidate = records[index]
+            if (
+                candidate["city"] == target["city"]
+                and candidate["checkin_date"] == target["checkout_date"]
+            ):
+                following = (index, candidate)
+                break
+    if previous is not None:
+        earlier_index, earlier = previous
+        partner_index, later = target_index, target
+    elif following is not None:
+        earlier_index, earlier = target_index, target
+        partner_index, later = following
+    else:
+        raise HotelMergeInvalid("该住宿段没有可合并的同城相邻住宿")
+
+    merged = _hotel_stay_base(
+        earlier["city"],
+        earlier["checkin_date"],
+        later["checkout_date"],
+    )
+    merged["nights"] = earlier["nights"] + later["nights"]
+    if (
+        merged["nights"] != (later["checkout_date"] - earlier["checkin_date"]).days
+        or any(
+            record["key"] == merged["stayKey"]
+            and record["key"] not in {earlier["key"], later["key"]}
+            for record in records
+        )
+    ):
+        raise HotelMergeInvalid("合并后的住宿段标识重复或日期不连续")
+    stays: list[dict[str, Any]] = []
+    for index, record in enumerate(records):
+        if index == earlier_index:
+            stays.append(copy.deepcopy(merged))
+        elif index == partner_index:
+            continue
+        else:
+            stays.append(copy.deepcopy(record["raw"]))
+    return {
+        "kind": "merge",
+        "city": earlier["city"],
+        "stays": stays,
+        "affected_stays": [merged],
+        "affected_keys": [merged["stayKey"]],
+        "source_keys": [earlier["key"], later["key"]],
+        "fallback_anchors": _stay_fallback_anchors(
+            records,
+            city=earlier["city"],
+            primary_keys=[earlier["key"], later["key"]],
+        ),
+    }
+
+
+def _merge_hotel_stay_results(
+    data: Any,
+    prepared: dict[str, Any],
+    query_records: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Replace only affected stay records and refresh the flattened hotel list."""
+    if not isinstance(data, dict) or not isinstance(prepared, dict):
+        raise HotelSplitInvalid("酒店选择卡片数据不完整")
+    error_type = (
+        HotelMergeInvalid
+        if prepared.get("kind") == "merge"
+        else HotelSplitInvalid
+    )
+    affected_keys = [
+        str(key) for key in (prepared.get("affected_keys") or []) if str(key)
+    ]
+    by_key = {
+        str(record.get("stayKey") or ""): copy.deepcopy(record)
+        for record in query_records
+        if isinstance(record, dict) and record.get("stayKey")
+    }
+    if any(key not in by_key for key in affected_keys):
+        raise error_type("酒店查询结果不完整，住宿方案未更新")
+
+    stays: list[dict[str, Any]] = []
+    for raw in prepared.get("stays") or []:
+        if not isinstance(raw, dict):
+            continue
+        key = str(raw.get("stayKey") or "")
+        stays.append(
+            by_key[key] if key in affected_keys else copy.deepcopy(raw),
+        )
+    out = copy.deepcopy(data)
+    out["stays"] = stays
+    out["hotels"] = [
+        copy.deepcopy(hotel)
+        for stay in stays
+        for hotel in (stay.get("hotels") or [])
+        if isinstance(hotel, dict)
+    ]
+    notes = out.get("notes")
+    if not isinstance(notes, list):
+        notes = []
+        out["notes"] = notes
+    action = "拆分" if prepared.get("kind") == "split" else "合并"
+    note = f"已按{action}后的住宿段重新推荐酒店，价格为参考价。"
+    if note not in notes:
+        notes.append(note)
+    out["generated_at"] = datetime.now(
+        ZoneInfo("Asia/Shanghai"),
+    ).isoformat(timespec="seconds")
+    return out
+
 
 def _valid_stay(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
@@ -303,6 +643,15 @@ def _prepare_attraction_confirm(artifact: dict[str, Any]) -> dict[str, Any]:
     route_index = provenance.get("route_index")
     if isinstance(route_index, int) and not isinstance(route_index, bool):
         constraints["route_index"] = route_index
+    call = _hotel_planner_call(constraints)
+    return {
+        "message": "确认景点分配，推荐酒店",
+        "call": call,
+        "constraints": constraints,
+    }
+
+def _hotel_planner_call(constraints: dict[str, Any]) -> dict[str, str]:
+    stays = list(constraints.get("stays") or [])
     city_days = "、".join(f"{stay['city']} {stay['nights']} 晚" for stay in stays)
     call = {
         "id": f"host_attraction_confirm_{uuid.uuid4().hex[:12]}",
@@ -315,11 +664,7 @@ def _prepare_attraction_confirm(artifact: dict[str, Any]) -> dict[str, Any]:
             ensure_ascii=False,
         ),
     }
-    return {
-        "message": "确认景点分配，推荐酒店",
-        "call": call,
-        "constraints": constraints,
-    }
+    return call
 
 def _selection_field(value: Any, name: str) -> Any:
     if isinstance(value, dict):
@@ -376,14 +721,14 @@ def _resolve_hotel_choice(
         key = str(_selection_field(selection, "stay_key") or "").strip()
         index = _selection_field(selection, "hotel_index")
         if not key or key not in grouped:
-            raise HotelChoiceInvalid("所选酒店对应的城市分组不存在")
+            raise HotelChoiceInvalid("所选酒店对应的住宿段不存在")
         if key in chosen:
-            raise HotelChoiceInvalid("同一个城市住宿只能选择一家酒店")
+            raise HotelChoiceInvalid("同一个住宿段只能选择一家酒店")
         if type(index) is not int or index < 0:
             raise HotelChoiceInvalid("所选酒店序号不合法")
         hotels = grouped[key]["hotels"]
         if not hotels:
-            raise HotelChoiceInvalid("该城市住宿没有可选酒店，不能指定选择")
+            raise HotelChoiceInvalid("该住宿段没有可选酒店，不能指定选择")
         if index >= len(hotels):
             raise HotelChoiceInvalid("所选酒店不在候选列表中")
         chosen[key] = index
@@ -394,7 +739,10 @@ def _resolve_hotel_choice(
         if not hotels:
             continue
         if key not in chosen:
-            raise HotelChoiceInvalid(f"请为{stay['city']}住宿选择一家酒店")
+            raise HotelChoiceInvalid(
+                f"请为{stay['city']} {stay['checkin']} 至 {stay['checkout']} "
+                "的住宿选择一家酒店",
+            )
         hotel = copy.deepcopy(hotels[chosen[key]])
         name = str(hotel.get("name") or "").strip()
         if not name:
@@ -460,3 +808,244 @@ def _route_legs_for_order(
         for leg in (chosen.get("legs") or [])
         if isinstance(leg, dict)
     ]
+
+
+def _retryable_route_legs(
+    route_data: Any,
+    route_index: int | None = None,
+    order: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return unique non-ok legs, scoped to one chosen route when provided."""
+    if not isinstance(route_data, dict):
+        return []
+    routes = [
+        route for route in (route_data.get("routes") or [])
+        if isinstance(route, dict)
+    ]
+    if route_index is None:
+        scoped = routes
+    else:
+        chosen = None
+        if 0 <= route_index < len(routes):
+            candidate = routes[route_index]
+            if not order or list(candidate.get("order") or []) == order:
+                chosen = candidate
+        if chosen is None and order:
+            chosen = next(
+                (route for route in routes if list(route.get("order") or []) == order),
+                None,
+            )
+        scoped = [chosen] if chosen is not None else []
+
+    legs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for route in scoped:
+        raw_missing = {
+            str(key) for key in (route.get("missing") or []) if str(key)
+        }
+        for raw in route.get("legs") or []:
+            if not isinstance(raw, dict):
+                continue
+            origin = _clean_city(raw.get("origin"))
+            dest = _clean_city(raw.get("dest"))
+            travel_date = str(raw.get("date") or "").strip()
+            key = str(
+                raw.get("key")
+                or f"{origin}-{dest}-{travel_date}"
+            )
+            if not origin or not dest or not travel_date or key in seen:
+                continue
+            if str(raw.get("status") or "").lower() == "ok" and key not in raw_missing:
+                continue
+            seen.add(key)
+            legs.append({
+                "key": key,
+                "origin": origin,
+                "dest": dest,
+                "date": travel_date,
+                "mode": "train" if raw.get("mode") == "train" else "flight",
+                "status": str(raw.get("status") or "missing").lower(),
+                "message": str(raw.get("message") or ""),
+            })
+        for key in sorted(raw_missing - seen):
+            travel_date = key[-10:]
+            route_key = key[:-11]
+            try:
+                origin, dest = route_key.rsplit("-", 1)
+                date.fromisoformat(travel_date)
+            except ValueError:
+                continue
+            if not origin or not dest:
+                continue
+            seen.add(key)
+            legs.append({
+                "key": key,
+                "origin": origin,
+                "dest": dest,
+                "date": travel_date,
+                "mode": "flight",
+                "status": "missing",
+                "message": "缺失航段",
+            })
+    return legs
+
+
+def _merge_route_retry_results(
+    data: Any,
+    results: dict[str, Any],
+) -> dict[str, Any]:
+    """Apply refreshed query results to a route card and rebuild its ranking."""
+    if not isinstance(data, dict):
+        raise RouteRetryInvalid("路线卡片数据不完整")
+    out = copy.deepcopy(data)
+    request = out.get("request")
+    request = request if isinstance(request, dict) else {}
+    raw_travelers = request.get("travelers")
+    travelers = (
+        raw_travelers
+        if type(raw_travelers) is int and raw_travelers > 0
+        else 1
+    )
+    routes = out.get("routes")
+    if not isinstance(routes, list):
+        raise RouteRetryInvalid("路线卡片缺少可重试的航段")
+    normalized_results: dict[str, dict[str, Any]] = {}
+    for key, raw in results.items():
+        if hasattr(raw, "model_dump"):
+            raw = raw.model_dump(mode="json")
+        if isinstance(raw, dict):
+            normalized_results[str(key)] = raw
+    touched = False
+    for route in routes:
+        if not isinstance(route, dict):
+            continue
+        legs = [leg for leg in (route.get("legs") or []) if isinstance(leg, dict)]
+        existing_keys = {
+            str(
+                leg.get("key")
+                or f"{leg.get('origin', '')}-{leg.get('dest', '')}-{leg.get('date', '')}"
+            )
+            for leg in legs
+        }
+        for key in (str(item) for item in (route.get("missing") or [])):
+            if key in existing_keys or key not in normalized_results:
+                continue
+            travel_date = key[-10:]
+            route_key = key[:-11]
+            try:
+                origin, dest = route_key.rsplit("-", 1)
+                date.fromisoformat(travel_date)
+            except ValueError:
+                continue
+            legs.append({
+                "key": key,
+                "origin": origin,
+                "dest": dest,
+                "date": travel_date,
+                "mode": "flight",
+                "status": "missing",
+                "price_cny": None,
+            })
+            existing_keys.add(key)
+        if legs:
+            route["legs"] = legs
+        route_touched = False
+        for leg in legs:
+            key = str(
+                leg.get("key")
+                or f"{leg.get('origin', '')}-{leg.get('dest', '')}-{leg.get('date', '')}"
+            )
+            result = normalized_results.get(key)
+            if result is None:
+                continue
+            route_touched = True
+            touched = True
+            status = str(result.get("status") or "error").lower()
+            if status == "ok" and result.get("price_cny") is not None:
+                leg.update({
+                    "status": "ok",
+                    "mode": "train" if leg.get("mode") == "train" else "flight",
+                    "price_cny": result.get("price_cny"),
+                    "carrier": str(result.get("carrier") or ""),
+                    "dep_time": str(result.get("dep_time") or ""),
+                    "arr_time": str(result.get("arr_time") or ""),
+                    "dep_place": str(result.get("dep_place") or ""),
+                    "arr_place": str(result.get("arr_place") or ""),
+                    "duration_min": result.get("duration_min"),
+                    "url": str(result.get("url") or ""),
+                    "source": str(result.get("source") or leg.get("source") or ""),
+                    "demo": bool(result.get("demo")),
+                    "cached": bool(result.get("cached")),
+                    "message": "",
+                })
+            else:
+                leg.update({
+                    "status": status if status != "ok" else "empty",
+                    "mode": "train" if leg.get("mode") == "train" else "missing",
+                    "price_cny": None,
+                    "source": str(result.get("source") or leg.get("source") or ""),
+                    "demo": bool(result.get("demo")),
+                    "cached": bool(result.get("cached")),
+                    "message": str(result.get("message") or "仍无可用结果"),
+                })
+        if not route_touched and not any(
+            str(leg.get("status") or "").lower() != "ok" for leg in legs
+        ):
+            continue
+        missing: list[str] = []
+        total = 0.0
+        for leg in legs:
+            key = str(
+                leg.get("key")
+                or f"{leg.get('origin', '')}-{leg.get('dest', '')}-{leg.get('date', '')}"
+            )
+            price = leg.get("price_cny")
+            if (
+                str(leg.get("status") or "").lower() == "ok"
+                and isinstance(price, (int, float))
+                and not isinstance(price, bool)
+                and price > 0
+            ):
+                total += float(price)
+            else:
+                missing.append(key)
+        partial = total * travelers
+        route["missing"] = missing
+        route["partial_cny"] = int(partial) if partial.is_integer() else partial
+        route["complete"] = bool(legs) and not missing
+        if route["complete"]:
+            route["flight_cny"] = route["partial_cny"]
+            route["hotel_cny"] = None
+            route["total_cny"] = route["partial_cny"]
+        else:
+            route["flight_cny"] = None
+            route["hotel_cny"] = None
+            route["total_cny"] = None
+    if not touched:
+        return out
+    indexed = [
+        (position, route) for position, route in enumerate(routes)
+        if isinstance(route, dict)
+    ]
+    indexed.sort(key=lambda item: (
+        not bool(item[1].get("complete")),
+        float(item[1]["total_cny"])
+        if isinstance(item[1].get("total_cny"), (int, float)) else float("inf"),
+        item[1].get("index") if type(item[1].get("index")) is int else item[0],
+    ))
+    for rank, (_, route) in enumerate(indexed, start=1):
+        route["rank"] = rank
+    stats = out.get("stats")
+    if isinstance(stats, dict):
+        stats["failed"] = sum(
+            1 for route in routes
+            if isinstance(route, dict)
+            for leg in (route.get("legs") or [])
+            if isinstance(leg, dict)
+            and str(leg.get("status") or "").lower() != "ok"
+        )
+        stats["retried_legs"] = len(normalized_results)
+    out["generated_at"] = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(
+        timespec="seconds",
+    )
+    return out

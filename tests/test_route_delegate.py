@@ -15,6 +15,7 @@ from src.agent.route import planner as route_planner
 from src.agent.route import queries as route_queries
 from src.agent.route.workflow import RouteWorkflow
 from src.agent.loop import AgentConfig, AgentRunner
+from src.agent.route_plan import RouteDraft
 from src.agent.route_tools import (
     classify,
     flight_args,
@@ -335,6 +336,60 @@ async def _plan(
         "route-parent",
         **kwargs,
     )
+
+
+async def _capture_saved(saved: list[dict[str, Any]], payload: dict[str, Any]) -> None:
+    saved.append(payload)
+
+
+@pytest.mark.asyncio
+async def test_direct_hotel_delegate_pauses_for_unconfirmed_party_before_query():
+    host = RouteHost()
+    runner = AgentRunner(ScriptedLLM([]), host, AgentConfig())
+    saved: list[dict[str, Any]] = []
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京"],
+        start_date="2028-01-15",
+        days_total=2,
+        days_per_city=[2],
+        party_confirmed=False,
+    )
+    constraints = {
+        "itinerary_artifact_id": "attraction-1",
+        "stays": [{
+            "city": "北京",
+            "checkin": "2028-01-15",
+            "checkout": "2028-01-16",
+            "nights": 1,
+        }],
+        "anchors": {"北京": "故宫"},
+        "route_artifact_id": "route-1",
+    }
+    outcome, emitted = await runner.route._run_hotel_planner(
+        DELEGATE_SPECS["hotel_planner"],
+        {"request": "推荐酒店", "constraints": constraints},
+        {
+            "user_id": "u1",
+            "conversation_id": "c1",
+            "today": date(2027, 9, 30),
+            "route_draft": draft.model_dump(mode="json"),
+            "save_route_draft": lambda payload: _capture_saved(saved, payload),
+        },
+        "hotel-parent",
+    )
+
+    assert outcome.status is ToolStatus.DENIED
+    assert outcome.error_code == "need_input"
+    assert outcome.extra["need_input"]["field"] == "route_party"
+    assert outcome.extra["need_input"]["travelers"] == 1
+    assert outcome.extra["need_input"]["room_type"] == "大床房"
+    assert host.calls == []
+    assert emitted == []
+    pending = RouteDraft.model_validate(saved[-1])
+    assert pending.pending == "party"
+    assert pending.pending_attraction_artifact_id == "attraction-1"
+    assert pending.pending_hotel_constraints == constraints
 
 
 @pytest.mark.asyncio

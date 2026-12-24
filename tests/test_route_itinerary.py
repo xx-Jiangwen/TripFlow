@@ -1308,6 +1308,7 @@ async def test_hotel_planner_returns_staged_options_artifact_with_ids():
     constraints = {
         "itinerary_artifact_id": "attr-1",
         "route_artifact_id": "route-1",
+        "party_confirmed": True,
         "stays": [{
             "city": "广州",
             "checkin": "2026-12-23",

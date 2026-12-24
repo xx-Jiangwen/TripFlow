@@ -23,6 +23,7 @@ from .route_parsing import (
     _number,
     invalid_date_token_feedback,
     parse_date_value,
+    parse_date_range_value,
     parse_route,
 )
 from .travel_state import (
@@ -57,6 +58,7 @@ class TurnResolution:
     topics: list[dict[str, Any]]
     switched: bool = False
     paused: bool = False
+    route_retry_artifact_id: str | None = None
 
     @property
     def topic_id(self) -> str | None:
@@ -137,6 +139,14 @@ def _heuristic_params(text: str, reference: date) -> dict[str, Any]:
 
 def _parse_slot(slot: str, text: str, reference: date) -> dict[str, Any]:
     slot = (slot or "").strip()
+    if slot in ("date_range", "入住和退房日期", "住宿日期"):
+        parsed_range = parse_date_range_value(text, reference)
+        if parsed_range is None:
+            return {}
+        return {
+            "start_date": parsed_range[0].isoformat(),
+            "end_date": parsed_range[1].isoformat(),
+        }
     if slot in ("start_date", "date", "出发日期", "日期"):
         parsed = parse_date_value(text, reference)
         return {"start_date": parsed.isoformat()} if parsed else {}
@@ -173,7 +183,9 @@ def _state_summary(topic: dict[str, Any] | None) -> str:
     state = _topic_state(topic)
     values = []
     for name in (
-        "dest", "origin", "start_date", "days", "days_min", "days_max",
+        "dest", "destinations", "origin", "start_date", "end_date",
+        "days", "days_min", "days_max", "order", "days_per_city",
+        "travelers", "room_type", "party_confirmed",
         "members", "budget_cny", "interests",
     ):
         value = state.get(name)
@@ -415,8 +427,28 @@ class TurnResolver:
             )
         switched = False
         planned_queries = guide_queries(message)
+        retry_artifact_id = (
+            await self.recent_route_retry_artifact(
+                user_id, conversation_id, message,
+            )
+            if not pending and not pending_answer else None
+        )
 
-        if pending_answer:
+        if retry_artifact_id:
+            intent = TurnIntent(
+                kind="continue",
+                topic_id=current.get("topic_id") if current else None,
+                trip_ref=current.get("trip_id") if current else None,
+                rewritten=message,
+                source="rule",
+                confidence=1.0,
+                trace={
+                    "route_retry_artifact_id": retry_artifact_id,
+                    "model_used": False,
+                },
+            )
+            topic = current
+        elif pending_answer:
             intent, topic = await self._answer_pending(
                 user_id, conversation_id, turn_index, message, pending or {},
                 pending_answer, current, ctx.conversation_date,
@@ -540,7 +572,95 @@ class TurnResolver:
         return TurnResolution(
             intent=intent, topic=topic, topics=ctx.topics,
             switched=switched, paused=paused,
+            route_retry_artifact_id=retry_artifact_id,
         )
+
+    async def recent_route_retry_artifact(
+        self,
+        user_id: str,
+        conversation_id: str,
+        message: str,
+    ) -> str | None:
+        """Map a short retry command to the newest retryable route artifact."""
+        compact = re.sub(r"[\s，。,.！!？?]", "", message or "").casefold()
+        if compact not in {
+            "重试查询", "重试", "再查航班", "重试航班",
+            "重新查询航班", "重新查询", "再查一次",
+        }:
+            return None
+        from .route.actions import _itinerary_city_order, _retryable_route_legs
+
+        lister = getattr(self.store, "artifact_cards", None)
+        if callable(lister):
+            cards = await lister(user_id, conversation_id, limit=30)
+        else:
+            raw = getattr(self.store, "artifacts", [])
+            cards = sorted(
+                (
+                    card for card in raw
+                    if card.get("user_id") == user_id
+                    and card.get("conversation_id") == conversation_id
+                ),
+                key=lambda card: int(card.get("turn_index") or 0),
+                reverse=True,
+            )[:30]
+        for card in cards:
+            renderer = card.get("renderer")
+            provenance = card.get("provenance")
+            provenance = provenance if isinstance(provenance, dict) else {}
+            if renderer == "itinerary" and provenance.get("stage") != "final":
+                continue
+            if renderer not in {"route-compare", "itinerary"}:
+                continue
+            try:
+                entry = await self.store.get_artifact_for_conversation(
+                    user_id, conversation_id, str(card.get("id") or ""),
+                )
+            except Exception:  # noqa: BLE001 - try the next recent card
+                continue
+            entry_provenance = entry.get("provenance")
+            entry_provenance = (
+                entry_provenance if isinstance(entry_provenance, dict) else {}
+            )
+            if renderer == "route-compare":
+                if _retryable_route_legs(entry.get("data")):
+                    return str(entry.get("id") or card.get("id"))
+                continue
+            route_id = entry_provenance.get("route_artifact_id")
+            route_index = entry_provenance.get("route_index")
+            if not isinstance(route_id, str) or not route_id:
+                try:
+                    draft = await self.store.get_artifact_for_conversation(
+                        user_id, conversation_id,
+                        str(entry_provenance.get("itinerary_artifact_id") or ""),
+                    )
+                except Exception:  # noqa: BLE001
+                    draft = {}
+                draft_provenance = draft.get("provenance")
+                draft_provenance = (
+                    draft_provenance
+                    if isinstance(draft_provenance, dict) else {}
+                )
+                route_id = draft_provenance.get("route_artifact_id")
+                route_index = draft_provenance.get("route_index")
+            if not isinstance(route_id, str) or not route_id:
+                continue
+            try:
+                route_artifact = await self.store.get_artifact_for_conversation(
+                    user_id, conversation_id, route_id,
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            if route_artifact.get("renderer") != "route-compare":
+                continue
+            order = _itinerary_city_order(entry.get("data"))
+            if _retryable_route_legs(
+                route_artifact.get("data"),
+                route_index if type(route_index) is int else None,
+                order,
+            ):
+                return str(entry.get("id") or card.get("id"))
+        return None
 
     @staticmethod
     def _pending_answer(pending: dict[str, Any] | None, message: str,
@@ -552,6 +672,13 @@ class TurnResolver:
             if option and option in message:
                 return option
         slot = str(pending.get("slot") or pending.get("field") or "")
+        if pending.get("input_type") == "date_range":
+            parsed_range = parse_date_range_value(message, reference)
+            if parsed_range is not None:
+                return {
+                    "start_date": parsed_range[0].isoformat(),
+                    "end_date": parsed_range[1].isoformat(),
+                }
         parsed = _parse_slot(slot, message, reference)
         if parsed:
             return parsed

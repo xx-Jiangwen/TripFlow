@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import copy
 import json
+from contextlib import ExitStack
 from datetime import date
+from unittest.mock import patch
 
 import pytest
 
 from src.agent.loop import AgentRunner
+from src.agent.turn_service import TurnRuntime
+from src.agent.route import actions as route_actions
+from src.agent.route_itinerary import compose_final_itinerary
 from src.agent.route.workflow import RouteWorkflow
 from src.agent.route_plan import (
     RouteDraft,
@@ -81,6 +86,7 @@ def route_artifact_data(**request_overrides) -> dict:
         "travelers": 1,
         "rooms": 1,
         "room_type": "大床房",
+        "party_confirmed": True,
     }
     request.update(request_overrides)
     return {
@@ -146,22 +152,47 @@ def seed_conversation(store: MemoryStore, *, user: str = "owner-a", cid: str = "
 
 class _RouteHarnessContext:
     async def __aenter__(self):
-        # Pin the host date so the fixed 2026-12-23 fixture stays in the future.
-        from src.agent.route import actions as route_actions
+        # Pin every route entry point to the same today so the fixed fixture
+        # remains relative to this harness instead of the wall clock.
         from src.plugin_host.registry import PluginRegistry
 
-        self._original_today = route_actions._agent_today
-        route_actions._agent_today = lambda: TODAY
-        h = Harness(await PluginRegistry().load())
-        h.install()
-        self.harness = h
-        return h
+        self._patches = ExitStack()
+        try:
+            self._patches.enter_context(
+                patch(
+                    "src.agent.route.actions._agent_today",
+                    return_value=TODAY,
+                ),
+            )
+            self._patches.enter_context(
+                patch(
+                    "src.agent.route.queries._route_today",
+                    return_value=TODAY,
+                ),
+            )
+            self._patches.enter_context(
+                patch(
+                    "src.agent.route.planner._route_today",
+                    return_value=TODAY,
+                ),
+            )
+            self._patches.enter_context(
+                patch(
+                    "src.agent.route.stages._route_today",
+                    return_value=TODAY,
+                ),
+            )
+            h = Harness(await PluginRegistry().load())
+            h.install()
+            self.harness = h
+            return h
+        except BaseException:
+            self._patches.close()
+            raise
 
     async def __aexit__(self, *_exc):
-        from src.agent.route import actions as route_actions
-
-        route_actions._agent_today = self._original_today
         app.dependency_overrides.clear()
+        self._patches.close()
 
 
 @pytest.fixture
@@ -291,6 +322,7 @@ def test_reprice_updates_party_and_rooms_without_mutating_input():
     assert two["request"]["travelers"] == 2
     assert two["request"]["rooms"] == 1
     assert two["request"]["room_type"] == "双床房"
+    assert two["request"]["party_confirmed"] is True
     complete = next(r for r in two["routes"] if r["order"] == ["广州", "上海", "北京"])
     # Route comparison is transport-only: 300 * 2 = 600.
     assert complete["flight_cny"] == 600
@@ -854,6 +886,44 @@ async def test_route_choice_planner_failure_is_reported_to_main_agent_without_fa
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+async def test_hotel_stage_party_retry_keeps_the_same_pending_attraction():
+    store = MemoryStore()
+    seed_conversation(store)
+    _seed_staged_artifacts(store)
+    runtime = object.__new__(TurnRuntime)
+    runtime.store = store
+    runtime.principal = "owner-a"
+    runtime.cid = "s-route"
+    runtime.tix = 4
+    runtime.message = "还没想好"
+    runtime.hotel_pending_resume_call = None
+    runtime.route_party_resume_need_input = None
+    runtime.resumed_party_artifact_event = None
+    runtime.route_draft = {
+        "origin": "成都",
+        "destinations": ["北京", "上海"],
+        "days_total": 2,
+        "start_date": "2027-10-01",
+        "days_per_city": [1, 1],
+        "pending": "party",
+        "pending_attraction_artifact_id": "attr-1",
+        "pending_hotel_constraints": {
+            "itinerary_artifact_id": "attr-1",
+            "stays": [],
+        },
+    }
+
+    await runtime._resume_hotel_party_pending()
+
+    assert runtime.hotel_pending_resume_call is None
+    assert runtime.route_party_resume_need_input["field"] == "route_party"
+    assert runtime.route_party_resume_need_input["input_type"] == "party"
+    assert runtime.route_party_resume_need_input["question"] == "没认出人数和房型，请重新选择"
+    assert store.route_drafts["s-route"]["pending"] == "party"
+    assert store.route_drafts["s-route"]["pending_attraction_artifact_id"] == "attr-1"
+
+
 def _seed_staged_artifacts(store: MemoryStore, *, user: str = "owner-a", cid: str = "s-route") -> None:
     store.artifacts.append({
         "id": "attr-1",
@@ -1017,6 +1087,9 @@ async def test_staged_flow_confirm_attraction_options_and_final_itinerary(route_
 
     async with route_harness() as h:
         seed_conversation(h.store)
+        h.store.artifacts[0]["data"]["request"]["party_confirmed"] = False
+        h.store.artifacts[0]["data"]["request"]["start_date"] = "2027-10-01"
+        h.store.artifacts[0]["data"]["request"]["end_date"] = "2027-10-10"
         h.store.route_drafts["s-route"] = {
             "origin": "成都",
             "destinations": ["北京", "上海", "广州"],
@@ -1042,15 +1115,44 @@ async def test_staged_flow_confirm_attraction_options_and_final_itinerary(route_
         })
         assert resp.status_code == 200
         events = parse_sse(resp.text)
-        draft = next(d for e, d in events if e == "artifact" and d["renderer"] == "itinerary")
+        drafted = [d for e, d in events if e == "artifact" and d["renderer"] == "itinerary"]
+        assert drafted, [d for e, d in events if e in {"tool_result", "error"}]
+        draft = drafted[0]
         assert draft["provenance"]["stage"] == "attraction"
         assert not [d for e, d in events if e == "artifact" and d["renderer"] == "hotel-list"]
 
-        # 2) Confirm attractions -> hotel option card based on the draft.
-        h.script_agents(main=["已按景点推荐酒店，请选择。"])
+        # 2) Confirm attractions -> the party question, before any hotel query.
+        h.script_agents(main=[])
         resp = await h.post({
             "session_id": "s-route",
             "attraction_confirm": {"artifact_id": draft["id"]},
+        })
+        assert resp.status_code == 200
+        events = parse_sse(resp.text)
+        party = dict(events)["need_input"]
+        assert party["field"] == "route_party"
+        assert party["input_type"] == "party"
+        assert party["travelers"] == 1
+        assert party["room_type"] == "大床房"
+        assert not [d for e, d in events if e == "artifact" and d["renderer"] == "hotel-list"]
+        pending_draft = h.store.route_drafts["s-route"]
+        assert pending_draft["pending"] == "party"
+        assert pending_draft["pending_attraction_artifact_id"] == draft["id"]
+        assert h.store.pending_need_input["s-route"]["slot"] == "route_party"
+        tool_results = [d for e, d in events if e == "tool_result"]
+        assert tool_results[-1]["status"] == "DENIED"
+        assert tool_results[-1]["error_code"] == "need_input"
+        assert not any(
+            r["role"] == "assistant" and "已按景点推荐酒店" in r["content"]
+            for r in h.store.rows
+        )
+
+        # 3) Answer the modal -> continue the same draft and rerun no route query.
+        h.script_agents(main=["已按景点推荐酒店，请选择。"])
+        resp = await h.post({
+            "session_id": "s-route",
+            "message": "同行 2 人 · 1 间双床房",
+            "answer_to": "route_party",
         })
         assert resp.status_code == 200
         events = parse_sse(resp.text)
@@ -1060,14 +1162,27 @@ async def test_staged_flow_confirm_attraction_options_and_final_itinerary(route_
         assert hotel["provenance"]["route_artifact_id"] == "card-route"
         assert [s["city"] for s in hotel["data"]["stays"]] == ["广州", "上海", "北京"]
         assert all(s["stayKey"] for s in hotel["data"]["stays"])
+        assert hotel["data"]["stays"][0]["anchor"] == "广州景点"
+        route_card = next(d for e, d in events if e == "artifact" and d["renderer"] == "route-compare")
+        assert route_card["id"] == "card-route"
+        assert route_card["data"]["request"]["party_confirmed"] is True
+        assert route_card["data"]["request"]["travelers"] == 2
+        assert route_card["data"]["request"]["room_type"] == "双床房"
+        assert h.store.route_drafts["s-route"]["party_confirmed"] is True
+        assert h.store.route_drafts["s-route"]["pending"] is None
+        assert not [
+            d for e, d in events
+            if e == "tool_call" and d.get("tool") == "delegate_route_planner"
+        ]
         tool_calls = [d for e, d in events if e == "tool_call"]
         assert tool_calls[0]["tool"] == "delegate_hotel_planner"
         assert any(
-            r["role"] == "user" and r["content"] == "确认景点分配，推荐酒店"
+            r["role"] == "user" and r["content"] == "同行 2 人 · 1 间双床房"
             for r in h.store.rows
         )
+        assert events[-1] == ("done", {"reason": "completed"})
 
-        # 3) Select hotels -> final itinerary combining flights, attractions, hotels.
+        # 4) Select hotels -> final itinerary combining flights, attractions, hotels.
         selections = [
             {"stay_key": stay["stayKey"], "hotel_index": 0}
             for stay in hotel["data"]["stays"]
@@ -1094,11 +1209,14 @@ async def test_staged_flow_confirm_attraction_options_and_final_itinerary(route_
         assert [row["name"] for row in final["data"]["hotels"]] == [
             "广州景点酒店", "上海景点酒店", "北京景点酒店",
         ]
-        assert final["data"]["hotels"][0]["stayKey"] == "广州|2026-12-23|2026-12-28"
+        assert final["data"]["hotels"][0]["stayKey"].startswith("广州|")
         assert final["data"]["hotels"][0]["anchor"] == "广州景点"
         assert len(final["data"]["flights"]) == 1
         assert final["data"]["flights"][0]["origin"] == "成都"
         assert final["data"]["flights"][0]["dest"] == "广州"
+        assert final["data"]["travelers"] == 2
+        assert final["data"]["room_type"] == "双床房"
+        assert final["data"]["party_confirmed"] is True
         day_items = final["data"]["days"][0]["items"]
         assert any(
             item["type"] == "transport" and item["source"] == "confirmed:flight"
@@ -1218,3 +1336,131 @@ async def test_staged_action_validation_and_ownership(route_harness):
 
         assert h.store.rows == []
         assert len(h.store.artifacts) == original_count + 2
+
+
+def test_resolve_hotel_choice_supports_same_city_segments_and_explains_errors():
+    first_key = "广州|2026-12-23|2026-12-25"
+    second_key = "广州|2026-12-25|2026-12-27"
+    data = {
+        "stays": [
+            {
+                "city": "广州",
+                "checkin": "2026-12-23",
+                "checkout": "2026-12-25",
+                "nights": 2,
+                "stayKey": first_key,
+                "hotels": [
+                    {"name": "广州塔酒店", "price_cny_per_night": 400},
+                    {"name": "珠江酒店", "price_cny_per_night": 350},
+                ],
+            },
+            {
+                "city": "广州",
+                "checkin": "2026-12-25",
+                "checkout": "2026-12-27",
+                "nights": 2,
+                "stayKey": second_key,
+                "hotels": [{"name": "越秀酒店", "price_cny_per_night": 300}],
+            },
+        ],
+    }
+    selected = route_actions._resolve_hotel_choice(
+        data,
+        [
+            {"stay_key": first_key, "hotel_index": 1},
+            {"stay_key": second_key, "hotel_index": 0},
+        ],
+    )
+    assert [row["stayKey"] for row in selected] == [first_key, second_key]
+    assert [row["hotel"]["name"] for row in selected] == ["珠江酒店", "越秀酒店"]
+    assert [(row["checkin"], row["checkout"], row["nights"]) for row in selected] == [
+        ("2026-12-23", "2026-12-25", 2),
+        ("2026-12-25", "2026-12-27", 2),
+    ]
+
+    with pytest.raises(
+        route_actions.HotelChoiceInvalid,
+        match="同一个住宿段只能选择一家酒店",
+    ):
+        route_actions._resolve_hotel_choice(
+            data,
+            [
+                {"stay_key": first_key, "hotel_index": 0},
+                {"stay_key": first_key, "hotel_index": 1},
+                {"stay_key": second_key, "hotel_index": 0},
+            ],
+        )
+    with pytest.raises(route_actions.HotelChoiceInvalid) as exc_info:
+        route_actions._resolve_hotel_choice(
+            data,
+            [{"stay_key": second_key, "hotel_index": 0}],
+        )
+    assert "请为广州 2026-12-23 至 2026-12-25 的住宿选择一家酒店" in str(
+        exc_info.value,
+    )
+
+
+def test_final_itinerary_keeps_two_same_city_hotels_dates_items_and_cost():
+    draft = Itinerary(
+        title="广州慢游",
+        days=[
+            DayPlan(
+                day_index=1,
+                city="广州",
+                date="2026-12-23",
+                theme="老城",
+                items=[PlanItem(type="poi", name="沙面", source="rag:test")],
+            ),
+            DayPlan(
+                day_index=2,
+                city="广州",
+                date="2026-12-25",
+                theme="城市",
+                items=[PlanItem(type="poi", name="越秀公园", source="rag:test")],
+            ),
+        ],
+    )
+    selected = [
+        {
+            "city": "广州",
+            "checkin": "2026-12-23",
+            "checkout": "2026-12-25",
+            "nights": 2,
+            "stayKey": "广州|2026-12-23|2026-12-25",
+            "anchor": "广州塔",
+            "hotel": {"name": "广州塔酒店", "price_cny_per_night": 400},
+        },
+        {
+            "city": "广州",
+            "checkin": "2026-12-25",
+            "checkout": "2026-12-27",
+            "nights": 2,
+            "stayKey": "广州|2026-12-25|2026-12-27",
+            "anchor": "越秀公园",
+            "hotel": {"name": "越秀酒店", "price_cny_per_night": 300},
+        },
+    ]
+
+    final, hotels, flights = compose_final_itinerary(
+        draft,
+        selected_hotels=selected,
+        flights=[],
+    )
+
+    assert flights == []
+    assert [row["stayKey"] for row in hotels] == [
+        "广州|2026-12-23|2026-12-25",
+        "广州|2026-12-25|2026-12-27",
+    ]
+    assert [row["total_cny"] for row in hotels] == [800, 600]
+    stay_items = [
+        (day.date, item.name, item.source, item.cost)
+        for day in final.days
+        for item in day.items
+        if item.type == "stay"
+    ]
+    assert stay_items == [
+        ("2026-12-23", "广州塔酒店", "confirmed:hotel", 800),
+        ("2026-12-25", "越秀酒店", "confirmed:hotel", 600),
+    ]
+    assert final.total_cost_estimate == 1400

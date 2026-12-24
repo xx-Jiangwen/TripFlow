@@ -41,8 +41,11 @@ from .loop import AgentConfig, AgentRunner
 from .route.actions import (
     AttractionConfirmAction,
     HotelChoiceAction,
+    HotelMergeAction,
+    HotelSplitAction,
     PartyEditAction,
     RouteChoiceAction,
+    RouteRetryAction,
 )
 from .store import (
     MySQLConversationStore,
@@ -192,6 +195,9 @@ class AgentChatRequest(BaseModel):
     route_choice: RouteChoiceAction | None = None
     attraction_confirm: AttractionConfirmAction | None = None
     hotel_choice: HotelChoiceAction | None = None
+    hotel_split: HotelSplitAction | None = None
+    hotel_merge: HotelMergeAction | None = None
+    route_retry: RouteRetryAction | None = None
     refresh: bool = False
     interrupt: bool = False
     pause: bool = False
@@ -205,11 +211,13 @@ class AgentChatRequest(BaseModel):
         if self.resume is not None:
             if any(value is not None for value in (
                 self.confirm, self.lock, self.party, self.route_choice,
-                self.attraction_confirm, self.hotel_choice,
+                self.attraction_confirm, self.hotel_choice, self.route_retry,
+                self.hotel_split, self.hotel_merge,
             )):
                 raise ValueError(
                     "resume 不能与 confirm / lock / party / route_choice / "
-                    "attraction_confirm / hotel_choice 同时使用",
+                    "attraction_confirm / hotel_choice / hotel_split / "
+                    "hotel_merge / route_retry 同时使用",
                 )
             if not self.session_id:
                 raise ValueError("resume 操作必须提供 session_id")
@@ -221,14 +229,16 @@ class AgentChatRequest(BaseModel):
         given = [
             k for k in (
                 "message", "confirm", "lock", "party", "route_choice",
-                "attraction_confirm", "hotel_choice",
+                "attraction_confirm", "hotel_choice", "hotel_split",
+                "hotel_merge", "route_retry",
             )
             if getattr(self, k) is not None
         ]
         if len(given) != 1:
             raise ValueError(
                 "message / confirm / lock / resume / party / route_choice / "
-                "attraction_confirm / hotel_choice 必须恰有其一",
+                "attraction_confirm / hotel_choice / hotel_split / "
+                "hotel_merge / route_retry 必须恰有其一",
             )
         if self.message is not None and not self.message.strip():
             raise ValueError("message 不能为空")
@@ -242,6 +252,12 @@ class AgentChatRequest(BaseModel):
             raise ValueError("attraction_confirm 操作必须提供 session_id")
         if self.hotel_choice is not None and not self.session_id:
             raise ValueError("hotel_choice 操作必须提供 session_id")
+        if self.hotel_split is not None and not self.session_id:
+            raise ValueError("hotel_split 操作必须提供 session_id")
+        if self.hotel_merge is not None and not self.session_id:
+            raise ValueError("hotel_merge 操作必须提供 session_id")
+        if self.route_retry is not None and not self.session_id:
+            raise ValueError("route_retry 操作必须提供 session_id")
         if self.refresh and self.message is None:
             raise ValueError("refresh 只能与 message 一起使用")
         if self.interrupt and self.message is None:

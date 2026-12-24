@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { MapPin } from '@lucide/vue'
+import { MapPin, RefreshCw } from '@lucide/vue'
 
 interface ItineraryItem {
   name?: string
@@ -21,8 +21,9 @@ interface ItineraryDay {
 
 const props = defineProps<{
   data: { title?: string; status?: string; days?: ItineraryDay[] }
+  retryAvailable?: boolean
 }>()
-const emit = defineEmits<{ map: [] }>()
+const emit = defineEmits<{ map: []; 'retry-route': [] }>()
 const expanded = ref(false)
 const days = computed(() => props.data.days || [])
 const cityCount = computed(() => {
@@ -49,6 +50,9 @@ const hasCoords = computed(() =>
       <span>{{ days.length }} 天{{ cityCount >= 2 ? ` · ${cityCount} 城` : '' }}</span>
       <span v-if="data.status">{{ data.status }}</span>
       <button v-if="hasCoords" type="button" @click="emit('map')"><MapPin :size="14" /> 在地图中查看</button>
+      <button v-if="retryAvailable" type="button" class="retry-route" @click="emit('retry-route')">
+        <RefreshCw :size="13" /> 重试缺失航段
+      </button>
     </div>
     <section v-for="(day, dayIndex) in visibleDays" :key="dayIndex" class="day">
       <header>

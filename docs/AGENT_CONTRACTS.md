@@ -736,8 +736,10 @@ loop 还用每轮 plugin lock + blocked-plugin 表阻止同一轮第二次调用
 ### 7.9 逐轮可观测性契约（2026-12-14）
 
 每个通过身份、CSRF 与请求体校验并进入 `POST /api/agent/chat` 生命周期的请求，
-在 `agent_turn_traces` 恰好写入一行。`message`、`confirm`、`lock`、`refresh` 分别
-记录为独立 `request_kind`；`refresh` 是带 `message` 且 `refresh=true` 的请求。
+在 `agent_turn_traces` 恰好写入一行。`message`、`confirm`、`lock`、`resume`、`party`、
+`route_choice`、`attraction_confirm`、`hotel_choice`、`hotel_split`、`hotel_merge`、
+`route_retry`、`refresh` 分别记录为独立的 `request_kind`；`refresh` 是带 `message` 且
+`refresh=true` 的请求。
 正常主链、resolver 暂停链、锁链、错误链和客户端断开都走同一个汇总器。客户端
 断开时落库任务脱离被取消的流继续完成；trace 存储失败只记录异常类型并继续聊天，
 不影响 conversation、artifact 或 SSE 事件。
@@ -747,7 +749,7 @@ loop 还用每轮 plugin lock + blocked-plugin 表阻止同一轮第二次调用
 | 字段 | 语义 |
 |---|---|
 | `user_id`, `conversation_id`, `turn_index` | 所有者与本轮定位；会话删除不级联，用户删除级联 |
-| `request_kind` | `message \| confirm \| lock \| refresh` |
+| `request_kind` | `message \| confirm \| lock \| resume \| party \| route_choice \| attraction_confirm \| hotel_choice \| hotel_split \| hotel_merge \| route_retry \| refresh` |
 | `started_at`, `duration_ms` | 请求进入 chat 处理到 trace 汇总的墙钟区间 |
 | `first_token_ms` | 请求接受到首个 `text_delta` 即将发出的时间；没有文本时为 NULL |
 | `outcome` | `completed \| need_input \| confirm \| max_steps \| deadline \| error \| aborted` |
@@ -796,15 +798,31 @@ trace 写入不会创建用户。
 选定路线后按三阶段推进，不再在最终行程面板里选酒店：
 
 1. **景点分配**：`route_choice` 预取 `delegate_attraction_planner`，按已确认路线生成逐日景点草案（`itinerary` artifact）。其 `provenance` 带 `stage="attraction"`、`stays[]`（城市/入住/退房/晚数）、`anchors`（每城首个 POI 名称）、`route_artifact_id` 与 `route_index`；本轮不查酒店。
-2. **按景点选酒店**：前端确认按钮发 `attraction_confirm`（`{session_id, attraction_confirm:{artifact_id}}`）。宿主预取 `delegate_hotel_planner`，按草案的住宿日期与景点锚点查询酒店，产出 `hotel-list` artifact「选择酒店」。其 `provenance` 带 `stage="hotel_options"`、`itinerary_artifact_id` 与 `route_artifact_id`；`data.stays[]` 每条带 `stayKey`（`城市|入住|退房`），每城优先用 `anchor` 作 `check_hotel` 关键词、无结果回退纯城市查询；鉴权/额度错误短路剩余城市。酒店查询失败不使草案失败，`notes` 如实说明。
-3. **最终行程**：前端在酒店选择卡片中为每个有候选的城市各选 1 家，发 `hotel_choice`（`{session_id, hotel_choice:{artifact_id, selections:[{stay_key, hotel_index}]}}`）。宿主校验分组/重复/越界与“每个有候选的住宿都必须选 1 家”，预取 `delegate_final_itinerary`，把已确认航班（来自路线 artifact 对应 `order`）、景点草案与所选酒店合成最终 `itinerary` artifact：`provenance.stage="final"`，标题追加「· 最终版」，`data.hotels` 为已确认酒店（扁平行，带 `city/checkin/checkout/nights/stayKey/anchor`），`data.flights` 为已确认航段；每日条目追加 `type="transport"`（`source="confirmed:flight"`）与 `type="stay"`（`source="confirmed:hotel"`）项。
+2. **按景点选酒店**：前端确认按钮发 `attraction_confirm`（`{session_id, attraction_confirm:{artifact_id}}`）。若同行人数与房型尚未确认，宿主以 `need_input`（`input_type="party"`, `field="route_party"`）暂停并记住待继续的景点卡；不会先调用酒店查询工具。用户在弹窗确认后直接继续同一张卡的酒店阶段，按草案的住宿日期与景点锚点查询酒店，产出 `hotel-list` artifact「选择酒店」。其 `provenance` 带 `stage="hotel_options"`、`itinerary_artifact_id` 与 `route_artifact_id`；`data.stays[]` 每条带 `stayKey`（`城市|入住|退房`）。初始每城一个住宿段，每段优先用 `anchor` 作 `check_hotel` 关键词、无结果回退纯城市查询；鉴权/额度错误短路剩余段。酒店查询失败不使草案失败，`notes` 如实说明。
+3. **最终行程**：前端在酒店选择卡片中为每个有候选的住宿段各选 1 家，发 `hotel_choice`（`{session_id, hotel_choice:{artifact_id, selections:[{stay_key, hotel_index}]}}`）。宿主按 `stayKey` 分组校验重复/越界与“每个有候选的住宿段都必须选 1 家”，重复选择返回「同一个住宿段只能选择一家酒店」；所选酒店按段进入 `selected_hotels`（带 `stayKey/anchor/checkin/checkout/nights`）。预取 `delegate_final_itinerary`，把已确认航班（来自路线 artifact 对应 `order`）、景点草案与各段所选酒店合成最终 `itinerary` artifact：`provenance.stage="final"`，标题追加「· 最终版」，`data.hotels` 为各段已确认酒店（扁平行，带 `city/checkin/checkout/nights/stayKey/anchor`），`data.flights` 为已确认航段；每段在对应入住日期追加 `type="stay"`（`source="confirmed:hotel"`）项，酒店费用按各段 `price_cny_per_night * nights` 累加。同城多段即使选择同一家酒店也分别保留、互不覆盖。
+
+**同城多晚拆分 / 合并（`hotel_options` 原位更新）**：
+
+- `data.stays[]` 允许同一城市拆成最多 4 个首尾相接的住宿段；`prev.checkout == next.checkin`，每段至少 1 晚，总晚数不变，`stayKey` 始终为 `城市|入住|退房`。每段各自携带 `hotels/status/anchor/price/message`，`data.hotels` 按 `stays` 顺序扁平展开。
+- 请求 `hotel_split: {artifact_id, stay_key, split_date}` 与 `hotel_merge: {artifact_id, stay_key}` 互斥，必须带 `session_id`，且与 `resume` 互斥。宿主先校验 artifact 属于当前用户/会话（否则 404）、renderer 为 `hotel-list`（否则 409）、`provenance.stage="hotel_options"`（否则 422）。住宿数据损坏、重复 `stayKey`、同城不连续、超 4 段等返回 `hotel_split_invalid` / `hotel_merge_invalid`（HTTP 422）。
+- 拆分要求 `split_date` 是严格 ISO `YYYY-MM-DD`，且 `checkin < split_date < checkout`；生成 `[checkin, split_date)` 与 `[split_date, checkout)` 两段替换原位置。合并先从列表中向前找同城且 `prev.checkout == stay.checkin` 的段，否则向后找满足 `stay.checkout == next.checkin` 的段；新 `stayKey` 用较早入住/较晚退房，`nights` 为两段之和；都找不到时返回 422。
+- 两者都是宿主结构化回合（`request_kind=hotel_split|hotel_merge`，固定用户消息「拆分住宿并更新酒店推荐」/「合并住宿段并更新酒店推荐」），不调用主 LLM、delegate 或 planner。只重查受影响的新段，复用原酒店查询的限流、并发、鉴权、额度短路与城市回退；未受影响住宿段逐字段原样保留，`data.hotels` 重算，`notes` 保留并追加说明，`generated_at` 更新。无可用酒店工具时在开流前返回 422，不修改 artifact。
+- 新段锚点先取景点草案中该段 `checkin <= day.date < checkout` 且同城的首个 POI（无 POI 时取首个非 transport/meal/stay 项，最多 40 字）；段内无可用项时按原段/同城已有 `anchor`、城市级 `itinerary_anchor_keywords` 顺序回退，仍无则纯城市查询。旧段 anchor 不会直接同时分配给两个新段，优先各自日期范围内景点。
+- 查询完成用既有 `update_artifact_data` 原位保存（MySQL 带 `turn_index`），以同一 artifact id 下发 `artifact` SSE，`id/renderer/title/data/provenance` 的 id、标题、renderer、provenance 均不变；助手摘要列出拆分/合并后的城市、日期、晚数及各段是否有候选，空/错误/授权/超时如实说明。查询或保存失败走 `error` SSE（`hotel_stays_failed`），不触发 rollback。
 
 前端展示约定：
 
 - 景点草案在行程详情面板顶部展示「景点分配草案」横幅和「确认景点，去选酒店」按钮；酒店页提示下一步再推荐酒店，不显示候选选择。
-- 酒店选择由独立 `HotelOptionsCard` 展示（按住宿分组、显示靠近锚点、逐城单选），确认后生成最终行程。
+- 酒店选择由独立 `HotelOptionsCard` 展示（按住宿段分组、显示靠近锚点与日期、每段单选）；`nights > 1` 且同城段数 `< 4` 时可展开合法拆分日期，存在同城连续相邻段时可合并，操作期间禁用全部选择/拆分/合并/确认按钮。进度显示「已选 X / Y 段」，同一 artifact 原位更新只移除已不存在 `stayKey` 的选择，未受影响段保持已选。
 - 最终行程的酒店页只读展示已确认酒店，不提供选择/锁定按钮；机票页展示内嵌的已确认航班。历史旧路线卡片仍可读取其原住宿数据。
+- 酒店详情按 `city|checkin|checkout` 分组；同城不同住宿段分别显示日期、锚点与所选/候选酒店。会话酒店聚合去重键包含段标识，route focus 未匹配的酒店行保留并追加，不因排序丢段。
+- 路线卡发起 `route_choice` 后立即进入本地 pending（选中行显示「已选择 · 正在生成景点分配…」并禁用整卡路线选择/重试），失败清除 pending；成功后路线卡不改写、不删除，前端从 feed 中 `provenance.route_artifact_id` 及其 `itinerary_artifact_id` 链推导已选路线并持久显示只读，新景点草案仍自动打开到右侧详情。
 
+### 7.11 人数确认、日期问题与缺失航段重试（2026-12-24）
+
+- **同行人数/房型在酒店环节确认**：新路线比价先按 1 人、1 间大床房估算并产出 `route-compare`；`data.request.party_confirmed=false` 时前端只显示「按 1 人估算」而非已确认房型。`attraction_confirm`（或直接 `delegate_hotel_planner`）在 `party_confirmed=false` 时暂停，持久化 `route_draft.pending="party"`、待继续景点卡 ID 与酒店约束，并返回现有 `party` 弹窗所需的 `need_input`。回答 `answer_to="route_party"` 后更新 `party_confirmed/travelers/room_type`，原位重算同一路线卡，并直接续跑酒店查询；旧路线阶段的 `pending="party"` 保留兼容。
+- **日期 `need_input` 元数据**：交通/天气缺日期返回 `input_type="date"`，酒店缺入住/退房返回 `input_type="date_range"`，`field="start_date"`，并同时带 ISO `min`（今天）与 `max`（今天 + 365 天）。前端继续用日期选择器/日历提交；后端把范围解析为 `start_date` 与 `end_date`，并将路线约束（目的地、顺序、每日分配、人数、房型及起止日期）同步到 topic 的 `travel_state`，受既有字段置信度/锁定保护。
+- **结构化缺失航段重试**：请求可带 `route_retry: {artifact_id}`，目标必须是当前会话的 `route-compare`，或 `provenance.stage="final"` 的最终 `itinerary`（通过 `route_artifact_id` 或 `itinerary_artifact_id` 链定位所选路线）。仅对非 `ok` 航段走既有路线查询与归一化逻辑，并传 `refresh=true` 绕过插件缓存；路线卡原位更新，最终行程入口在景点/已选酒店数据齐全时生成新的 final artifact，否则明确说明缺项。短句「重试查询 / 重试 / 再查航班」在当前会话存在可重试卡片时映射为同一宿主逻辑，不调用模型；普通消息回退路径不会因此触发 rollback。
 ### 7.13 宿主轻量行程规划器（2026-12-24，替代 LangGraph）
 
 `delegate_trip_planner` 的单城调用和 route workflow 的多城逐城调用统一进入

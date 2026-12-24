@@ -80,6 +80,8 @@ class RouteDraft(BaseModel):
     pending_leg: str | None = None
     pending_legs: list[str] = Field(default_factory=list)
     pending_hotel_keys: list[list[str]] = Field(default_factory=list)
+    pending_attraction_artifact_id: str | None = None
+    pending_hotel_constraints: dict[str, Any] | None = None
     asked_legs: list[str] = Field(default_factory=list)
     many_legs_asked: bool = False
     hotel_question_asked: bool = False
@@ -1511,6 +1513,7 @@ def reprice_route_artifact(
     request["travelers"] = travelers
     request["rooms"] = rooms
     request["room_type"] = room_type
+    request["party_confirmed"] = True
 
     routes = out.get("routes")
     if not isinstance(routes, list):

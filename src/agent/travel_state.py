@@ -118,6 +118,13 @@ def normalize_day_params(params: dict[str, Any]) -> tuple[dict[str, Any], bool]:
 class AgentTravelState(TravelState):
     days_min: FieldValue = Field(default_factory=FieldValue)
     days_max: FieldValue = Field(default_factory=FieldValue)
+    end_date: FieldValue = Field(default_factory=FieldValue)
+    destinations: FieldValue = Field(default_factory=FieldValue)
+    order: FieldValue = Field(default_factory=FieldValue)
+    days_per_city: FieldValue = Field(default_factory=FieldValue)
+    travelers: FieldValue = Field(default_factory=FieldValue)
+    room_type: FieldValue = Field(default_factory=FieldValue)
+    party_confirmed: FieldValue = Field(default_factory=FieldValue)
 
 
 def ensure_day_fields(state: AgentTravelState) -> None:
