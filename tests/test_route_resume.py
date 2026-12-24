@@ -1036,24 +1036,8 @@ async def test_api_resumes_date_and_split_then_emits_route_card():
                 headers=HEADERS,
             )
             split_events = parse_sse(split_answer.text)
-            party = dict(split_events)["need_input"]
-            assert party["field"] == "route_party"
-            assert party["input_type"] == "party"
-            assert party["travelers"] == 1
-            assert party["room_type"] == "大床房"
-            assert party["max_travelers"] == 9
-            assert party["room_types"] == ["大床房", "双床房", "家庭房", "三人间", "套房"]
-            assert not [data for event, data in split_events if event == "artifact"]
-            assert store.route_drafts[sid]["pending"] == "party"
-
-            final = await client.post(
-                "/api/agent/chat",
-                json={"session_id": sid, "message": "同行 1 人 · 1 间大床房"},
-                headers=HEADERS,
-            )
-            third_events = parse_sse(final.text)
             artifacts = [
-                data for event, data in third_events if event == "artifact"
+                data for event, data in split_events if event == "artifact"
             ]
             assert artifacts
             assert len({item["id"] for item in artifacts}) == 1
@@ -1061,9 +1045,10 @@ async def test_api_resumes_date_and_split_then_emits_route_card():
             assert len(artifacts[-1]["data"]["routes"]) == 6
             assert artifacts[-1]["data"]["request"]["preferences"] == "人文历史"
             assert artifacts[-1]["data"]["request"]["travelers"] == 1
+            assert artifacts[-1]["data"]["request"]["party_confirmed"] is False
             assert store.route_drafts[sid]["pending"] is None
             assert store.route_drafts[sid]["days_per_city"] == [3, 3, 4]
-            assert store.route_drafts[sid]["party_confirmed"] is True
+            assert store.route_drafts[sid]["party_confirmed"] is False
     finally:
         app.dependency_overrides.clear()
 
@@ -1164,24 +1149,15 @@ async def test_api_asks_date_range_reports_invalid_range_then_collects_dates_and
                 headers=HEADERS,
             )
             split_events = parse_sse(split_answer.text)
-            party = dict(split_events)["need_input"]
-            assert party["field"] == "route_party"
-            assert not [data for event, data in split_events if event == "artifact"]
-
-            final = await client.post(
-                "/api/agent/chat",
-                json={"session_id": sid, "message": "同行 2 人 · 1 间双床房"},
-                headers=HEADERS,
-            )
-            final_events = parse_sse(final.text)
             artifact = next(
-                data for event, data in final_events if event == "artifact"
+                data for event, data in split_events if event == "artifact"
             )
             assert artifact["renderer"] == "route-compare"
             assert artifact["data"]["request"]["end_date"] == "2027-10-10"
             assert artifact["data"]["request"]["preferences"] == "自然风光，慢一点"
-            assert artifact["data"]["request"]["travelers"] == 2
-            assert artifact["data"]["request"]["room_type"] == "双床房"
+            assert artifact["data"]["request"]["travelers"] == 1
+            assert artifact["data"]["request"]["room_type"] == "大床房"
+            assert artifact["data"]["request"]["party_confirmed"] is False
     finally:
         app.dependency_overrides.clear()
 
@@ -1681,42 +1657,25 @@ async def test_resolver_keeps_route_pending_answer_out_of_topic_state(trip_pool)
     assert await store.get_pending_need_input(user, first.conversation_id) is None
 
 @pytest.mark.asyncio
-async def test_party_confirmation_is_asked_before_any_route_query():
+async def test_unconfirmed_party_uses_one_person_estimate_without_blocking_route_query():
     host = RouteResumeHost()
     draft = _one_city_draft(party_confirmed=False)
 
     outcome, _, saved = await _invoke_planner(host, draft)
 
-    assert outcome.artifact is None
-    assert outcome.extra["need_input"] == {
-        "question": "确认同行人数和房型",
-        "options": [],
-        "field": "route_party",
-        "input_type": "party",
-        "travelers": 1,
-        "room_type": "大床房",
-        "max_travelers": 9,
-        "room_types": ["大床房", "双床房", "家庭房", "三人间", "套房"],
-    }
-    assert host.calls == []
-    assert host.effective == []
-    pending_draft = RouteDraft.model_validate(saved[-1])
-    assert pending_draft.pending == "party"
-    assert pending_draft.party_confirmed is False
-
-    resumed, _, resumed_saved = await _answer(
-        host, pending_draft, "同行 3 人 · 2 间双床房",
-    )
-
-    assert resumed.artifact is not None
-    assert resumed.extra.get("need_input") is None
-    request = resumed.artifact.data["request"]
-    assert request["travelers"] == 3
-    assert request["rooms"] == 2
-    assert request["room_type"] == "双床房"
+    assert outcome.artifact is not None
+    assert outcome.extra.get("need_input") is None
+    request = outcome.artifact.data["request"]
+    assert request["travelers"] == 1
+    assert request["rooms"] == 1
+    assert request["room_type"] == "大床房"
+    assert request["party_confirmed"] is False
     assert host.calls
-    final_draft = resumed_saved
-    assert final_draft.party_confirmed is True
+    assert host.effective
+    final_draft = RouteDraft.model_validate(saved[-1])
+    assert final_draft.travelers == 1
+    assert final_draft.room_type == "大床房"
+    assert final_draft.party_confirmed is False
     assert final_draft.pending is None
 
 

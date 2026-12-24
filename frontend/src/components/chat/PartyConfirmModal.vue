@@ -133,7 +133,7 @@ onUnmounted(() => {
         aria-labelledby="party-modal-title"
       >
         <header class="party-modal-header">
-          <span class="party-eyebrow">出发前确认</span>
+          <span class="party-eyebrow">酒店环节确认</span>
           <h2 id="party-modal-title">同行人数和房型</h2>
           <p v-if="feedback" class="party-feedback" role="alert">{{ feedback }}</p>
         </header>
@@ -248,7 +248,7 @@ onUnmounted(() => {
             class="party-confirm"
             :disabled="busy || !resolvedRoomType"
             @click="confirm"
-          >确认并查询方案</button>
+          >确认并继续查询酒店</button>
         </footer>
       </section>
     </div>

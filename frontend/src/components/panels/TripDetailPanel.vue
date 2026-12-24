@@ -78,6 +78,7 @@ const emit = defineEmits<{
   close: []
   'toggle-expand': []
   'confirm-attraction': [artifactId: string]
+  'route-retry': [artifactId: string]
   notify: [message: string, tone?: 'neutral' | 'error']
 }>()
 
@@ -127,6 +128,19 @@ const stage = computed(() => {
 })
 const isAttractionDraft = computed(() => stage.value === 'attraction')
 const isFinal = computed(() => stage.value === 'final')
+const hasMissingFlights = computed(() => {
+  if (!isFinal.value) return false
+  const data = object(props.artifact.data)
+  const flights = Array.isArray(data?.flights) ? data.flights : []
+  return flights.some((raw) => {
+    const flight = object(raw)
+    if (!flight) return false
+    const status = (text(flight.status) || '').toLowerCase()
+    if (status && status !== 'ok') return true
+    const price = Number(flight.price_cny)
+    return !(Number.isFinite(price) && price > 0)
+  })
+})
 
 function embeddedRows<T>(key: 'hotels' | 'flights'): T[] {
   const data = object(props.artifact.data)
@@ -616,6 +630,21 @@ async function downloadHtml() {
           确认景点，去选酒店
         </button>
       </section>
+      <section
+        v-else-if="isFinal && hasMissingFlights"
+        class="stage-banner"
+        aria-label="重试缺失航段"
+      >
+        <div class="stage-banner-copy">
+          <strong>部分交通航段尚未查到</strong>
+          <p>将只重试缺失航段并绕过缓存，已有结果不会重复查询。</p>
+        </div>
+        <button
+          type="button"
+          class="stage-action route-retry"
+          @click="emit('route-retry', artifact.id)"
+        >重试缺失航段</button>
+      </section>
       <div
         v-if="showCitySegments"
         class="city-chips itinerary-city-chips"
@@ -973,6 +1002,7 @@ async function downloadHtml() {
 .trip-detail-panel {
   display: flex;
   width: clamp(300px, 34vw, var(--app-detail-w));
+  container: trip-detail / inline-size;
   min-height: 0;
   flex: none;
   flex-direction: column;
@@ -1071,6 +1101,26 @@ async function downloadHtml() {
 .result-group-anchor { padding: 1px 7px; border-radius: var(--app-radius-pill); background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 10.5px; font-weight: 600; }
 .result-group-header small { margin-left: auto; color: var(--app-text-tertiary); font-size: 11px; }
 .hotel-empty { padding: 30px 0; }
+@container trip-detail (max-width: 430px) {
+  .panel-toolbar { gap: 5px; padding: 9px 8px 8px; }
+  .trip-tabs { gap: 2px; padding: 3px; overflow: visible; }
+  .trip-tab { gap: 3px; padding: 0 7px; font-size: 11.5px; }
+  .trip-tab svg { width: 14px; height: 14px; }
+  .panel-actions { gap: 0; }
+  .panel-export span, .panel-expand span { display: none; }
+  .panel-export, .panel-expand, .panel-close {
+    width: 30px;
+    justify-content: center;
+    padding: 0;
+  }
+}
+@container trip-detail (max-width: 340px) {
+  .panel-toolbar { gap: 3px; padding: 8px 6px 8px 8px; }
+  .trip-tabs { gap: 1px; padding: 2px; overflow: visible; }
+  .trip-tab { gap: 2px; padding: 0 6px; font-size: 10.5px; }
+  .trip-tab svg { width: 12px; height: 12px; }
+  .panel-export, .panel-expand, .panel-close { width: 27px; }
+}
 @media (max-width: 1100px) {
   .panel-export span { display: none; }
 }

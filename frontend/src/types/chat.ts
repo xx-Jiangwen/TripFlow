@@ -20,6 +20,7 @@ export interface Provenance {
   fetched_at?: string
   stage?: string
   itinerary_artifact_id?: string
+  hotel_artifact_id?: string
   route_artifact_id?: string
   route_index?: number
   stays?: unknown
@@ -34,6 +35,13 @@ export interface Artifact {
   provenance: Provenance
   call_id?: string
   turn_index?: number
+}
+
+export interface RouteSelection {
+  artifact_id: string
+  route_index: number
+  order: string[]
+  pending?: boolean
 }
 
 export interface OptionSourceNote {

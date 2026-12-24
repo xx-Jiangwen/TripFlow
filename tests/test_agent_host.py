@@ -25,6 +25,7 @@ from src.agent.loop import (
 )
 from src.agent.transcript import (TurnRecorder, assemble_context, estimate_tokens, group_turns,
                                   estimate_prompt_tokens, rows_to_messages)
+from src.agent.subagents import SubAgentReport
 from src.llm import LLMResponse, ToolCall
 from src.plugin_host.manifest import ManifestError, load_manifest, tool_name
 from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus, failure
@@ -1370,7 +1371,12 @@ def test_transport_guard_requires_user_supplied_date_and_route():
         reference=ref,
     )
     assert missing_date == {
-        "question": "请问您计划哪天出发？", "options": [], "field": "start_date",
+        "question": "请问您计划哪天出发？",
+        "options": [],
+        "field": "start_date",
+        "input_type": "date",
+        "min": "2026-12-17",
+        "max": "2027-12-17",
     }
     assert transport_missing_input(
         "查询 2026-12-18 从成都到北京的航班",
@@ -1412,7 +1418,14 @@ def test_transport_guard_requires_user_supplied_date_and_route():
         user_text="成都到北京玩3-5天，看看航班",
         state=None,
         reference=ref,
-    ) == {"question": "请问您计划哪天出发？", "options": [], "field": "start_date"}
+    ) == {
+        "question": "请问您计划哪天出发？",
+        "options": [],
+        "field": "start_date",
+        "input_type": "date",
+        "min": "2026-12-17",
+        "max": "2027-12-17",
+    }
     assert "2026-12-20" in extract_dates("大后天", ref)
     assert transport_missing_input(
         "查询 2026-12-20 成都到北京的航班",
@@ -1438,7 +1451,14 @@ def test_transport_guard_requires_hotel_dates_and_weather_city_date():
         user_text="12月18日去北京，帮我看看酒店",
         state=None,
         reference=ref,
-    ) == {"question": "请问入住和退房分别是哪天？", "options": [], "field": "start_date"}
+    ) == {
+        "question": "请问入住和退房分别是哪天？",
+        "options": [],
+        "field": "start_date",
+        "input_type": "date_range",
+        "min": "2026-12-17",
+        "max": "2027-12-17",
+    }
     assert transport_missing_input(
         "查询北京酒店",
         {"城市": "北京", "入住日期": "2026-12-18", "退房日期": "2026-12-20"},
@@ -1501,6 +1521,18 @@ def test_transport_guard_requires_hotel_dates_and_weather_city_date():
     ) is not None
 
 
+def test_need_input_delegate_keeps_denied_status_and_marks_error_code():
+    outcome = AgentRunner._delegate_outcome(SubAgentReport(
+        status="NEED_INPUT",
+        summary="请补充出发日期",
+        need_input={"question": "请补充出发日期", "field": "start_date"},
+    ))
+
+    assert outcome.status is ToolStatus.DENIED
+    assert outcome.error_code == "need_input"
+    assert outcome.extra["need_input"]["field"] == "start_date"
+
+
 @pytest.mark.asyncio
 async def test_host_asks_before_transport_subagent_queries_without_date():
     child = ScriptedLLM([json.dumps({
@@ -1527,11 +1559,19 @@ async def test_host_asks_before_transport_subagent_queries_without_date():
     assert len(main.calls) == 1
     assert (ev.NEED_INPUT, {
         "question": "请问您计划哪天出发？", "options": [], "field": "start_date",
-        "input_type": "text",
+        "input_type": "date",
+        "min": date.today().isoformat(),
+        "max": date.fromordinal(date.today().toordinal() + 365).isoformat(),
     }) in events
     assert events[-1] == (ev.DONE, {"reason": "need_input"})
     tool_row = next(row for row in rec.rows if row["role"] == "tool")
     assert tool_row["tool_calls"]["status"] == "DENIED"
+    assert tool_row["tool_calls"]["error_code"] == "need_input"
+    result = next(
+        data for event, data in events if event == ev.TOOL_RESULT
+    )
+    assert result["status"] == "DENIED"
+    assert result["error_code"] == "need_input"
     assert "NEED_INPUT" in tool_row["content"]
 
 
@@ -1562,7 +1602,9 @@ async def test_host_guard_does_not_trust_resolver_rewrite_as_user_date():
     assert child.calls == []
     assert (ev.NEED_INPUT, {
         "question": "请问您计划哪天出发？", "options": [], "field": "start_date",
-        "input_type": "text",
+        "input_type": "date",
+        "min": date.today().isoformat(),
+        "max": date.fromordinal(date.today().toordinal() + 365).isoformat(),
     }) in events
     assert events[-1] == (ev.DONE, {"reason": "need_input"})
 
@@ -1654,6 +1696,55 @@ async def test_main_plugin_missing_args_pauses_without_calling_server(tmp_path):
     assert tool_row["tool_calls"]["status"] == "DENIED"
     assert "还需要补充：dest" in tool_row["content"]
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_date_range_answer_continues_transport_delegation():
+    child = ScriptedLLM([json.dumps({
+        "status": "OK",
+        "summary": "已查到酒店",
+        "artifacts": [],
+        "issues": [],
+    }, ensure_ascii=False)])
+    main = ScriptedLLM([
+        call("delegate_transport", {
+            "task": "查询北京 2027-10-01 至 2027-10-10 的酒店",
+            "context": {
+                "城市": "北京",
+                "入住日期": "2027-10-01",
+                "退房日期": "2027-10-10",
+            },
+        }, "delegate-date-range"),
+        "已完成查询。",
+    ])
+    runner = AgentRunner(
+        main,
+        FakeHost(),
+        AgentConfig(),
+        subagent_llms={"transport": child},
+    )
+    events = [
+        event async for event in runner.run(
+            [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "帮我查一下北京酒店"},
+                {"role": "user", "content": "2027-10-01 至 2027-10-10"},
+            ],
+            TurnRecorder(),
+            context={
+                "user_text": "2027-10-01 至 2027-10-10",
+                "answer_to": "start_date",
+            },
+        )
+    ]
+
+    assert len(child.calls) == 1
+    assert not [data for event, data in events if event == ev.NEED_INPUT]
+    result = next(
+        data for event, data in events
+        if event == ev.TOOL_RESULT and data["call_id"] == "delegate-date-range"
+    )
+    assert result["status"] == "OK"
 
 
 @pytest.mark.asyncio

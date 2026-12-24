@@ -10,9 +10,9 @@ from typing import Any
 
 from src.expiry import refresh_trip_item_expiries
 from src.memory.store import MemoryStore
-from src.state.travel_state import FieldStatus
+from src.state.travel_state import FieldStatus, FieldValue
 from src.errors import NotFound
-from src.state.updates import apply_updates
+from src.state.updates import apply_updates, should_accept
 from src.agent.travel_state import (
     AgentTravelState,
     ensure_day_fields,
@@ -280,12 +280,51 @@ class TopicQueries:
             else:
                 state = AgentTravelState()
             ensure_day_fields(state)
+            params = dict(params)
+            raw_start = params.get("start_date")
+            raw_end = params.get("end_date")
+            if isinstance(raw_start, str) and isinstance(raw_end, str):
+                try:
+                    range_days = (
+                        date.fromisoformat(raw_end) - date.fromisoformat(raw_start)
+                    ).days + 1
+                except ValueError:
+                    range_days = None
+                if range_days and range_days > 0:
+                    params.setdefault("days", range_days)
             params, invalid_days = normalize_day_params(params)
             outcome = apply_updates(
                 state, params, status=FieldStatus.USER_PROVIDED,
                 source=source, turn=turn_index,
-                explicit_fields=explicit_fields or set(params),
+                explicit_fields=(
+                    set(params) if explicit_fields is None else explicit_fields
+                ),
             )
+            route_fields = (
+                "end_date", "destinations", "order", "days_per_city",
+                "travelers", "room_type", "party_confirmed",
+            )
+            for name in route_fields:
+                if name not in params:
+                    continue
+                value = params[name]
+                current = getattr(state, name)
+                accepted, reason = should_accept(
+                    current,
+                    value,
+                    FieldStatus.USER_PROVIDED,
+                    explicit=name in (explicit_fields or set()),
+                )
+                if not accepted:
+                    outcome.rejected[name] = reason
+                    continue
+                setattr(state, name, FieldValue(
+                    value=value,
+                    status=FieldStatus.USER_PROVIDED,
+                    source=source,
+                    updated_turn=turn_index,
+                ))
+                outcome.applied[name] = str(value)
             if invalid_days:
                 outcome.rejected["days"] = "无效天数"
             if "days" in outcome.applied:
@@ -296,7 +335,12 @@ class TopicQueries:
                 state.days_min = source_field.model_copy(update={"value": pair[0]})
                 state.days_max = source_field.model_copy(update={"value": pair[1]})
                 state.days = source_field.model_copy(update={"value": pair[1]})
-            destinations = [state.dest.value] if state.get("dest") else []
+            synced_destinations = state.get("destinations")
+            destinations = (
+                list(synced_destinations)
+                if isinstance(synced_destinations, list) and synced_destinations
+                else ([state.dest.value] if state.get("dest") else [])
+            )
             start_date = state.get("start_date")
             end_date = None
             if start_date:

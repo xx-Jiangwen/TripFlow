@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { ChevronDown, ExternalLink } from '@lucide/vue'
+import type { RouteSelection } from '../../types/chat'
 import { safeHref } from '../../utils/links'
 
 type Shape = Record<string, unknown>
@@ -16,6 +17,7 @@ interface RequestView {
   travelers: number | null
   rooms: number | null
   roomType: string
+  partyConfirmed: boolean
 }
 
 interface LegView {
@@ -45,6 +47,7 @@ interface RouteView {
   totalCny: number | null
   partialCny: number | null
   legs: LegView[]
+  missing: string[]
 }
 
 interface PayloadView {
@@ -55,10 +58,18 @@ interface PayloadView {
   notes: string[]
 }
 
-const props = defineProps<{ data: Shape }>()
+const props = withDefaults(defineProps<{
+  data: Shape
+  routeSelection?: RouteSelection | null
+  busy?: boolean
+}>(), {
+  routeSelection: null,
+  busy: false,
+})
 
 const emit = defineEmits<{
   'choose-route': [{ route_index: number; order: string[] }]
+  'retry-route': []
 }>()
 
 const REFERENCE_NOTE = '交通价格为参考价，实时变动，以预订链接页为准。'
@@ -125,6 +136,7 @@ function normalizeRoute(raw: Shape, travelers: number): RouteView {
       totalCny: complete ? partialCny : null,
       partialCny,
       legs,
+      missing: texts(raw.missing),
     }
   }
   const totalCny = numberValue(raw.total_cny)
@@ -136,6 +148,7 @@ function normalizeRoute(raw: Shape, travelers: number): RouteView {
     totalCny,
     partialCny: numberValue(raw.partial_cny),
     legs,
+    missing: texts(raw.missing),
   }
 }
 
@@ -156,6 +169,7 @@ const payload = computed<PayloadView>(() => {
       travelers: numberValue(request.travelers),
       rooms: numberValue(request.rooms),
       roomType: text(request.room_type) || '大床房',
+      partyConfirmed: request.party_confirmed !== false,
     },
     routes: records(root.routes).map((raw) => normalizeRoute(raw, travelers)),
     droppedRoutes: numberValue(stats.dropped_routes) ?? 0,
@@ -317,12 +331,30 @@ function routePending(route: RouteView): boolean {
 }
 
 const anyPending = computed(() => payload.value.routes.some(routePending))
+const hasMissing = computed(() => payload.value.routes.some((route) => (
+  route.missing.length > 0
+  || route.legs.some((leg) => leg.status !== 'ok' && leg.status !== 'pending')
+)))
+const selectionPending = computed(() => props.routeSelection?.pending === true)
+const selectionDone = computed(() => Boolean(props.routeSelection) && !selectionPending.value)
+const selectionIndex = computed(() => {
+  const index = props.routeSelection?.route_index
+  return typeof index === 'number' && Number.isInteger(index) ? index : -1
+})
+const actionsLocked = computed(() => (
+  props.busy || selectionPending.value || selectionDone.value
+))
 
 function isCheapest(route: RouteView): boolean {
   return !anyPending.value && route.complete && route.rank === 1
 }
 
+function isSelected(routeIndex: number): boolean {
+  return selectionIndex.value === routeIndex
+}
+
 function chooseRoute(route: RouteView, routeIndex: number) {
+  if (actionsLocked.value) return
   emit('choose-route', { route_index: routeIndex, order: [...route.order] })
 }
 
@@ -346,8 +378,11 @@ function toggleRoute(index: number) {
         <div class="summary-meta">
           <span>{{ dateRange(payload.request.startDate, payload.request.endDate) }}</span>
           <span v-if="tripDuration">{{ tripDuration }}</span>
-          <span v-if="payload.request.travelers !== null">{{ payload.request.travelers }} 人</span>
-          <span v-if="payload.request.rooms !== null">{{ payload.request.rooms }} 间{{ payload.request.roomType }}</span>
+          <span v-if="!payload.request.partyConfirmed" class="estimate-party">按 1 人估算</span>
+          <template v-else>
+            <span v-if="payload.request.travelers !== null">{{ payload.request.travelers }} 人</span>
+            <span v-if="payload.request.rooms !== null">{{ payload.request.rooms }} 间{{ payload.request.roomType }}</span>
+          </template>
         </div>
       </div>
       <div class="summary-price">
@@ -357,7 +392,9 @@ function toggleRoute(index: number) {
           <span class="skeleton-bar wide" aria-hidden="true" />
         </strong>
         <strong v-else class="no-total">暂无完整报价</strong>
-        <small v-if="!anyPending && referenceTotal !== null">参考价</small>
+        <small v-if="!anyPending && referenceTotal !== null">
+          {{ payload.request.partyConfirmed ? '参考价' : '参考价 · 按 1 人估算' }}
+        </small>
         <small v-else-if="anyPending">价格计算中</small>
       </div>
     </section>
@@ -371,7 +408,16 @@ function toggleRoute(index: number) {
             <span class="skeleton-dot" aria-hidden="true" />价格计算中
           </span>
         </div>
-        <span>{{ payload.routes.length }} 条</span>
+        <div class="section-actions">
+          <span>{{ payload.routes.length }} 条</span>
+          <button
+            v-if="hasMissing && !selectionPending && !selectionDone"
+            type="button"
+            class="route-retry"
+            :disabled="busy"
+            @click="emit('retry-route')"
+          >重试缺失航段</button>
+        </div>
       </header>
       <p v-if="!payload.routes.length" class="empty-copy">
         暂无可用路线{{ payload.droppedRoutes ? `，已按条件排除 ${payload.droppedRoutes} 条` : '' }}。
@@ -381,7 +427,12 @@ function toggleRoute(index: number) {
           v-for="(route, routeIndex) in payload.routes"
           :key="routeIndex"
           class="route-item"
-          :class="{ incomplete: !routePending(route) && !route.complete, placeholder: routePending(route) }"
+          :class="{
+            incomplete: !routePending(route) && !route.complete,
+            placeholder: routePending(route),
+            selected: isSelected(routeIndex),
+            selecting: isSelected(routeIndex) && selectionPending,
+          }"
         >
           <div
             v-if="routePending(route)"
@@ -417,13 +468,20 @@ function toggleRoute(index: number) {
               <span class="route-summary-copy">
                 <span class="route-order">{{ routeOrder(route.order) }}</span>
                 <span
+                  v-if="isSelected(routeIndex)"
+                  class="selected-status"
+                  :class="{ pending: selectionPending }"
+                >{{ selectionPending ? '正在生成景点分配' : '已选择' }}</span>
+                <span
                   v-if="route.complete && route.flightCny !== null"
                   class="route-breakdown"
                 >
                   交通 {{ formatMoney(route.flightCny) }}
+                  <template v-if="!payload.request.partyConfirmed"> · 按 1 人估算</template>
                 </span>
                 <span v-else-if="!route.complete && route.partialCny !== null" class="route-breakdown">
                   已知部分交通价 {{ formatMoney(route.partialCny) }}
+                  <template v-if="!payload.request.partyConfirmed"> · 按 1 人估算</template>
                 </span>
               </span>
               <span class="route-cost">
@@ -441,9 +499,16 @@ function toggleRoute(index: number) {
               <button
                 type="button"
                 class="choose-route"
-                :aria-label="`用这个方案做行程：${routeOrder(route.order)}`"
+                :disabled="actionsLocked"
+                :aria-label="isSelected(routeIndex)
+                  ? `${selectionPending ? '已选择，正在生成景点分配' : '已选择'}：${routeOrder(route.order)}`
+                  : `用这个方案做行程：${routeOrder(route.order)}`"
                 @click.stop="chooseRoute(route, routeIndex)"
-              >用这个方案做行程</button>
+              >{{
+                isSelected(routeIndex)
+                  ? (selectionPending ? '已选择 · 正在生成景点分配…' : '已选择')
+                  : '用这个方案做行程'
+              }}</button>
             </div>
 
             <div v-if="isExpanded(routeIndex)" class="route-details">
@@ -581,10 +646,16 @@ function toggleRoute(index: number) {
 .section-heading h4, .detail-heading h5 { margin: 0; font-weight: 650; }
 .section-heading h4 { font-size: 12.5px; }
 .section-heading span, .detail-heading span { color: var(--app-text-tertiary); font-size: 10px; }
+.section-actions { display: inline-flex; flex: none; align-items: center; gap: 6px; }
+.route-retry { min-height: 25px; padding: 0 8px; border: 1px solid var(--app-border); border-radius: var(--app-radius-pill); background: var(--app-bg-card); color: var(--app-link); font-size: 10px; font-weight: 600; white-space: nowrap; }
+.route-retry:hover { background: var(--app-bg-hover); }
+.route-retry:disabled { opacity: .5; cursor: not-allowed; }
 .empty-copy { margin: 0; padding: 10px; border: 1px dashed var(--app-border); border-radius: var(--app-radius-lg); color: var(--app-text-tertiary); text-align: center; }
 .route-list { display: grid; gap: 7px; }
 .route-item { overflow: hidden; border: 1px solid var(--app-border); border-radius: var(--app-radius-xl); background: var(--app-bg-card); }
 .route-item.incomplete { border-color: color-mix(in srgb, var(--app-warning) 28%, var(--app-border)); }
+.route-item.selected { border-color: color-mix(in srgb, var(--app-brand) 62%, var(--app-border)); box-shadow: inset 3px 0 0 var(--app-brand); background: color-mix(in srgb, var(--app-brand-soft) 24%, var(--app-bg-card)); }
+.route-item.selecting { background: linear-gradient(90deg, color-mix(in srgb, var(--app-brand-soft) 58%, var(--app-bg-card)), var(--app-bg-card) 72%); }
 .route-toggle {
   display: grid;
   width: 100%;
@@ -622,6 +693,8 @@ function toggleRoute(index: number) {
 @keyframes skeleton-shimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
 .route-summary-copy { display: grid; min-width: 0; gap: 3px; }
 .route-order { overflow-wrap: anywhere; font-size: 12px; font-weight: 650; line-height: 1.45; }
+.selected-status { width: fit-content; padding: 1px 6px; border-radius: var(--app-radius-pill); background: var(--app-brand); color: var(--app-text-inverse); font-size: 9px; font-weight: 700; }
+.selected-status.pending { background: var(--app-brand-soft); color: var(--app-brand-deep); }
 .route-breakdown { color: var(--app-text-tertiary); font-size: 9.5px; }
 .route-cost { display: grid; justify-items: end; gap: 2px; text-align: right; }
 .route-cost strong { font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -637,6 +710,9 @@ function toggleRoute(index: number) {
 .incomplete-note { color: var(--app-warning); font-size: 9.5px; font-weight: 600; }
 .choose-route { min-height: 27px; padding: 0 10px; border: 1px solid color-mix(in srgb, var(--app-brand) 35%, var(--app-border)); border-radius: var(--app-radius-pill); background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 10.5px; font-weight: 650; }
 .choose-route:hover { border-color: var(--app-brand); background: color-mix(in srgb, var(--app-brand-soft) 78%, var(--app-bg-card)); }
+.choose-route:disabled { opacity: .58; cursor: not-allowed; }
+.route-item.selected .choose-route:disabled { border-color: var(--app-brand); background: var(--app-brand); color: var(--app-text-inverse); opacity: 1; }
+.route-item.selecting .choose-route:disabled { border-color: color-mix(in srgb, var(--app-brand) 35%, var(--app-border)); background: var(--app-brand-soft); color: var(--app-brand-deep); }
 .route-details { padding: 0 10px 10px; border-top: 1px solid var(--app-border-subtle); background: color-mix(in srgb, var(--app-bg-content) 70%, transparent); }
 .detail-block { padding-top: 10px; }
 .detail-heading { padding-bottom: 6px; }

@@ -411,6 +411,9 @@ function routeCompareHotelRows(artifact: Artifact): HotelRow[] {
           checkin: checkin || undefined,
           checkout: checkout || undefined,
           stayKey: stayKey || undefined,
+          ...(cleanText(row.anchor) || cleanText(stay.anchor)
+            ? { anchor: cleanText(row.anchor) || cleanText(stay.anchor) }
+            : {}),
           rating: typeof row.rating === 'number' && Number.isFinite(row.rating)
             ? row.rating
             : undefined,
@@ -627,7 +630,12 @@ export function conversationHotels(feed: ChatItem[]): HotelRow[] {
     for (const hotel of hotelRows(artifact)) {
       const name = typeof hotel.name === 'string' ? hotel.name.trim() : ''
       const link = typeof hotel.link === 'string' ? hotel.link.trim() : ''
-      const key = `${name}\u0000${link}`
+      const segment = cleanText(hotel.stayKey) || [
+        normalizeCity(hotel.city),
+        cleanText(hotel.checkin),
+        cleanText(hotel.checkout),
+      ].join('|')
+      const key = `${segment}\u0000${name}\u0000${link}`
       if (seen.has(key)) continue
       seen.add(key)
       hotels.push(hotel)
@@ -668,6 +676,9 @@ export function conversationHotels(feed: ChatItem[]): HotelRow[] {
         checkout: hotel.checkout || stay.checkout || undefined,
       })
     }
+  }
+  for (let index = 0; index < withCity.length; index += 1) {
+    if (!used.has(index)) ordered.push(withCity[index])
   }
   return ordered.length ? ordered : withCity
 }

@@ -4,15 +4,19 @@ import {
   PanelRightClose,
   PanelRightOpen,
 } from '@lucide/vue'
-import type { Artifact } from '../../types/chat'
+import type { Artifact, RouteSelection } from '../../types/chat'
 import ArtifactCard from '../cards/ArtifactCard.vue'
 
 withDefaults(defineProps<{
   artifact: Artifact
   lockedIndex?: number
   expanded?: boolean
+  routeSelection?: RouteSelection | null
+  busy?: boolean
 }>(), {
   expanded: false,
+  routeSelection: null,
+  busy: false,
 })
 const emit = defineEmits<{
   close: []
@@ -20,10 +24,13 @@ const emit = defineEmits<{
   lock: [{ artifact_id: string; item_index: number }]
   party: [{ artifact_id: string; travelers: number; room_type: string }]
   'route-choice': [{ artifact_id: string; route_index: number; order: string[] }]
+  'route-retry': [{ artifact_id: string }]
   'hotel-choice': [payload: {
     artifact_id: string
     selections: Array<{ stay_key: string; hotel_index: number }>
   }]
+  'hotel-split': [{ artifact_id: string; stay_key: string; split_date: string }]
+  'hotel-merge': [{ artifact_id: string; stay_key: string }]
   map: [artifact: Artifact]
   refresh: [artifact: Artifact]
 }>()
@@ -60,11 +67,16 @@ const emit = defineEmits<{
         class="panel-artifact"
         :artifact="artifact"
         :locked-index="lockedIndex"
+        :route-selection="routeSelection"
+        :busy="busy"
         hide-header
         @lock="emit('lock', $event)"
         @party="emit('party', $event)"
         @route-choice="emit('route-choice', $event)"
+        @route-retry="emit('route-retry', $event)"
         @hotel-choice="emit('hotel-choice', $event)"
+        @hotel-split="emit('hotel-split', $event)"
+        @hotel-merge="emit('hotel-merge', $event)"
         @map="emit('map', $event)"
         @refresh="emit('refresh', $event)"
       />

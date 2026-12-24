@@ -19,6 +19,7 @@ from src.observability.trace import (
     use_model_purpose,
     use_trace,
 )
+from src.errors import TripError
 from src.plugin_host.manifest import tool_name
 from src.plugin_host.outcome import Artifact, ToolStatus, failure
 
@@ -34,7 +35,14 @@ from src.memory.store import ExplicitWriteOutcome, ForgetOutcome
 from .provenance import constraints_fingerprint
 from .resolver import ResolverConfig, TurnResolution, TurnResolver
 from .route import actions as route_actions
-from .route_plan import RouteDraft, reprice_route_artifact
+from .route_itinerary import (
+    HotelStay,
+    itinerary_anchor_keyword_for_stay,
+    itinerary_anchor_keywords,
+)
+from .route_tools import resolve_hotel_tool
+from .route_plan import RouteDraft, parse_party_answer, reprice_route_artifact
+from .subagents import DELEGATE_SPECS
 from .store import (
     MySQLConversationStore,
     SessionStoreUnavailable,
@@ -56,6 +64,10 @@ logger = logging.getLogger("tripflow")
 _background: set[asyncio.Task] = set()
 _INTERRUPT_WAIT_S = 5.0
 _PERSIST_WAIT_S = 5.0
+_HOTEL_STAY_MESSAGES = {
+    "split": "拆分住宿并更新酒店推荐",
+    "merge": "合并住宿段并更新酒店推荐",
+}
 
 
 def _cancel_done_reason(reason: str | None) -> str | None:
@@ -113,6 +125,43 @@ def _memory_ack(items: list[Any]) -> str:
         human_value(item.category, item.value) for item in items[:3]
     )
     return f"已记住：{values}。你可以在“我的偏好”中修改或删除。"
+
+
+def _hotel_stay_update_summary(
+    kind: str,
+    data: dict[str, Any],
+    affected_keys: list[str],
+) -> str:
+    action = "拆分" if kind == "split" else "合并"
+    status_labels = {
+        "empty": "未查到可用酒店",
+        "error": "查询失败",
+        "timeout": "查询超时",
+        "auth": "需要先连接授权",
+        "unavailable": "查询暂不可用",
+    }
+    lines: list[str] = []
+    for record in data.get("stays") or []:
+        if not isinstance(record, dict):
+            continue
+        key = str(record.get("stayKey") or "")
+        if key not in affected_keys:
+            continue
+        city = str(record.get("city") or "")
+        checkin = str(record.get("checkin") or "")
+        checkout = str(record.get("checkout") or "")
+        nights = record.get("nights")
+        hotels = record.get("hotels")
+        hotel_count = len(hotels) if isinstance(hotels, list) else 0
+        prefix = f"{city} {checkin} 至 {checkout}（{nights} 晚）"
+        if record.get("status") == "ok" and hotel_count:
+            lines.append(f"{prefix}有 {hotel_count} 家候选酒店")
+        else:
+            status = str(record.get("status") or "empty")
+            detail = status_labels.get(status, str(record.get("message") or "未查到可用酒店"))
+            lines.append(f"{prefix}{detail}")
+    body = "；".join(lines) or "住宿段已更新"
+    return f"已{action}住宿段并更新酒店推荐：{body}。"
 
 
 def _append_assistant_note(recorder: TurnRecorder, note: str) -> bool:
@@ -180,6 +229,8 @@ class TurnRuntime:
         self.route_choice_action: tuple[dict[str, Any], dict[str, Any]] | None = None
         self.attraction_confirm_action: tuple[dict[str, Any], dict[str, Any]] | None = None
         self.hotel_choice_action: tuple[dict[str, Any], dict[str, Any]] | None = None
+        self.hotel_stay_action: dict[str, Any] | None = None
+        self.route_retry_action: dict[str, Any] | None = None
         self.confirm_resume: tuple[str, dict[str, Any]] | None = None
         self.resolution: TurnResolution | None = None
         self.parsed_statements: list[Any] = []
@@ -210,6 +261,9 @@ class TurnRuntime:
         self.party_reply = ""
         self.party_artifact_event: dict[str, Any] = {}
         self.party_recorder_rows: list[dict[str, Any]] = []
+        self.hotel_pending_resume_call: dict[str, Any] | None = None
+        self.route_party_resume_need_input: dict[str, Any] | None = None
+        self.resumed_party_artifact_event: dict[str, Any] | None = None
         self.request_kind = self._request_kind()
         self.trace = TurnTrace(principal, self.request_kind)
 
@@ -222,6 +276,9 @@ class TurnRuntime:
             else "route_choice" if req.route_choice is not None
             else "attraction_confirm" if req.attraction_confirm is not None
             else "hotel_choice" if req.hotel_choice is not None
+            else "hotel_split" if req.hotel_split is not None
+            else "hotel_merge" if req.hotel_merge is not None
+            else "route_retry" if req.route_retry is not None
             else "confirm" if req.confirm is not None
             else "refresh" if req.refresh
             else "message"
@@ -477,8 +534,19 @@ class TurnRuntime:
                 draft_provenance if isinstance(draft_provenance, dict) else {}
             )
             route_index = draft_provenance.get("route_index")
+            route_data = route_artifact.get("data")
+            route_request = (
+                route_data.get("request")
+                if isinstance(route_data, dict) and isinstance(route_data.get("request"), dict)
+                else {}
+            )
+            travelers = route_request.get("travelers")
+            if type(travelers) is not int or not 1 <= travelers <= 9:
+                travelers = 1
+            room_type = str(route_request.get("room_type") or "大床房").strip()[:20]
+            party_confirmed = route_request.get("party_confirmed") is True
             legs = route_actions._route_legs_for_order(
-                route_artifact.get("data"),
+                route_data,
                 route_actions._itinerary_city_order(draft_data),
                 route_index if isinstance(route_index, int) else None,
             )
@@ -490,6 +558,9 @@ class TurnRuntime:
                 "flights": legs,
                 "hotel_artifact_id": artifact["id"],
                 "route_artifact_id": route_id,
+                "travelers": travelers,
+                "room_type": room_type,
+                "party_confirmed": party_confirmed,
             }
             constraints = {
                 "itinerary_artifact_id": draft_id,
@@ -516,6 +587,220 @@ class TurnRuntime:
                     "final_plan": final_plan,
                 },
             )
+        if req.hotel_split is not None:
+            await self._prepare_hotel_stay_action(
+                "split",
+                req.hotel_split.artifact_id,
+                req.hotel_split.stay_key,
+                req.hotel_split.split_date,
+            )
+        if req.hotel_merge is not None:
+            await self._prepare_hotel_stay_action(
+                "merge",
+                req.hotel_merge.artifact_id,
+                req.hotel_merge.stay_key,
+            )
+        if req.route_retry is not None:
+            await self._prepare_route_retry(req.route_retry.artifact_id)
+
+    async def _prepare_hotel_stay_action(
+        self,
+        kind: str,
+        artifact_id: str,
+        stay_key: str,
+        split_date: str | None = None,
+    ) -> None:
+        error_type = (
+            route_actions.HotelMergeInvalid
+            if kind == "merge"
+            else route_actions.HotelSplitInvalid
+        )
+        artifact = await self.store.get_artifact_for_conversation(
+            self.principal, self.req.session_id, artifact_id,
+        )
+        if artifact.get("renderer") != "hotel-list":
+            raise route_actions.ArtifactRendererMismatch(
+                "该结果卡片不是酒店选择卡片，无法调整住宿",
+            )
+        provenance = artifact.get("provenance")
+        provenance = provenance if isinstance(provenance, dict) else {}
+        if provenance.get("stage") != "hotel_options":
+            raise error_type("该结果卡片不是待选酒店阶段，无法调整住宿")
+        if kind == "merge":
+            prepared = route_actions._prepare_hotel_merge(
+                artifact.get("data"), stay_key,
+            )
+        else:
+            prepared = route_actions._prepare_hotel_split(
+                artifact.get("data"), stay_key, str(split_date or ""),
+            )
+
+        draft_id = provenance.get("itinerary_artifact_id")
+        if not isinstance(draft_id, str) or not draft_id:
+            raise error_type("酒店卡片缺少对应的景点分配，无法调整住宿")
+        draft = await self.store.get_artifact_for_conversation(
+            self.principal, self.req.session_id, draft_id,
+        )
+        draft_data = draft.get("data")
+        if draft.get("renderer") != "itinerary" or not isinstance(draft_data, dict):
+            raise error_type("对应的景点分配卡片格式不正确，无法调整住宿")
+
+        entries = await self.runner.route._deps.mount_entries(
+            "transport", self.principal,
+        )
+        if resolve_hotel_tool(entries) is None:
+            raise error_type("酒店查询暂不可用，请稍后再试")
+
+        city_anchors = itinerary_anchor_keywords(draft_data)
+        fallback_anchors = [
+            str(anchor).strip()[:40]
+            for anchor in (prepared.get("fallback_anchors") or [])
+            if str(anchor).strip()
+        ]
+        used_anchors: set[str] = set()
+        anchors: dict[str, str] = {}
+        affected_stays: list[HotelStay] = []
+        for raw in prepared.get("affected_stays") or []:
+            if not isinstance(raw, dict):
+                continue
+            city = str(raw.get("city") or "")
+            checkin = str(raw.get("checkin") or "")
+            checkout = str(raw.get("checkout") or "")
+            nights = raw.get("nights")
+            stay_key_value = str(raw.get("stayKey") or "")
+            if (
+                not city
+                or not checkin
+                or not checkout
+                or not stay_key_value
+                or type(nights) is not int
+                or nights <= 0
+            ):
+                raise error_type("拆分或合并后的住宿段数据不完整")
+            affected_stays.append(HotelStay(
+                city=city,
+                checkin=checkin,
+                checkout=checkout,
+                nights=nights,
+            ))
+            keyword = itinerary_anchor_keyword_for_stay(
+                draft_data, city, checkin, checkout,
+            )
+            if not keyword:
+                keyword = next(
+                    (
+                        candidate
+                        for candidate in fallback_anchors
+                        if candidate not in used_anchors
+                    ),
+                    "",
+                )
+            if not keyword:
+                city_anchor = city_anchors.get(city, "")
+                if city_anchor and city_anchor not in used_anchors:
+                    keyword = city_anchor[:40]
+            if keyword:
+                anchors[stay_key_value] = keyword
+                used_anchors.add(keyword)
+        if not affected_stays:
+            raise error_type("拆分或合并后的住宿段数据不完整")
+
+        route_artifact_id = provenance.get("route_artifact_id")
+        self.hotel_stay_action = {
+            "kind": kind,
+            "message": _HOTEL_STAY_MESSAGES[kind],
+            "artifact": artifact,
+            "artifact_id": str(artifact.get("id") or artifact_id),
+            "prepared": prepared,
+            "affected_stays": affected_stays,
+            "anchors": anchors,
+            "itinerary_artifact_id": draft_id,
+            "route_artifact_id": (
+                route_artifact_id.strip()
+                if isinstance(route_artifact_id, str)
+                and route_artifact_id.strip()
+                else None
+            ),
+        }
+
+    async def _prepare_route_retry(self, artifact_id: str) -> None:
+        entry = await self.store.get_artifact_for_conversation(
+            self.principal, self.req.session_id, artifact_id,
+        )
+        renderer = entry.get("renderer")
+        provenance = entry.get("provenance")
+        provenance = provenance if isinstance(provenance, dict) else {}
+        if renderer not in {"route-compare", "itinerary"}:
+            raise route_actions.ArtifactRendererMismatch(
+                "该结果卡片不是路线或最终行程卡片，无法重试缺失航段",
+            )
+        if renderer == "itinerary" and provenance.get("stage") != "final":
+            raise route_actions.RouteRetryInvalid(
+                "只有最终行程卡片可以重试缺失航段",
+            )
+
+        if renderer == "route-compare":
+            route_artifact = entry
+            route_id = str(entry.get("id") or "")
+            route_index = None
+            order: list[str] = []
+            entry_final = False
+        else:
+            route_id = provenance.get("route_artifact_id")
+            route_index = provenance.get("route_index")
+            itinerary_id = provenance.get("itinerary_artifact_id")
+            if (
+                (not isinstance(route_id, str) or not route_id)
+                and isinstance(itinerary_id, str) and itinerary_id
+            ):
+                try:
+                    draft = await self.store.get_artifact_for_conversation(
+                        self.principal, self.req.session_id, itinerary_id,
+                    )
+                except Exception:  # noqa: BLE001
+                    draft = {}
+                draft_provenance = draft.get("provenance")
+                draft_provenance = (
+                    draft_provenance
+                    if isinstance(draft_provenance, dict) else {}
+                )
+                route_id = draft_provenance.get("route_artifact_id")
+                route_index = draft_provenance.get("route_index")
+            if not isinstance(route_id, str) or not route_id:
+                raise route_actions.RouteRetryInvalid(
+                    "最终行程缺少对应的路线卡片，无法重试查询",
+                )
+            route_artifact = await self.store.get_artifact_for_conversation(
+                self.principal, self.req.session_id, route_id,
+            )
+            if route_artifact.get("renderer") != "route-compare":
+                raise route_actions.RouteRetryInvalid(
+                    "最终行程对应的路线卡片格式不正确",
+                )
+            order = route_actions._itinerary_city_order(entry.get("data"))
+            entry_final = True
+
+        route_index_value = (
+            route_index if type(route_index) is int else None
+        )
+        missing_legs = route_actions._retryable_route_legs(
+            route_artifact.get("data"),
+            route_index_value,
+            order or None,
+        )
+        if not missing_legs:
+            raise route_actions.RouteRetryInvalid(
+                "该卡片没有需要重试的缺失航段",
+            )
+        self.route_retry_action = {
+            "entry_artifact": entry,
+            "route_artifact": route_artifact,
+            "route_artifact_id": route_id,
+            "route_index": route_index_value,
+            "order": order,
+            "missing_legs": missing_legs,
+            "entry_final": entry_final,
+        }
 
     async def prepare(self) -> None:
         await self._claim_turn()
@@ -559,6 +844,7 @@ class TurnRuntime:
                         draft.model_copy(update={
                             "travelers": travelers,
                             "room_type": room_type,
+                            "party_confirmed": True,
                         }).model_dump(mode="json"),
                     )
                     setter = getattr(store, "set_route_draft", None)
@@ -631,6 +917,10 @@ class TurnRuntime:
                 self.message = self.attraction_confirm_action[1]["message"]
             elif self.hotel_choice_action is not None:
                 self.message = self.hotel_choice_action[1]["message"]
+            elif self.hotel_stay_action is not None:
+                self.message = self.hotel_stay_action["message"]
+            elif self.route_retry_action is not None:
+                self.message = "重试缺失航段"
             else:
                 self.message = req.message.strip()
             turn = await store.begin_turn(principal, req.session_id, self.message)
@@ -651,6 +941,8 @@ class TurnRuntime:
             or self.route_choice_action is not None
             or self.attraction_confirm_action is not None
             or self.hotel_choice_action is not None
+            or self.hotel_stay_action is not None
+            or self.route_retry_action is not None
             or (self.resume_task is not None and not req.message)
         )
 
@@ -772,14 +1064,26 @@ class TurnRuntime:
                         return False
                     raise
             else:
+                retry_id = await TurnResolver(
+                    store,
+                ).recent_route_retry_artifact(
+                    principal, self.cid, message,
+                )
                 self.resolution = TurnResolution(
                     intent=TurnIntent(
                         kind="continue", rewritten=message,
                         source="fallback", confidence=0.0,
-                        trace={"model_used": False},
+                        trace={
+                            "model_used": False,
+                            **(
+                                {"route_retry_artifact_id": retry_id}
+                                if retry_id else {}
+                            ),
+                        },
                     ),
                     topic=None,
                     topics=[],
+                    route_retry_artifact_id=retry_id,
                 )
         except BaseException as exc:
             resolver_error = exc
@@ -881,6 +1185,9 @@ class TurnRuntime:
                     "return_to_origin": constraints["return_to_origin"],
                     "travelers": constraints["travelers"],
                     "room_type": prepared.get("room_type") or draft.room_type,
+                    "party_confirmed": prepared.get(
+                        "party_confirmed", draft.party_confirmed,
+                    ),
                     "pending": None,
                     "pending_leg": None,
                     "pending_legs": [],
@@ -906,6 +1213,177 @@ class TurnRuntime:
         ):
             await self.save_route_draft(None)
             self.route_draft = None
+        await self._resume_hotel_party_pending()
+        if (
+            self.route_draft is not None
+            and self.topic_id
+            and any((self.route_choice_action, self.attraction_confirm_action,
+                     self.hotel_choice_action))
+        ):
+            await self._sync_route_travel_state(self.route_draft)
+
+    async def _sync_route_travel_state(
+        self,
+        raw_draft: Any,
+    ) -> None:
+        """Mirror confirmed route constraints into the topic travel state."""
+        if not isinstance(raw_draft, dict) or not self.topic_id:
+            return
+        try:
+            draft = RouteDraft.model_validate(raw_draft)
+        except ValidationError:
+            return
+        destinations = list(draft.destinations or [])
+        if not destinations or draft.start_date is None:
+            return
+        params: dict[str, Any] = {
+            "destinations": destinations,
+            "origin": draft.origin,
+            "start_date": draft.start_date.isoformat(),
+            "end_date": (
+                draft.end_date.isoformat() if draft.end_date is not None else None
+            ),
+            "days": draft.days_total,
+            "order": list(draft.order or destinations),
+            "days_per_city": dict(zip(
+                destinations, draft.days_per_city or [], strict=True,
+            )) if draft.days_per_city else None,
+            "travelers": draft.travelers,
+            "room_type": draft.room_type,
+            "party_confirmed": draft.party_confirmed,
+        }
+        if len(destinations) == 1:
+            params["dest"] = destinations[0]
+        clean = {key: value for key, value in params.items() if value is not None}
+        updater = getattr(self.store, "apply_topic_state", None)
+        if not callable(updater):
+            return
+        _applied, rejected, _state = await updater(
+            self.principal,
+            self.cid,
+            self.topic_id,
+            params=clean,
+            turn_index=self.tix,
+            source=f"route constraints turn {self.tix}",
+            explicit_fields=set(),
+        )
+        refreshed = await self.store.current_context(self.principal, self.cid)
+        self.current = {**self.current, **refreshed}
+        self.topic_id = self.current.get("current_topic_id") or self.topic_id
+        self.trip_id = self.current.get("current_trip_id") or self.trip_id
+        self.canonical_trip_id = self.current.get("current_trip_id")
+        self.state_version = int(self.current.get("state_version") or 0)
+        if rejected:
+            logger.info("[route] travel state kept locked fields: %s", rejected)
+
+    async def _resume_hotel_party_pending(self) -> None:
+        """Continue a hotel-stage party question without re-running route search."""
+        raw = self.route_draft
+        if not isinstance(raw, dict) or raw.get("pending") != "party":
+            return
+        if not raw.get("pending_attraction_artifact_id"):
+            # A route-stage party question is the legacy state machine path.
+            return
+        try:
+            draft = RouteDraft.model_validate(raw)
+        except ValidationError:
+            await self.save_route_draft(None)
+            self.route_draft = None
+            return
+        answer = parse_party_answer(self.message)
+        if answer is None:
+            feedback = "没认出人数和房型，请重新选择"
+            updated = RouteDraft.model_validate({
+                **draft.model_dump(mode="json"),
+                "answer_error": feedback,
+            })
+            payload = updated.model_dump(mode="json")
+            await self.save_route_draft(payload)
+            self.route_draft = payload
+            self.route_party_resume_need_input = ev.normalize_need_input({
+                "question": feedback,
+                "options": [],
+                "field": "route_party",
+                "input_type": "party",
+                "travelers": 1,
+                "room_type": "大床房",
+                "max_travelers": 9,
+                "room_types": list(ev.ROOM_TYPE_OPTIONS),
+            })
+            return
+
+        attraction_id = draft.pending_attraction_artifact_id
+        constraints = draft.pending_hotel_constraints
+        try:
+            artifact = await self.store.get_artifact_for_conversation(
+                self.principal, self.cid, str(attraction_id),
+            )
+        except Exception:  # noqa: BLE001 - direct delegates may retain constraints only
+            artifact = None
+        if artifact is not None:
+            prepared = route_actions._prepare_attraction_confirm(artifact)
+            hotel_call = prepared["call"]
+            constraints = prepared["constraints"]
+        elif isinstance(constraints, dict):
+            hotel_call = route_actions._hotel_planner_call(copy.deepcopy(constraints))
+        else:
+            raise route_actions.AttractionConfirmInvalid(
+                "景点分配卡片已失效，请重新生成景点分配后再推荐酒店",
+            )
+
+        travelers = int(answer.get("travelers") or draft.travelers)
+        room_type = str(answer.get("room_type") or draft.room_type)
+        updated = RouteDraft.model_validate({
+            **draft.model_dump(mode="json"),
+            "party_confirmed": True,
+            "travelers": travelers,
+            "room_type": room_type,
+            "pending": None,
+            "pending_attraction_artifact_id": None,
+            "pending_hotel_constraints": None,
+            "answer_error": None,
+        })
+        payload = updated.model_dump(mode="json")
+        await self.save_route_draft(payload)
+        self.route_draft = payload
+        await self._sync_route_travel_state(updated)
+        self.hotel_pending_resume_call = hotel_call
+
+        route_id = (
+            (constraints or {}).get("route_artifact_id")
+            if isinstance(constraints, dict) else None
+        )
+        if not isinstance(route_id, str) or not route_id:
+            route_id = None
+        if route_id:
+            try:
+                route_artifact = await self.store.get_artifact_for_conversation(
+                    self.principal, self.cid, route_id,
+                )
+                if route_artifact.get("renderer") != "route-compare":
+                    route_artifact = None
+            except Exception:  # noqa: BLE001 - hotel resume still has its own data
+                route_artifact = None
+            if isinstance(route_artifact, dict):
+                new_data = reprice_route_artifact(
+                    route_artifact.get("data"), travelers, room_type,
+                )
+                updater = getattr(self.store, "update_artifact_data", None)
+                if callable(updater):
+                    kwargs = (
+                        {"turn_index": self.tix}
+                        if isinstance(self.store, MySQLConversationStore) else {}
+                    )
+                    await updater(
+                        self.principal, self.cid, route_id, new_data, **kwargs,
+                    )
+                self.resumed_party_artifact_event = {
+                    "id": route_id,
+                    "renderer": "route-compare",
+                    "title": route_artifact.get("title") or "多城市路线参考价",
+                    "data": new_data,
+                    "provenance": route_artifact.get("provenance") or {},
+                }
 
     async def _write_memories(self) -> None:
         store, memory_store = self.store, self.memory_store
@@ -923,6 +1401,8 @@ class TurnRuntime:
             and self.route_choice_action is None
             and self.attraction_confirm_action is None
             and self.hotel_choice_action is None
+            and self.hotel_stay_action is None
+            and self.route_retry_action is None
         ):
             try:
                 self.forget_outcome = await memory_store.apply_forget_requests(
@@ -1153,6 +1633,12 @@ class TurnRuntime:
             self.run_context["hotel_recommend_call"] = (
                 self.attraction_confirm_action[1]["call"]
             )
+        if self.hotel_pending_resume_call is not None:
+            self.run_context["hotel_recommend_call"] = self.hotel_pending_resume_call
+        if self.route_party_resume_need_input is not None:
+            self.run_context["route_party_need_input"] = (
+                self.route_party_resume_need_input
+            )
         if self.hotel_choice_action is not None:
             self.run_context["final_itinerary_call"] = (
                 self.hotel_choice_action[1]["call"]
@@ -1169,10 +1655,25 @@ class TurnRuntime:
             await self._start_lock()
             return
         await self._begin_turn()
+        if self.hotel_stay_action is not None:
+            await self._prepare_hotel_stay_turn()
+            return
+        if self.route_retry_action is not None:
+            await self._prepare_route_retry_turn()
+            return
         if await self._answer_pending_memory():
             return
         if not self.skip_resolver:
             if not await self._resolve_intent():
+                return
+            if (
+                self.resolution is not None
+                and self.resolution.route_retry_artifact_id
+            ):
+                await self._prepare_route_retry(
+                    self.resolution.route_retry_artifact_id,
+                )
+                await self._prepare_route_retry_turn()
                 return
         await self._prepare_context_and_draft()
         await self._write_memories()
@@ -1180,6 +1681,27 @@ class TurnRuntime:
             self.stream_kind = "paused"
             return
         await self._assemble_prompt()
+
+    async def _prepare_route_retry_turn(self) -> None:
+        self.current = await self.store.current_context(self.principal, self.cid)
+        self.topic_id = self.current.get("current_topic_id")
+        self.trip_id = self.current.get("current_trip_id")
+        self.canonical_trip_id = self.current.get("current_trip_id")
+        self.state_version = int(self.current.get("state_version") or 0)
+        getter = getattr(self.store, "get_route_draft", None)
+        if callable(getter):
+            raw_draft = await getter(self.principal, self.cid)
+            if isinstance(raw_draft, dict) and self.topic_id:
+                await self._sync_route_travel_state(raw_draft)
+        self.stream_kind = "route_retry"
+
+    async def _prepare_hotel_stay_turn(self) -> None:
+        self.current = await self.store.current_context(self.principal, self.cid)
+        self.topic_id = self.current.get("current_topic_id")
+        self.trip_id = self.current.get("current_trip_id")
+        self.canonical_trip_id = self.current.get("current_trip_id")
+        self.state_version = int(self.current.get("state_version") or 0)
+        self.stream_kind = "hotel_stays"
 
 
     async def main_stream(self) -> AsyncIterator[str]:
@@ -1204,6 +1726,8 @@ class TurnRuntime:
             yield ev.sse(ev.SESSION, {"session_id": self.cid, "turn_index": self.tix})
             if self.resolution is not None:
                 yield ev.sse(ev.INTENT, self.resolution.event())
+            if self.resumed_party_artifact_event is not None:
+                yield ev.sse(ev.ARTIFACT, self.resumed_party_artifact_event)
             if self.confirm_resume is not None:
                 _, pending = self.confirm_resume
                 confirm_started = time.monotonic()
@@ -1602,6 +2126,405 @@ class TurnRuntime:
                     )
                 await _persist_turn_trace(self.trace, self.trace_store)
 
+    async def hotel_stays_stream(self) -> AsyncIterator[str]:
+        action = self.hotel_stay_action
+        if action is None:
+            raise route_actions.HotelSplitInvalid("缺少需要调整的酒店选择卡片")
+        trace_saved = False
+        persisted = False
+        persist_attempted = False
+        recorder = TurnRecorder()
+        topic_id = self.current.get("current_topic_id")
+        trip_id = self.current.get("current_trip_id")
+        try:
+            yield ev.sse(
+                ev.SESSION, {"session_id": self.cid, "turn_index": self.tix},
+            )
+            context = {
+                "user_id": self.principal,
+                "conversation_id": self.cid,
+                "turn_index": self.tix,
+            }
+            cfg = self.runner.route._deps.load_config("trip_planner")
+            hotel_artifact, _stage_events, digest = (
+                await self.runner.route._run_itinerary_hotel_stage(
+                    None,
+                    None,
+                    context,
+                    cfg=cfg,
+                    parent_call_id=f"hotel_stays:{self.tix}",
+                    stays=action["affected_stays"],
+                    anchors=action["anchors"],
+                    itinerary_artifact_id=action["itinerary_artifact_id"],
+                    route_artifact_id=action["route_artifact_id"],
+                )
+            )
+            if hotel_artifact is None or not isinstance(hotel_artifact.data, dict):
+                raise route_actions.HotelSplitInvalid(
+                    digest.strip() or "酒店查询暂不可用，请稍后再试",
+                )
+            query_records = hotel_artifact.data.get("stays")
+            if not isinstance(query_records, list):
+                raise route_actions.HotelSplitInvalid(
+                    "酒店查询结果不完整，住宿方案未更新",
+                )
+            artifact = action["artifact"]
+            new_data = route_actions._merge_hotel_stay_results(
+                artifact.get("data"),
+                action["prepared"],
+                query_records,
+            )
+            artifact_id = action["artifact_id"]
+            await self.store.update_artifact_data(
+                self.principal,
+                self.cid,
+                artifact_id,
+                new_data,
+                **(
+                    {"turn_index": self.tix}
+                    if isinstance(self.store, MySQLConversationStore)
+                    else {}
+                ),
+            )
+            yield ev.sse(ev.ARTIFACT, {
+                "id": artifact_id,
+                "renderer": "hotel-list",
+                "title": artifact.get("title") or "选择酒店",
+                "data": new_data,
+                "provenance": artifact.get("provenance") or {},
+            })
+            message = _hotel_stay_update_summary(
+                action["kind"],
+                new_data,
+                list(action["prepared"].get("affected_keys") or []),
+            )
+            recorder.assistant(message)
+            self.trace.mark_first_token()
+            yield ev.sse(ev.TEXT_DELTA, {"agent": "host", "delta": message})
+            await self.finish(recorder.rows, topic_id, trip_id)
+            persisted = True
+            self.trace.set_outcome("completed")
+            await _persist_turn_trace(self.trace, self.trace_store)
+            trace_saved = True
+            yield ev.sse(ev.DONE, {"reason": "completed"})
+        except asyncio.CancelledError:
+            reason = self.active.reason or "disconnected"
+            if not persisted and not persist_attempted:
+                persist_attempted = True
+                persisted = await self._persist_special_cancelled(
+                    recorder.rows, topic_id, trip_id,
+                )
+            self.trace.set_outcome(_cancel_trace_outcome(reason))
+            if not trace_saved:
+                await _persist_turn_trace(self.trace, self.trace_store)
+                trace_saved = True
+            raise
+        except SessionStoreUnavailable as exc:
+            self.trace.set_outcome("error", exc.code)
+            if not trace_saved:
+                await _persist_turn_trace(self.trace, self.trace_store)
+                trace_saved = True
+            yield ev.sse(ev.ERROR, {"code": exc.code, "message": exc.message})
+        except Exception as exc:  # noqa: BLE001 - surface a recoverable hotel error
+            logger.warning(
+                "[agent] hotel stay update failed: %s",
+                type(exc).__name__,
+                exc_info=True,
+            )
+            if not trace_saved:
+                self.trace.set_outcome("error", "hotel_stays_failed")
+                await _persist_turn_trace(self.trace, self.trace_store)
+                trace_saved = True
+            detail = (
+                str(exc.message)
+                if isinstance(exc, TripError) and exc.message
+                else "住宿段调整失败，请稍后再试"
+            )
+            yield ev.sse(ev.ERROR, {
+                "code": "hotel_stays_failed",
+                "message": detail,
+            })
+        finally:
+            if not persisted and not persist_attempted and recorder.rows:
+                persist_attempted = True
+                persisted = await self._persist_special_cancelled(
+                    recorder.rows, topic_id, trip_id,
+                )
+            if not trace_saved:
+                if self.trace.outcome is None:
+                    self.trace.set_outcome(
+                        _cancel_trace_outcome(self.active.reason),
+                    )
+                await _persist_turn_trace(self.trace, self.trace_store)
+
+    async def route_retry_stream(self) -> AsyncIterator[str]:
+        action = self.route_retry_action
+        if action is None:
+            raise route_actions.RouteRetryInvalid("缺少待重试的结果卡片")
+        trace_saved = False
+        persisted = False
+        persist_attempted = False
+        recorder = TurnRecorder()
+        topic_id = self.current.get("current_topic_id")
+        trip_id = self.current.get("current_trip_id")
+        try:
+            yield ev.sse(
+                ev.SESSION, {"session_id": self.cid, "turn_index": self.tix},
+            )
+            if self.resolution is not None:
+                yield ev.sse(ev.INTENT, self.resolution.event())
+            context = {
+                "user_id": self.principal,
+                "conversation_id": self.cid,
+                "turn_index": self.tix,
+            }
+            results = await self.runner.route._refresh_missing_route_legs(
+                context, action["missing_legs"],
+            )
+            route_artifact = action["route_artifact"]
+            new_data = route_actions._merge_route_retry_results(
+                route_artifact.get("data"), results,
+            )
+            route_id = action["route_artifact_id"]
+            await self.store.update_artifact_data(
+                self.principal, self.cid, route_id, new_data,
+                **(
+                    {"turn_index": self.tix}
+                    if isinstance(self.store, MySQLConversationStore) else {}
+                ),
+            )
+            route_event = {
+                "id": route_id,
+                "renderer": "route-compare",
+                "title": route_artifact.get("title") or "多城市路线参考价",
+                "data": new_data,
+                "provenance": route_artifact.get("provenance") or {},
+            }
+            yield ev.sse(ev.ARTIFACT, route_event)
+
+            success = sum(
+                1 for result in results.values()
+                if str(getattr(result, "status", "")).lower() == "ok"
+            )
+            total = len(results)
+            if success:
+                message = (
+                    f"已重试 {total} 个缺失航段，其中 {success} 个查到结果，"
+                    "路线参考价已更新。"
+                )
+            else:
+                message = (
+                    f"已重试 {total} 个缺失航段，仍没有查到可用结果；"
+                    "价格保持如实留空。"
+                )
+            if success < total:
+                message += f"仍有 {total - success} 个航段缺失。"
+
+            if action["entry_final"]:
+                final_artifact, missing_reason = (
+                    await self._recompose_route_retry_final(
+                        action, new_data,
+                    )
+                )
+                if final_artifact is not None:
+                    with turn_index_context(self.tix):
+                        await self.store.save_artifact(
+                            self.principal, self.cid, self.tix,
+                            "route_retry:final", final_artifact,
+                        )
+                    yield ev.sse(ev.ARTIFACT, {
+                        **final_artifact.to_event(),
+                        "call_id": "route_retry:final",
+                    })
+                    message += "最终行程已按最新航段重新生成。"
+                else:
+                    message += (
+                        missing_reason
+                        or "路线已更新，但缺少景点或已选酒店数据，未能重新生成最终行程。"
+                    )
+
+            recorder.assistant(message)
+            self.trace.mark_first_token()
+            yield ev.sse(ev.TEXT_DELTA, {"agent": "host", "delta": message})
+            await self.finish(recorder.rows, topic_id, trip_id)
+            persisted = True
+            self.trace.set_outcome("completed")
+            await _persist_turn_trace(self.trace, self.trace_store)
+            trace_saved = True
+            yield ev.sse(ev.DONE, {"reason": "completed"})
+        except asyncio.CancelledError:
+            reason = self.active.reason or "disconnected"
+            if not persisted and not persist_attempted:
+                persist_attempted = True
+                persisted = await self._persist_special_cancelled(
+                    recorder.rows, topic_id, trip_id,
+                )
+            self.trace.set_outcome(_cancel_trace_outcome(reason))
+            if not trace_saved:
+                await _persist_turn_trace(self.trace, self.trace_store)
+                trace_saved = True
+            raise
+        except SessionStoreUnavailable as exc:
+            self.trace.set_outcome("error", exc.code)
+            if not trace_saved:
+                await _persist_turn_trace(self.trace, self.trace_store)
+                trace_saved = True
+            yield ev.sse(ev.ERROR, {"code": exc.code, "message": exc.message})
+        except Exception as exc:  # noqa: BLE001 - surface a recoverable retry error
+            logger.warning(
+                "[agent] route retry failed: %s", type(exc).__name__, exc_info=True,
+            )
+            if not trace_saved:
+                self.trace.set_outcome("error", "route_retry_failed")
+                await _persist_turn_trace(self.trace, self.trace_store)
+                trace_saved = True
+            yield ev.sse(ev.ERROR, {
+                "code": "route_retry_failed",
+                "message": "缺失航段重试失败，请稍后再试",
+            })
+        finally:
+            if not persisted and not persist_attempted and recorder.rows:
+                persist_attempted = True
+                persisted = await self._persist_special_cancelled(
+                    recorder.rows, topic_id, trip_id,
+                )
+            if not trace_saved:
+                if self.trace.outcome is None:
+                    self.trace.set_outcome(
+                        _cancel_trace_outcome(self.active.reason),
+                    )
+                await _persist_turn_trace(self.trace, self.trace_store)
+
+    async def _recompose_route_retry_final(
+        self,
+        action: dict[str, Any],
+        route_data: dict[str, Any],
+    ) -> tuple[Artifact | None, str]:
+        entry = action["entry_artifact"]
+        provenance = entry.get("provenance")
+        provenance = provenance if isinstance(provenance, dict) else {}
+        draft_id = provenance.get("itinerary_artifact_id")
+        hotel_id = provenance.get("hotel_artifact_id")
+        if not isinstance(draft_id, str) or not draft_id:
+            return None, "最终行程缺少对应的景点分配数据，未重新合成。"
+        if not isinstance(hotel_id, str) or not hotel_id:
+            return None, "最终行程缺少已选酒店数据，未重新合成。"
+        try:
+            draft = await self.store.get_artifact_for_conversation(
+                self.principal, self.cid, draft_id,
+            )
+            hotel_artifact = await self.store.get_artifact_for_conversation(
+                self.principal, self.cid, hotel_id,
+            )
+        except Exception:  # noqa: BLE001
+            return None, "对应的景点分配或已选酒店卡片已不存在，未重新合成。"
+        draft_data = draft.get("data")
+        hotel_data = hotel_artifact.get("data")
+        if not isinstance(draft_data, dict) or not isinstance(hotel_data, dict):
+            return None, "对应的景点分配或已选酒店数据不完整，未重新合成。"
+        selected_rows = [
+            row for row in (entry.get("data") or {}).get("hotels", [])
+            if isinstance(row, dict)
+        ] if isinstance(entry.get("data"), dict) else []
+        selections: list[dict[str, Any]] = []
+        for stay in hotel_data.get("stays") or []:
+            if not isinstance(stay, dict):
+                continue
+            stay_key = str(
+                stay.get("stayKey") or stay.get("stay_key") or "",
+            )
+            chosen = next(
+                (
+                    row for row in selected_rows
+                    if str(row.get("stayKey") or stay_key) == stay_key
+                    and str(row.get("city") or stay.get("city") or "")
+                    == str(stay.get("city") or "")
+                ),
+                None,
+            )
+            if chosen is None:
+                return None, "已选酒店与酒店卡片无法对应，未重新合成最终行程。"
+            chosen_name = str(chosen.get("name") or "")
+            hotels = [
+                hotel for hotel in (stay.get("hotels") or [])
+                if isinstance(hotel, dict)
+            ]
+            index = next(
+                (
+                    position for position, hotel in enumerate(hotels)
+                    if str(hotel.get("name") or "") == chosen_name
+                ),
+                None,
+            )
+            matches = [
+                position for position, hotel in enumerate(hotels)
+                if str(hotel.get("name") or "") == chosen_name
+            ]
+            if len(matches) > 1:
+                index = next(
+                    (
+                        position for position in matches
+                        if (
+                            str(hotels[position].get("area") or "")
+                            == str(chosen.get("area") or "")
+                            and hotels[position].get("price_cny_per_night")
+                            == chosen.get("price_cny_per_night")
+                        )
+                    ),
+                    matches[0],
+                )
+            elif matches:
+                index = matches[0]
+            if index is None:
+                return None, "已选酒店不在原酒店候选中，未重新合成最终行程。"
+            selections.append({"stay_key": stay_key, "hotel_index": index})
+        try:
+            selected_hotels = route_actions._resolve_hotel_choice(
+                hotel_data, selections,
+            )
+        except Exception:  # noqa: BLE001
+            return None, "已选酒店数据不完整，未重新合成最终行程。"
+        order = action["order"] or route_actions._itinerary_city_order(draft_data)
+        route_index = action["route_index"]
+        legs = route_actions._route_legs_for_order(
+            route_data, order, route_index,
+        )
+        if not legs:
+            return None, "更新后的路线缺少最终行程所需航段，未重新合成。"
+        request = route_data.get("request")
+        request = request if isinstance(request, dict) else {}
+        travelers = request.get("travelers")
+        if type(travelers) is not int or not 1 <= travelers <= 9:
+            travelers = 1
+        final_plan = {
+            "itinerary": draft_data,
+            "itinerary_artifact_id": draft_id,
+            "itinerary_title": draft.get("title") or "",
+            "selected_hotels": selected_hotels,
+            "flights": legs,
+            "hotel_artifact_id": hotel_id,
+            "route_artifact_id": action["route_artifact_id"],
+            "travelers": travelers,
+            "room_type": str(request.get("room_type") or "大床房"),
+            "party_confirmed": request.get("party_confirmed") is True,
+        }
+        outcome, _ = await self.runner.route._run_final_itinerary_planner(
+            DELEGATE_SPECS["final_itinerary"],
+            {"request": "重试缺失航段后重新合成最终行程"},
+            {"final_plan": final_plan},
+            "route_retry:final",
+        )
+        if outcome.artifact is None:
+            return None, "最终行程重新合成失败，路线卡片已更新。"
+        state = self.current.get("travel_state")
+        outcome.artifact.provenance = {
+            **outcome.artifact.provenance,
+            "trip_id": self.canonical_trip_id,
+            "state_version": self.state_version,
+            "constraints": constraints_fingerprint("itinerary", state),
+        }
+        return outcome.artifact, ""
+
     async def lock_stream(self) -> AsyncIterator[str]:
         trace_saved = False
         persisted = False
@@ -1786,6 +2709,8 @@ def stream_turn(runtime: TurnRuntime) -> AsyncIterator[str]:
     """Return the SSE iterator for the phase-specific turn variant."""
     streams = {
         "party": runtime.party_stream,
+        "route_retry": runtime.route_retry_stream,
+        "hotel_stays": runtime.hotel_stays_stream,
         "lock": runtime.lock_stream,
         "memory_answer": runtime.memory_answer_stream,
         "paused": runtime.paused_stream,

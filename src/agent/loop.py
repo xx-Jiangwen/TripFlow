@@ -853,6 +853,28 @@ def _clean_state_value(raw: Any) -> str | None:
     return text or None
 
 
+def _state_list(state: Any, name: str) -> list[str]:
+    if state is None:
+        return []
+    if hasattr(state, "model_dump"):
+        try:
+            state = state.model_dump(mode="json")
+        except (TypeError, ValueError):
+            pass
+    raw = state.get(name) if isinstance(state, dict) else getattr(state, name, None)
+    if isinstance(raw, dict):
+        raw = raw.get("value")
+    if hasattr(raw, "value"):
+        raw = raw.value
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return list(dict.fromkeys(
+        cleaned
+        for item in raw
+        if (cleaned := _clean_state_value(item))
+    ))
+
+
 def _transport_query_kinds(task: str, given_context: Any) -> set[str]:
     blob = f"{task}\n{json.dumps(given_context or {}, ensure_ascii=False, default=str)}"
     kinds: set[str] = set()
@@ -926,14 +948,32 @@ def transport_missing_input(
     or an unstated city with a default.  Missing information becomes a
     NEED_INPUT question before any sub-agent query tool is reached.
     """
+    date_min = reference.isoformat()
+    date_max = (reference + timedelta(days=365)).isoformat()
+
+    def date_question(
+        question: str,
+        field: str,
+        input_type: str = "date",
+    ) -> dict[str, Any]:
+        return {
+            "question": question,
+            "options": [],
+            "field": field,
+            "input_type": input_type,
+            "min": date_min,
+            "max": date_max,
+        }
+
     kinds = _transport_query_kinds(task, given_context)
     if not kinds:
         return None
 
     state_facts = {
         name: _state_fact(state, name)
-        for name in ("origin", "dest", "start_date")
+        for name in ("origin", "dest", "start_date", "end_date")
     }
+    state_destinations = set(_state_list(state, "destinations"))
     texts = [user_text] if user_text else []
     for name, value in state_facts.items():
         if value:
@@ -953,6 +993,8 @@ def transport_missing_input(
         variants = {candidate}
         if candidate.endswith("市") and len(candidate) > 1:
             variants.add(candidate[:-1])
+        if candidate in state_destinations:
+            return True
         if candidate in {state_facts.get("origin"), state_facts.get("dest")}:
             return True
         return any(variant in grounded_text for variant in variants)
@@ -987,7 +1029,7 @@ def transport_missing_input(
                     field = "dest"
                 return {"question": question, "options": [], "field": field}
         if not grounded_dates or (payload_dates and not payload_dates <= grounded_dates):
-            return {"question": "请问您计划哪天出发？", "options": [], "field": "start_date"}
+            return date_question("请问您计划哪天出发？", "start_date")
 
     if "hotel" in kinds:
         city = (
@@ -999,11 +1041,9 @@ def transport_missing_input(
             return {"question": "请问您想查哪个城市的酒店？", "options": [], "field": "city"}
         stay_dates = grounded_dates | _derive_stay_dates(grounded_text, grounded_dates)
         if len(stay_dates) < 2 or (payload_dates and not payload_dates <= stay_dates):
-            return {
-                "question": "请问入住和退房分别是哪天？",
-                "options": [],
-                "field": "start_date",
-            }
+            return date_question(
+                "请问入住和退房分别是哪天？", "start_date", "date_range",
+            )
 
     if "weather" in kinds:
         city = city_from_context(_CITY_KEYS) or route.destination
@@ -1014,7 +1054,7 @@ def transport_missing_input(
         if not grounded_city(city):
             return {"question": "请问您想查哪个城市的天气？", "options": [], "field": "city"}
         if not grounded_dates or (payload_dates and not payload_dates <= grounded_dates):
-            return {"question": "请问您想查询哪天的天气？", "options": [], "field": "start_date"}
+            return date_question("请问您想查询哪天的天气？", "start_date")
 
     return None
 
@@ -1417,6 +1457,17 @@ class AgentRunner:
                     emitted.append((event, data))
         if need_input is not None:
             question = str(need_input.get("question") or "需要补充信息").strip()[:500]
+            question_meta = {
+                key: need_input[key]
+                for key in ("input_type", "min", "max")
+                if key in need_input
+            }
+            if question_meta.get("input_type") in {"date", "date_range"}:
+                today = date.today()
+                question_meta.setdefault("min", today.isoformat())
+                question_meta.setdefault(
+                    "max", (today + timedelta(days=365)).isoformat(),
+                )
             report = SubAgentReport(
                 status="NEED_INPUT",
                 summary=question or "需要补充信息",
@@ -1424,11 +1475,7 @@ class AgentRunner:
                     "question": question or "需要补充信息",
                     "options": list(need_input.get("options") or []),
                     "field": need_input.get("field"),
-                    **{
-                        key: need_input[key]
-                        for key in ("input_type", "min", "max")
-                        if key in need_input
-                    },
+                    **question_meta,
                 },
             )
         else:
@@ -1461,8 +1508,10 @@ class AgentRunner:
 
     @staticmethod
     def _delegate_outcome(report: SubAgentReport) -> ToolOutcome:
+        error_code: str | None = None
         if report.status == "NEED_INPUT":
             status = ToolStatus.DENIED
+            error_code = "need_input"
         elif report.status == "ERROR":
             status = ToolStatus.ERROR
         else:
@@ -1475,7 +1524,12 @@ class AgentRunner:
             extra["need_input"] = report.need_input.model_dump(
                 exclude_none=True, exclude=exclude,
             )
-        return ToolOutcome(status=status, content=report.model_content(), extra=extra)
+        return ToolOutcome(
+            status=status,
+            content=report.model_content(),
+            error_code=error_code,
+            extra=extra,
+        )
 
     async def _run_trip_planner(
         self,
@@ -2113,6 +2167,13 @@ class AgentRunner:
                 if emit_text:
                     yield ev.TEXT_DELTA, {"agent": "host", "delta": reply}
                 yield ev.NEED_INPUT, ev.normalize_need_input(need_input)
+                if emit_done:
+                    yield ev.DONE, {"reason": "need_input"}
+                return
+        if self.mount == "main" and agent_name == "main":
+            retry_party = context.get("route_party_need_input")
+            if isinstance(retry_party, dict):
+                yield ev.NEED_INPUT, ev.normalize_need_input(retry_party)
                 if emit_done:
                     yield ev.DONE, {"reason": "need_input"}
                 return

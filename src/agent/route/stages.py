@@ -30,6 +30,7 @@ from ..route_itinerary import (
     merge_itineraries,
     resolve_plan,
 )
+from ..route_plan import RouteDraft
 from ..route_tools import (
     classify,
     hotel_args,
@@ -51,6 +52,16 @@ from .queries import (
 )
 
 logger = logging.getLogger("tripflow")
+
+
+def _stay_anchor_keyword(
+    anchors: dict[str, str],
+    stay: HotelStay,
+) -> str:
+    stay_key = f"{stay.city}|{stay.checkin}|{stay.checkout}"
+    if stay_key in anchors:
+        return anchors.get(stay_key, "")
+    return anchors.get(stay.city, "")
 
 
 class RouteStagesMixin:
@@ -213,7 +224,7 @@ class RouteStagesMixin:
         async def query_stay(index: int, stay: Any) -> dict[str, Any]:
             nonlocal any_demo
             city = stay.city
-            anchor = anchors.get(city, "")
+            anchor = _stay_anchor_keyword(anchors, stay)
             base = {
                 "city": city,
                 "checkin": stay.checkin,
@@ -311,7 +322,7 @@ class RouteStagesMixin:
                     "[route] hotel stage task failed: %s", type(exc).__name__,
                 )
                 results[index] = empty_record(
-                    stay, anchors.get(stay.city, ""), "error", "查询失败",
+                    stay, _stay_anchor_keyword(anchors, stay), "error", "查询失败",
                 )
         for task in pending:
             task.cancel()
@@ -323,7 +334,7 @@ class RouteStagesMixin:
                 index,
                 empty_record(
                     stay,
-                    anchors.get(stay.city, ""),
+                    _stay_anchor_keyword(anchors, stay),
                     "timeout",
                     "查询超时",
                 ),
@@ -345,7 +356,7 @@ class RouteStagesMixin:
         ]
         staged = bool(itinerary_artifact_id)
         if staged:
-            notes.append("请为每个城市选择 1 家酒店，确认后将结合机票、景点和酒店生成最终行程。")
+            notes.append("请为每个住宿段选择 1 家酒店，确认后将结合机票、景点和酒店生成最终行程。")
         if any_demo:
             notes.append("演示数据 · 非真实报价，不可作为预订依据。")
         if rate_limited:
@@ -756,6 +767,50 @@ class RouteStagesMixin:
                 code="bad_constraints",
                 duration_ms=_elapsed_ms(started),
             ), emitted
+        raw_draft = context.get("route_draft")
+        try:
+            party_draft = RouteDraft.model_validate(
+                raw_draft if isinstance(raw_draft, dict) else {},
+            )
+        except Exception:  # noqa: BLE001 - invalid legacy draft falls back to defaults
+            party_draft = RouteDraft()
+        party_confirmed = (
+            party_draft.party_confirmed
+            or constraints.get("party_confirmed") is True
+        )
+        if not party_confirmed:
+            attraction_id = str(
+                constraints.get("itinerary_artifact_id") or "",
+            ).strip() or None
+            pending = RouteDraft.model_validate({
+                **party_draft.model_dump(mode="json"),
+                "travelers": 1,
+                "room_type": "大床房",
+                "pending": "party",
+                "pending_attraction_artifact_id": attraction_id,
+                "pending_hotel_constraints": copy.deepcopy(constraints),
+                "answer_error": None,
+            })
+            await self._save_route_draft(context, pending)
+            question = "确认同行人数和房型"
+            report = SubAgentReport(
+                status="NEED_INPUT",
+                summary=question,
+                need_input={
+                    "question": question,
+                    "options": [],
+                    "field": "route_party",
+                    "input_type": "party",
+                    "travelers": 1,
+                    "room_type": "大床房",
+                    "max_travelers": 9,
+                    "room_types": list(ev.ROOM_TYPE_OPTIONS),
+                },
+            )
+            out = self._deps.delegate_outcome(report)
+            out.duration_ms = _elapsed_ms(started)
+            out.extra["route_draft"] = pending.model_dump(mode="json")
+            return out, emitted
         stays: list[HotelStay] = []
         raw_stays = constraints.get("stays")
         if isinstance(raw_stays, list):
@@ -886,6 +941,9 @@ class RouteStagesMixin:
             "stage": "final",
             "hotels": final_hotels,
             "flights": final_flights,
+            "travelers": final_plan.get("travelers") or 1,
+            "room_type": final_plan.get("room_type") or "大床房",
+            "party_confirmed": final_plan.get("party_confirmed") is True,
         }
         artifact = Artifact(
             id=artifact_id,

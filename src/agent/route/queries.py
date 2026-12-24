@@ -33,10 +33,13 @@ from ..route_plan import (
 from ..route_parsing import parse_route
 from ..route_tools import (
     classify,
+    flight_args,
     flight_rows,
     hotel_rows,
     resolve_capabilities,
     tianyi_train_rows,
+    tool_plugin,
+    train_args,
 )
 
 logger = logging.getLogger("tripflow")
@@ -639,6 +642,86 @@ class RouteQueriesMixin:
             demo=demo,
             cached=cached,
         )
+
+    async def _refresh_missing_route_legs(
+        self,
+        context: dict[str, Any],
+        legs: list[dict[str, Any]],
+    ) -> dict[str, RouteQueryResult]:
+        """Refresh only supplied non-ok legs through the normal route query path."""
+        entries = await self._deps.mount_entries(
+            "transport", context.get("user_id"),
+        )
+        capabilities = resolve_capabilities(entries)
+        results: dict[str, RouteQueryResult] = {}
+        plugin_blocks: dict[str, _RoutePluginBlock] = {}
+        for leg in legs:
+            origin = str(leg.get("origin") or "").strip()
+            dest = str(leg.get("dest") or "").strip()
+            travel_date = str(leg.get("date") or "").strip()
+            key = str(leg.get("key") or f"{origin}-{dest}-{travel_date}")
+            mode = "train" if leg.get("mode") == "train" else "flight"
+            tool = (
+                capabilities.train
+                if mode == "train" and capabilities is not None
+                else capabilities.flight if capabilities is not None else None
+            )
+            if not origin or not dest or not travel_date or tool is None:
+                results[key] = RouteQueryResult(
+                    status="unavailable",
+                    message=(
+                        "当前没有可用的火车查询插件"
+                        if mode == "train"
+                        else "当前没有可用的机票查询插件"
+                    ),
+                )
+                continue
+            source = tool_plugin(tool)
+            spec = _RouteQuerySpec(
+                kind=mode,
+                key=(
+                    ("train", origin, dest, travel_date)
+                    if mode == "train" else (origin, dest, travel_date)
+                ),
+                tool=tool,
+                args=(
+                    train_args(tool, {
+                        "origin": origin, "dest": dest, "date": travel_date,
+                    })
+                    if mode == "train" else flight_args(tool, {
+                        "origin": origin, "dest": dest, "date": travel_date,
+                    })
+                ),
+                source=source,
+                demo=source == "flight-hotel-mock",
+                mount="transport",
+                refresh=True,
+            )
+            try:
+                result = await self._perform_route_query(
+                    spec, context, plugin_blocks,
+                )
+            except _RouteRateLimited:
+                result = RouteQueryResult(
+                    status="error",
+                    source=source,
+                    demo=spec.demo,
+                    message=ROUTE_RATE_LIMIT_MESSAGE,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[route] retry query crashed: %s", type(exc).__name__,
+                )
+                result = RouteQueryResult(
+                    status="error",
+                    source=source,
+                    demo=spec.demo,
+                    message="查询异常",
+                )
+            results[key] = result
+        return results
 
     @staticmethod
     def _blocked_route_result(

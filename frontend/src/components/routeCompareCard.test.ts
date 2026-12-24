@@ -12,6 +12,7 @@ function mountArtifact(
   data: Record<string, unknown>,
   demo = false,
   listeners: Record<string, (...args: never[]) => unknown> = {},
+  props: Record<string, unknown> = {},
 ): HTMLElement {
   const target = document.createElement('div')
   document.body.appendChild(target)
@@ -27,7 +28,7 @@ function mountArtifact(
     },
     data,
   }
-  const app = createApp(ArtifactCard, { artifact, ...listeners })
+  const app = createApp(ArtifactCard, { artifact, ...props, ...listeners })
   app.mount(target)
   mounted.push(app)
   return target
@@ -36,10 +37,11 @@ function mountArtifact(
 function mountRouteCard(
   data: Record<string, unknown>,
   listeners: Record<string, (...args: never[]) => unknown> = {},
+  props: Record<string, unknown> = {},
 ): HTMLElement {
   const target = document.createElement('div')
   document.body.appendChild(target)
-  const app = createApp(RouteCompareCard as never, { data, ...listeners })
+  const app = createApp(RouteCompareCard as never, { data, ...props, ...listeners })
   app.mount(target)
   mounted.push(app)
   return target
@@ -170,6 +172,51 @@ afterEach(() => {
 })
 
 describe('route compare card', () => {
+  it('labels an unconfirmed party as a one-person estimate instead of a confirmed room choice', () => {
+    const data = completeData()
+    data.request.party_confirmed = false
+    const root = mountArtifact(data)
+    const text = root.textContent || ''
+
+    expect(text).toContain('按 1 人估算')
+    expect(text).toContain('参考价 · 按 1 人估算')
+    expect(text).not.toContain('1 间大床房')
+  })
+
+  it('shows the confirmed party and room values after the hotel-stage answer reprices the card', () => {
+    const data = completeData()
+    Object.assign(data.request, {
+      party_confirmed: true,
+      travelers: 2,
+      rooms: 1,
+      room_type: '双床房',
+    })
+    const root = mountArtifact(data)
+    const text = root.textContent || ''
+
+    expect(text).toContain('2 人')
+    expect(text).toContain('1 间双床房')
+    expect(text).not.toContain('按 1 人估算')
+  })
+
+  it('offers a structured retry only when a route still has missing legs', async () => {
+    const data = completeData()
+    data.routes[0].complete = false
+    data.routes[0].missing = ['上海-广州-2026-10-07']
+    Object.assign(data.routes[0].legs[2], {
+      status: 'empty',
+      price_cny: null,
+    })
+    const onRetryRoute = vi.fn()
+    const root = mountRouteCard(data, { onRetryRoute })
+
+    const retry = root.querySelector<HTMLButtonElement>('.route-retry')
+    expect(retry?.textContent?.trim()).toBe('重试缺失航段')
+    retry!.click()
+    await nextTick()
+    expect(onRetryRoute).toHaveBeenCalledOnce()
+  })
+
   it('renders a complete route, expands its details, and safely opens external links', async () => {
     const root = mountArtifact(completeData())
     const text = root.textContent || ''
@@ -492,5 +539,98 @@ describe('route compare card', () => {
     chooses[0].click()
     await nextTick()
     expect(toggles[0].getAttribute('aria-expanded')).toBe('true')
+  })
+
+  it('marks the pending route and disables every route action until generation completes', async () => {
+    const data = completeData()
+    const second = JSON.parse(JSON.stringify(data.routes[0]))
+    second.index = 1
+    second.rank = 2
+    second.order = ['上海', '北京', '广州']
+    second.total_cny = 8000
+    data.routes.push(second)
+    data.routes[0].complete = false
+    data.routes[0].missing = ['上海-广州-2026-10-07']
+    const onChooseRoute = vi.fn()
+    const onRetryRoute = vi.fn()
+    const root = mountRouteCard(
+      data,
+      { onChooseRoute, onRetryRoute },
+      {
+        routeSelection: {
+          artifact_id: 'route-card',
+          route_index: 0,
+          order: ['北京', '上海', '广州'],
+          pending: true,
+        },
+      },
+    )
+
+    const items = root.querySelectorAll('.route-item')
+    const chooses = Array.from(root.querySelectorAll<HTMLButtonElement>('.choose-route'))
+    expect(items[0].classList.contains('selected')).toBe(true)
+    expect(items[0].classList.contains('selecting')).toBe(true)
+    expect(root.querySelector('.selected-status')?.textContent?.trim())
+      .toBe('正在生成景点分配')
+    expect(chooses).toHaveLength(2)
+    expect(chooses.every((button) => button.disabled)).toBe(true)
+    expect(chooses[0].textContent?.trim()).toBe('已选择 · 正在生成景点分配…')
+    expect(chooses[1].textContent?.trim()).toBe('用这个方案做行程')
+    expect(root.querySelector('.route-retry')).toBeNull()
+    chooses[0].click()
+    chooses[1].click()
+    await nextTick()
+    expect(onChooseRoute).not.toHaveBeenCalled()
+    expect(onRetryRoute).not.toHaveBeenCalled()
+  })
+
+  it('keeps a completed route selection read-only while route details stay available', async () => {
+    const data = completeData()
+    const second = JSON.parse(JSON.stringify(data.routes[0]))
+    second.index = 1
+    second.rank = 2
+    second.order = ['上海', '北京', '广州']
+    second.total_cny = 8000
+    data.routes.push(second)
+    data.routes[0].complete = false
+    data.routes[0].missing = ['上海-广州-2026-10-07']
+    const onChooseRoute = vi.fn()
+    const root = mountRouteCard(
+      data,
+      { onChooseRoute },
+      {
+        routeSelection: {
+          artifact_id: 'route-card',
+          route_index: 0,
+          order: ['北京', '上海', '广州'],
+          pending: false,
+        },
+      },
+    )
+
+    const items = root.querySelectorAll('.route-item')
+    const chooses = Array.from(root.querySelectorAll<HTMLButtonElement>('.choose-route'))
+    expect(items[0].classList.contains('selected')).toBe(true)
+    expect(root.querySelector('.selected-status')?.textContent?.trim()).toBe('已选择')
+    expect(chooses.every((button) => button.disabled)).toBe(true)
+    expect(chooses[0].textContent?.trim()).toBe('已选择')
+    expect(chooses[1].textContent?.trim()).toBe('用这个方案做行程')
+    expect(root.querySelector('.route-retry')).toBeNull()
+
+    const toggle = root.querySelector<HTMLButtonElement>('.route-toggle')!
+    toggle.click()
+    await nextTick()
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    toggle.click()
+    await nextTick()
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    choose(0)
+    choose(1)
+    await nextTick()
+    expect(onChooseRoute).not.toHaveBeenCalled()
+
+    function choose(index: number) {
+      chooses[index].dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    }
   })
 })

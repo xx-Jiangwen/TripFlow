@@ -175,6 +175,39 @@ def parse_date_value(text: str, reference: date) -> date | None:
         return candidate
     return None
 
+
+_DATE_RANGE_ATOM = re.compile(
+    r"(?<!\d)(?:"
+    r"20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}"
+    r"|20\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*[日号]?"
+    r"|\d{1,2}\s*月\s*\d{1,2}\s*[日号]?"
+    r"|\d{1,2}\s*[日号]"
+    r")(?!\d)",
+)
+
+
+def parse_date_range_value(text: str, reference: date) -> tuple[date, date] | None:
+    """Parse two explicit dates (including calendar output) in textual order."""
+    raw = (text or "").strip()
+    parsed: list[date] = []
+    for match in _DATE_RANGE_ATOM.finditer(raw):
+        candidate = parse_date_value(match.group(0), reference)
+        if candidate is not None:
+            parsed.append(candidate)
+    if len(parsed) >= 2:
+        return parsed[0], parsed[1]
+    for separator in ("至", "到", "~", "～", "—"):
+        if separator not in raw:
+            continue
+        left, right = (part.strip() for part in raw.split(separator, 1))
+        if not left or not right:
+            continue
+        start = parse_date_value(left, reference)
+        end = parse_date_value(right, reference)
+        if start is not None and end is not None:
+            return start, end
+    return None
+
 def _city_province_conflict(raw: str, city_start: int, city: str) -> str | None:
     """Return the conflicting province-prefixed city token, if any."""
     prov = province_prefix_conflict(raw, city_start, city)

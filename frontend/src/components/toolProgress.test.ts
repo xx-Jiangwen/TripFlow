@@ -16,7 +16,7 @@ function mount(component: unknown, props: Record<string, unknown>) {
   return target
 }
 
-function step(status: ToolStep['status']): ToolStep {
+function step(status: ToolStep['status'], errorCode: string | null = null): ToolStep {
   return {
     callId: 'planner',
     parentCallId: null,
@@ -24,6 +24,7 @@ function step(status: ToolStep['status']): ToolStep {
     displayName: '行程规划',
     argsPreview: '{}',
     status,
+    errorCode,
     summary: '已生成行程',
     progress: ['Synthesizing daily itinerary...'],
   }
@@ -58,5 +59,25 @@ describe('tool node without progress bar', () => {
     expect(root.querySelector('.progress-fill')).toBeNull()
     expect(root.textContent).not.toContain('Synthesizing daily itinerary')
     expect(root.textContent).toContain('行程规划')
+  })
+
+  it('labels a NEED_INPUT delegate as waiting for information without changing denied semantics', () => {
+    const waiting = mount(ToolNode, {
+      step: step('DENIED', 'need_input'),
+      childrenByParent: {},
+      locked: {},
+    })
+    expect(waiting.textContent).toContain('待补充信息')
+    expect(waiting.textContent).not.toContain('已拒绝')
+    expect(waiting.querySelector('.tool-node')?.classList.contains('need-input')).toBe(true)
+    expect(waiting.querySelector('.lucide-info')).toBeTruthy()
+
+    const denied = mount(ToolNode, {
+      step: step('DENIED'),
+      childrenByParent: {},
+      locked: {},
+    })
+    expect(denied.textContent).toContain('已拒绝')
+    expect(denied.querySelector('.tool-node')?.classList.contains('need-input')).toBe(false)
   })
 })

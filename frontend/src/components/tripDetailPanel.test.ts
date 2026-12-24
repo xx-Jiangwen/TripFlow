@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Artifact } from '../types/chat'
 import HotelListCard from './cards/HotelListCard.vue'
 import TripDetailPanel from './panels/TripDetailPanel.vue'
+import tripDetailPanelSource from './panels/TripDetailPanel.vue?raw'
 
 const exportMocks = vi.hoisted(() => ({
   printItinerary: vi.fn(),
@@ -142,6 +143,13 @@ afterEach(async () => {
 })
 
 describe('TripDetailPanel', () => {
+  it('keeps all four tabs inside compact 300–420px panel toolbars', () => {
+    expect(tripDetailPanelSource).toContain('container: trip-detail / inline-size')
+    expect(tripDetailPanelSource).toContain('@container trip-detail (max-width: 430px)')
+    expect(tripDetailPanelSource).toContain('@container trip-detail (max-width: 340px)')
+    expect(tripDetailPanelSource).toContain('.panel-export span, .panel-expand span { display: none; }')
+    expect(tripDetailPanelSource).not.toContain('.trip-tab:nth-child')
+  })
   it('renders four tabs, defaults to itinerary, and switches the visible tab panel', async () => {
     const root = mount()
     const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
@@ -868,6 +876,54 @@ describe('TripDetailPanel', () => {
     expect(groups.map((group) => group.querySelector('.result-group-header small')?.textContent))
       .toEqual(['2 家酒店', '1 家酒店'])
     expect(root.querySelectorAll('.hotel-row')).toHaveLength(3)
+  })
+
+  it('keeps same-city split segments separate for candidates and confirmed final hotels', async () => {
+    const segmentedHotels = [
+      {
+        name: '珠江酒店',
+        city: '广州',
+        checkin: '2026-12-23',
+        checkout: '2026-12-25',
+        stayKey: '广州|2026-12-23|2026-12-25',
+        anchor: '广州塔',
+        tags: [],
+      },
+      {
+        name: '珠江酒店',
+        city: '广州',
+        checkin: '2026-12-25',
+        checkout: '2026-12-27',
+        stayKey: '广州|2026-12-25|2026-12-27',
+        anchor: '越秀公园',
+        tags: [],
+      },
+    ]
+    const candidate = mount({ hotels: segmentedHotels })
+    buttonByText(candidate, '酒店').click()
+    await nextTick()
+    let groups = Array.from(candidate.querySelectorAll<HTMLElement>('.hotel-group'))
+    expect(groups).toHaveLength(2)
+    expect(groups.map((group) => group.querySelector('.result-group-date')?.textContent))
+      .toEqual(['2026-12-23 至 2026-12-25', '2026-12-25 至 2026-12-27'])
+    expect(groups.map((group) => group.querySelector('.result-group-anchor')?.textContent))
+      .toEqual(['靠近 广州塔', '靠近 越秀公园'])
+
+    const finalArtifact = itinerary()
+    finalArtifact.provenance = { plugin: 'trip_planner', stage: 'final' }
+    finalArtifact.data = {
+      ...finalArtifact.data,
+      hotels: segmentedHotels,
+    }
+    const final = mount({ artifact: finalArtifact, hotels: [] })
+    buttonByText(final, '酒店').click()
+    await nextTick()
+    groups = Array.from(final.querySelectorAll<HTMLElement>('.hotel-group'))
+    expect(groups).toHaveLength(2)
+    expect(groups.every((group) => group.querySelectorAll('.hotel-row.selected').length === 1))
+      .toBe(true)
+    expect(final.querySelector('#trip-panel-hotels h2')?.textContent)
+      .toBe('2 家已确认酒店')
   })
 
   it('shows a teleported image preview on inline citation hover and hides it on leave', async () => {

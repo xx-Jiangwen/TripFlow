@@ -75,6 +75,8 @@ describe('PartyConfirmModal', () => {
     expect(dialog.getAttribute('role')).toBe('dialog')
     expect(dialog.getAttribute('aria-modal')).toBe('true')
     expect(document.querySelector('#party-modal-title')?.textContent).toBe('同行人数和房型')
+    expect(document.querySelector('.party-eyebrow')?.textContent).toBe('酒店环节确认')
+    expect(document.querySelector('.party-confirm')?.textContent?.trim()).toBe('确认并继续查询酒店')
     expect(document.querySelector('.party-feedback')).toBeNull()
     expect(document.querySelector('.party-value')?.textContent).toBe('1 人')
     expect(document.querySelector('.party-summary')?.textContent).toBe('同行 1 人 · 1 间大床房')

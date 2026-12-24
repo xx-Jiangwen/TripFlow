@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ChevronRight, CircleAlert, CircleCheck, Clock3, LoaderCircle, ShieldAlert } from '@lucide/vue'
+import { ChevronRight, CircleAlert, CircleCheck, Clock3, Info, LoaderCircle, ShieldAlert } from '@lucide/vue'
 import type { Artifact, ToolStep } from '../../types/chat'
 
 const props = defineProps<{
@@ -19,6 +19,9 @@ const emit = defineEmits<{
 const expanded = ref(false)
 const children = computed(() => props.childrenByParent[props.step.callId] || [])
 const quota = computed(() => props.step.errorCode === 'quota_exceeded')
+const needInput = computed(() => (
+  props.step.status === 'DENIED' && props.step.errorCode === 'need_input'
+))
 const statusLabel: Record<string, string> = {
   RUNNING: '进行中',
   OK: '完成',
@@ -32,7 +35,7 @@ const statusLabel: Record<string, string> = {
 </script>
 
 <template>
-  <div class="tool-node" :class="[`status-${step.status.toLowerCase()}`, { quota }]">
+  <div class="tool-node" :class="[`status-${step.status.toLowerCase()}`, { quota, 'need-input': needInput }]">
     <button
       type="button"
       class="tool-line"
@@ -46,10 +49,11 @@ const statusLabel: Record<string, string> = {
       <CircleCheck v-else-if="step.status === 'OK'" :size="14" />
       <Clock3 v-else-if="step.status === 'TIMEOUT' || step.status === 'EMPTY' || step.status === 'SKIPPED'" :size="14" />
       <Clock3 v-else-if="quota" :size="14" />
+      <Info v-else-if="needInput" :size="14" />
       <ShieldAlert v-else-if="step.status === 'NEEDS_AUTH' || step.status === 'DENIED'" :size="14" />
       <CircleAlert v-else :size="14" />
       <span class="tool-name">{{ step.displayName }}</span>
-      <span class="tool-status">{{ quota ? '额度用完' : statusLabel[step.status] || step.status }}</span>
+      <span class="tool-status">{{ quota ? '额度用完' : needInput ? '待补充信息' : statusLabel[step.status] || step.status }}</span>
       <span v-if="step.durationMs != null" class="duration">{{ step.durationMs }} ms</span>
     </button>
     <div v-if="expanded" class="tool-detail">
@@ -88,6 +92,8 @@ const statusLabel: Record<string, string> = {
 .status-timeout .tool-line > svg, .status-error .tool-line > svg { color: var(--app-error); }
 .status-empty .tool-line > svg, .status-skipped .tool-line > svg { color: var(--app-warning); }
 .status-needs_auth .tool-line > svg, .status-denied .tool-line > svg { color: var(--app-warning); }
+.status-denied.need-input .tool-line > svg { color: var(--app-info); }
+.status-denied.need-input .tool-status { color: var(--app-info); }
 .quota .tool-line { color: var(--app-text-secondary); }
 .quota .tool-line > svg { color: var(--app-warning); }
 .quota .tool-detail p { color: var(--app-text-secondary); }
