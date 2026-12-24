@@ -3,7 +3,7 @@
 import json
 import logging
 from src.models import ParsedConstraint, Itinerary
-from src.agents.json_utils import extract_json
+from src.json_utils import extract_json
 from src.llm import TRANSPORT_ERRORS
 
 logger = logging.getLogger("tripflow")

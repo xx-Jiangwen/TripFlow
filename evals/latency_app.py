@@ -13,7 +13,7 @@ from typing import Any
 
 from src.agent.loop import AgentConfig, AgentRunner
 from src.agent.router import get_agent_runner
-from src.agent.trace import get_current_model_purpose
+from src.observability.trace import get_current_model_purpose
 from src.api import app
 from src.llm import LLM, LLMResponse
 

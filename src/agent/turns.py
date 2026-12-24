@@ -10,7 +10,7 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Literal
 
-from src.trips.errors import TripError
+from src.errors import TripError
 
 TurnCancelReason = Literal["superseded", "stopped", "paused", "disconnected"]
 

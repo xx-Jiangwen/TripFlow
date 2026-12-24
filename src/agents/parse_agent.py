@@ -4,7 +4,7 @@ import json
 from src.destinations import SUPPORTED_CITIES, is_supported_dest, resolve_dest
 from src.llm import LLM
 from src.models import ParsedConstraint
-from src.agents.json_utils import extract_json
+from src.json_utils import extract_json
 
 # 提示词里的白名单**从同一份数据生成**，不再手抄。
 #

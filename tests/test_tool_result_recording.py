@@ -17,7 +17,7 @@ from src.agent.router import (
     agent_chat,
 )
 from src.agent.store import MySQLConversationStore
-from src.agent.trace import TurnTraceStore
+from src.observability.trace import TurnTraceStore
 from src.agent.transcript import TurnRecorder
 from src.agent.turns import TURN_REGISTRY
 from src.llm import LLMResponse, ToolCall

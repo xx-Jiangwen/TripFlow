@@ -1,27 +1,18 @@
-"""TripFlow FastAPI 后端 — 暴露 Orchestrator 为 HTTP API"""
+"""TripFlow FastAPI 后端 — 工作区、认证、Agent、插件与记忆 API。"""
 
-import asyncio
-import json
 import logging
 import os
-import time
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
-from src.orchestrator import Orchestrator
-from src.chat_session import get_or_create_session
-from src.progress import get_progress, cleanup_progress, init_progress
-from src.models import IntentType
-from src.llm import LLM
+from fastapi.responses import FileResponse
 from src.knowledge.paths import xhs_available, xhs_dir
 
 logger = logging.getLogger("tripflow")
-from src.trips.errors import NotFound, TripError, ValidationFailed
-from src.trips.router import get_principal
+from src.errors import NotFound, TripError, ValidationFailed
+from src.auth.deps import get_principal
 
 
 @asynccontextmanager
@@ -74,236 +65,6 @@ app.add_middleware(
 )
 
 
-class PlanRequest(BaseModel):
-    raw_query: str
-
-
-class ChatRequest(BaseModel):
-    query: str
-    session_id: str | None = None
-    user_id: str | None = None
-    request_id: str | None = None
-
-
-@app.post("/api/plan")
-async def plan(req: PlanRequest, principal: Annotated[str, Depends(get_principal)]):
-    logger.info(f"━━━ 收到请求: {req.raw_query}")
-    t0 = time.time()
-    orch = Orchestrator()
-    result = await orch.run(req.raw_query)
-    elapsed = time.time() - t0
-    if result.itinerary and result.itinerary.status != "error":
-        logger.info(f"━━━ 请求完成: {len(result.itinerary.days)}天, ¥{result.itinerary.total_cost_estimate:.0f}, 总耗时={elapsed:.1f}s")
-        return result.itinerary.model_dump()
-    logger.error(f"━━━ 请求失败: 耗时={elapsed:.1f}s, 错误={result.errors}")
-    return {"error": "生成失败", "errors": result.errors}
-
-
-@app.post("/api/chat")
-async def chat(req: ChatRequest, principal: Annotated[str, Depends(get_principal)]):
-    session = await get_or_create_session(req.session_id, principal)
-    await session.add_message("user", req.query)
-    logger.info(f"━━━ 收到对话请求: session={session.session_id}, query={req.query}")
-
-    t0 = time.time()
-    orch = Orchestrator()
-    context = await session.get_history(limit=3)  # 取最近3轮
-    result = await orch.run(
-        req.query,
-        context=context,
-        accumulated_params=session.accumulated_params,  # 传入累积参数
-        previous_itinerary=session.itinerary,
-        user_id=session.user_id,
-        session_id=session.session_id,
-        request_id=req.request_id,
-    )
-    elapsed = time.time() - t0
-
-    # 处理三种响应类型
-    intent = result.intent_result
-    param = result.param_result
-
-    if intent and intent.intent == IntentType.CHITCHAT:
-        # 闲聊
-        await session.add_message("assistant", intent.reply)
-        logger.info(f"━━━ 闲聊响应: 耗时={elapsed:.1f}s")
-        return {
-            "session_id": session.session_id,
-            "type": "chitchat",
-            "reply": intent.reply,
-            "history": [m.model_dump() for m in await session.get_messages()],
-        }
-
-    if param and not param.complete:
-        # 缺参数反问
-        session.accumulated_params = param.params  # 保存累积参数
-        reply = param.reply or "还需要一些信息，请继续~"
-        await session.add_message("assistant", reply)
-        logger.info(f"━━━ 缺参数反问: 已有={param.params}, 耗时={elapsed:.1f}s")
-        return {
-            "session_id": session.session_id,
-            "type": "incomplete",
-            "reply": reply,
-            "accumulated_params": param.params,
-            "history": [m.model_dump() for m in await session.get_messages()],
-        }
-
-    # 完整行程规划
-    if result.itinerary and result.itinerary.status != "error":
-        reply = f"已生成{len(result.itinerary.days)}天行程，行程内预估¥{result.itinerary.total_cost_estimate:.0f}"
-        session.itinerary = result.itinerary
-        session.accumulated_params = {}  # 规划完成，清空累积参数
-        await session.add_message("assistant", reply)
-        logger.info(f"━━━ 行程完成: {len(result.itinerary.days)}天, 耗时={elapsed:.1f}s")
-        return {
-            "session_id": session.session_id,
-            "type": "complete",
-            "reply": reply,
-            "itinerary": result.itinerary.model_dump(),
-            "history": [m.model_dump() for m in await session.get_messages()],
-        }
-
-    reply = "生成失败，请重试"
-    await session.add_message("assistant", reply)
-    return {
-        "session_id": session.session_id,
-        "type": "error",
-        "reply": reply,
-        "itinerary": None,
-        "history": [m.model_dump() for m in await session.get_messages()],
-    }
-
-
-async def _sse_yield(event: str, data: dict):
-    """产出单个 SSE 事件"""
-    yield f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-
-@app.post("/api/chat/stream")
-async def chat_stream(req: ChatRequest, principal: Annotated[str, Depends(get_principal)]):
-    """SSE 流式会话。
-
-    - chitchat: 逐块流式输出 reply
-    - incomplete: 单事件返回反问 + 累积参数
-    - complete: 单事件返回行程结果
-    """
-    session = await get_or_create_session(req.session_id, principal)
-    await session.add_message("user", req.query)
-    logger.info(f"━━━ SSE 收到请求: session={session.session_id}, query={req.query}")
-
-    orch = Orchestrator()
-    context = await session.get_history(limit=3)
-
-    # 与 `Orchestrator.run()` 对齐：那条路径会 init_progress，这条直接 ainvoke
-    # 图、绕过了 run()。不补这一行，节点里的 set_step_active / set_step_done
-    # 全部因 `request_id not in _store` 静默变成 no-op，
-    # /api/progress/{id} 永远返回 {"steps": []} —— 而"没有进度"和"进度从未被记录"
-    # 返回的是同一个空列表，无法区分。前端据空列表渲染出的是一副静止的空壳。
-    rid = req.request_id or f"req_{int(time.time()*1000)}"
-    init_progress(rid)
-
-    async def event_gen():
-        try:
-            # 用 ainvoke 一次性跑完，拿到完整状态
-            #
-            # ⚠️ 代价：**首个 SSE 事件要等整图跑完才发出**。闲聊约 3s，
-            # 一次三天行程实测 129s（planner 占 ~117s），期间前端只能显示"生成中"。
-            # 路由叫 /chat/stream，但规划路径实际上是"憋完再说"。
-            # 要真正边跑边推，得改用 astream 并在每个节点后推一次 /api/progress 快照。
-            state = await orch.graph.ainvoke({
-                "request_id": rid,
-                "raw_query": req.query,
-                "context": context,
-                "accumulated_params": session.accumulated_params,
-                "previous_itinerary": session.itinerary,
-                "user_id": session.user_id,
-                "session_id": session.session_id,
-            })
-
-            intent = state.get("intent_result")
-            param = state.get("param_result")
-
-            # 1) 闲聊 → 流式
-            if intent and intent.intent == IntentType.CHITCHAT:
-                # 生成一个流式回复
-                llm = LLM()
-                system = "你是 TripFlow 的旅游助手。请用简洁自然的中文回答用户。"
-                full = ""
-                async for chunk in llm.chat_stream(system, req.query):
-                    full += chunk
-                    yield f"event: chunk\ndata: {json.dumps({'delta': chunk}, ensure_ascii=False)}\n\n"
-                session_id = req.session_id or state.get("session_id", "unknown")
-                yield f"event: done\ndata: {json.dumps({'type': 'chitchat', 'reply': full, 'session_id': session_id}, ensure_ascii=False)}\n\n"
-                await session.add_message("assistant", full)
-                return
-
-            # 2) 缺参数反问
-            if param and not param.complete:
-                session.accumulated_params = param.params
-                reply = param.reply or "还需要一些信息，请继续~"
-                yield f"event: done\ndata: {json.dumps({'type': 'incomplete', 'reply': reply, 'accumulated_params': param.params, 'session_id': session.session_id}, ensure_ascii=False)}\n\n"
-                await session.add_message("assistant", reply)
-                return
-
-            # 3) 完整行程
-            # `status == "error"` 的兜底行程是个**真值对象**（Pydantic 实例恒为真），
-            # 所以不能只判 `state.get("itinerary")`：生成本身失败时它照样为真，
-            # 于是走这条分支发出 `type="complete"`，前端当成功渲染。
-            # 实测（东京玩3天，provider Connection error）用户看到的是
-            # "已生成0天行程，行程内预估¥0" + 执行详情 4/4 + 一张第0天/¥0的空卡片——
-            # **一次彻底的失败被展示成"成功但结果为空"**。用户没有任何理由去重试，
-            # 也看不出这是故障。这里必须把"有对象"与"有内容"分开。
-            itin = state.get("itinerary")
-            if itin is not None and getattr(itin, "status", None) == "error":
-                reason = "；".join(state.get("errors") or []) or "行程生成失败"
-                logger.error(f"行程状态为 error，按失败返回: {reason}")
-                yield f"event: done\ndata: {json.dumps({'type': 'error', 'reply': '行程生成失败，请稍后重试'}, ensure_ascii=False)}\n\n"
-                return
-
-            if itin is not None:
-                session.itinerary = itin
-                session.accumulated_params = {}
-                reply = f"已生成{len(itin.days)}天行程，行程内预估¥{itin.total_cost_estimate:.0f}"
-                await session.add_message("assistant", reply)
-
-                done_payload = {'type': 'complete', 'reply': reply,
-                                'itinerary': itin.model_dump(), 'session_id': session.session_id}
-                yield f"event: done\ndata: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
-                return
-
-            # 兜底 error
-            yield f"event: done\ndata: {json.dumps({'type': 'error', 'reply': '生成失败，请重试'}, ensure_ascii=False)}\n\n"
-        except Exception as e:
-            logger.error(f"SSE 处理异常: {e}", exc_info=True)
-            yield f"event: error\ndata: {json.dumps({'reply': str(e)}, ensure_ascii=False)}\n\n"
-
-    return StreamingResponse(
-        event_gen(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
-
-
-def _flatten_stream_state(state):
-    """把 LangGraph astream 的增量状态压平成单个 dict（取最新值）"""
-    if isinstance(state, dict) and all(k in state for k in ("channels", "values", "metadata")):
-        return state.get("values", {}) or {}
-    return state or {}
-
-
-@app.get("/api/progress/{request_id}")
-async def get_request_progress(request_id: str, principal: Annotated[str, Depends(get_principal)]):
-    """获取请求的实时 Agent 进度"""
-    progress = get_progress(request_id)
-    if progress is None:
-        return {"steps": []}
-    return {"steps": progress}
-
-
 class XhsImageForbidden(TripError):
     code = "xhs_image_forbidden"
     http_status = 403
@@ -339,8 +100,7 @@ async def health():
 
 # --- 旅行工作区（不依赖 AI）------------------------------------------------
 #
-# 挂载顺序在主应用路由之后：两端路径前缀不同（/api/trips vs /api/chat 等），
-# 不存在遮蔽关系，但保持"生成接口在前、CRUD 在后"的阅读顺序与职责分组一致。
+# 挂载顺序在主应用路由之后：各前缀不同，不存在遮蔽关系。
 #
 # **工作区不依赖 Redis / 向量库 / LLM**（技术稿 §7）：这条线只用 MySQL。
 # 因此即使模型服务或 ES 挂了，用户的旅行数据依然可读可写——这也是把
@@ -350,7 +110,7 @@ from src.trips.router import register_error_handlers  # noqa: E402
 from src.auth.router import router as auth_router  # noqa: E402
 from src.agent.router import router as agent_router  # noqa: E402
 from src.plugin_host.router import router as plugin_router  # noqa: E402
-from src.memory.router import router as memory_router  # noqa: E402
+from src.memory_router import router as memory_router  # noqa: E402
 
 register_error_handlers(app)
 app.include_router(trips_router.router)
@@ -412,7 +172,7 @@ async def _shutdown_trip_workspace():
 
 async def _startup_search():
     """Start the ES outbox worker without making it a startup dependency."""
-    from src.memory.embedding import get_embedding_provider
+    from src.embedding import get_embedding_provider
     from src.memory.search import ElasticSearchIndex, OutboxWorker, index_config
 
     embedding_provider = get_embedding_provider()

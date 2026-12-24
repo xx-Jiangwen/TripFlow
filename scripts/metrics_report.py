@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.agent.trace import TurnTraceStore, aggregate_traces  # noqa: E402
+from src.observability.trace import TurnTraceStore, aggregate_traces  # noqa: E402
 from src.memory.outbox import outbox_stats  # noqa: E402
 from src.memory.search import index_config  # noqa: E402
 from src.trips.db import close_pool, create_pool  # noqa: E402

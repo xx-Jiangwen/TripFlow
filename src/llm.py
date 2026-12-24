@@ -8,8 +8,8 @@ import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel
 
-from src.agent.trace import get_current_model_purpose, get_current_trace
-from src.agent.transcript import estimate_prompt_breakdown, estimate_prompt_tokens
+from src.observability.trace import get_current_model_purpose, get_current_trace
+from src.token_estimate import estimate_prompt_breakdown, estimate_prompt_tokens
 
 load_dotenv()
 

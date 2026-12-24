@@ -9,7 +9,8 @@ import weakref
 from contextlib import asynccontextmanager
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import StateGraph
-from src.models import TripState, Itinerary
+from src.models import Itinerary
+from src.state.trip_state import TripState
 from src.llm import LLM
 from src.mcp_server import MockMCPServer
 from src.rag_store import RAGStore

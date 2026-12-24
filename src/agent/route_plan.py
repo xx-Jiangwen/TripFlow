@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from src.destinations import SUPPORTED_CITIES
 
-from .resolver import parse_date_value, parse_route
+from .route_parsing import invalid_date_token_feedback, parse_date_value, parse_route
 from .travel_state import parse_day_number, parse_day_range_from_text
 
 RouteLookupStatus = Literal[
@@ -325,22 +325,8 @@ _DATE_TOKEN = re.compile(
 _DATE_RANGE_SEPARATOR = re.compile(
     r"\s*(?:到|至|~|～|—|–|(?<!\d)-(?!\d))\s*"
 )
-_DATE_LIKE_TOKEN = re.compile(
-    r"(?<!\d)(?:"
-    r"20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}"
-    r"|(?:20\d{2}\s*年\s*)?\d{1,2}\s*月\s*\d{1,2}\s*[日号]"
-    r"|\d{1,2}\s*[日号]"
-    r")(?!\d)"
-)
 
 
-def invalid_date_token_feedback(text: str, today: date) -> str | None:
-    """Name the first syntactically date-like token that cannot be a date."""
-    for match in _DATE_LIKE_TOKEN.finditer(text or ""):
-        token = re.sub(r"\s+", "", match.group(0))
-        if parse_date_value(token, today) is None:
-            return f"「{token}」不是有效日期，请重新输入"
-    return None
 
 
 def _yearless_date(month: int, day: int, today: date) -> date | None:

@@ -18,7 +18,7 @@ def render_memory_context(items: list[Any]) -> tuple[str, int]:
     A category with more than five active items becomes one canonical-key
     digest line; unknown keys keep their own human-readable line.
     """
-    from src.agent.transcript import estimate_tokens
+    from src.token_estimate import estimate_tokens
 
     groups: dict[str, list[Any]] = {}
     order: list[str] = []

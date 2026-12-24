@@ -23,7 +23,7 @@ from src.agent.router import (
     cancel_agent_turn,
 )
 from src.agent.store import MySQLConversationStore, TurnFenced
-from src.agent.trace import TurnTrace, TurnTraceStore
+from src.observability.trace import TurnTrace, TurnTraceStore
 from src.agent.transcript import TurnRecorder, assemble_topic_context
 from src.agent.turns import TURN_REGISTRY, TurnInProgress
 from src.llm import LLMResponse
@@ -566,9 +566,9 @@ async def test_interrupt_cancels_resolver_before_stream(trip_pool):
 async def test_cancellation_swallowing_tool_cannot_write_after_next_turn(
     trip_pool, monkeypatch,
 ):
-    from src.agent import router as agent_router
+    from src.agent import turn_service
 
-    monkeypatch.setattr(agent_router, "_INTERRUPT_WAIT_S", 0.1)
+    monkeypatch.setattr(turn_service, "_INTERRUPT_WAIT_S", 0.1)
     store = MySQLConversationStore(trip_pool)
     runner = _Runner([
         [("SWALLOW_WAIT", {}), (ev.ARTIFACT, {
@@ -673,7 +673,7 @@ async def test_cancelled_paused_stream_uses_shared_persistence(
 ):
     from src.agent.intent import Ambiguity
     from src.agent.resolver import TurnResolution
-    from src.agent.router import TurnResolver
+    from src.agent.turn_service import TurnResolver
 
     async def paused(_self, *_args, **_kwargs):
         return TurnResolution(

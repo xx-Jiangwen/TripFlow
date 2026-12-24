@@ -16,7 +16,7 @@ from src.agent.loop import AgentConfig, AgentRunner
 from src.agent.resolver import TurnResolution
 from src.agent.router import get_agent_runner
 from src.agent.store import MySQLConversationStore
-from src.agent.trace import TurnTraceStore
+from src.observability.trace import TurnTraceStore
 from src.api import app
 from src.memory.matching import ExistingMemory, decide_write, match_answer
 from src.memory.rules import (
@@ -1030,7 +1030,7 @@ async def test_resolver_paused_turn_does_not_write_memory_and_records_skip(
         )
 
     monkeypatch.setattr(
-        "src.agent.router.TurnResolver.resolve", paused_resolve,
+        "src.agent.turn_service.TurnResolver.resolve", paused_resolve,
     )
     events = await _post("我不吃海鲜，帮我安排杭州", "paused-owner")
     assert _event(events, "need_input") == [{

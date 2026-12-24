@@ -16,8 +16,6 @@
 from __future__ import annotations
 
 import logging
-import hashlib
-import os
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request, status
@@ -26,7 +24,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from src.trips import schemas
-from src.trips.errors import ServiceUnavailable, TripError, Unauthorized
+from src.auth.deps import get_principal
+from src.errors import ServiceUnavailable, TripError
 from src.trips.service import TripService
 
 logger = logging.getLogger("tripflow")
@@ -37,29 +36,6 @@ router = APIRouter(prefix="/api/trips", tags=["trips"])
 # ---------------------------------------------------------------------------
 # 依赖：principal 与 service
 # ---------------------------------------------------------------------------
-
-
-async def get_principal(request: Request) -> str:
-    """Return the authenticated principal, with an explicit dev-only test override."""
-    if os.getenv("TRIPFLOW_ENV", "").lower() == "dev":
-        uid = (request.headers.get("X-User-Id") or "").strip()
-        if uid:
-            return uid
-    token = request.cookies.get("tripflow_session")
-    pool = getattr(request.app.state, "trip_pool", None)
-    if not token or pool is None:
-        raise Unauthorized("请先登录")
-    digest = hashlib.sha256(token.encode()).hexdigest()
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute("SELECT user_id FROM auth_sessions WHERE token_hash=%s AND revoked_at IS NULL AND expires_at > UTC_TIMESTAMP()", (digest,))
-            row = await cur.fetchone()
-            if row:
-                await cur.execute("UPDATE auth_sessions SET expires_at=DATE_ADD(UTC_TIMESTAMP(), INTERVAL 30 DAY) WHERE token_hash=%s", (digest,))
-        await conn.commit()
-    if not row:
-        raise Unauthorized("请先登录")
-    return row["user_id"] if isinstance(row, dict) else row[0]
 
 
 def get_service(request: Request) -> TripService:

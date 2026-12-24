@@ -19,13 +19,13 @@ from typing import Any
 
 import yaml
 
-from src.memory.embedding import (
+from src.embedding import (
     EmbeddingProvider,
     embed_with_trace,
     embedding_config,
     get_embedding_provider,
 )
-from src.memory.search import ANALYZER, FALLBACK_ANALYZER, IK_ANALYZER
+from src.search_config import ANALYZER, FALLBACK_ANALYZER, IK_ANALYZER
 
 logger = logging.getLogger("tripflow")
 

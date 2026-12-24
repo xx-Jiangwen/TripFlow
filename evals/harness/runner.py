@@ -310,7 +310,7 @@ async def _run_turns(orch, scenario: Scenario, scripted) -> "TripState":
         if state.itinerary is not None:
             previous_itinerary = state.itinerary
 
-        # 历史格式必须与 ``ChatSession.get_history``（``src/chat_session.py:47``）
+        # 历史格式必须与旧版进程内会话的 get_history
         # **同构**：用户/助手成对、各截断 200 字符、只保留最近 3 轮。
         # 曾经只拼 ``用户: …`` 单边行——那样每一句用户消息都成了没有回复的
         # 历史，重写器看到的对话是残缺的，而离线状态又"看起来跑了多轮"。

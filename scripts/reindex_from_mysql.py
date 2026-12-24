@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.memory.search import ElasticSearchIndex, document_for
-from src.memory.embedding import (
+from src.embedding import (
     EmbeddingEnricher,
     EmbeddingProvider,
     get_embedding_provider,

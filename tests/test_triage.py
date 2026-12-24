@@ -107,7 +107,7 @@ async def test_re_retrieve_only_touches_failed_branches(monkeypatch):
     monkeypatch.setattr(orch, "search_attractions", _spy("attractions"))
     monkeypatch.setattr(orch, "retrieve_guides", lambda *a, **k: [])
 
-    from src.models import TripState
+    from src.state.trip_state import TripState
     from src.validation import Severity, ValidationIssue, ValidationReport
 
     s = TripState(

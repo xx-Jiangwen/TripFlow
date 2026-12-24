@@ -98,7 +98,7 @@
 
 ### 压缩与遗忘（切片 1–4）
 
-- **行程生命周期**：`src/trips/lifecycle.py` 用规则把行程分成规划中 / 进行中 / 已结束，依据归档时间、手动结束、结束日期、出发后 14 天窗口（有排期时取最后排期日）和 180 天无更新。行程详情/列表带 `lifecycle_state`，可在行程页「标记为已结束」，也可以「恢复为进行中」（`POST /api/trips/{id}/activate`）；手动结束随后撤回时，按 `user_marked` 归档的记忆会由维护任务恢复（`trip_deleted` 不可恢复）。
+- **行程生命周期**：`src/lifecycle.py` 用规则把行程分成规划中 / 进行中 / 已结束，依据归档时间、手动结束、结束日期、出发后 14 天窗口（有排期时取最后排期日）和 180 天无更新。行程详情/列表带 `lifecycle_state`，可在行程页「标记为已结束」，也可以「恢复为进行中」（`POST /api/trips/{id}/activate`）；手动结束随后撤回时，按 `user_marked` 归档的记忆会由维护任务恢复（`trip_deleted` 不可恢复）。
 - **过期与归档**：`memory_items.expires_at`（迁移 `011_memory_expiry.sql`）按规则计算：行程结束的记忆 +30 天（删行程为 0 天）、无行程的 trip 记忆 +180 天、待确认 proposal +14 天，全局记忆不过期。读路径（`list_items(status=active|proposed)`、上下文召回）过滤已过期行，但不写入数据库；后台维护任务负责归档并写入 `evidence.forgotten`。
 - **恢复与彻底删除**：归档项在偏好页「已归档」区显示原因和时间，可恢复（`PATCH status: active`）；彻底删除调用 `DELETE /api/memory/{id}/purge`（`DELETE /api/memory/archived/purge` 清空已归档），MySQL 删除与 outbox `delete` 同一事务，ES worker 随后删除文档；归档超过 90 天的项由维护任务清理。`python -m src.memory.maintenance --reconcile-index --dry-run` 可打印 ES 中 MySQL 已不存在的文档数。
 - **上下文压缩**：`render_memory_context` 把同一类别超过 5 条的活跃记忆压成一行规范值摘要（如 `- [diet] 不吃 海鲜；不吃 辣`），未知规范值保留各自一行；`active_for_context` 的预算按渲染后的文本估算。
@@ -128,18 +128,31 @@ cp .env.example .env        # 填 DASHSCOPE_API_KEY
 ## 测试与评测
 
 ```bash
-.venv/bin/python -m pytest tests -q            # 后端：1127 通过，23 跳过（无 Key 时跳过真实模型测试）
-cd frontend && npm test && npm run build       # 前端：48 个测试
+.venv/bin/python -m pytest tests -q            # 后端全量测试
+cd frontend && npm test && npm run build       # 前端：229 个测试
 
 .venv/bin/python -m evals.run_step3b_evals     # 离线评测（录制的模型响应，不花钱）
 .venv/bin/python -m evals.run_evals_multiagent # 多 Agent 场景
 .venv/bin/python -m evals.run_evals            # 旧机酒比价链路基线
 ```
 
+2026-12-24 在本机 MySQL / Elasticsearch 可用、未配置真实模型 Key 的环境中，将
+`TRIPFLOW_XHS_DIR` 挂载到主仓库完整攻略快照
+`/Users/xiaoxin/Developer/TripFlow/data/xhs_travel_dataset` 后，后端全量实测为
+**1744 通过、3 失败、23 跳过**。3 个失败全部位于
+`tests/test_route_party_choice.py`；在基线 `main`（`2f393b4`）挂载同一快照时也能
+复现同样 3 个失败，属于既有问题，不是本轮回归。前端 40 个测试文件共 229 项通过。
+
+若不挂载攻略快照，测试环境只会加载两个城市，还会额外出现一批既有的旧路线/评测
+失败（参考：本 worktree 未挂快照时为 1607 通过、97 失败、66 跳过）；验收时请优先
+挂载完整快照，并以 **1744 通过、3 失败、23 跳过** 为准。
+
 真实 token 基准（会消耗模型额度，禁止放进 CI）：`.venv/bin/python scripts/bench_turns.py --base-url http://127.0.0.1:8010 --cleanup`
 离线提示词预算对照（不调用模型）：`.venv/bin/python scripts/prompt_budget_report.py`
 
-`run_step3b_evals` 的结果：路由 15/15、话题归属 100%、出发地与目的地 15/15、歧义处理 6/6、已确认字段被误改 0 次、记忆外泄到第三方插件 0 次。
+2026-12-24 在挂载上述完整攻略快照的环境中，`run_step3b_evals` 所有 gate 通过：
+路由 15/15、话题归属 100%、出发地与目的地 15/15、歧义处理 6/6、已确认字段被误改
+0 次、记忆范围错误率 0.0%、带记忆内容的插件调用 0 次。
 
 `run_evals_multiagent`：5/5。信息不足时规划器会带选项追问，不生成行程。
 

@@ -224,7 +224,8 @@ async def test_answer_to_is_forwarded_with_message_and_rejected_for_other_action
 @pytest.mark.asyncio
 async def test_acceptance_parallel_transport_and_planner_delegation_sse(harness):
     from src.llm import LLMResponse, ToolCall
-    from src.models import DayPlan, Itinerary, TripState
+    from src.models import DayPlan, Itinerary
+    from src.state.trip_state import TripState
 
     class Planner:
         async def run(self, query, **kwargs):
@@ -531,7 +532,8 @@ async def test_second_turn_context_is_assembled_from_stored_history(harness):
 
 @pytest.mark.asyncio
 async def test_need_input_is_persisted_and_next_message_resumes(harness):
-    from src.models import ParamResult, TripState
+    from src.models import ParamResult
+    from src.state.trip_state import TripState
 
     class IncompletePlanner:
         async def run(self, query, **kwargs):

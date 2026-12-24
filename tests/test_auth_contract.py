@@ -34,18 +34,6 @@ def test_production_mode_ignores_user_header(monkeypatch):
             response = client.get("/api/trips", headers={"X-User-Id": "forged"})
             assert response.status_code == 401
             assert response.json()["error"]["code"] == "unauthenticated"
-            chat = client.post("/api/chat", json={"query": "hello"}, headers={"X-User-Id": "forged"})
-            assert chat.status_code == 401
-            assert chat.json()["error"]["code"] == "unauthenticated"
-            protected = (
-                ("post", "/api/plan", {"raw_query": "hello"}),
-                ("post", "/api/chat/stream", {"query": "hello"}),
-                ("get", "/api/progress/r1", None),
-            )
-            for method, path, payload in protected:
-                result = client.request(method, path, json=payload,
-                                        headers={"X-User-Id": "forged"})
-                assert result.status_code == 401, f"{path}: {result.text}"
             assert client.get("/api/health").status_code == 200
     finally:
         app.state.trip_pool = previous

@@ -42,7 +42,7 @@ import logging
 from datetime import time, timedelta
 from typing import Any, Iterable
 
-from src.trips.errors import Conflict
+from src.errors import Conflict
 
 logger = logging.getLogger("tripflow")
 

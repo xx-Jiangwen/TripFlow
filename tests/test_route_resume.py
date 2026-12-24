@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from src.agent.loop import AgentConfig, AgentRunner
+from src.agent.route.workflow import RouteWorkflow
 from src.agent.route_plan import (
     RouteDraft,
     build_candidates,
@@ -380,7 +381,7 @@ async def test_card_date_answer_that_cannot_be_parsed_retries_the_route_draft(
         "route_draft": draft.model_dump(mode="json"),
     }
 
-    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+    call = await _resume_runner(monkeypatch).route._route_resume_call(context)
 
     assert call is not None
     assert call["name"] == "delegate_route_planner"
@@ -427,7 +428,7 @@ async def test_unparsed_answer_without_matching_target_keeps_existing_reset(
     if answer_to is not None:
         context["answer_to"] = answer_to
 
-    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+    call = await _resume_runner(monkeypatch).route._route_resume_call(context)
 
     assert call is None
     assert context["route_draft"] is None
@@ -449,7 +450,7 @@ async def test_card_date_answer_with_one_date_keeps_existing_incomplete_range_fe
         "route_draft": draft.model_dump(mode="json"),
     }
 
-    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+    call = await _resume_runner(monkeypatch).route._route_resume_call(context)
 
     assert call is not None
     constraints = json.loads(call["arguments"])["constraints"]
@@ -469,7 +470,7 @@ async def test_card_date_answer_with_invalid_token_names_the_bad_date(
         "route_draft": draft.model_dump(mode="json"),
     }
 
-    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+    call = await _resume_runner(monkeypatch).route._route_resume_call(context)
 
     assert call is not None
     constraints = json.loads(call["arguments"])["constraints"]
@@ -507,7 +508,7 @@ async def test_unparsed_card_answer_preserves_every_route_question(
         "route_draft": draft.model_dump(mode="json"),
     }
 
-    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+    call = await _resume_runner(monkeypatch).route._route_resume_call(context)
 
     assert call is not None
     constraints = json.loads(call["arguments"])["constraints"]
@@ -610,7 +611,7 @@ async def test_preferences_date_change_persists_dates_and_reasks_preferences(mon
         "route_draft": draft.model_dump(mode="json"),
     }
 
-    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+    call = await _resume_runner(monkeypatch).route._route_resume_call(context)
 
     assert call is not None
     constraints = json.loads(call["arguments"])["constraints"]
@@ -658,7 +659,7 @@ async def test_invalid_preferences_date_change_keeps_preferences_question(
         "route_draft": draft.model_dump(mode="json"),
     }
 
-    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+    call = await _resume_runner(monkeypatch).route._route_resume_call(context)
 
     assert call is not None
     constraints = json.loads(call["arguments"])["constraints"]
@@ -783,7 +784,7 @@ def test_city_feedback_only_treats_explicit_city_suffixes_as_unsupported(
 ):
     draft = _one_city_draft(pending=pending)
 
-    assert AgentRunner._route_date_retry_feedback(
+    assert RouteWorkflow._route_date_retry_feedback(
         draft, answer_to, text, TODAY,
     ) == expected
 
@@ -820,7 +821,7 @@ async def _invoke_planner(
         "route_refresh_keys": refresh_keys or [],
         "save_route_draft": save,
     }
-    outcome, nested = await runner._run_route_planner(
+    outcome, nested = await runner.route._run_route_planner(
         DELEGATE_SPECS["route_planner"],
         {
             "request": user_text,
@@ -839,7 +840,7 @@ async def _answer(
 ):
     answer = parse_answer(draft, text, TODAY)
     assert answer is not None, text
-    merged, refresh = AgentRunner._merge_route_answer(draft, answer)
+    merged, refresh = RouteWorkflow._merge_route_answer(draft, answer)
     outcome, nested, saved = await _invoke_planner(
         host,
         merged,
@@ -1730,7 +1731,7 @@ async def test_party_answer_feedback_retries_and_modal_summary_confirms(monkeypa
         "route_draft": draft.model_dump(mode="json"),
     }
 
-    retry_call = await runner._route_resume_call(retry_context)
+    retry_call = await runner.route._route_resume_call(retry_context)
 
     assert retry_call is not None
     constraints = json.loads(retry_call["arguments"])["constraints"]
@@ -1745,7 +1746,7 @@ async def test_party_answer_feedback_retries_and_modal_summary_confirms(monkeypa
         "route_draft": draft.model_dump(mode="json"),
     }
 
-    valid_call = await runner._route_resume_call(valid_context)
+    valid_call = await runner.route._route_resume_call(valid_context)
 
     assert valid_call is not None
     merged = json.loads(valid_call["arguments"])["constraints"]
@@ -1774,7 +1775,7 @@ async def test_route_planner_streams_artifacts_with_one_id_and_pending_placehold
         "save_route_draft": save,
         "_route_live_queue": queue,
     }
-    outcome, nested = await runner._run_route_planner(
+    outcome, nested = await runner.route._run_route_planner(
         DELEGATE_SPECS["route_planner"],
         {"request": "比较路线", "constraints": draft.model_dump(mode="json")},
         context,
@@ -1862,7 +1863,7 @@ async def test_card_destination_answer_with_conflicting_province_names_the_bad_c
         "route_draft": draft.model_dump(mode="json"),
     }
 
-    call = await _resume_runner(monkeypatch)._route_resume_call(context)
+    call = await _resume_runner(monkeypatch).route._route_resume_call(context)
 
     assert call is not None
     constraints = json.loads(call["arguments"])["constraints"]

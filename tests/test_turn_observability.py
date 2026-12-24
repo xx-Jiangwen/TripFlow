@@ -21,7 +21,7 @@ from src.agent.provenance import constraints_fingerprint
 from src.agent.resolver import TurnResolution
 from src.agent.router import get_agent_runner, get_trace_store
 from src.agent.store import MySQLConversationStore
-from src.agent.trace import (
+from src.observability.trace import (
     MAX_SPANS,
     MAX_SPANS_BYTES,
     TurnTrace,
@@ -31,9 +31,8 @@ from src.agent.trace import (
     percentile,
     use_trace,
 )
-from src.agent.transcript import TurnRecorder
 from src.api import app
-from src.llm import LLM, LLMResponse
+from src.llm import LLM
 from src.plugin_host.auth import AuthStore
 from src.plugin_host.outcome import Artifact
 from src.plugin_host.registry import PluginRegistry
@@ -467,7 +466,7 @@ async def test_confirm_request_has_its_own_trace_and_tool_span(api_db):
 
 @pytest.mark.asyncio
 async def test_paused_resolver_stream_writes_one_trace(api_db, monkeypatch):
-    from src.agent.router import TurnResolver
+    from src.agent.turn_service import TurnResolver
 
     async def paused(_self, *_args, **_kwargs):
         return TurnResolution(

@@ -8,13 +8,13 @@ from typing import Any
 
 from src.destinations import SUPPORTED_CITIES
 
-from .resolver import parse_route
+from .route_parsing import parse_route
 from .route_plan import (
-    invalid_date_token_feedback,
     parse_date_pair,
     parse_days_per_city,
     parse_single_date,
 )
+from .route_parsing import invalid_date_token_feedback
 from .travel_state import parse_day_number
 
 _DAY_MENTION = re.compile(r"(\d+|[一二两三四五六七八九十]+)\s*天")

@@ -44,7 +44,8 @@ class Planner:
         self.calls: list[dict] = []
 
     async def run(self, query, **kwargs):
-        from src.models import DayPlan, IntentResult, IntentType, Itinerary, ParamResult, TripState
+        from src.models import DayPlan, IntentResult, IntentType, Itinerary, ParamResult
+        from src.state.trip_state import TripState
 
         self.calls.append({"query": query, **kwargs})
         init_progress(kwargs["request_id"])
@@ -161,7 +162,8 @@ async def test_planner_error_itinerary_is_error_not_success():
 
 @pytest.mark.asyncio
 async def test_planner_result_includes_compact_itinerary_digest():
-    from src.models import DayPlan, Itinerary, PlanItem, TripState
+    from src.models import DayPlan, Itinerary, PlanItem
+    from src.state.trip_state import TripState
 
     class DigestPlanner:
         async def run(self, query, **kwargs):

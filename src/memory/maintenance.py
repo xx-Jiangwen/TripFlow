@@ -16,7 +16,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from src.memory.expiry import as_datetime, desired_expiry, load_trip_lifecycles, utcnow
+from src.expiry import as_datetime, desired_expiry, load_trip_lifecycles, utcnow
 from src.memory.merge import (
     classify_merge_candidate,
     find_merge_candidates,
@@ -592,7 +592,7 @@ async def _cli(args: argparse.Namespace) -> int:
                 await index.close()
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
-        from src.memory.embedding import get_embedding_provider
+        from src.embedding import get_embedding_provider
         from src.memory.search import ElasticSearchIndex
 
         index = ElasticSearchIndex(

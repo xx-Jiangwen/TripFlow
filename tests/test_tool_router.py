@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from src.agent.loop import AgentConfig, AgentRunner
-from src.agent.trace import TurnTrace, use_trace
+from src.observability.trace import TurnTrace, use_trace
 from src.agent.transcript import TurnRecorder
 from src.plugin_host.registry import PluginRegistry, SkillEntry
 from src.plugin_host.runtime import PluginHost

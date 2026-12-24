@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from src.auth.router import _csrf
+from src.auth.deps import get_principal, require_csrf
 from src.plugin_host.auth import AuthStore, CredentialStoreUnavailable
 from src.plugin_host.cache import purge_plugin_state
 from src.plugin_host.manifest import ManifestError
@@ -27,15 +27,10 @@ from src.plugin_host.user_plugins import (
     record_tool_contract,
     update_user_plugin,
 )
-from src.trips.errors import NotFound, TripError, ValidationFailed
-from src.trips.router import get_principal
+from src.errors import NotFound, TripError, ValidationFailed
 
 logger = logging.getLogger("tripflow")
 router = APIRouter(prefix="/api/plugins", tags=["plugins"])
-
-
-def require_csrf(request: Request) -> None:
-    _csrf(request.headers.get("X-Requested-With"))
 
 
 def get_auth_store(request: Request) -> AuthStore:

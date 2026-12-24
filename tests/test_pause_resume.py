@@ -24,14 +24,15 @@ from src.agent.router import (
     cancel_agent_turn,
 )
 from src.agent.store import MySQLConversationStore
-from src.agent.trace import TurnTrace, TurnTraceStore, use_trace
+from src.observability.trace import TurnTrace, TurnTraceStore, use_trace
 from src.agent.transcript import TurnRecorder
 from src.agent.turns import (
     TURN_REGISTRY,
     TaskAlreadySuspended,
     TaskConflict,
 )
-from src.models import DayPlan, Itinerary, TripState
+from src.models import DayPlan, Itinerary
+from src.state.trip_state import TripState
 from src.orchestrator import Orchestrator, PlannerCheckpointMissing
 from src.state import TravelState
 from src.trips.errors import NotFound

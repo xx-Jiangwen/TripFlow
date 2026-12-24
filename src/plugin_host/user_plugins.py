@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from src.trips.errors import Conflict, NotFound, ValidationFailed
+from src.errors import Conflict, NotFound, ValidationFailed
 
 from .manifest import MCP_SCHEMA, PLUGIN_SCHEMA, load_manifest
 from .settings import plugin_settings

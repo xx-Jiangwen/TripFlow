@@ -499,7 +499,7 @@ async def test_privacy_filter_removes_memory_from_tianyi_arguments(trip_pool):
 
 
 @pytest.mark.asyncio
-async def test_memory_endpoints_candidates_and_old_chat_contract(api_pool, monkeypatch):
+async def test_memory_endpoints_candidates(api_pool):
     store = MemoryStore(api_pool)
     created = []
     for index in range(3):
@@ -537,23 +537,6 @@ async def test_memory_endpoints_candidates_and_old_chat_contract(api_pool, monke
         exported = await client.get("/api/memory/export", headers=HEADERS)
         assert exported.status_code == 200
         assert "attachment" in exported.headers["content-disposition"]
-
-        from src.api import Orchestrator
-        from src.models import IntentResult, IntentType
-
-        async def fake_chat_run(self, *args, **kwargs):
-            return SimpleNamespace(
-                intent_result=IntentResult(intent=IntentType.CHITCHAT, reply="你好呀"),
-                param_result=None,
-                itinerary=None,
-            )
-
-        monkeypatch.setattr(Orchestrator, "run", fake_chat_run)
-        old = await client.post(
-            "/api/chat", headers=HEADERS,
-            json={"query": "你好", "request_id": "step3a-compat"},
-        )
-        assert old.status_code != 500
 
 
 def test_context_memory_instruction_and_retrieved_layer_order():

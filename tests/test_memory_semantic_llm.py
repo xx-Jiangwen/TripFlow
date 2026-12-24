@@ -16,7 +16,7 @@ from src.agent.loop import AgentConfig, AgentRunner
 from src.agent.intent import Ambiguity, TurnIntent
 from src.agent.resolver import TurnResolution
 from src.agent.router import get_agent_runner
-from src.agent.trace import TurnTraceStore, get_current_model_purpose, get_current_trace
+from src.observability.trace import TurnTraceStore, get_current_model_purpose, get_current_trace
 from src.api import app
 from src.llm import LLMResponse
 from src.memory.rules import (
@@ -37,7 +37,6 @@ from tests.agent_fakes import ScriptedLLM, parse_sse
 from evals.run_memory_llm_evals import (
     DEFAULT_PARSE,
     DEFAULT_RELATIONS,
-    EvalDataError,
     evaluate_parse,
     evaluate_relations,
     main as llm_eval_main,
@@ -758,7 +757,7 @@ async def test_resolver_paused_cancels_parse_task_before_any_model_call(
             paused=True,
         )
 
-    monkeypatch.setattr("src.agent.router.TurnResolver.resolve", paused_resolve)
+    monkeypatch.setattr("src.agent.turn_service.TurnResolver.resolve", paused_resolve)
     events = await _post("海鲜我一概不碰", "paused-parse-owner")
     assert _event(events, "done") == [{"reason": "need_input"}]
     assert memory_llm.calls == []
@@ -795,7 +794,7 @@ async def test_resolver_error_cancels_in_flight_parse_task(api_pool, monkeypatch
         await asyncio.wait_for(started.wait(), timeout=1.0)
         raise RuntimeError("resolver boom")
 
-    monkeypatch.setattr("src.agent.router.TurnResolver.resolve", raising_resolve)
+    monkeypatch.setattr("src.agent.turn_service.TurnResolver.resolve", raising_resolve)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
         base_url="http://test",

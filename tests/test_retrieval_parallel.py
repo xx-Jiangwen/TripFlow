@@ -116,7 +116,7 @@ def test_every_task_has_a_reason():
 # --- 图结构：fan-out 路由不重复不遗漏 ---
 
 def _state_with(stage: TravelStage, locks: list[LockedItem]):
-    from src.models import TripState
+    from src.state.trip_state import TripState
     from src.state.travel_state import TravelState
 
     ts = TravelState(stage=stage, locked_items=locks)
@@ -384,7 +384,8 @@ def test_retrieve_anchor_reached_only_via_conditional_edges():
 
 def test_chitchat_does_not_run_retrieval():
     """端到端确认：闲聊与取消都不会触发检索（拓扑守卫的行为版）。"""
-    from src.models import IntentResult, IntentType, TripState
+    from src.models import IntentResult, IntentType
+    from src.state.trip_state import TripState
     from src.orchestrator import route_by_intent
 
     chitchat = TripState(

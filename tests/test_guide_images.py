@@ -21,7 +21,8 @@ from src.agent.guide_images import (
 from src.agent.loop import AgentConfig, AgentRunner
 from src.api import app
 from src.agent.subagents import DELEGATE_SPECS
-from src.models import DayPlan, Itinerary, PlanImage, PlanItem, TripState
+from src.models import DayPlan, Itinerary, PlanImage, PlanItem
+from src.state.trip_state import TripState
 from src.plugin_host.outcome import ToolStatus
 from src.trips.router import get_principal
 from tests.agent_fakes import ScriptedLLM

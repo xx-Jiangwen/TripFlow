@@ -5,7 +5,7 @@
 > 参考截图：[`workbuddy-app-ui.png`](./workbuddy-app-ui.png)（同目录，取自运行中应用窗口）
 > 提取日期：2026-11-10
 >
-> **文档用途**：第 1–11 章是设计语言与组件规范；**附录 A 是「照着这份文档把网页版 1:1 重建出来」的完整实现规格**（DOM 骨架、实测坐标、逐字文案、交互状态机、验收清单）。配套成品见 `index.html`，浅色/深色效果见 `workbuddy-web-preview.png` / `workbuddy-web-dark.png`。
+> **文档用途**：第 1–11 章是设计语言与组件规范；**附录 A 是「照着这份文档把网页版 1:1 重建出来」的完整实现规格**（DOM 骨架、实测坐标、逐字文案、交互状态机、验收清单）。浅色/深色效果见 `workbuddy-web-preview.png` / `workbuddy-web-dark.png`。
 
 ---
 

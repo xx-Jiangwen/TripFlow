@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .intent import GuideQuery
+from .route_parsing import parse_route
 
 _INTENT_KEYWORDS = (
     "介绍", "怎么玩", "怎么逛", "好玩", "玩什么", "攻略", "拍照", "机位",
@@ -16,8 +17,6 @@ def guide_queries(text: str | None) -> list[GuideQuery]:
     """Return one guide query per mentioned city, capped at three."""
     if not text or not any(token in text for token in _INTENT_KEYWORDS):
         return []
-    from .resolver import parse_route
-
     cities = list(dict.fromkeys(parse_route(text).mentioned))[:3]
     if not cities:
         return []

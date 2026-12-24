@@ -25,7 +25,7 @@ from src.memory.merge import (
     resolve_merge_answer,
 )
 from src.memory.context import render_memory_context
-from src.memory.expiry import (
+from src.expiry import (
     desired_expiry,
     load_trip_lifecycles,
     utcnow,
@@ -50,7 +50,7 @@ from src.memory.rules import (
 )
 from src.memory.semantic import semantic_config
 from src.memory.semantic_llm import classify_relations_with_llm
-from src.trips.errors import Conflict, NotFound
+from src.errors import Conflict, NotFound
 
 logger = logging.getLogger("tripflow")
 

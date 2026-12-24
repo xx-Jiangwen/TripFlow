@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from src.agent.trace import TurnTrace, use_trace
+from src.observability.trace import TurnTrace, use_trace
 from src.memory.embedding import (
     DashScopeEmbeddingProvider,
     EmbeddingUnavailable,

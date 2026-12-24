@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from src.agents.json_utils import extract_json
+from src.json_utils import extract_json
 from src.state.travel_state import FieldValue, TravelState
 from src.agent.store import TurnFenced
 

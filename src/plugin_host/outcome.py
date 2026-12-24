@@ -102,6 +102,29 @@ def failure(status: ToolStatus, message: str, *, code: str | None = None,
                        error_code=code, extra={"summary": message})
 
 
+def _exception_status(exc: BaseException) -> int | None:
+    """Find an HTTP status anywhere in a nested exception chain."""
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        status = getattr(current, "status_code", None)
+        if not isinstance(status, int):
+            status = getattr(getattr(current, "response", None), "status_code", None)
+        if isinstance(status, int):
+            return status
+        for nested in (getattr(current, "exceptions", ()) or ()):
+            if isinstance(nested, BaseException):
+                stack.append(nested)
+        for nested in (current.__cause__, current.__context__):
+            if isinstance(nested, BaseException):
+                stack.append(nested)
+    return None
+
+
 def _truncate(text: str, limit: int = TOOL_CONTENT_MAX_CHARS) -> str:
     return text if len(text) <= limit else text[:limit] + "…（已截断）"
 

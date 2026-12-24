@@ -1,6 +1,7 @@
 import pytest
 
-from src.models import ParsedConstraint, PlanItem, DayPlan, Itinerary, TripState
+from src.models import ParsedConstraint, PlanItem, DayPlan, Itinerary
+from src.state.trip_state import TripState
 
 
 def test_parsed_constraint_defaults():

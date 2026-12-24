@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.memory.embedding import EmbeddingUnavailable, get_embedding_provider  # noqa: E402
+from src.embedding import EmbeddingUnavailable, get_embedding_provider  # noqa: E402
 from src.memory.rules import (  # noqa: E402
     MULTI_VALUED_CATEGORIES,
     canonical_key,

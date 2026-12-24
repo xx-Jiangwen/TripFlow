@@ -7,10 +7,9 @@ import json
 from datetime import date
 
 import pytest
-from fastapi.testclient import TestClient
 
 from src.agent.loop import AgentRunner
-from src.agent.router import get_agent_runner, get_conversation_store
+from src.agent.route.workflow import RouteWorkflow
 from src.agent.route_plan import (
     RouteDraft,
     build_candidates,
@@ -19,8 +18,8 @@ from src.agent.route_plan import (
     reprice_route_artifact,
 )
 from src.api import app
-from src.models import DayPlan, Itinerary, PlanItem, TripState
-from src.trips.router import get_principal
+from src.models import DayPlan, Itinerary, PlanItem
+from src.state.trip_state import TripState
 from tests.agent_fakes import MemoryStore, ScriptedLLM, parse_sse
 from tests.test_agent_api import Harness
 
@@ -148,20 +147,20 @@ def seed_conversation(store: MemoryStore, *, user: str = "owner-a", cid: str = "
 class _RouteHarnessContext:
     async def __aenter__(self):
         # Pin the host date so the fixed 2026-12-23 fixture stays in the future.
-        from src.agent import router as router_module
+        from src.agent.route import actions as route_actions
         from src.plugin_host.registry import PluginRegistry
 
-        self._original_today = router_module._agent_today
-        router_module._agent_today = lambda: TODAY
+        self._original_today = route_actions._agent_today
+        route_actions._agent_today = lambda: TODAY
         h = Harness(await PluginRegistry().load())
         h.install()
         self.harness = h
         return h
 
     async def __aexit__(self, *_exc):
-        from src.agent import router as router_module
+        from src.agent.route import actions as route_actions
 
-        router_module._agent_today = self._original_today
+        route_actions._agent_today = self._original_today
         app.dependency_overrides.clear()
 
 
@@ -223,7 +222,7 @@ def test_real_session_9_to_10_day_merge_updates_end_date():
     assert draft.end_date == date(2026, 12, 31)
     answer = parse_answer(draft, "按 10 天｜把总天数改成 10 天", TODAY)
     assert answer == {"days_total": 10}
-    merged, _ = AgentRunner._merge_route_answer(draft, answer)
+    merged, _ = RouteWorkflow._merge_route_answer(draft, answer)
     assert merged.days_total == 10
     assert merged.end_date == date(2027, 1, 1)
     payload = merged.model_dump(mode="json")
@@ -254,10 +253,10 @@ async def test_real_session_merged_draft_artifact_request_end_date_matches_draft
         "pending": "days_mismatch",
     })
     answer = parse_answer(draft, "按 10 天｜把总天数改成 10 天", TODAY)
-    merged, _ = AgentRunner._merge_route_answer(draft, answer)
+    merged, _ = RouteWorkflow._merge_route_answer(draft, answer)
     assert merged.end_date == date(2027, 1, 1)
     runner = AgentRunner(ScriptedLLM([]), RouteHost(), AgentConfig())
-    outcome, _ = await runner._run_route_planner(
+    outcome, _ = await runner.route._run_route_planner(
         DELEGATE_SPECS["route_planner"],
         {"request": "比较路线", "constraints": merged.model_dump(mode="json")},
         {"user_id": "u1", "conversation_id": "c1", "today": TODAY},
@@ -277,7 +276,7 @@ def test_date_range_answer_is_preserved_after_normalization():
         "pending": "date_range",
     })
     answer = parse_answer(draft, "2026-12-23 到 2027-01-01", TODAY)
-    merged, _ = AgentRunner._merge_route_answer(draft, answer)
+    merged, _ = RouteWorkflow._merge_route_answer(draft, answer)
     assert merged.start_date == date(2026, 12, 23)
     assert merged.end_date == date(2027, 1, 1)
     assert merged.days_total == 10
@@ -739,7 +738,7 @@ async def test_route_choice_planner_timeout_is_reported_to_main_agent_without_fa
             extra={"summary": "多城行程生成超过本轮剩余时间，已取消"},
         ), []
 
-    monkeypatch.setattr(AgentRunner, "_run_attraction_planner", timed_out)
+    monkeypatch.setattr(RouteWorkflow, "_run_attraction_planner", timed_out)
 
     async with route_harness() as h:
         seed_conversation(h.store)
@@ -1014,7 +1013,7 @@ async def test_staged_flow_confirm_attraction_options_and_final_itinerary(route_
         )
         return artifact, [], "酒店推荐（测试）：已按景点推荐"
 
-    monkeypatch.setattr(AgentRunner, "_run_itinerary_hotel_stage", fake_hotel_stage)
+    monkeypatch.setattr(RouteWorkflow, "_run_itinerary_hotel_stage", fake_hotel_stage)
 
     async with route_harness() as h:
         seed_conversation(h.store)

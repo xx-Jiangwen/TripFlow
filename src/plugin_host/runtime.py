@@ -42,6 +42,7 @@ from .outcome import (
     Artifact,
     ToolOutcome,
     ToolStatus,
+    _exception_status,
     failure,
     is_auth_error,
     is_rate_limit_error,
@@ -51,19 +52,16 @@ from .outcome import (
     rate_limit_failure,
     redact_sensitive,
 )
-from .registry import PluginRegistry, SkillEntry, ToolEntry
+from .registry import PluginRegistry
 from .security import RemoteURLRejected, secure_http_client, validate_remote_url
 from .settings import plugin_settings
 from .cache import get_quota_store, get_tool_result_cache
+from .types import RemoteServer, SkillEntry, ToolEntry
 
 logger = logging.getLogger("tripflow")
 
 # (server_obj, tool, args) -> CallToolResult. Injected by tests; default is MCP in-memory.
 CallFn = Callable[[Any, str, dict], Awaitable[Any]]
-@dataclass(frozen=True)
-class RemoteServer:
-    url: str
-    headers: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 class RemoteAttemptsTimedOut(TimeoutError):
@@ -1060,8 +1058,6 @@ class PluginHost:
             logger.warning("[plugins] %s remote URL rejected: %s", name, str(exc))
             return failure(ToolStatus.ERROR, str(exc), code="ssrf_blocked", duration_ms=ms())
         except Exception as exc:  # noqa: BLE001 - transport failures become ERROR, not 500
-            from .registry import _exception_status
-
             http_error = _find_remote_http_error(exc)
             if http_error is not None:
                 status_code = http_error.status_code

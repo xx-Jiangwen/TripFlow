@@ -258,7 +258,7 @@ async def test_route_planner_key_case_runs_entirely_from_recording(tmp_path):
     replay = ReplayHost(path)
     runner = AgentRunner(ScriptedLLM([]), replay, AgentConfig())
 
-    outcome, emitted = await runner._run_route_planner(
+    outcome, emitted = await runner.route._run_route_planner(
         DELEGATE_SPECS["route_planner"],
         {"request": "比较路线", "constraints": draft.model_dump(mode="json")},
         {

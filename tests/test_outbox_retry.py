@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from elasticsearch import exceptions as es_errors
 
-from src.agent.trace import aggregate_traces
+from src.observability.trace import aggregate_traces
 from src.memory.outbox import outbox_stats
 from src.memory.search import (
     ElasticSearchIndex,

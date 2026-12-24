@@ -15,11 +15,12 @@ from src.agent import events as ev
 from src.agent.loop import AgentConfig, AgentRunner, AgentConfig as LoopConfig
 from src.agent.router import get_agent_runner
 from src.agent.store import MySQLConversationStore
-from src.agent.trace import TurnTrace, use_trace
+from src.observability.trace import TurnTrace, use_trace
 from src.agent.transcript import TurnRecorder
 from src.api import app
 from src.llm import LLMResponse, ToolCall
-from src.models import DayPlan, Itinerary, TripState
+from src.models import DayPlan, Itinerary
+from src.state.trip_state import TripState
 from src.orchestrator import Orchestrator
 from src.plugin_host.registry import PluginRegistry
 from src.plugin_host.runtime import PluginHost

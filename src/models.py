@@ -1,12 +1,9 @@
 """TripFlow 核心数据模型"""
 
 from pydantic import BaseModel, Field, field_validator
-from typing import Annotated, Optional
+from typing import Optional
 from datetime import datetime
 from enum import Enum
-import operator
-from src.state.travel_state import TravelState
-from src.validation.issues import ValidationReport  # 直接导入子模块，避开包级 __init__ 的循环导入
 
 # 出行人员枚举。此前只写在 `param_extract` 的工具描述与 `parse_agent` 的
 # Schema 说明里，代码侧没有任何校验。
@@ -201,64 +198,6 @@ class TaskReport(BaseModel):
     def is_degraded(self) -> bool:
         """该分支是否未提供可用数据（用于"部分成功"判定）。"""
         return self.status in (TaskOutcome.TIMEOUT, TaskOutcome.ERROR)
-
-
-class TripState(BaseModel):
-    """LangGraph 共享状态"""
-    request_id: str
-    raw_query: str
-    parsed: Optional[ParsedConstraint] = None
-    searches: Optional[dict] = None
-    knowledge: Optional[list] = None
-    itinerary: Optional[Itinerary] = None
-    errors: Annotated[list[str], operator.add] = []
-    context: Optional[str] = None                  # 对话上下文
-    previous_itinerary: Optional[Itinerary] = None  # 历史行程
-    user_id: str = "anonymous"                          # 用户标识
-    session_id: str = "anonymous"                       # 会话标识
-    # 意图识别相关字段
-    rewritten_query: str = ""                           # query_rewrite 输出
-    intent_result: Optional[IntentResult] = None
-    param_result: Optional[ParamResult] = None
-    accumulated_params: dict = {}                       # 跨轮累积参数（Phase 1 起由 travel_state 取代）
-    # Phase 1：带阶段、置信度与锁定语义的旅行状态
-    travel_state: Optional[TravelState] = None
-    # Phase 4：确定性校验结果
-    validation: Optional["ValidationReport"] = None
-    revision_round: int = 0                             # 已执行的处置轮数（修订/重检索）
-    # Agent 4 分流结果：最近一次采取的恢复动作（revise / re_retrieve / ask）。
-    # 用于复盘"系统认为该怎么修"——只记录问题而不记录处置，就无法解释
-    # 为什么最终停在这里。
-    recovery_action: str = ""
-    # 每轮校验的问题摘要，按顺序累积——支撑"是否收敛"判断与 Phase 5 复盘
-    validation_history: Annotated[list[dict], operator.add] = []
-    # Phase 2：检索任务报告（状态、耗时、结果数）。reducer 让并行分支各自追加。
-    retrieval_reports: Annotated[list[TaskReport], operator.add] = []
-    # Phase 2：本次运行起点（perf_counter），用于各分支计算相对开始偏移，
-    # 从而在评估中可直接验证"分支确实重叠执行"而非仅凭总耗时推断。
-    t_start: float | None = None
-    # Phase 2：并行分支的产物，各自独立字段避免并发写同一键
-    flights: Optional[list] = None
-    hotels: Optional[list] = None
-    attractions: Optional[list] = None
-    # Set by the graph-planner adapter: legacy mock transport branches are
-    # disabled, and transport can enter only as an explicit user lock.
-    skip_transport: bool = False
-    # Planner-owned model calls can suppress reasoning tokens through the same
-    # provider option used by the main agent.
-    disable_thinking: bool = False
-
-    def retrieval(self, name: str) -> TaskReport | None:
-        """取指定检索任务的报告；同名多次执行时取最后一次。"""
-        for r in reversed(self.retrieval_reports):
-            if r.name == name:
-                return r
-        return None
-
-    @property
-    def degraded_retrievals(self) -> list[TaskReport]:
-        """失败或超时的检索分支——用于如实标注"部分结果"。"""
-        return [r for r in self.retrieval_reports if r.is_degraded]
 
 
 # --- 搜索数据模型 ---

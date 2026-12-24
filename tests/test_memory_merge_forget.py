@@ -14,7 +14,7 @@ from src.agent.loop import AgentConfig, AgentRunner
 from src.agent.intent import Ambiguity, TurnIntent
 from src.agent.resolver import TurnResolution
 from src.agent.router import get_agent_runner
-from src.agent.trace import TurnTraceStore
+from src.observability.trace import TurnTraceStore
 from src.api import app
 from src.llm import LLMResponse
 from src.memory.expiry import utcnow

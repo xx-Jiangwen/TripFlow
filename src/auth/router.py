@@ -11,11 +11,11 @@ from datetime import datetime, timedelta
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, VerificationError
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field, field_validator
 
-from src.trips.errors import Forbidden, RateLimited, ServiceUnavailable, TripError, Unauthorized
-from src.trips.router import get_principal
+from src.auth.deps import get_principal, require_csrf
+from src.errors import RateLimited, ServiceUnavailable, TripError, Unauthorized
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 logger = logging.getLogger("tripflow.auth")
@@ -56,11 +56,6 @@ def _pool(request: Request):
     if pool is None:
         raise ServiceUnavailable("认证服务当前不可用")
     return pool
-
-
-def _csrf(x_requested_with: str | None):
-    if x_requested_with != "XMLHttpRequest":
-        raise Forbidden("缺少请求校验头 X-Requested-With")
 
 
 async def _rate_limited(email: str, ip: str) -> bool:
@@ -141,9 +136,8 @@ async def _user_by_email(pool, email: str):
 
 
 @router.post("/register", status_code=201)
-async def register(payload: Credentials, request: Request, response: Response,
-                   x_requested_with: str | None = Header(default=None)):
-    _csrf(x_requested_with)
+async def register(payload: Credentials, request: Request, response: Response):
+    require_csrf(request)
     email = str(payload.email).strip().lower()
     pool = _pool(request)
     if await _user_by_email(pool, email):
@@ -159,9 +153,8 @@ async def register(payload: Credentials, request: Request, response: Response,
 
 
 @router.post("/login")
-async def login(payload: Credentials, request: Request, response: Response,
-                x_requested_with: str | None = Header(default=None)):
-    _csrf(x_requested_with)
+async def login(payload: Credentials, request: Request, response: Response):
+    require_csrf(request)
     email = str(payload.email).strip().lower()
     ip = request.client.host if request.client else "unknown"
     key = (email, ip)
@@ -190,9 +183,8 @@ async def login(payload: Credentials, request: Request, response: Response,
 
 
 @router.post("/logout", status_code=204)
-async def logout(request: Request, response: Response,
-                 x_requested_with: str | None = Header(default=None)):
-    _csrf(x_requested_with)
+async def logout(request: Request, response: Response):
+    require_csrf(request)
     token = request.cookies.get(_COOKIE)
     if token:
         digest = hashlib.sha256(token.encode()).hexdigest()

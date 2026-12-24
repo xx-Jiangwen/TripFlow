@@ -8,7 +8,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from src.agents.json_utils import extract_json
+from src.json_utils import extract_json
 from src.memory.models import MemoryItem, MemoryProposal
 from src.memory.store import MemoryStore
 

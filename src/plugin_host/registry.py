@@ -20,68 +20,21 @@ import importlib
 import importlib.util
 import logging
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .manifest import (
-    DEFAULT_ATTEMPT_TIMEOUT_S,
-    DEFAULT_HEDGE_INTERVAL_S,
-    DEFAULT_HEDGE_MAX_IN_FLIGHT,
-    DEFAULT_HEDGE_TOTAL_S,
-    DEFAULT_TOTAL_TIMEOUT_S,
     ManifestError,
     PluginManifest,
-    ToolSpec,
     find_manifest_file,
     load_manifest,
     tool_name,
 )
+from .types import RemoteServer, SkillEntry, ToolEntry
 
 logger = logging.getLogger("tripflow")
 
 BUILTIN_ROOT = Path(__file__).resolve().parent.parent.parent / "plugins" / "builtin"
-
-
-@dataclass(frozen=True)
-class ToolEntry:
-    """One model-callable tool, as projected from a plugin."""
-
-    name: str                 # model-facing ``<plugin>__<tool>``
-    plugin: str
-    server: str
-    tool: str
-    description: str
-    input_schema: dict[str, Any]
-    spec: ToolSpec
-    timeout_s: float
-    demo: bool
-    mounts: tuple[str, ...]
-    display_name: str
-    server_obj: Any           # in-process MCP server or remote endpoint descriptor
-    attempt_timeout_s: float = DEFAULT_ATTEMPT_TIMEOUT_S
-    total_timeout_s: float = DEFAULT_TOTAL_TIMEOUT_S
-    stateless: bool = False
-    hedge_interval_s: float = DEFAULT_HEDGE_INTERVAL_S
-    hedge_max_in_flight: int = DEFAULT_HEDGE_MAX_IN_FLIGHT
-    hedge_total_s: float = DEFAULT_HEDGE_TOTAL_S
-    builtin: bool = False
-
-    def openai_schema(self) -> dict[str, Any]:
-        return {"type": "function", "function": {
-            "name": self.name, "description": self.description[:1024],
-            "parameters": self.input_schema or {"type": "object", "properties": {}}}}
-
-
-@dataclass(frozen=True)
-class SkillEntry:
-    plugin: str
-    plugin_display_name: str
-    name: str
-    description: str
-    body: str
-    root: Path | None
-    resources: tuple[str, ...]
 
 
 def sanitize_tool_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
@@ -184,8 +137,6 @@ class PluginRegistry:
                 obj = _resolve_in_process(manifest, server.in_process)
                 server_tools = list(await list_server_tools(obj))
             elif server.type == "streamable-http":
-                from .runtime import RemoteServer
-
                 obj = RemoteServer(str(server.config["url"]))
                 # Remote discovery is lazy: process startup and offline use must
                 # not depend on a third-party endpoint. The package's TripFlow
@@ -316,25 +267,3 @@ class _FallbackTool:
             },
             "required": ["query"],
         }
-
-
-def _exception_status(exc: BaseException) -> int | None:
-    seen: set[int] = set()
-    stack: list[BaseException] = [exc]
-    while stack:
-        current = stack.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        status = getattr(current, "status_code", None)
-        if not isinstance(status, int):
-            status = getattr(getattr(current, "response", None), "status_code", None)
-        if isinstance(status, int):
-            return status
-        for nested in (getattr(current, "exceptions", ()) or ()):
-            if isinstance(nested, BaseException):
-                stack.append(nested)
-        for nested in (current.__cause__, current.__context__):
-            if isinstance(nested, BaseException):
-                stack.append(nested)
-    return None

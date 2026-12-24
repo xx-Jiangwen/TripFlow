@@ -27,7 +27,8 @@ from src.agent.route_itinerary import (
 )
 from src.agent.subagents import DELEGATE_SPECS
 from src.llm import ToolCall
-from src.models import DayPlan, Itinerary, ParamResult, PlanItem, TripState
+from src.models import DayPlan, Itinerary, ParamResult, PlanItem
+from src.state.trip_state import TripState
 from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus
 from types import SimpleNamespace
 from src.progress import get_progress, init_progress
@@ -1315,7 +1316,7 @@ async def test_hotel_planner_returns_staged_options_artifact_with_ids():
         }],
         "anchors": {"广州": "广州塔"},
     }
-    outcome, nested = await runner._run_hotel_planner(
+    outcome, nested = await runner.route._run_hotel_planner(
         spec,
         {"request": "按景点推荐酒店", "constraints": constraints},
         _context(),

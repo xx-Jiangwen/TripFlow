@@ -12,7 +12,7 @@ from typing import Any
 from cryptography.fernet import Fernet, InvalidToken
 
 from .settings import plugin_settings
-from src.trips.errors import TripError
+from src.errors import TripError
 
 logger = logging.getLogger("tripflow")
 

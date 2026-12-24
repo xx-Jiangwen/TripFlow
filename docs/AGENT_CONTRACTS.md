@@ -4,7 +4,7 @@
 >
 > **依据**：`docs/roadmaps/TripFlow_Agentic_Travel_Planning_Roadmap.md` Agent 0-6 工作项。
 >
-> **最近更新**：2026-12-23（多城市路线比价只查交通且不再展示攻略线索；景点分配→按景点选酒店→最终行程分阶段确认）
+> **最近更新**：2026-12-24（移除旧 HTTP 规划端点与进程内会话；多城市路线比价只查交通且不再展示攻略线索；景点分配→按景点选酒店→最终行程分阶段确认）
 >
 > **建立日期**：2026-11-03
 >
@@ -315,7 +315,7 @@ plan → validate ─┬─ passed ───────────────
 - 决策表：规范值相同 → `same`（追加证据）；同一规范值极性相反且无纠错提示 → `conflict`；明确纠错且找到相反极性目标 → 仅归档目标后新建；单值类别不同值 → `conflict`；多值类别同极性、不同值且相似度 ≥ `memory.semantic.same` → 问「同一个意思吗？」；其余 → `compatible` 新建。新条目总在提问前创建。
 - Stage 2B 关系分类带：多值类别、规范值不同、相似度 ≥ `memory.semantic.near`（任意极性），一次最多列 3 条最近旧记忆；模型逐条给出 `same|compatible|conflict`+一句理由。`same` → 同一个意思问题，`conflict` → 改成新的问题，`compatible` → 静默新建；失败/无效输出退回 row 7（新建、不提问）。任何情况都不静默合并或替换。
 - 解析兜底先经过确定性预过滤（第一人称/行程主语 + 个人事实线索且规则无产出），与 Turn Resolver 并发；JSON、temperature 0。模型调用以 purpose `memory_parse` / `memory_relation` 写入轮次追踪的 LLM span（model、duration、status、tokens）。开关是 `memory.semantic.llm_parse` 与 `llm_relation`（默认 true，环境变量 `TRIPFLOW_SEMANTIC_LLM_PARSE` / `TRIPFLOW_SEMANTIC_LLM_RELATION` 可覆盖）；关闭时回到 2A 行为。
-- 过期规则（slice 1）：`memory_items.expires_at` 由 `src/memory/expiry.py` 计算；active global 不过期，trip 记忆随 `trip_lifecycle`（归档 0 天、其他结束原因 +30 天；无 trip_id +180 天），proposed +14 天。读 `status=active|proposed` 时过滤 `expires_at <= NOW()` 但不回写；维护任务负责写入 `status=archived` 与 `evidence.forgotten={reason,at,trip_id}`；编辑 active 行的 scope/trip_id/status 会重算 expires_at（改到 global 清除过期）。
+- 过期规则（slice 1）：`memory_items.expires_at` 由 `src/expiry.py` 计算；active global 不过期，trip 记忆随 `trip_lifecycle`（归档 0 天、其他结束原因 +30 天；无 trip_id +180 天），proposed +14 天。读 `status=active|proposed` 时过滤 `expires_at <= NOW()` 但不回写；维护任务负责写入 `status=archived` 与 `evidence.forgotten={reason,at,trip_id}`；编辑 active 行的 scope/trip_id/status 会重算 expires_at（改到 global 清除过期）。
 - 恢复/彻底删除（slice 2）：`PATCH /api/memory/{id}` `{status:"active"}` 恢复并清除 `forgotten`；`DELETE /api/memory/{id}/purge` 与 `DELETE /api/memory/archived/purge` 在同一事务删除 MySQL 行并写 outbox `op=delete`；归档超过 90 天由维护清理；`reconcile_memory_index` 删除 ES 中 MySQL 已不存在的 memory 文档。`POST /api/trips/{id}/end` 标记结束，`POST /api/trips/{id}/activate` 恢复 active 并刷新该行程记忆过期；`user_marked` 归档可随状态恢复还原，`trip_deleted` 永不还原。
 - 压缩与合并（slice 3–4）：`render_memory_context` 对 >5 条同类别活跃记忆输出规范值摘要，预算按渲染文本估算；维护任务合并 `(category, canonical_key)` 相同的活跃重复项（保留 explicit 且最早，其他归档 `merged_into`，引用最多 5 条），并在 60 天未更新后只留最后 2 条引用；key 为 unknown 永不合并。
 - 维护开关：`TRIPFLOW_MAINTENANCE` 默认开，`0`/`off` 关闭（测试与临时后端强制关闭）；维护 CLI 与进程内 24h 循环不调用模型。
@@ -537,8 +537,9 @@ unbooked-chengdu-4d             | unbooked | 4→4 | 3375/6000 | 检索 0.39/0.3
 
 ## 7. 对话 + 插件契约（2026-12-09）
 
-本节描述 `POST /api/agent/chat` 当前实际使用的契约。旧 LangGraph
-`/api/chat*` 仍保留兼容，但不是新链路的主入口。
+本节描述 `POST /api/agent/chat` 当前实际使用的契约。旧 HTTP 端点
+`/api/plan`、`/api/chat`、`/api/chat/stream`、`/api/progress/{id}`
+已于 2026-12-24 移除（见清理方案）；`/api/agent/chat` 是唯一对话入口。
 
 ### 7.1 `TurnIntent`
 

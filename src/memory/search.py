@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from src.memory.embedding import (
+from src.embedding import (
     EmbeddingEnricher,
     EmbeddingProvider,
     EmbeddingUnavailable,
@@ -19,12 +19,9 @@ from src.memory.embedding import (
     embedding_config,
 )
 from src.memory.rules import embedding_text
+from src.search_config import ANALYZER, FALLBACK_ANALYZER, IK_ANALYZER
 
 logger = logging.getLogger("tripflow")
-
-ANALYZER = "zh_analyzer"
-IK_ANALYZER = "ik_max_word"
-FALLBACK_ANALYZER = "cjk"
 
 
 class SearchUnavailable(RuntimeError):

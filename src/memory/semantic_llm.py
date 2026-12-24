@@ -15,8 +15,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from src.agent.trace import use_model_purpose
-from src.agents.json_utils import extract_json
+from src.observability.trace import use_model_purpose
+from src.json_utils import extract_json
 from src.memory.rules import (
     ExplicitMemory,
     _DOUBLE_NEGATION,

@@ -6,7 +6,7 @@
 - **Service（本模块）**：校验业务规则、控制事务、检查父子关系。
 - Store：执行 SQL 与行映射，不承载 HTTP 逻辑。
 
-本层不 import FastAPI，也不产生 HTTPException——错误用 ``src.trips.errors``
+本层不 import FastAPI，也不产生 HTTPException——错误用 ``src.errors``
 里的语义错误表达，由 Router 翻成状态码。这样同一套业务规则可以从 CLI、
 后台任务或测试直接调用。
 """
@@ -19,9 +19,9 @@ from datetime import date, datetime
 from typing import Any
 
 from src.trips import schemas
-from src.trips.errors import Conflict, NotFound, ValidationFailed
+from src.errors import Conflict, NotFound, ValidationFailed
 from src.trips.store import TripStore
-from src.trips.lifecycle import trip_lifecycle
+from src.lifecycle import trip_lifecycle
 
 logger = logging.getLogger("tripflow")
 
@@ -166,7 +166,7 @@ class TripService:
         if row is None:
             raise Conflict("该旅行已被更新，请刷新后重试",
                            details={"expected_version": expected_version})
-        from src.memory.expiry import refresh_trip_item_expiries
+        from src.expiry import refresh_trip_item_expiries
 
         pool = getattr(self.store, "pool", None)
         if pool is not None:

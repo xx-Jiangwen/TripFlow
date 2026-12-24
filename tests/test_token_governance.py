@@ -13,7 +13,7 @@ from src.agent.loop import (
     build_system_prompt,
     fit_prompt_to_budget,
 )
-from src.agent.trace import (
+from src.observability.trace import (
     TurnTrace,
     aggregate_traces,
     use_model_purpose,

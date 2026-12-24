@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from src.agents.json_utils import extract_json
+from src.json_utils import extract_json
 
 from .route_plan import RouteDraft
 

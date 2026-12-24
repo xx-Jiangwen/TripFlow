@@ -12,7 +12,8 @@
 import pytest
 
 from src.config_limits import MAX_REVISION_ROUNDS
-from src.models import DayPlan, Itinerary, PlanItem, TripState
+from src.models import DayPlan, Itinerary, PlanItem
+from src.state.trip_state import TripState
 from src.orchestrator import route_after_validate
 from src.validation import Severity, ValidationIssue, ValidationReport
 

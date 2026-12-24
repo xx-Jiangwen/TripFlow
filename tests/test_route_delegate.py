@@ -11,7 +11,9 @@ from zoneinfo import ZoneInfo
 import pytest
 from pydantic import ValidationError
 
-from src.agent import loop as loop_module
+from src.agent.route import planner as route_planner
+from src.agent.route import queries as route_queries
+from src.agent.route.workflow import RouteWorkflow
 from src.agent.loop import AgentConfig, AgentRunner
 from src.agent.route_tools import (
     classify,
@@ -326,7 +328,7 @@ async def _plan(
     )
     spec = DELEGATE_SPECS["route_planner"]
     context = {"user_id": "u1", "conversation_id": "c1", "today": date(2027, 9, 30)}
-    return await runner._run_route_planner(
+    return await runner.route._run_route_planner(
         spec,
         {"request": "比较路线", "constraints": constraints or _constraints()},
         context,
@@ -638,15 +640,15 @@ async def test_exhausted_rate_limit_retries_twice_then_continues_other_queries()
 
 
 def test_rate_limit_pause_defaults_to_ten_seconds_and_caps_retry_after_at_thirty():
-    default_schedule = loop_module._RoutePluginSchedule(2, 0)
+    default_schedule = route_queries._RoutePluginSchedule(2, 0)
     default_schedule.pause()
     assert 9.5 < default_schedule.paused_until - time.monotonic() <= 10.0
 
-    capped_schedule = loop_module._RoutePluginSchedule(2, 0)
+    capped_schedule = route_queries._RoutePluginSchedule(2, 0)
     capped_schedule.pause(120)
     assert 29.5 < capped_schedule.paused_until - time.monotonic() <= 30.0
 
-    override_schedule = loop_module._RoutePluginSchedule(2, 0)
+    override_schedule = route_queries._RoutePluginSchedule(2, 0)
     override_schedule.pause(2)
     assert 1.5 < override_schedule.paused_until - time.monotonic() <= 2.0
 
@@ -687,7 +689,7 @@ async def test_route_delegate_reports_a_missing_flight_plugin_without_querying()
 @pytest.mark.asyncio
 async def test_empty_candidate_expansion_is_an_explicit_error_without_a_card(monkeypatch):
     host = RouteHost()
-    monkeypatch.setattr(loop_module, "build_candidates", lambda draft: [])
+    monkeypatch.setattr(route_planner, "build_candidates", lambda draft: [])
 
     outcome, nested = await _plan(host)
 
@@ -749,7 +751,7 @@ async def test_persistent_validation_failure_returns_an_error_after_one_retry(mo
             }],
         )
 
-    monkeypatch.setattr(loop_module.RouteDraft, "model_validate", classmethod(reject))
+    monkeypatch.setattr(route_planner.RouteDraft, "model_validate", classmethod(reject))
 
     outcome, nested = await _plan(host)
 
@@ -865,7 +867,7 @@ def constrained_guide_calls(host: RouteHost) -> int:
 
 
 def test_recommended_split_option_keeps_the_label_and_caps_only_the_description():
-    option = AgentRunner._route_split_option(
+    option = RouteWorkflow._route_split_option(
         ["北京", "上海", "南京"],
         [4, 2, 4],
         ["理由" * 50, "理由" * 50, "理由" * 50],
@@ -985,7 +987,7 @@ async def test_route_prefetch_does_not_trigger_without_an_origin(text):
     host = RouteHost()
     runner = AgentRunner(ScriptedLLM([]), host, AgentConfig())
 
-    call = await runner._route_prefetch_call({
+    call = await runner.route._route_prefetch_call({
         "user_id": "u1",
         "conversation_id": "c1",
         "today": date(2027, 9, 30),
@@ -1001,7 +1003,7 @@ async def test_route_prefetch_serializes_parsed_dates_as_iso_strings():
     host = RouteHost()
     runner = AgentRunner(ScriptedLLM([]), host, AgentConfig())
 
-    call = await runner._route_prefetch_call({
+    call = await runner.route._route_prefetch_call({
         "user_id": "u1",
         "conversation_id": "c1",
         "today": date(2027, 9, 30),
@@ -1198,9 +1200,9 @@ def test_route_today_fallback_uses_shanghai_time(monkeypatch):
             captured["tz"] = tz
             return cls(2026, 12, 21, 0, 30, tzinfo=tz)
 
-    monkeypatch.setattr(loop_module, "datetime", FixedDateTime)
+    monkeypatch.setattr(route_queries, "datetime", FixedDateTime)
 
-    assert loop_module._route_today({}) == date(2026, 12, 21)
+    assert route_queries._route_today({}) == date(2026, 12, 21)
     assert captured["tz"] == ZoneInfo("Asia/Shanghai")
 
 

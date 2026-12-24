@@ -25,7 +25,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.metrics_report import format_report  # noqa: E402
-from src.agent.trace import TurnTraceStore, aggregate_traces  # noqa: E402
+from src.observability.trace import TurnTraceStore, aggregate_traces  # noqa: E402
 from src.trips.db import close_pool, create_pool  # noqa: E402
 
 SINGLE_TURNS = (

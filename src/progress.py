@@ -43,7 +43,7 @@ def init_progress(request_id: str) -> list[StepProgress]:
     """初始化请求的 4 个 Agent 步骤（全部 pending）"""
     # ⚠️ 这里必须带上 ``desc``。此前只存了 ``name`` 和 ``done_desc``，
     # 于是 AGENT_STEPS 里那句面向用户的话（"Scanning attractions & points of
-    # interest..."）**从未到达过用户**：/api/progress 返回的条目里没有 desc，
+    # interest..."）**从未到达过用户**：进度快照里没有 desc，
     # 前端取不到就回退显示 ``Search Agent`` / ``Knowledge Agent`` 这类内部英文名。
     # 上面那段"文案只留一处"的注释因此是失效的——改的是没人读到的那一份。
     steps = [

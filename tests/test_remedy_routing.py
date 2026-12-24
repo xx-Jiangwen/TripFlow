@@ -188,7 +188,7 @@ def test_duplicate_node_reports_are_deduped():
 # --- 4. 路由（图会照此执行） ---
 
 def _state(validation=None, revision_round=0, retrieval_reports=None, history=None):
-    from src.models import TripState
+    from src.state.trip_state import TripState
 
     return TripState(
         request_id="t", raw_query="q",
@@ -313,7 +313,7 @@ def test_validation_history_records_error_codes_separately():
             PlanItem(type="poi", name="A", source="llm:guess", lat=1.0, lng=1.0),
         ])],
     )
-    from src.models import TripState
+    from src.state.trip_state import TripState
 
     s = TripState(
         request_id="t", raw_query="q", itinerary=it,

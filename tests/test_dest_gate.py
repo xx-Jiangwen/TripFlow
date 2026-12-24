@@ -25,7 +25,8 @@ requires_snapshot = pytest.mark.skipif(
 
 
 def _state(query, params, complete=True):
-    from src.models import IntentResult, IntentType, ParamResult, TripState
+    from src.models import IntentResult, IntentType, ParamResult
+    from src.state.trip_state import TripState
 
     return TripState(
         request_id="t",
@@ -217,7 +218,8 @@ async def test_parse_failure_clears_stale_parsed(monkeypatch):
     "降级失败"必须等于"没有可信参数"，不能说成"用上游那份继续跑"。
     """
     from src import orchestrator as orch
-    from src.models import ParsedConstraint, TripState
+    from src.models import ParsedConstraint
+    from src.state.trip_state import TripState
 
     async def _boom(*a, **k):
         raise ValueError("目的地不在白名单")
@@ -244,7 +246,8 @@ async def test_plan_node_refuses_unsupported_dest(monkeypatch):
     而且 `llm:推理` 来源能通过核验、状态还可能是 `partial`。
     """
     from src import orchestrator as orch
-    from src.models import ParsedConstraint, TripState
+    from src.models import ParsedConstraint
+    from src.state.trip_state import TripState
 
     async def _fake_plan(*a, **k):
         raise AssertionError("不受支持的目的地不该走到 planner")
