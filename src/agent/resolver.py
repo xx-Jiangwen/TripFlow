@@ -1038,8 +1038,8 @@ class TurnResolver:
                 intent.trace["state_rejected"] = rejected
             return current
 
-        destination = find_destination(message)
         params = _heuristic_params(message, reference)
+        destination = params.get("dest") or find_destination(message)
         title = (
             "签证问题" if "签证" in message else
             f"{destination}旅行" if destination else
