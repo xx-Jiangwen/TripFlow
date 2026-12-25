@@ -189,8 +189,8 @@ TRIPFLOW_XHS_DIR="$PWD/data/xhs_travel_dataset" \
 ```
 
 2026-12-25 在完整本机配置（MySQL / Redis / ES、完整攻略快照与所需测试 Key）下，
-当前基线为后端 **1576 passed / 3 skipped / 0 failed**；前端 **41 个测试文件、
-253 passed**，`npm run build` 通过。3 个跳过分别是：Kimi 模型不匹配、未配置
+当前基线为后端 **1583 passed / 3 skipped / 0 failed**；前端 **44 个测试文件、
+264 passed**，`npm run build` 通过。3 个跳过分别是：Kimi 模型不匹配、未配置
 `ANTHROPIC_API_KEY`、天翼出行 live 测试需要 `TIANYI_TRAVEL_LIVE=1` 和对应 Key。
 这些 Key 不随仓库提交；缺少 API Key 时还会有更多集成用例 skip。
 
