@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from src.destinations import SUPPORTED_CITIES, resolve_dest
@@ -32,6 +33,59 @@ def _items(value: Any) -> list[str]:
     else:
         parts = [_text(value)]
     return list(dict.fromkeys(part for part in parts if part))
+
+
+def _state_value(travel_state: Any, name: str) -> Any:
+    if travel_state is None:
+        return None
+    raw = (
+        travel_state.get(name)
+        if isinstance(travel_state, Mapping)
+        else getattr(travel_state, name, None)
+    )
+    if isinstance(raw, Mapping):
+        raw = raw.get("value")
+    elif hasattr(raw, "value"):
+        raw = raw.value
+    return raw
+
+
+def merge_state_constraints(
+    accumulated_params: dict | None,
+    travel_state: Any,
+) -> dict[str, Any]:
+    """用 travel_state 补齐缺失参数，不覆盖调用方显式传入的 constraints。"""
+    merged = dict(accumulated_params or {})
+    dest = _state_value(travel_state, "dest")
+    if _text(dest) == "":
+        destinations = _state_value(travel_state, "destinations")
+        if isinstance(destinations, (list, tuple)) and len(destinations) == 1:
+            dest = destinations[0]
+    if any(
+        merged.get(name) is not None
+        and not (isinstance(merged.get(name), str) and not merged[name].strip())
+        for name in ("dest", "city")
+    ):
+        dest = None
+    state_values = {
+        "dest": dest,
+        "days": _state_value(travel_state, "days"),
+        "origin": _state_value(travel_state, "origin"),
+        "start_date": _state_value(travel_state, "start_date"),
+        "end_date": _state_value(travel_state, "end_date"),
+        "budget_cny": _state_value(travel_state, "budget_cny"),
+        "members": _state_value(travel_state, "members"),
+    }
+    for name, value in state_values.items():
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        current = merged.get(name)
+        if name in merged and current is not None and not (
+            isinstance(current, str) and not current.strip()
+        ):
+            continue
+        merged[name] = list(value) if isinstance(value, list) else value
+    return merged
 
 
 def _positive_days(value: Any) -> int | None:

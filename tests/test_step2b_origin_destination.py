@@ -74,6 +74,28 @@ def test_route_parser_separates_origin_and_marked_destination(
     assert route.explicit_replacement is explicit
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "帮我规划成都 3 天行程，2 个人，住春熙路附近，节奏轻松一点",
+            {"dest": "成都", "days": 3, "members": ["成人", "成人"]},
+        ),
+        ("成都3天行程", {"dest": "成都", "days": 3}),
+    ],
+)
+def test_heuristic_planning_phrase_infers_the_only_non_origin_city(text, expected):
+    assert _heuristic_params(text, date(2026, 12, 10)) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["我在杭州", "从杭州出发", "帮我规划成都和重庆3天行程"],
+)
+def test_heuristic_does_not_guess_destination_without_a_unique_planning_target(text):
+    assert "dest" not in _heuristic_params(text, date(2026, 12, 10))
+
+
 @pytest.mark.asyncio
 async def test_origin_followup_continues_chengdu_and_persists_all_answers(trip_pool):
     store = MySQLConversationStore(trip_pool)

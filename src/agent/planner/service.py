@@ -37,7 +37,7 @@ from src.validation import (
 )
 
 from . import config
-from .params import normalize_constraints
+from .params import merge_state_constraints, normalize_constraints
 from .plan_agent import plan_agent
 from .result import PlannerResult
 from .retrieval import (
@@ -303,7 +303,8 @@ class HostTripPlanner:
         baseline = time.perf_counter()
         set_step_active(rid, 0, "正在归一化出行约束")
 
-        parsed, param = normalize_constraints(accumulated_params)
+        effective_params = merge_state_constraints(accumulated_params, travel_state)
+        parsed, param = normalize_constraints(effective_params)
         if parsed is None:
             self._finish_step(rid, 0, param.reply or "等待补充行程参数")
             return self._base_result(

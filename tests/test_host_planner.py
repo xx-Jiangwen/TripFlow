@@ -11,7 +11,11 @@ from typing import Any
 import pytest
 
 from src.agent.planner import HostTripPlanner, PlannerCheckpointMissing
-from src.agent.planner.params import normalize_constraints, supported_city_options
+from src.agent.planner.params import (
+    merge_state_constraints,
+    normalize_constraints,
+    supported_city_options,
+)
 from src.agent.planner.retrieval import PlannerRetriever
 from src.agent.planner.service import _locked_items
 from src.models import TaskOutcome
@@ -24,6 +28,7 @@ def _itinerary_json(
     cost: float = 80,
     items: list[dict[str, Any]] | None = None,
     total: float | None = None,
+    day_count: int = 1,
 ) -> str:
     if items is None:
         items = [{
@@ -39,13 +44,13 @@ def _itinerary_json(
         }]
     return json.dumps({
         "title": "北京行程",
-        "total_cost_estimate": cost if total is None else total,
+        "total_cost_estimate": cost * day_count if total is None else total,
         "days": [{
-            "day_index": 1,
-            "theme": "皇城漫步",
+            "day_index": index,
+            "theme": "皇城漫步" if day_count == 1 else f"第{index}天",
             "cost_estimate": cost,
             "items": items,
-        }],
+        } for index in range(1, day_count + 1)],
     }, ensure_ascii=False)
 
 
@@ -154,6 +159,117 @@ def test_normalize_constraints_rejects_unsupported_dest(dest):
     assert result.field == "dest"
     assert result.options
     assert "暂不支持" in result.reply
+
+
+def test_merge_state_constraints_unwraps_field_values_and_keeps_explicit_values():
+    merged = merge_state_constraints(
+        {"dest": "北京", "days": None},
+        {
+            "dest": {"value": "成都", "status": "user_provided"},
+            "destinations": {"value": ["成都"], "status": "user_provided"},
+            "days": {"value": 3, "status": "user_provided"},
+            "origin": {"value": "杭州", "status": "user_provided"},
+            "start_date": {"value": "2026-12-26", "status": "user_provided"},
+            "end_date": {"value": "2026-12-28", "status": "user_provided"},
+            "budget_cny": {"value": 5000, "status": "user_provided"},
+            "members": {
+                "value": ["成人", "成人"], "status": "user_provided",
+            },
+        },
+    )
+
+    assert merged["dest"] == "北京"
+    assert merged["days"] == 3
+    assert merged["origin"] == "杭州"
+    assert merged["start_date"] == "2026-12-26"
+    assert merged["end_date"] == "2026-12-28"
+    assert merged["budget_cny"] == 5000
+    assert merged["members"] == ["成人", "成人"]
+
+    destination_fallback = merge_state_constraints(
+        {},
+        {"dest": {"value": None}, "destinations": {"value": ["成都"]}},
+    )
+    assert destination_fallback == {"dest": "成都"}
+    assert merge_state_constraints(
+        {"city": "北京"},
+        {"dest": {"value": "成都"}},
+    ) == {"city": "北京"}
+
+
+@pytest.mark.asyncio
+async def test_run_uses_travel_state_when_constraints_are_missing():
+    llm = _LLM([_itinerary_json(day_count=3)])
+    result = await _planner(llm).run(
+        "26号出发",
+        accumulated_params={},
+        travel_state={
+            "dest": {"value": "成都", "status": "user_provided"},
+            "days": {"value": 3, "status": "user_provided"},
+            "origin": {"value": "杭州", "status": "user_provided"},
+            "start_date": {"value": "2026-12-26", "status": "user_provided"},
+            "end_date": {"value": "2026-12-28", "status": "user_provided"},
+            "budget_cny": {"value": 5000, "status": "user_provided"},
+            "members": {
+                "value": ["成人", "成人"], "status": "user_provided",
+            },
+        },
+        request_id="state-defaults",
+    )
+
+    assert result.param_result is not None and result.param_result.complete
+    assert result.parsed is not None
+    assert result.parsed.dest == "成都"
+    assert result.parsed.days == 3
+    assert result.parsed.origin == "杭州"
+    assert result.parsed.start_date == "2026-12-26"
+    assert result.parsed.budget_cny == 5000
+    assert result.parsed.members == ["成人", "成人"]
+    assert result.param_result.params["end_date"] == "2026-12-28"
+    assert result.itinerary is not None
+    assert len(result.itinerary.days) == 3
+    assert all(day.items for day in result.itinerary.days)
+    assert "目的地：成都" in llm.prompts[0]
+    assert "天数：3天" in llm.prompts[0]
+    cleanup_progress(result.request_id)
+
+
+@pytest.mark.asyncio
+async def test_run_prefers_explicit_constraints_over_travel_state():
+    llm = _LLM([_itinerary_json()])
+    result = await _planner(llm).run(
+        "北京一天",
+        accumulated_params={
+            "dest": "北京",
+            "days": 1,
+            "origin": "上海",
+            "start_date": "2026-12-27",
+            "budget_cny": 300,
+            "members": ["成人", "儿童"],
+        },
+        travel_state={
+            "dest": {"value": "成都", "status": "user_provided"},
+            "days": {"value": 3, "status": "user_provided"},
+            "origin": {"value": "杭州", "status": "user_provided"},
+            "start_date": {"value": "2026-12-26", "status": "user_provided"},
+            "budget_cny": {"value": 5000, "status": "user_provided"},
+            "members": {
+                "value": ["成人", "成人"], "status": "user_provided",
+            },
+        },
+        request_id="explicit-wins",
+    )
+
+    assert result.parsed is not None
+    assert result.parsed.dest == "北京"
+    assert result.parsed.days == 1
+    assert result.parsed.origin == "上海"
+    assert result.parsed.start_date == "2026-12-27"
+    assert result.parsed.budget_cny == 300
+    assert result.parsed.members == ["成人", "儿童"]
+    assert "目的地：北京" in llm.prompts[0]
+    assert "天数：1天" in llm.prompts[0]
+    cleanup_progress(result.request_id)
 
 
 # ---------------------------------------------------------------------------
