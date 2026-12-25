@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -11,6 +13,7 @@ import pytest
 from src.agent.planner import HostTripPlanner, PlannerCheckpointMissing
 from src.agent.planner.params import normalize_constraints, supported_city_options
 from src.agent.planner.retrieval import PlannerRetriever
+from src.agent.planner.service import _locked_items
 from src.models import TaskOutcome
 from src.progress import cleanup_progress, get_progress
 from src.state import TravelState, add_lock
@@ -397,6 +400,140 @@ async def test_locked_item_is_passed_to_prompt_and_validation():
     assert result.itinerary is not None
     assert result.itinerary.days[0].items[0].source == "confirmed:hotel"
     cleanup_progress(result.request_id)
+
+
+@pytest.mark.asyncio
+async def test_json_dict_travel_state_is_normalized_and_preserves_locks():
+    state = TravelState()
+    add_lock(state, "hotel", "新宿酒店", detail={"nights": 2})
+    json_state = state.model_dump(mode="json")
+    llm = _LLM([
+        _itinerary_json(),
+        _itinerary_json(
+            cost=0,
+            items=[{
+                "type": "stay", "name": "新宿酒店", "time": "18:00",
+                "cost": 0, "lat": 35.69, "lng": 139.7,
+                "source": "confirmed:hotel", "description": "已确认住宿。",
+            }],
+        ),
+    ])
+
+    result = await _planner(llm).run(
+        "东京一天",
+        accumulated_params={"dest": "东京", "days": 1},
+        travel_state=json_state,
+        request_id="dict-locked-items",
+    )
+
+    assert "新宿酒店" in llm.prompts[0]
+    assert result.validation_history[0]["error_codes"] == ["locked_item_dropped"]
+    assert result.validation_history[1]["passed"]
+    assert result.itinerary is not None
+    assert result.travel_state is not None
+    assert [lock.name for lock in result.travel_state.locked_items] == ["新宿酒店"]
+    cleanup_progress(result.request_id)
+
+
+def test_locked_items_is_container_safe_and_does_not_drop_invalid_locks():
+    state = TravelState()
+    add_lock(state, "hotel", "新宿酒店")
+
+    locks = _locked_items(MappingProxyType(state.model_dump(mode="json")))
+
+    assert locks is not None
+    assert [lock.name for lock in locks] == ["新宿酒店"]
+    assert _locked_items(None) is None
+    with pytest.raises(ValueError):
+        _locked_items(MappingProxyType({"locked_items": [{"kind": "hotel"}]}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_json_string", [False, True])
+async def test_agent_trip_planner_boundary_normalizes_state_before_run_and_snapshot(
+    as_json_string,
+):
+    from src.agent.loop import AgentConfig, AgentRunner
+    from src.agent.planner import PlannerResult
+    from src.agent.subagents import DELEGATE_SPECS
+    from src.models import DayPlan, Itinerary
+    from src.plugin_host.outcome import ToolStatus
+
+    checkpoint_holder: dict[str, Any] = {}
+
+    class CapturingPlanner:
+        async def run(self, query, **kwargs):
+            self.travel_state = kwargs["travel_state"]
+            self.snapshot = copy.deepcopy(checkpoint_holder)
+            return PlannerResult(
+                request_id=kwargs["request_id"],
+                raw_query=query,
+                itinerary=Itinerary(title="东京一日", days=[DayPlan(day_index=1, theme="浅草")]),
+                travel_state=self.travel_state,
+            )
+
+    planner = CapturingPlanner()
+    runner = AgentRunner(
+        llm=object(),
+        host=object(),
+        config=AgentConfig(max_steps=1),
+        planner_factory=lambda: planner,
+    )
+    state = TravelState()
+    add_lock(state, "hotel", "新宿酒店", detail={"nights": 2})
+    raw_state: Any = state.model_dump(mode="json")
+    if as_json_string:
+        raw_state = json.dumps(raw_state, ensure_ascii=False)
+
+    outcome, emitted = await runner._run_trip_planner(
+        DELEGATE_SPECS["trip_planner"],
+        {"request": "东京一天", "constraints": {"dest": "东京", "days": 1}},
+        {"travel_state": raw_state, "planner_checkpoint": checkpoint_holder},
+        "delegate-planner",
+    )
+
+    assert outcome.status is ToolStatus.OK
+    assert planner.travel_state.locked_items[0].name == "新宿酒店"
+    assert planner.snapshot["travel_state"]["locked_items"][0]["name"] == "新宿酒店"
+    assert isinstance(planner.snapshot["travel_state"]["dest"], dict)
+    assert any(event == "artifact" for event, _ in emitted)
+
+
+@pytest.mark.asyncio
+async def test_agent_trip_planner_reads_missing_from_a_dict_result_state():
+    from src.agent.loop import AgentConfig, AgentRunner
+    from src.agent.subagents import DELEGATE_SPECS
+    from src.models import ParamResult
+    from src.plugin_host.outcome import ToolStatus
+
+    class IncompletePlanner:
+        async def run(self, _query, **_kwargs):
+            return SimpleNamespace(
+                param_result=ParamResult(complete=False, reply="请问哪天出发？"),
+                travel_state={
+                    "missing": [{
+                        "field": "start_date",
+                        "question": "请问哪天出发？",
+                        "blocking": True,
+                    }],
+                },
+            )
+
+    runner = AgentRunner(
+        llm=object(),
+        host=object(),
+        config=AgentConfig(max_steps=1),
+        planner_factory=lambda: IncompletePlanner(),
+    )
+    outcome, _ = await runner._run_trip_planner(
+        DELEGATE_SPECS["trip_planner"],
+        {"request": "排行程", "constraints": {"dest": "东京", "days": 1}},
+        {"travel_state": TravelState().model_dump(mode="json")},
+        "delegate-planner",
+    )
+
+    assert outcome.status is ToolStatus.DENIED
+    assert outcome.extra["need_input"]["field"] == "start_date"
 
 
 @pytest.mark.asyncio

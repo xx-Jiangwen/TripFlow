@@ -120,11 +120,60 @@ function fields(plugin: Plugin): TokenField[] {
   return Object.values(plugin.token_schema || {})
 }
 
+function candidateCredentials(plugin: Plugin): Record<string, string> {
+  const values = credentials[plugin.id] || {}
+  const candidate: Record<string, string> = {}
+  for (const field of fields(plugin)) {
+    const value = values[field.key]
+    if (typeof value === 'string' && value.trim()) candidate[field.key] = value
+  }
+  return candidate
+}
+
+function credentialChanged(plugin: Plugin) {
+  testResult[plugin.id] = ''
+}
+
+async function requestTest(plugin: Plugin) {
+  const candidate = candidateCredentials(plugin)
+  const hasCandidate = Object.keys(candidate).length > 0
+  const path = plugin.source === 'user'
+    ? `/api/plugins/custom/${encodeURIComponent(plugin.id)}/test`
+    : `/api/plugins/${encodeURIComponent(plugin.id)}/test`
+  const init: RequestInit = { method: 'POST' }
+  if (hasCandidate) {
+    init.headers = { 'Content-Type': 'application/json' }
+    init.body = JSON.stringify({ credentials: candidate })
+  }
+  const result = await apiRequest<{ tools: Array<{ name: string }> }>(path, init)
+  return {
+    hasCandidate,
+    tools: result.tools.map((tool) => tool.name).join('、') || '无可用工具',
+  }
+}
+
+function connectionMessage(
+  plugin: Plugin,
+  tested: { hasCandidate: boolean; tools: string },
+  saved = false,
+): string {
+  const source = tested.hasCandidate
+    ? (saved ? '（使用新凭据）' : '（使用本次输入，尚未保存）')
+    : (plugin.requires_auth ? '（使用已保存凭据）' : '')
+  return `连接正常${source} · ${tested.tools}`
+}
+
 async function connect(plugin: Plugin) {
   busyId.value = plugin.id
   error.value = ''
+  testResult[plugin.id] = ''
   try {
-    const values = credentials[plugin.id] || {}
+    const values = candidateCredentials(plugin)
+    if (!Object.keys(values).length && plugin.connected) {
+      testResult[plugin.id] = '请先填写要更新的授权字段'
+      return
+    }
+    const tested = await requestTest(plugin)
     await apiRequest(`/api/plugins/${encodeURIComponent(plugin.id)}/auth`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -133,10 +182,10 @@ async function connect(plugin: Plugin) {
     plugin.connected = true
     plugin.installed = true
     credentials[plugin.id] = {}
+    testResult[plugin.id] = connectionMessage(plugin, tested, true)
     emit('changed')
-    await test(plugin)
   } catch (exc) {
-    error.value = customPluginError(exc)
+    testResult[plugin.id] = customPluginError(exc)
   } finally {
     busyId.value = null
   }
@@ -170,11 +219,8 @@ async function test(plugin: Plugin) {
   busyId.value = plugin.id
   testResult[plugin.id] = ''
   try {
-    const path = plugin.source === 'user'
-      ? `/api/plugins/custom/${encodeURIComponent(plugin.id)}/test`
-      : `/api/plugins/${encodeURIComponent(plugin.id)}/test`
-    const result = await apiRequest<{ tools: Array<{ name: string }> }>(path, { method: 'POST' })
-    testResult[plugin.id] = `连接正常 · ${result.tools.map((tool) => tool.name).join('、') || '无可用工具'}`
+    const tested = await requestTest(plugin)
+    testResult[plugin.id] = connectionMessage(plugin, tested)
   } catch (exc) {
     testResult[plugin.id] = customPluginError(exc)
   } finally {
@@ -328,6 +374,7 @@ watch(
                 <span>{{ field.label || field.key }}<em v-if="field.required">*</em></span>
                 <input
                   v-model="(credentials[plugin.id] ||= {})[field.key]"
+                  @input="credentialChanged(plugin)"
                   :type="field.type === 'password' ? 'password' : 'text'"
                   :placeholder="field.placeholder || field.description || ''"
                   autocomplete="off"

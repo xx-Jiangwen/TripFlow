@@ -123,6 +123,12 @@ describe('custom plugin error mapping', () => {
     expect(customPluginError(new ApiError(502, {
       error: { code: 'plugin_connection_failed', message: '插件连接超时' },
     }))).toBe('插件连接失败：插件连接超时')
+    expect(customPluginError(new ApiError(502, {
+      error: {
+        code: 'plugin_connection_failed',
+        message: '插件连接失败：API Key 无效或未授权',
+      },
+    }))).toBe('插件连接失败：API Key 无效或未授权')
   })
 
   it('labels conflicts and validation errors without replacing API text', () => {

@@ -143,7 +143,8 @@ async def _response_http_error(
     )
 
 
-def _find_remote_http_error(exc: BaseException) -> RemoteHTTPError | None:
+def find_remote_http_error(exc: BaseException) -> RemoteHTTPError | None:
+    """Find a remote HTTP failure even when wrapped in an ExceptionGroup."""
     seen: set[int] = set()
     stack: list[BaseException] = [exc]
     while stack:
@@ -277,7 +278,7 @@ async def _remote_session_call(server: RemoteServer, tool: str, args: dict) -> A
             handshake_ms = _timing_ms(started)
         elif call_started is not None:
             call_ms = _timing_ms(call_started)
-        http_error = _find_remote_http_error(exc)
+        http_error = find_remote_http_error(exc)
         _log_remote_timing(
             tool,
             handshake_ms,
@@ -1058,7 +1059,7 @@ class PluginHost:
             logger.warning("[plugins] %s remote URL rejected: %s", name, str(exc))
             return failure(ToolStatus.ERROR, str(exc), code="ssrf_blocked", duration_ms=ms())
         except Exception as exc:  # noqa: BLE001 - transport failures become ERROR, not 500
-            http_error = _find_remote_http_error(exc)
+            http_error = find_remote_http_error(exc)
             if http_error is not None:
                 status_code = http_error.status_code
                 excerpt = http_error.body_excerpt

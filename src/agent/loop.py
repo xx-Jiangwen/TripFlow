@@ -44,7 +44,6 @@ from src.plugin_host.registry import SkillEntry
 from src.plugin_host.runtime import new_artifact_id
 from src.plugin_host.tool_router import bm25_rank, get_default_tool_router
 from src.progress import cleanup_progress, get_progress
-from src.state import TravelState
 
 from . import events as ev
 from .builtin_tools import (
@@ -69,7 +68,7 @@ from .route.workflow import RouteDeps, RouteWorkflow
 from .route_tools import resolve_capabilities
 from .subagents import DELEGATE_SPECS, DelegateSpec, SubAgentReport, parse_report
 from .tianyi_artifact import compact_tianyi_content, tianyi_content_key
-from .travel_state import parse_day_number
+from .travel_state import coerce_travel_state, parse_day_number
 from src.observability.trace import get_current_trace, use_model_purpose
 from .transcript import (
     SKILLS_MARKER,
@@ -1600,13 +1599,9 @@ class AgentRunner:
                 )
             except ValueError:
                 previous_itinerary = None
-        travel_state = context.get("travel_state")
+        travel_state = coerce_travel_state(context.get("travel_state"))
         if isinstance(resume_snapshot, dict) and resume_snapshot.get("travel_state") is not None:
-            raw_state = resume_snapshot["travel_state"]
-            travel_state = (
-                TravelState.model_validate(raw_state)
-                if isinstance(raw_state, (dict, str)) else raw_state
-            )
+            travel_state = coerce_travel_state(resume_snapshot["travel_state"])
         snapshot = {
             "thread_id": thread_id,
             "request": request,
@@ -1717,7 +1712,10 @@ class AgentRunner:
             holder.clear()
         param = getattr(result, "param_result", None)
         if param is not None and getattr(param, "complete", True) is False:
-            missing = [m.field for m in getattr(getattr(result, "travel_state", None), "missing", []) if m.blocking]
+            result_state = coerce_travel_state(getattr(result, "travel_state", None))
+            missing = [
+                item.field for item in getattr(result_state, "missing", []) if item.blocking
+            ]
             report = SubAgentReport(
                 status="NEED_INPUT",
                 summary=getattr(param, "reply", "") or "还需要补充行程信息",
