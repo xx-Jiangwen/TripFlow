@@ -1467,7 +1467,9 @@ class TurnRuntime:
                 memory_ack + (" " if memory_ack else "")
                 + f"按你的要求未记录：{'、'.join(labels)}。"
             )
-        self.host_note = memory_ack + "".join(self.forget_outcome.notes)
+        # ForgetOutcome.notes remains internal for store callers and tests; it
+        # must not be surfaced in assistant messages or SSE events.
+        self.host_note = memory_ack
 
     async def _assemble_prompt(self) -> None:
         store, runner = self.store, self.runner
