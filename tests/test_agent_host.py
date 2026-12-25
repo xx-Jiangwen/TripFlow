@@ -23,6 +23,7 @@ from src.agent.loop import (
     fold_oldest_tool_results,
     transport_missing_input,
 )
+from src.agent.route_parsing import parse_date_value
 from src.agent.transcript import (TurnRecorder, assemble_context, estimate_tokens, group_turns,
                                   estimate_prompt_tokens, rows_to_messages)
 from src.agent.subagents import SubAgentReport
@@ -1454,6 +1455,19 @@ def test_transport_guard_requires_user_supplied_date_and_route():
     ) is None
 
 
+def test_date_extraction_ignores_numbered_facilities_and_keeps_real_days():
+    ref = date(2026, 12, 25)
+
+    assert extract_dates("住春熙路附近，地铁 2、3 号线", ref) == set()
+    assert extract_dates("2号线 / 5号楼 / 3号口", ref) == set()
+    assert extract_dates("26号出发", ref) == {"2026-12-26"}
+    assert extract_dates("12月26日", ref) == {"2026-12-26"}
+    assert extract_dates("12 月 26 号", ref) == {"2026-12-26"}
+    assert extract_dates("26 号", ref) == {"2026-12-26"}
+    for text in ("2号线", "5号楼", "3号口", "4号站", "6号层", "7号站台", "3号航站楼"):
+        assert parse_date_value(text, ref) is None
+
+
 def test_transport_guard_asks_return_date_when_departure_is_grounded():
     ref = date(2026, 12, 20)
     return_missing = {
@@ -1918,6 +1932,62 @@ def test_transport_guard_prefers_explicit_nights_over_default_trip_range():
         state=state,
         reference=ref,
     )["field"] == "end_date"
+
+
+def test_transport_guard_accepts_real_hotel_and_weather_delegation_shape():
+    ref = date(2026, 12, 25)
+    task = (
+        "查询成都春熙路附近的酒店，入住 2026-12-26，退房 2026-12-28（2 晚），"
+        "2 位成人，1 间房。请列出春熙路/太古里步行圈内或地铁 2、3 号线附近的酒店选项"
+        "与参考价，并说明位置与步行到春熙路的距离……"
+    )
+    context = {
+        "city": "成都",
+        "check_in": "2026-12-26",
+        "check_out": "2026-12-28",
+        "nights": 2,
+        "adults": 2,
+        "rooms": 1,
+        "weather_dates": ["2026-12-26", "2026-12-27", "2026-12-28"],
+    }
+    state = {
+        "dest": {"value": "成都"},
+        "start_date": {"value": "2026-12-26"},
+        "days": {"value": 3},
+        "days_min": {"value": 3},
+        "days_max": {"value": 3},
+    }
+
+    assert transport_missing_input(
+        task,
+        context,
+        user_text="26号出发",
+        state=state,
+        reference=ref,
+    ) is None
+
+    wrong_checkout_task = task.replace("2026-12-28", "2026-12-29").replace(
+        "（2 晚）", "（3 晚）",
+    )
+    wrong_checkout_context = {
+        **context,
+        "check_out": "2026-12-29",
+        "nights": 3,
+    }
+    assert transport_missing_input(
+        wrong_checkout_task,
+        wrong_checkout_context,
+        user_text="26号出发",
+        state=state,
+        reference=ref,
+    ) == {
+        "question": "入住日期已记为 2026-12-26，请问哪天退房？",
+        "options": [],
+        "field": "end_date",
+        "input_type": "date",
+        "min": "2026-12-25",
+        "max": "2027-12-25",
+    }
 
 
 def test_need_input_delegate_keeps_denied_status_and_marks_error_code():

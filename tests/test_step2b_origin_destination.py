@@ -211,6 +211,37 @@ async def test_non_overlapping_destination_creates_new_topic_without_pause(trip_
     assert state["start_date"]["value"] == "2026-12-28"
 
 
+@pytest.mark.asyncio
+async def test_new_planning_topic_persists_heuristic_destination(trip_pool):
+    store = MySQLConversationStore(trip_pool)
+    user = "planning-new-topic"
+    message = "帮我规划成都 3 天行程，2 个人，住春熙路附近，节奏轻松一点"
+    turn = await store.begin_turn(user, None, message)
+    resolved = await TurnResolver(
+        store,
+        ScriptedLLM([_resolver_reply(kind="new_topic", rewritten=message)]),
+    ).resolve(
+        user,
+        turn.conversation_id,
+        message=message,
+        turn_index=turn.turn_index,
+        history=turn.history,
+    )
+
+    assert resolved.paused is False
+    assert resolved.intent.kind == "new_topic"
+    assert resolved.topic is not None
+    assert resolved.topic["title"] == "成都旅行"
+    context = await store.current_context(user, turn.conversation_id)
+    assert context["trip_destinations"] == ["成都"]
+    state = context["travel_state"]
+    assert state["dest"]["value"] == "成都"
+    assert state["days"]["value"] == 3
+    resolver_ctx = await store.resolver_context(user, turn.conversation_id)
+    assert resolver_ctx.current_topic is not None
+    assert resolver_ctx.current_topic["destinations"] == ["成都"]
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

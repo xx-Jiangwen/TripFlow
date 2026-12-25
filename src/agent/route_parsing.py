@@ -159,7 +159,11 @@ def parse_date_value(text: str, reference: date) -> date | None:
                 return None
         return candidate
 
-    day_only = re.search(r"(?<!\d)(\d{1,2})\s*(?:日|号)", raw)
+    day_only = re.search(
+        r"(?<!\d)(\d{1,2})\s*(?:日|号)"
+        r"(?!\s*(?:线|楼|房|口|站|层|站台|航站楼))",
+        raw,
+    )
     if day_only:
         day = int(day_only.group(1))
         try:
