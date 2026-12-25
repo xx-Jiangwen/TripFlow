@@ -115,19 +115,30 @@ tests/                pytest 单元/契约/集成测试
 
 ## 8. 启动、测试与验收
 
+完整前提与配置以 `README.md` 的「快速开始」为准：在干净 clone 中用
+`uv venv --python 3.12`、`uv pip install -e ".[dev]"` 安装后端依赖，进入
+`frontend` 执行 `npm ci`（Node 不在 PATH 时补 `$HOME/.local/node/bin`），再复制
+`.env.example` 为 `.env` 并填齐聊天、embedding 与插件加密配置。攻略快照不在
+git 中，须有 `data/xhs_travel_dataset/posts.csv`；可用
+`./scripts/link_dataset.sh` 链接已有快照，或用 `TRIPFLOW_XHS_DIR` 指向它。
+
+`./scripts/dev_up.sh` 会探测 `localhost:9200`：有健康外部 ES 就复用，否则显式
+启用 `legacy-es` profile 启动项目自带 ES。`./scripts/start_all.sh` 不启动项目 ES，
+依赖不就绪时失败；后端只有在 `/api/ready` 三项依赖检查全部通过后才算就绪。
+
 ```bash
 cp .env.example .env
 ./scripts/dev_up.sh
 ./scripts/start_all.sh
 
-TRIPFLOW_XHS_DIR=/Users/xiaoxin/Developer/TripFlow/data/xhs_travel_dataset \
-  /Users/xiaoxin/Developer/TripFlow/.venv/bin/python -m pytest tests -q
-/Users/xiaoxin/Developer/TripFlow/.venv/bin/python -m pytest tests/test_import_boundaries.py -q
-/Users/xiaoxin/Developer/TripFlow/.venv/bin/python -m evals.run_step3b_evals
-cd frontend && PATH="$HOME/.local/node/bin:$PATH" npm test
-cd frontend && PATH="$HOME/.local/node/bin:$PATH" npm run build
+TRIPFLOW_XHS_DIR="$PWD/data/xhs_travel_dataset" \
+  .venv/bin/python -m pytest tests -q
+.venv/bin/python -m pytest tests/test_import_boundaries.py -q
+.venv/bin/python -m evals.run_step3b_evals
+(cd frontend && PATH="$HOME/.local/node/bin:$PATH" npm test)
+(cd frontend && PATH="$HOME/.local/node/bin:$PATH" npm run build)
 ```
 
-后端测试依赖本机 MySQL / Elasticsearch；缺失时依赖它们的用例会跳过。前端测试
-使用 Vitest。测试状态与参考评测见 `README.md`，不要从历史截图或归档设计推断
-当前行为。
+后端测试依赖本机 MySQL / Redis / Elasticsearch 与攻略快照；缺失时依赖它们的
+用例会跳过。前端测试使用 Vitest。测试状态与参考评测见 `README.md`，不要从历史
+截图或归档设计推断当前行为。

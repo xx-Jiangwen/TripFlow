@@ -18,10 +18,12 @@
 
 ## 1. 运行环境前提
 
-项目要求 Python ≥3.12（代码使用 `str | None` 语法），但仓库未提供环境引导。本次建立了：
+项目要求 Python ≥3.12（代码使用 `str | None` 语法）；完整环境引导以 `README.md`
+的「快速开始」为准，依赖声明在 `pyproject.toml`。最小安装命令：
 
 ```bash
-uv venv --python 3.12      # uv 安装于 ~/.local/bin（不在 PATH 中）
+export PATH="$HOME/.local/bin:$PATH"  # 仅在 uv 安装于 ~/.local/bin 且不在 PATH 时需要
+uv venv --python 3.12
 uv pip install -e ".[dev]"
 ```
 
