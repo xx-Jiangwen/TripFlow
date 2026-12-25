@@ -511,6 +511,205 @@ async def test_save_itinerary_inherits_source_trip_metadata(api_db):
 
 
 @pytest.mark.asyncio
+async def test_save_itinerary_backfills_single_city_destination_and_day_dates(api_db):
+    pool = api_db
+    store = MySQLConversationStore(pool)
+    user = "save-single-city-fallback"
+    seed = await store.begin_turn(user, None, "准备成都行程")
+    topic = await store.create_topic(
+        user, seed.conversation_id, turn_index=seed.turn_index,
+        title="成都旅行", destination="成都", start_date="2026-12-26",
+    )
+    travel_state = json.dumps({
+        "dest": {
+            "value": "成都",
+            "status": "user_provided",
+            "source": "test turn",
+        },
+    }, ensure_ascii=False)
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE trips SET destinations=%s, travel_state=%s "
+                "WHERE trip_id=%s AND user_id=%s",
+                ("[]", travel_state, topic["trip_id"], user),
+            )
+        await conn.commit()
+
+    artifact = Artifact(
+        id="a_save_single_city_fallback", renderer="itinerary", title="成都三日",
+        data={"itinerary": {
+            "title": "成都三日",
+            "days": [
+                {
+                    "day_index": 1,
+                    "theme": "市区",
+                    "items": [{"type": "poi", "name": "宽窄巷子", "time": "09:00"}],
+                },
+                {
+                    "day_index": 2,
+                    "theme": "熊猫基地",
+                    "items": [{"type": "poi", "name": "成都大熊猫繁育研究基地"}],
+                },
+                {
+                    "day_index": 3,
+                    "theme": "返程",
+                    "items": [{"type": "transport", "name": "返程航班", "time": "16:00"}],
+                },
+            ],
+        }},
+        provenance={
+            "plugin": "trip_planner", "tool": "plan",
+            "demo": False, "fallback": False,
+        },
+    )
+    await store.save_artifact(
+        user, seed.conversation_id, seed.turn_index, "seed", artifact,
+    )
+
+    saved = await save_itinerary_artifact(
+        pool=pool, user_id=user, conversation_id=seed.conversation_id,
+        args={"artifact_id": artifact.id},
+    )
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT destinations, start_date, end_date FROM trips "
+                "WHERE trip_id=%s AND user_id=%s",
+                (saved["trip_id"], user),
+            )
+            trip = await cur.fetchone()
+            await cur.execute(
+                "SELECT day_index, day_date FROM itinerary_days "
+                "WHERE trip_id=%s ORDER BY day_index",
+                (saved["trip_id"],),
+            )
+            days = await cur.fetchall()
+            await cur.execute(
+                "SELECT d.day_index, i.title FROM itinerary_items i "
+                "JOIN itinerary_days d ON d.day_id=i.day_id "
+                "WHERE i.trip_id=%s ORDER BY d.day_index, i.sort_order",
+                (saved["trip_id"],),
+            )
+            items = await cur.fetchall()
+        await conn.commit()
+    destinations = trip["destinations"]
+    if isinstance(destinations, str):
+        destinations = json.loads(destinations)
+    assert destinations == ["成都"]
+    assert trip["start_date"].isoformat() == "2026-12-26"
+    assert trip["end_date"].isoformat() == "2026-12-28"
+    assert [
+        (day["day_index"], day["day_date"].isoformat()) for day in days
+    ] == [
+        (1, "2026-12-26"),
+        (2, "2026-12-27"),
+        (3, "2026-12-28"),
+    ]
+    assert [(item["day_index"], item["title"]) for item in items] == [
+        (1, "宽窄巷子"),
+        (2, "成都大熊猫繁育研究基地"),
+        (3, "返程航班"),
+    ]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        response = await client.get(
+            f"/api/trips/{saved['trip_id']}",
+            headers={**HEADERS, "X-User-Id": user},
+        )
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    assert detail["destinations"] == ["成都"]
+    assert [day["day_date"] for day in detail["days"]] == [
+        "2026-12-26",
+        "2026-12-27",
+        "2026-12-28",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_save_itinerary_prefers_artifact_cities_and_preserves_day_dates(api_db):
+    pool = api_db
+    store = MySQLConversationStore(pool)
+    user = "save-multi-city"
+    seed = await store.begin_turn(user, None, "准备成都重庆行程")
+    topic = await store.create_topic(
+        user, seed.conversation_id, turn_index=seed.turn_index,
+        title="川渝三日", destination="旧目的地", start_date="2026-12-26",
+    )
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE trips SET destinations=%s WHERE trip_id=%s AND user_id=%s",
+                (json.dumps(["旧城", "成都"], ensure_ascii=False), topic["trip_id"], user),
+            )
+        await conn.commit()
+
+    artifact = Artifact(
+        id="a_save_multi_city", renderer="itinerary", title="川渝三日",
+        data={"itinerary": {
+            "title": "川渝三日",
+            "days": [
+                {
+                    "day_index": 1, "city": "成都", "date": "2026-12-30",
+                    "items": [{"type": "poi", "name": "宽窄巷子"}],
+                },
+                {
+                    "day_index": 2, "city": "重庆", "date": "2026-12-31",
+                    "items": [{"type": "poi", "name": "洪崖洞"}],
+                },
+                {
+                    "day_index": 3, "city": "成都", "date": "2027-01-01",
+                    "items": [{"type": "poi", "name": "春熙路"}],
+                },
+            ],
+        }},
+        provenance={
+            "plugin": "trip_planner", "tool": "plan",
+            "demo": False, "fallback": False,
+        },
+    )
+    await store.save_artifact(
+        user, seed.conversation_id, seed.turn_index, "seed", artifact,
+    )
+
+    saved = await save_itinerary_artifact(
+        pool=pool, user_id=user, conversation_id=seed.conversation_id,
+        args={"artifact_id": artifact.id},
+    )
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT destinations, start_date, end_date FROM trips "
+                "WHERE trip_id=%s AND user_id=%s",
+                (saved["trip_id"], user),
+            )
+            trip = await cur.fetchone()
+            await cur.execute(
+                "SELECT day_index, day_date FROM itinerary_days "
+                "WHERE trip_id=%s ORDER BY day_index",
+                (saved["trip_id"],),
+            )
+            days = await cur.fetchall()
+        await conn.commit()
+    destinations = trip["destinations"]
+    if isinstance(destinations, str):
+        destinations = json.loads(destinations)
+    assert destinations == ["成都", "重庆"]
+    assert trip["start_date"].isoformat() == "2026-12-30"
+    assert trip["end_date"].isoformat() == "2027-01-01"
+    assert [
+        (day["day_index"], day["day_date"].isoformat()) for day in days
+    ] == [
+        (1, "2026-12-30"),
+        (2, "2026-12-31"),
+        (3, "2027-01-01"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_lock_demo_artifact_bumps_version_and_foreign_artifact_is_404(api_db):
     pool = api_db
     store = MySQLConversationStore(pool)
