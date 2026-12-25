@@ -24,13 +24,17 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from src.trips import schemas
-from src.auth.deps import get_principal
+from src.auth.deps import get_principal, require_csrf
 from src.errors import ServiceUnavailable, TripError
 from src.trips.service import TripService
 
 logger = logging.getLogger("tripflow")
 
-router = APIRouter(prefix="/api/trips", tags=["trips"])
+router = APIRouter(
+    prefix="/api/trips",
+    tags=["trips"],
+    dependencies=[Depends(require_csrf)],
+)
 
 
 # ---------------------------------------------------------------------------

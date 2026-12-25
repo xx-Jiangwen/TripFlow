@@ -31,7 +31,18 @@ def test_production_mode_ignores_user_header(monkeypatch):
     try:
         with TestClient(app, raise_server_exceptions=False) as client:
             app.state.trip_pool = None
-            response = client.get("/api/trips", headers={"X-User-Id": "forged"})
+            missing_csrf = client.get(
+                "/api/trips", headers={"X-User-Id": "forged"},
+            )
+            assert missing_csrf.status_code == 403
+            assert missing_csrf.json()["error"]["code"] == "csrf_failed"
+            response = client.get(
+                "/api/trips",
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "X-User-Id": "forged",
+                },
+            )
             assert response.status_code == 401
             assert response.json()["error"]["code"] == "unauthenticated"
             assert client.get("/api/health").status_code == 200

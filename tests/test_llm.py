@@ -6,6 +6,45 @@ import pytest
 from src.llm import LLMConfig, LLM
 
 
+TRIPFLOW_LLM_LIVE_ENV = "TRIPFLOW_LLM_LIVE"
+_PLACEHOLDER_API_KEY_VALUES = {
+    "test",
+    "test-key",
+    "dummy",
+    "dummy-key",
+    "fake",
+    "fake-key",
+    "placeholder",
+    "changeme",
+    "change-me",
+}
+_PLACEHOLDER_API_KEY_PREFIXES = (
+    "test-",
+    "test_",
+    "dummy-",
+    "dummy_",
+    "fake-",
+    "fake_",
+    "replace-with-",
+    "replace_with_",
+    "your-",
+    "your_",
+    "placeholder-",
+    "placeholder_",
+)
+
+
+def _is_placeholder_api_key(value: str | None) -> bool:
+    normalized = (value or "").strip().lower()
+    return (
+        not normalized
+        or normalized in _PLACEHOLDER_API_KEY_VALUES
+        or normalized.startswith(_PLACEHOLDER_API_KEY_PREFIXES)
+        or "dummy" in normalized
+        or "replace-with-" in normalized
+    )
+
+
 def test_llm_config_loads():
     api_key = os.getenv("ANTHROPIC_API_KEY") or os.getenv("OPENAI_API_KEY") or os.getenv("DASHSCOPE_API_KEY")
     if not api_key:
@@ -17,10 +56,24 @@ def test_llm_config_loads():
 
 @pytest.mark.asyncio
 async def test_llm_chat_returns_string():
-    """集成测试：需要有效的 API Key，若无则跳过"""
-    api_key = os.getenv("ANTHROPIC_API_KEY") or os.getenv("OPENAI_API_KEY") or os.getenv("DASHSCOPE_API_KEY")
-    if not api_key or api_key.startswith("sk-ant-dummy"):
-        pytest.skip("未配置有效的 API Key，跳过集成测试")
+    """显式开启且默认模型 Key 有效时才访问真实模型。"""
+    if os.getenv(TRIPFLOW_LLM_LIVE_ENV) != "1":
+        pytest.skip(
+            f"live LLM test disabled; set {TRIPFLOW_LLM_LIVE_ENV}=1 "
+            "and the default model API key to run it"
+        )
+    try:
+        cfg = LLMConfig("config/models.yaml")
+    except ValueError as exc:
+        if str(exc).startswith("环境变量 ") and str(exc).endswith("未设置"):
+            pytest.skip(str(exc))
+        raise
+    api_key = (os.getenv(cfg.api_key_env) or "").strip()
+    if _is_placeholder_api_key(api_key):
+        pytest.skip(
+            f"{cfg.api_key_env} is empty or a placeholder; "
+            "set a valid key to run the live LLM test"
+        )
     llm = LLM("config/models.yaml")
     result = await llm.chat("你是一个助手", "请回复'hello'")
     assert isinstance(result, str)

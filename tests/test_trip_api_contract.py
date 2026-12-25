@@ -26,6 +26,71 @@ from fastapi.testclient import TestClient
 pytestmark = pytest.mark.asyncio
 
 TRIPS = "/api/trips"
+CSRF_HEADERS = {"X-Requested-With": "XMLHttpRequest"}
+
+
+TRIP_ROUTE_REQUESTS = [
+    pytest.param("POST", TRIPS, {"json": {"title": "x"}}, id="create-trip"),
+    pytest.param("GET", TRIPS, {}, id="list-trips"),
+    pytest.param("GET", f"{TRIPS}/trip-1", {}, id="get-trip"),
+    pytest.param(
+        "PATCH", f"{TRIPS}/trip-1", {"json": {"title": "updated", "expected_version": 1}},
+        id="patch-trip",
+    ),
+    pytest.param(
+        "DELETE", f"{TRIPS}/trip-1", {"params": {"expected_version": 1}},
+        id="delete-trip",
+    ),
+    pytest.param(
+        "POST", f"{TRIPS}/trip-1/end", {"params": {"expected_version": 1}},
+        id="end-trip",
+    ),
+    pytest.param(
+        "POST", f"{TRIPS}/trip-1/activate", {"params": {"expected_version": 1}},
+        id="activate-trip",
+    ),
+    pytest.param("POST", f"{TRIPS}/trip-1/days", {"json": {}}, id="create-day"),
+    pytest.param(
+        "PATCH", f"{TRIPS}/trip-1/days/day-1", {"json": {"notes": "updated"}},
+        id="patch-day",
+    ),
+    pytest.param(
+        "DELETE", f"{TRIPS}/trip-1/days/day-1",
+        {"params": {"expected_version": 1}}, id="delete-day",
+    ),
+    pytest.param(
+        "POST", f"{TRIPS}/trip-1/days/day-1/items", {"json": {"title": "x"}},
+        id="create-item",
+    ),
+    pytest.param(
+        "PATCH", f"{TRIPS}/trip-1/items/item-1",
+        {"json": {"title": "updated"}}, id="patch-item",
+    ),
+    pytest.param(
+        "DELETE", f"{TRIPS}/trip-1/items/item-1", {}, id="delete-item",
+    ),
+    pytest.param(
+        "POST", f"{TRIPS}/trip-1/items/item-1/move",
+        {"json": {"target_day_id": "day-2"}}, id="move-item",
+    ),
+    pytest.param("GET", f"{TRIPS}/trip-1/documents", {}, id="list-documents"),
+    pytest.param(
+        "POST", f"{TRIPS}/trip-1/documents", {"json": {"title": "x"}},
+        id="create-document",
+    ),
+    pytest.param(
+        "GET", f"{TRIPS}/trip-1/documents/document-1", {}, id="get-document",
+    ),
+    pytest.param(
+        "PATCH", f"{TRIPS}/trip-1/documents/document-1",
+        {"json": {"title": "updated", "expected_version": 1}},
+        id="patch-document",
+    ),
+    pytest.param(
+        "DELETE", f"{TRIPS}/trip-1/documents/document-1",
+        {"params": {"expected_version": 1}}, id="delete-document",
+    ),
+]
 
 
 @pytest.fixture
@@ -79,7 +144,7 @@ async def test_schema_validation_error_uses_the_same_envelope(client):
     这里用空白 title：它同时是"长度合法"和"内容非法"（长度 2 的字符串），
     走的是 field_validator 而不是 Field(min_length=...)，即最容易漏的一种。
     """
-    r = client.post(TRIPS, json={"title": "  "})
+    r = client.post(TRIPS, json={"title": "  "}, headers=CSRF_HEADERS)
     assert r.status_code == 422, r.text
     err = _assert_error_envelope(r.json(), "validation_error")
     # 指出是哪个字段坏了：只说"格式不对"会让前端无从提示用户。
@@ -90,7 +155,9 @@ async def test_schema_validation_error_uses_the_same_envelope(client):
 async def test_enum_violation_uses_the_same_envelope(client):
     """枚举值不合法（item_type）同样是统一信封。"""
     r = client.post(
-        f"{TRIPS}/t1/days/d1/items", json={"title": "x", "item_type": "bogus"}
+        f"{TRIPS}/t1/days/d1/items",
+        json={"title": "x", "item_type": "bogus"},
+        headers=CSRF_HEADERS,
     )
     assert r.status_code == 422, r.text
     err = _assert_error_envelope(r.json(), "validation_error")
@@ -99,7 +166,11 @@ async def test_enum_violation_uses_the_same_envelope(client):
 
 async def test_bad_date_format_uses_the_same_envelope(client):
     """日期解析失败也不能漏成默认形状。"""
-    r = client.post(TRIPS, json={"title": "x", "start_date": "not-a-date"})
+    r = client.post(
+        TRIPS,
+        json={"title": "x", "start_date": "not-a-date"},
+        headers=CSRF_HEADERS,
+    )
     assert r.status_code == 422, r.text
     _assert_error_envelope(r.json(), "validation_error")
 
@@ -133,7 +204,9 @@ async def test_service_unavailable_when_pool_missing():
 
 async def test_unknown_route_does_not_leak_internals(client):
     """路径本身不存在时仍不能把堆栈或 SQL 漏出去。"""
-    r = client.get(f"{TRIPS}/t1/days/d1/items")   # 这条路由不存在（缺 trip_id 语义）
+    r = client.get(
+        f"{TRIPS}/t1/days/d1/items", headers=CSRF_HEADERS,
+    )   # 这条路由不存在（缺 trip_id 语义）
     assert r.status_code in (404, 405, 422), r.text
     body = r.json()
     text = str(body)
@@ -161,7 +234,7 @@ async def test_list_trips_exposes_origin(client):
     previous = app.dependency_overrides.get(get_service)
     app.dependency_overrides[get_service] = lambda: ListService()
     try:
-        response = client.get(TRIPS)
+        response = client.get(TRIPS, headers=CSRF_HEADERS)
     finally:
         if previous is None:
             app.dependency_overrides.pop(get_service, None)
@@ -170,3 +243,64 @@ async def test_list_trips_exposes_origin(client):
 
     assert response.status_code == 200, response.text
     assert response.json()[0]["origin"] == "topic"
+
+
+@pytest.mark.parametrize(("method", "path", "request_kwargs"), TRIP_ROUTE_REQUESTS)
+async def test_all_trip_routes_require_csrf_header(
+    client, method, path, request_kwargs,
+):
+    """Trip 路由族统一先校验 CSRF；覆盖读取与全部变更接口。"""
+    response = client.request(method, path, **request_kwargs)
+
+    assert response.status_code == 403, response.text
+    err = _assert_error_envelope(response.json(), "csrf_failed")
+    assert "X-Requested-With" in err["message"]
+
+
+async def test_trip_mutation_with_csrf_header_reaches_service(client):
+    """带头请求必须继续正常进入 Service，不能把整族请求一刀切拒绝。"""
+    from datetime import datetime
+
+    from src.api import app
+    from src.trips.router import get_service
+
+    called = {}
+
+    class CreateTripService:
+        async def create_trip(self, user_id, payload):
+            called.update(user_id=user_id, title=payload.title)
+            now = datetime(2026, 12, 25)
+            return {
+                "trip_id": "created-trip",
+                "user_id": user_id,
+                "title": payload.title,
+                "destinations": [],
+                "start_date": None,
+                "end_date": None,
+                "notes": None,
+                "origin": "saved",
+                "version": 1,
+                "created_at": now,
+                "updated_at": now,
+            }
+
+    previous = app.dependency_overrides.get(get_service)
+    app.dependency_overrides[get_service] = lambda: CreateTripService()
+    try:
+        response = client.post(
+            TRIPS,
+            json={"title": "带头创建"},
+            headers=CSRF_HEADERS,
+        )
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_service, None)
+        else:
+            app.dependency_overrides[get_service] = previous
+
+    assert response.status_code == 201, response.text
+    assert response.json()["trip_id"] == "created-trip"
+    assert called == {
+        "user_id": "contract-test-user",
+        "title": "带头创建",
+    }
