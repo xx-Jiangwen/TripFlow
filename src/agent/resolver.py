@@ -39,6 +39,7 @@ logger = logging.getLogger("tripflow")
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 _ANAPHORA = re.compile(r"(那|这个|那个|第二个|也|呢|换|刚才|上面|它|其)")
+_PLANNING_INTENT_RE = re.compile(r"规划|安排|行程|攻略|旅游|旅行|玩")
 _DATE_SLOTS = frozenset({
     "start_date", "end_date", "date", "date_range", "出发日期", "返程日期", "日期",
 })
@@ -112,6 +113,12 @@ def _heuristic_params(text: str, reference: date) -> dict[str, Any]:
     route = parse_route(text)
     if route.destination:
         params["dest"] = route.destination
+    elif _PLANNING_INTENT_RE.search(text):
+        candidates = tuple(dict.fromkeys(
+            city for city in route.mentioned if city != route.origin
+        ))
+        if len(candidates) == 1:
+            params["dest"] = candidates[0]
     if route.origin:
         params["origin"] = route.origin
     parsed_date = parse_date_value(text, reference)

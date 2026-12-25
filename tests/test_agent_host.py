@@ -26,6 +26,7 @@ from src.agent.loop import (
 from src.agent.transcript import (TurnRecorder, assemble_context, estimate_tokens, group_turns,
                                   estimate_prompt_tokens, rows_to_messages)
 from src.agent.subagents import SubAgentReport
+from src.agent.travel_state import AgentTravelState
 from src.llm import LLMResponse, ToolCall
 from src.plugin_host.manifest import ManifestError, load_manifest, tool_name
 from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus, failure
@@ -1361,6 +1362,16 @@ def test_main_prompt_requires_parameters_before_delegation():
     assert "「近期」「明后天」或任何默认日期" in prompt
 
 
+def test_main_prompt_defines_inclusive_trip_days_and_default_hotel_nights():
+    prompt = build_system_prompt([])
+
+    assert "行程天数按含出发日与返程日计算" in prompt
+    assert "出发日后第 `N-1` 天" in prompt
+    assert "酒店默认按 `N 天 N-1 晚`" in prompt
+    assert "不要把 `N 天`当成 `N 晚`" in prompt
+    assert "已经由用户或行程状态确定的日期不要" in prompt
+
+
 def test_transport_guard_requires_user_supplied_date_and_route():
     ref = date(2026, 12, 17)
     missing_date = transport_missing_input(
@@ -1619,10 +1630,10 @@ def test_transport_guard_requires_hotel_dates_and_weather_city_date():
         state=None,
         reference=ref,
     ) == {
-        "question": "请问入住和退房分别是哪天？",
+        "question": "入住日期已记为 2026-12-18，请问哪天退房？",
         "options": [],
-        "field": "start_date",
-        "input_type": "date_range",
+        "field": "end_date",
+        "input_type": "date",
         "min": "2026-12-17",
         "max": "2027-12-17",
     }
@@ -1686,6 +1697,227 @@ def test_transport_guard_requires_hotel_dates_and_weather_city_date():
         state=None,
         reference=ref,
     ) is not None
+
+
+@pytest.mark.parametrize("as_model", [False, True])
+def test_transport_guard_derives_trip_dates_from_state_start_and_days(as_model):
+    ref = date(2026, 12, 20)
+    state = {
+        "origin": {"value": "北京"},
+        "dest": {"value": "成都"},
+        "start_date": {"value": "2026-12-26"},
+        "days": {"value": 3},
+    }
+    if as_model:
+        state = AgentTravelState.model_validate(state)
+
+    assert transport_missing_input(
+        "查询 2026-12-26 北京到成都及 2026-12-28 成都到北京的航班",
+        {
+            "出发地": "北京",
+            "目的地": "成都",
+            "出发日期": "2026-12-26",
+            "返程日期": "2026-12-28",
+        },
+        user_text="帮我看看航班",
+        state=state,
+        reference=ref,
+    ) is None
+    assert transport_missing_input(
+        "查询成都酒店，2026-12-26 入住，2026-12-28 退房",
+        {
+            "城市": "成都",
+            "入住日期": "2026-12-26",
+            "退房日期": "2026-12-28",
+        },
+        user_text="帮我看看酒店",
+        state=state,
+        reference=ref,
+    ) is None
+    assert transport_missing_input(
+        "查询成都 2026-12-26、2026-12-27、2026-12-28 的天气",
+        {"城市": "成都", "日期": ["2026-12-26", "2026-12-27", "2026-12-28"]},
+        user_text="帮我看看天气",
+        state=state,
+        reference=ref,
+    ) is None
+
+
+def test_transport_guard_uses_equal_day_bounds_when_days_is_missing():
+    state = {
+        "dest": {"value": "成都"},
+        "start_date": {"value": "2026-12-26"},
+        "days_min": {"value": 3},
+        "days_max": {"value": 3},
+    }
+    assert transport_missing_input(
+        "查询成都 2026-12-26、2026-12-27、2026-12-28 的天气",
+        {"城市": "成都", "日期": ["2026-12-26", "2026-12-27", "2026-12-28"]},
+        user_text="帮我看看天气",
+        state=state,
+        reference=date(2026, 12, 20),
+    ) is None
+
+
+def test_transport_guard_rejects_a_checkout_outside_derived_state_range():
+    ref = date(2026, 12, 20)
+    state = {
+        "origin": {"value": "北京"},
+        "dest": {"value": "成都"},
+        "start_date": {"value": "2026-12-26"},
+        "days": {"value": 3},
+    }
+
+    assert transport_missing_input(
+        "查询 2026-12-26 北京到成都及 2026-12-29 成都到北京的航班",
+        {
+            "出发地": "北京",
+            "目的地": "成都",
+            "出发日期": "2026-12-26",
+            "返程日期": "2026-12-29",
+        },
+        user_text="帮我看看航班",
+        state=state,
+        reference=ref,
+    )["field"] == "end_date"
+    assert transport_missing_input(
+        "查询成都酒店，2026-12-26 入住，2026-12-29 退房",
+        {
+            "城市": "成都",
+            "入住日期": "2026-12-26",
+            "退房日期": "2026-12-29",
+        },
+        user_text="帮我看看酒店",
+        state=state,
+        reference=ref,
+    ) == {
+        "question": "入住日期已记为 2026-12-26，请问哪天退房？",
+        "options": [],
+        "field": "end_date",
+        "input_type": "date",
+        "min": "2026-12-20",
+        "max": "2027-12-20",
+    }
+
+
+def test_transport_guard_uses_single_checkout_question_then_keeps_empty_range_case():
+    ref = date(2026, 12, 20)
+    state = {
+        "dest": {"value": "成都"},
+        "start_date": {"value": "2026-12-26"},
+        "days": {"value": 3},
+    }
+
+    assert transport_missing_input(
+        "查询成都酒店，2026-12-26 入住",
+        {"城市": "成都", "入住日期": "2026-12-26"},
+        user_text="26号出发",
+        state=state,
+        reference=ref,
+    ) == {
+        "question": "入住日期已记为 2026-12-26，请问哪天退房？",
+        "options": [],
+        "field": "end_date",
+        "input_type": "date",
+        "min": "2026-12-20",
+        "max": "2027-12-20",
+    }
+    assert transport_missing_input(
+        "查询成都酒店",
+        {"城市": "成都"},
+        user_text="帮我看看成都酒店",
+        state={"dest": {"value": "成都"}, "days": {"value": 3}},
+        reference=ref,
+    ) == {
+        "question": "请问入住和退房分别是哪天？",
+        "options": [],
+        "field": "start_date",
+        "input_type": "date_range",
+        "min": "2026-12-20",
+        "max": "2027-12-20",
+    }
+
+
+def test_transport_guard_orders_hotel_endpoints_across_month_year_boundaries():
+    ref = date(2026, 12, 20)
+    state = {
+        "dest": {"value": "成都"},
+        "start_date": {"value": "2026-12-30"},
+        "days": {"value": 4},
+    }
+
+    # Payload text may list checkout first; endpoint keys still decide validity.
+    assert transport_missing_input(
+        "查询成都 2027-01-02 退房、2026-12-30 入住的酒店",
+        {
+            "城市": "成都",
+            "入住日期": "2026-12-30",
+            "退房日期": "2027-01-02",
+        },
+        user_text="帮我看看酒店",
+        state=state,
+        reference=ref,
+    ) is None
+    assert transport_missing_input(
+        "查询成都 2026-12-30 入住、2027-01-02 退房的酒店",
+        {
+            "城市": "成都",
+            "入住日期": "2027-01-02",
+            "退房日期": "2026-12-30",
+        },
+        user_text="帮我看看酒店",
+        state=state,
+        reference=ref,
+    )["field"] == "end_date"
+
+    february_state = {
+        "dest": {"value": "成都"},
+        "start_date": {"value": "2027-01-30"},
+        "days": {"value": 4},
+    }
+    assert transport_missing_input(
+        "查询成都酒店，2027-01-30 入住，2027-02-02 退房",
+        {
+            "城市": "成都",
+            "入住日期": "2027-01-30",
+            "退房日期": "2027-02-02",
+        },
+        user_text="帮我看看酒店",
+        state=february_state,
+        reference=ref,
+    ) is None
+
+
+def test_transport_guard_prefers_explicit_nights_over_default_trip_range():
+    ref = date(2026, 12, 20)
+    state = {
+        "dest": {"value": "成都"},
+        "start_date": {"value": "2026-12-26"},
+        "days": {"value": 3},
+    }
+
+    assert transport_missing_input(
+        "查询成都酒店，2026-12-26 入住，2026-12-29 退房",
+        {
+            "城市": "成都",
+            "入住日期": "2026-12-26",
+            "退房日期": "2026-12-29",
+        },
+        user_text="26号出发，住3晚",
+        state=state,
+        reference=ref,
+    ) is None
+    assert transport_missing_input(
+        "查询成都酒店，2026-12-26 入住，2026-12-28 退房",
+        {
+            "城市": "成都",
+            "入住日期": "2026-12-26",
+            "退房日期": "2026-12-28",
+        },
+        user_text="26号出发，住3晚",
+        state=state,
+        reference=ref,
+    )["field"] == "end_date"
 
 
 def test_need_input_delegate_keeps_denied_status_and_marks_error_code():

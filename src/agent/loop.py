@@ -118,6 +118,7 @@ BASE_PROMPT = """你是 TripFlow 旅行助手，负责识别用户意图、分�
 - 委派时把用户的目标、已知条件（出发地、目的地、日期、人数、偏好）和约束写清楚；不要编造价格、时刻或地点。
 - 委派事实查询前必须先具备必需信息：航班和火车需要出发地、目的地、出发日期；酒店需要城市、入住和退房日期；天气需要城市和日期。用户没有在本对话中说明且无法从已知信息推导时，先用一句简短的话向用户询问（有用时给出具体选项），得到回答前不要委派；绝不能让子 Agent 使用「近期」「明后天」或任何默认日期查询。
 - 今天的日期不是用户的出发日期。用户没有说哪天出发时，不能把今天、明天或任何默认日期当作出发日期，必须先问清；只有用户在本对话中明确说过日期（含「明天」「下周一」等相对说法）或行程状态中已有日期时才可查询。
+- 行程天数按含出发日与返程日计算：`N 天行程`的返程日为出发日后第 `N-1` 天；用户未另行说明住宿晚数时，酒店默认按 `N 天 N-1 晚`（入住=出发日、退房=返程日）。不要把 `N 天`当成 `N 晚`，已经由用户或行程状态确定的日期不要在同一轮或下一轮再次询问。
 - 子代理返回的摘要和结果卡片就是依据：带 [artifact:…] 的内容已作为卡片展示给用户，用一两句话概括要点即可，不要逐条复述，不要改写价格与链接。
 - 子代理报告缺工具或来源失败时，如实告诉用户该来源本次没有结果，并提示可以到插件面板检查；不要编造工具名或伪造调用。
 - artifact_get 只用于当前对话中已经出现的真实 artifact id（回答关于已展示卡片的追问）。没有 artifact 时不要调用或猜测 id。
@@ -772,6 +773,12 @@ _DEST_KEYS = {
     "destination", "to", "arrival", "des_cityname", "des_city",
 }
 _CITY_KEYS = _DEST_KEYS | {"城市", "城市名", "city", "cityname", "地点", "location"}
+_CHECKIN_KEYS = {
+    "checkin", "check_in", "check-in", "datein", "入住", "入住日期", "入住时间",
+}
+_CHECKOUT_KEYS = {
+    "checkout", "check_out", "check-out", "dateout", "退房", "退房日期", "离店日期",
+}
 _FLIGHT_INFO_RE = re.compile(
     r"航班号|航班动态|延误|取消|起降|flight_no|flightno|flight_info|check_flight_info",
     re.IGNORECASE,
@@ -827,7 +834,7 @@ def _context_lookup(value: Any, aliases: set[str]) -> str | None:
     return None
 
 
-def _state_fact(state: Any, name: str) -> str | None:
+def _state_raw_value(state: Any, name: str) -> Any:
     if state is None:
         return None
     if hasattr(state, "model_dump"):
@@ -839,11 +846,15 @@ def _state_fact(state: Any, name: str) -> str | None:
         raw = state.get(name)
         if isinstance(raw, dict):
             raw = raw.get("value")
-        return _clean_state_value(raw)
-    raw = getattr(state, name, None)
+    else:
+        raw = getattr(state, name, None)
     if hasattr(raw, "value"):
         raw = raw.value
-    return _clean_state_value(raw)
+    return raw
+
+
+def _state_fact(state: Any, name: str) -> str | None:
+    return _clean_state_value(_state_raw_value(state, name))
 
 
 def _clean_state_value(raw: Any) -> str | None:
@@ -854,18 +865,7 @@ def _clean_state_value(raw: Any) -> str | None:
 
 
 def _state_list(state: Any, name: str) -> list[str]:
-    if state is None:
-        return []
-    if hasattr(state, "model_dump"):
-        try:
-            state = state.model_dump(mode="json")
-        except (TypeError, ValueError):
-            pass
-    raw = state.get(name) if isinstance(state, dict) else getattr(state, name, None)
-    if isinstance(raw, dict):
-        raw = raw.get("value")
-    if hasattr(raw, "value"):
-        raw = raw.value
+    raw = _state_raw_value(state, name)
     if not isinstance(raw, (list, tuple)):
         return []
     return list(dict.fromkeys(
@@ -910,6 +910,55 @@ def _payload_dates(task: str, given_context: Any, reference: date) -> set[str]:
 
     walk(given_context)
     return found
+
+
+def _context_dates_for_keys(
+    value: Any,
+    aliases: set[str],
+    reference: date,
+) -> set[str]:
+    found: set[str] = set()
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if str(key).strip().lower() in aliases:
+                found.update(extract_dates(str(item), reference))
+            found.update(_context_dates_for_keys(item, aliases, reference))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found.update(_context_dates_for_keys(item, aliases, reference))
+    return found
+
+
+def _state_day_count(state: Any) -> int | None:
+    raw_days = _state_raw_value(state, "days")
+    if raw_days is not None and not (
+        isinstance(raw_days, str) and not raw_days.strip()
+    ):
+        return parse_day_number(raw_days)
+    days_min = parse_day_number(_state_raw_value(state, "days_min"))
+    days_max = parse_day_number(_state_raw_value(state, "days_max"))
+    return days_min if days_min is not None and days_min == days_max else None
+
+
+def _state_iso_date(state: Any, name: str) -> date | None:
+    raw = _state_fact(state, name)
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _inclusive_dates(start: date | None, end: date | None) -> set[str]:
+    if start is None or end is None or end < start:
+        return set()
+    if (end - start).days + 1 > 31:
+        return set()
+    return {
+        (start + timedelta(days=offset)).isoformat()
+        for offset in range((end - start).days + 1)
+    }
 
 
 def _derive_stay_dates(grounded_text: str, base_dates: set[str]) -> set[str]:
@@ -982,7 +1031,24 @@ def transport_missing_input(
     grounded_dates: set[str] = set()
     for text in texts:
         grounded_dates.update(extract_dates(text, reference))
+    user_dates = extract_dates(user_text, reference) if user_text else set()
     payload_dates = _payload_dates(task, given_context, reference)
+    state_start = _state_iso_date(state, "start_date")
+    state_end = _state_iso_date(state, "end_date")
+    if (
+        state_start is not None
+        and state_end is not None
+        and state_end < state_start
+    ):
+        state_end = None
+    state_days = _state_day_count(state)
+    derived_end = state_end
+    if derived_end is None and state_start is not None and state_days is not None:
+        derived_end = state_start + timedelta(days=state_days - 1)
+    derived_trip_dates = _inclusive_dates(state_start, derived_end)
+    known_trip_dates = grounded_dates | derived_trip_dates
+    if derived_end is not None:
+        known_trip_dates.add(derived_end.isoformat())
 
     def grounded_city(value: str | None) -> bool:
         if not value:
@@ -1000,6 +1066,7 @@ def transport_missing_input(
         return any(variant in grounded_text for variant in variants)
 
     route = parse_route(task)
+
     def city_from_context(aliases: set[str]) -> str | None:
         return _context_lookup(given_context, aliases)
 
@@ -1028,9 +1095,9 @@ def transport_missing_input(
                     question = "请问您要去哪个城市？"
                     field = "dest"
                 return {"question": question, "options": [], "field": field}
-        if not grounded_dates:
+        if not known_trip_dates:
             return date_question("请问您计划哪天出发？", "start_date")
-        if payload_dates and not payload_dates <= grounded_dates:
+        if payload_dates and not payload_dates <= known_trip_dates:
             try:
                 ordered_payload = sorted(
                     date.fromisoformat(value) for value in payload_dates
@@ -1039,7 +1106,7 @@ def transport_missing_input(
                 ordered_payload = []
             if (
                 not ordered_payload
-                or ordered_payload[0].isoformat() not in grounded_dates
+                or ordered_payload[0].isoformat() not in known_trip_dates
             ):
                 return date_question("请问您计划哪天出发？", "start_date")
             return date_question("请问您哪天返程？", "end_date")
@@ -1052,8 +1119,90 @@ def transport_missing_input(
         )
         if not grounded_city(city):
             return {"question": "请问您想查哪个城市的酒店？", "options": [], "field": "city"}
-        stay_dates = grounded_dates | _derive_stay_dates(grounded_text, grounded_dates)
-        if len(stay_dates) < 2 or (payload_dates and not payload_dates <= stay_dates):
+        explicit_stay_dates = _derive_stay_dates(grounded_text, grounded_dates)
+        stay_dates = grounded_dates | derived_trip_dates | explicit_stay_dates
+        ordered_payload: list[date] = []
+        try:
+            ordered_payload = sorted(
+                date.fromisoformat(value) for value in payload_dates
+            )
+        except ValueError:
+            pass
+        known_checkin = state_start
+        if known_checkin is None and ordered_payload:
+            candidate = ordered_payload[0].isoformat()
+            if candidate in grounded_dates:
+                known_checkin = ordered_payload[0]
+        if known_checkin is None and user_dates:
+            known_checkin = min(date.fromisoformat(value) for value in user_dates)
+
+        model_checkins = _context_dates_for_keys(
+            given_context, _CHECKIN_KEYS, reference,
+        )
+        model_checkouts = _context_dates_for_keys(
+            given_context, _CHECKOUT_KEYS, reference,
+        )
+        model_checkin = (
+            date.fromisoformat(min(model_checkins)) if model_checkins else None
+        )
+        model_checkout = (
+            date.fromisoformat(max(model_checkouts)) if model_checkouts else None
+        )
+        expected_explicit_checkouts = (
+            _derive_stay_dates(grounded_text, {known_checkin.isoformat()})
+            if explicit_stay_dates and known_checkin is not None else set()
+        )
+
+        payload_within_stay = all(
+            value.isoformat() in stay_dates for value in ordered_payload
+        )
+        payload_endpoints_valid = bool(
+            known_checkin is not None
+            and len(ordered_payload) >= 2
+            and ordered_payload[0] == known_checkin
+            and ordered_payload[-1] > ordered_payload[0]
+            and (
+                not expected_explicit_checkouts
+                or ordered_payload[-1].isoformat()
+                in expected_explicit_checkouts
+            )
+        )
+        endpoint_order_valid = (
+            (model_checkin is None or model_checkin == known_checkin)
+            and (
+                model_checkout is None
+                or known_checkin is None
+                or model_checkout > known_checkin
+            )
+            and (
+                model_checkin is None
+                or model_checkout is None
+                or model_checkout > model_checkin
+            )
+        )
+        model_endpoints_valid = bool(
+            known_checkin is not None
+            and model_checkin == known_checkin
+            and model_checkout is not None
+            and model_checkout > model_checkin
+            and model_checkin.isoformat() in stay_dates
+            and model_checkout.isoformat() in stay_dates
+            and (
+                not expected_explicit_checkouts
+                or model_checkout.isoformat() in expected_explicit_checkouts
+            )
+            and endpoint_order_valid
+        )
+        if not (
+            payload_within_stay
+            and endpoint_order_valid
+            and (payload_endpoints_valid or model_endpoints_valid)
+        ):
+            if known_checkin is not None:
+                return date_question(
+                    f"入住日期已记为 {known_checkin.isoformat()}，请问哪天退房？",
+                    "end_date",
+                )
             return date_question(
                 "请问入住和退房分别是哪天？", "start_date", "date_range",
             )
@@ -1066,7 +1215,9 @@ def transport_missing_input(
             city = state_facts.get("dest")
         if not grounded_city(city):
             return {"question": "请问您想查哪个城市的天气？", "options": [], "field": "city"}
-        if not grounded_dates or (payload_dates and not payload_dates <= grounded_dates):
+        if not known_trip_dates or (
+            payload_dates and not payload_dates <= known_trip_dates
+        ):
             return date_question("请问您想查询哪天的天气？", "start_date")
 
     return None
