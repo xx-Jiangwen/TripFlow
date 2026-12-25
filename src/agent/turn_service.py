@@ -893,11 +893,22 @@ class TurnRuntime:
     async def _begin_turn(self) -> None:
         req, store, principal = self.req, self.store, self.principal
         if req.confirm is not None:
-            self.cid, pending = await store.take_pending_confirm(
+            # Validate and claim the conversation before consuming the pending
+            # confirmation so a conflicting turn (or a stale call_id) cannot
+            # clear it.  With a session_id, _claim_turn() already registered
+            # self.active under that key; rekey() treats that as our own slot.
+            cid, _ = await store.get_pending_confirm(
                 principal, req.confirm.call_id, req.session_id,
             )
+            existing = TURN_REGISTRY.get(cid)
+            if existing is not None and existing is not self.active:
+                raise TurnInProgress("该对话已有一轮正在执行")
+            TURN_REGISTRY.rekey(self.active, cid)
+            self.cid, pending = await store.take_pending_confirm(
+                principal, req.confirm.call_id, cid,
+            )
             existing = TURN_REGISTRY.get(self.cid)
-            if existing is not None:
+            if existing is not None and existing is not self.active:
                 raise TurnInProgress("该对话已有一轮正在执行")
             TURN_REGISTRY.rekey(self.active, self.cid)
             self.message = (
