@@ -61,8 +61,8 @@ describe('ItineraryCard', () => {
       ],
     })
 
-    const summary = root.querySelector('.summary')?.textContent?.replace(/\s+/g, ' ').trim()
-    expect(summary).toBe('3 天')
+    expect(root.querySelector('.summary > span')?.textContent?.trim()).toBe('3 天')
+    expect(root.querySelector('.save-itinerary')?.textContent).toContain('保存到我的行程')
     expect(root.querySelector('.day-city')).toBeNull()
     const header = root.querySelector('.day header')
     expect(header?.textContent).toContain('第 1 天')

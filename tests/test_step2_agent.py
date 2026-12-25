@@ -20,7 +20,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from src.agent.actions import save_itinerary_artifact
 from src.agent.loop import AgentConfig, AgentRunner
 from src.agent.provenance import constraints_fingerprint
-from src.agent.router import get_agent_runner
+from src.agent.router import AgentChatRequest, get_agent_runner
 from src.agent.store import MySQLConversationStore
 from src.agent.transcript import TurnRecorder
 from src.api import app
@@ -273,6 +273,271 @@ def _itinerary_artifact(artifact_id: str = "a_itinerary") -> Artifact:
         }},
         provenance={"plugin": "trip_planner", "tool": "plan", "demo": False, "fallback": False},
     )
+
+
+def test_save_itinerary_action_is_exclusive_and_requires_session():
+    with pytest.raises(ValueError):
+        AgentChatRequest(save_itinerary={"artifact_id": "card"})
+    with pytest.raises(ValueError):
+        AgentChatRequest(
+            session_id="s",
+            message="同时发送",
+            save_itinerary={"artifact_id": "card"},
+        )
+    with pytest.raises(ValueError):
+        AgentChatRequest(
+            session_id="s",
+            save_itinerary={"artifact_id": "card", "unexpected": True},
+        )
+    with pytest.raises(ValueError):
+        AgentChatRequest(
+            session_id="s",
+            resume={"task_id": "task", "version": 1},
+            save_itinerary={"artifact_id": "card"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_structured_save_itinerary_confirms_then_persists_single_and_final_cards(
+    api_db,
+):
+    pool = api_db
+    registry = await PluginRegistry().load()
+    store = MySQLConversationStore(pool)
+    user = "structured-save-user"
+    seed = await store.begin_turn(user, None, "准备行程")
+    single = _itinerary_artifact("a_structured_single")
+    final = Artifact(
+        id="a_structured_final",
+        renderer="itinerary",
+        title="成都→重庆 · 最终版",
+        data={"itinerary": {
+            "title": "成都→重庆 · 最终版",
+            "days": [
+                {
+                    "day_index": 1,
+                    "city": "成都",
+                    "date": "2026-12-28",
+                    "theme": "宽窄巷子",
+                    "items": [{"type": "poi", "name": "宽窄巷子", "time": "09:00"}],
+                },
+                {
+                    "day_index": 2,
+                    "city": "重庆",
+                    "date": "2026-12-29",
+                    "theme": "洪崖洞",
+                    "items": [{"type": "poi", "name": "洪崖洞", "time": "18:00"}],
+                },
+            ],
+        }, "hotels": []},
+        provenance={
+            "plugin": "trip_planner",
+            "tool": "final_itinerary",
+            "stage": "final",
+        },
+    )
+    await store.save_artifact(
+        user, seed.conversation_id, seed.turn_index, "single", single,
+    )
+    await store.save_artifact(
+        user, seed.conversation_id, seed.turn_index, "final", final,
+    )
+    scripts = [
+        [],
+        [],
+        ["行程已保存到旅行工作区。"],
+        [],
+        ["最终行程已保存到旅行工作区。"],
+        [],
+        ["已取消，没有保存。"],
+    ]
+
+    def runner():
+        host = PluginHost(
+            registry,
+            auth_store=AuthStore(pool),
+            workspace_saver=partial(save_itinerary_artifact, pool=pool),
+        )
+        return AgentRunner(ScriptedLLM(scripts.pop(0)), host, AgentConfig())
+
+    app.dependency_overrides[get_agent_runner] = runner
+    headers = {**HEADERS, "X-User-Id": user}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        first = await client.post("/api/agent/chat", headers=headers, json={
+            "session_id": seed.conversation_id,
+            "save_itinerary": {"artifact_id": single.id},
+        })
+        assert first.status_code == 200, first.text
+        events = parse_sse(first.text)
+        assert [name for name, _ in events] == [
+            "session", "tool_call", "tool_result", "text_delta",
+            "confirm_required", "done",
+        ]
+        assert events[-1] == ("done", {"reason": "confirm"})
+        first_confirm = dict(events)["confirm_required"]
+        assert first_confirm["plugin"] == "trip-workspace"
+        assert first_confirm["tool"] == "save_itinerary"
+        assert "旅行工作区" in first_confirm["description"]
+        pending = await store.get_conversation(user, seed.conversation_id)
+        assert pending["pending_confirm"]["call_id"] == first_confirm["call_id"]
+        async with pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT COUNT(*) AS count FROM trips WHERE user_id=%s",
+                    (user,),
+                )
+                before_confirm = await cur.fetchone()
+            await conn.commit()
+        assert before_confirm["count"] == 0
+
+        duplicate = await client.post("/api/agent/chat", headers=headers, json={
+            "session_id": seed.conversation_id,
+            "save_itinerary": {"artifact_id": single.id},
+        })
+        assert duplicate.status_code == 409
+        assert duplicate.json()["error"]["code"] == "confirm_pending"
+
+        approved = await client.post("/api/agent/chat", headers=headers, json={
+            "confirm": {"call_id": first_confirm["call_id"], "approve": True},
+        })
+        assert approved.status_code == 200, approved.text
+        assert parse_sse(approved.text)[-1] == ("done", {"reason": "completed"})
+
+        final_start = await client.post("/api/agent/chat", headers=headers, json={
+            "session_id": seed.conversation_id,
+            "save_itinerary": {"artifact_id": final.id},
+        })
+        assert final_start.status_code == 200, final_start.text
+        final_confirm = dict(parse_sse(final_start.text))["confirm_required"]
+        final_approved = await client.post("/api/agent/chat", headers=headers, json={
+            "confirm": {"call_id": final_confirm["call_id"], "approve": True},
+        })
+        assert final_approved.status_code == 200, final_approved.text
+
+        denied_start = await client.post("/api/agent/chat", headers=headers, json={
+            "session_id": seed.conversation_id,
+            "save_itinerary": {"artifact_id": single.id},
+        })
+        assert denied_start.status_code == 200, denied_start.text
+        denied_confirm = dict(parse_sse(denied_start.text))["confirm_required"]
+        denied = await client.post("/api/agent/chat", headers=headers, json={
+            "confirm": {"call_id": denied_confirm["call_id"], "approve": False},
+        })
+        assert denied.status_code == 200, denied.text
+
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT trip_id, title, destinations, start_date, end_date "
+                "FROM trips WHERE user_id=%s ORDER BY created_at",
+                (user,),
+            )
+            trips = await cur.fetchall()
+            await cur.execute(
+                "SELECT COUNT(*) AS days FROM itinerary_days d "
+                "JOIN trips t ON t.trip_id=d.trip_id WHERE t.user_id=%s",
+                (user,),
+            )
+            day_count = (await cur.fetchone())["days"]
+            await cur.execute(
+                "SELECT COUNT(*) AS items FROM itinerary_items i "
+                "JOIN trips t ON t.trip_id=i.trip_id WHERE t.user_id=%s",
+                (user,),
+            )
+            item_count = (await cur.fetchone())["items"]
+        await conn.commit()
+    destinations = [
+        json.loads(row["destinations"])
+        if isinstance(row["destinations"], str)
+        else row["destinations"]
+        for row in trips
+    ]
+    assert [(row["title"], cities) for row, cities in zip(trips, destinations)] == [
+        ("东京两日", ["东京"]),
+        ("成都→重庆 · 最终版", ["成都", "重庆"]),
+    ]
+    assert trips[0]["start_date"].isoformat() == "2026-12-20"
+    assert trips[1]["start_date"].isoformat() == "2026-12-28"
+    assert trips[1]["end_date"].isoformat() == "2026-12-29"
+    assert day_count == 3 and item_count == 3
+
+
+@pytest.mark.asyncio
+async def test_structured_save_itinerary_rejects_foreign_missing_and_wrong_renderer(
+    api_db,
+):
+    pool = api_db
+    registry = await PluginRegistry().load()
+    store = MySQLConversationStore(pool)
+    owner = "structured-save-owner"
+    outsider = "structured-save-outsider"
+    seed = await store.begin_turn(owner, None, "准备行程")
+    itinerary = _itinerary_artifact("a_save_owned")
+    flight = Artifact(
+        id="a_save_flight",
+        renderer="flight-list",
+        title="航班",
+        data={"flights": []},
+        provenance={"plugin": "demo", "tool": "flights"},
+    )
+    await store.save_artifact(
+        owner, seed.conversation_id, seed.turn_index, "itinerary", itinerary,
+    )
+    await store.save_artifact(
+        owner, seed.conversation_id, seed.turn_index, "flight", flight,
+    )
+    host = PluginHost(
+        registry,
+        auth_store=AuthStore(pool),
+        workspace_saver=partial(save_itinerary_artifact, pool=pool),
+    )
+    app.dependency_overrides[get_agent_runner] = lambda: AgentRunner(
+        ScriptedLLM([]), host, AgentConfig(),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        missing = await client.post("/api/agent/chat", headers={
+            **HEADERS, "X-User-Id": owner,
+        }, json={
+            "session_id": seed.conversation_id,
+            "save_itinerary": {"artifact_id": "a_missing"},
+        })
+        assert missing.status_code == 404
+        wrong = await client.post("/api/agent/chat", headers={
+            **HEADERS, "X-User-Id": owner,
+        }, json={
+            "session_id": seed.conversation_id,
+            "save_itinerary": {"artifact_id": flight.id},
+        })
+        assert wrong.status_code == 409
+        assert wrong.json()["error"]["code"] == "artifact_renderer_mismatch"
+        foreign = await client.post("/api/agent/chat", headers={
+            **HEADERS, "X-User-Id": outsider,
+        }, json={
+            "session_id": seed.conversation_id,
+            "save_itinerary": {"artifact_id": itinerary.id},
+        })
+        assert foreign.status_code == 404
+        no_session = await client.post("/api/agent/chat", headers=headers_for(owner), json={
+            "save_itinerary": {"artifact_id": itinerary.id},
+        })
+        assert no_session.status_code == 422
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT COUNT(*) AS count FROM trips WHERE user_id IN (%s, %s)",
+                (owner, outsider),
+            )
+            count = (await cur.fetchone())["count"]
+        await conn.commit()
+    assert count == 0
+
+
+def headers_for(user: str) -> dict[str, str]:
+    return {**HEADERS, "X-User-Id": user}
 
 
 @pytest_asyncio.fixture

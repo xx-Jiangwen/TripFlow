@@ -3,6 +3,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { Check, ExternalLink, MapPin } from '@lucide/vue'
 import type { Artifact } from '../../types/chat'
 import { safeHref } from '../../utils/links'
+import HotelNightsModal from './HotelNightsModal.vue'
 
 interface HotelOption {
   name: string
@@ -29,10 +30,11 @@ interface StayOption {
   anchorFallback: boolean
   message: string
   hotels: HotelOption[]
+  selectedHotelIndex?: number
 }
 
 interface PendingHotelAction {
-  kind: 'choice' | 'split' | 'merge'
+  kind: 'choice' | 'select_nights' | 'merge'
   stayKey?: string
 }
 
@@ -47,14 +49,19 @@ const emit = defineEmits<{
     artifact_id: string
     selections: Array<{ stay_key: string; hotel_index: number }>
   }]
-  'hotel-split': [{ artifact_id: string; stay_key: string; split_date: string }]
+  'hotel-select-nights': [{
+    artifact_id: string
+    stay_key: string
+    hotel_index: number
+    nights: number
+  }]
   'hotel-merge': [{ artifact_id: string; stay_key: string }]
 }>()
 
 const selected = reactive<Record<string, number>>({})
 const pendingAction = ref<PendingHotelAction | null>(null)
-const editingSplitKey = ref<string | null>(null)
-const splitDate = ref('')
+const modalStayKey = ref<string | null>(null)
+const modalHotelIndex = ref<number | null>(null)
 
 function object(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -138,6 +145,13 @@ const stays = computed<StayOption[]>(() => {
         })
       : []
     const nights = numeric(row.nights) || nightsBetween(checkin, checkout)
+    const rawSelected = row.selectedHotelIndex
+    const selectedHotelIndex = (
+      typeof rawSelected === 'number'
+      && Number.isInteger(rawSelected)
+      && rawSelected >= 0
+      && rawSelected < hotels.length
+    ) ? rawSelected : undefined
     return [{
       city,
       checkin,
@@ -150,6 +164,7 @@ const stays = computed<StayOption[]>(() => {
       anchorFallback: Boolean(row.anchor_fallback),
       message: text(row.message),
       hotels,
+      selectedHotelIndex,
     }]
   })
 })
@@ -170,8 +185,6 @@ function clearSelections() {
 
 function clearTransientState() {
   pendingAction.value = null
-  editingSplitKey.value = null
-  splitDate.value = ''
 }
 
 watch(
@@ -181,28 +194,29 @@ watch(
     if (next.id !== previous.id) {
       clearSelections()
       clearTransientState()
-      return
-    }
-    if (next.data !== previous.data) {
-      const present = new Set(stays.value.map((stay) => stay.stayKey))
-      for (const key of Object.keys(selected)) {
-        if (!present.has(key)) delete selected[key]
-      }
-      clearTransientState()
+      modalStayKey.value = null
+      modalHotelIndex.value = null
     }
   },
 )
 
 watch(
-  () => stays.value.map((stay) => stay.stayKey).join('\u0000'),
+  () => stays.value.map((stay) => (
+    `${stay.stayKey}:${stay.selectedHotelIndex ?? ''}`
+  )).join('\u0000'),
   (signature, previous) => {
-    if (previous === undefined) return
     const present = new Set(stays.value.map((stay) => stay.stayKey))
     for (const key of Object.keys(selected)) {
       if (!present.has(key)) delete selected[key]
     }
-    if (signature !== previous) clearTransientState()
+    for (const stay of stays.value) {
+      if (stay.selectedHotelIndex !== undefined) {
+        selected[stay.stayKey] = stay.selectedHotelIndex
+      }
+    }
+    if (previous !== undefined && signature !== previous) clearTransientState()
   },
+  { immediate: true },
 )
 
 watch(
@@ -226,9 +240,61 @@ function nearbyLabel(stay: StayOption): string {
   return '按城市推荐'
 }
 
-function selectHotel(stayKey: string, index: number) {
+const modalStay = computed(() => (
+  modalStayKey.value
+    ? stays.value.find((stay) => stay.stayKey === modalStayKey.value) || null
+    : null
+))
+const modalHotel = computed(() => {
+  const stay = modalStay.value
+  const index = modalHotelIndex.value
+  if (!stay || index === null) return null
+  return stay.hotels[index] || null
+})
+
+function selectHotel(stay: StayOption, index: number) {
   if (locked.value) return
-  selected[stayKey] = index
+  if ((stay.nights || 1) <= 1) {
+    selected[stay.stayKey] = index
+    return
+  }
+  modalStayKey.value = stay.stayKey
+  modalHotelIndex.value = index
+}
+
+function cancelHotelNights() {
+  if (locked.value) return
+  modalStayKey.value = null
+  modalHotelIndex.value = null
+}
+
+function confirmHotelNights(nights: number) {
+  const stay = modalStay.value
+  const hotelIndex = modalHotelIndex.value
+  if (
+    locked.value
+    || !stay
+    || hotelIndex === null
+    || !Number.isInteger(nights)
+    || nights < 1
+    || nights > (stay.nights || 0)
+  ) return
+  if (nights === stay.nights) {
+    selected[stay.stayKey] = hotelIndex
+    modalStayKey.value = null
+    modalHotelIndex.value = null
+    return
+  }
+  if (!canSplit(stay)) return
+  pendingAction.value = { kind: 'select_nights', stayKey: stay.stayKey }
+  modalStayKey.value = null
+  modalHotelIndex.value = null
+  emit('hotel-select-nights', {
+    artifact_id: props.artifact.id,
+    stay_key: stay.stayKey,
+    hotel_index: hotelIndex,
+    nights,
+  })
 }
 
 function submit() {
@@ -263,58 +329,6 @@ function canMerge(stay: StayOption, index: number): boolean {
   return false
 }
 
-function splitOptions(stay: StayOption): Array<{ value: string; label: string }> {
-  const start = parseIsoDate(stay.checkin)
-  const end = parseIsoDate(stay.checkout)
-  if (!start || !end) return []
-  const options: Array<{ value: string; label: string }> = []
-  for (
-    let cursor = start.getTime() + 86_400_000;
-    cursor < end.getTime();
-    cursor += 86_400_000
-  ) {
-    const value = new Date(cursor).toISOString().slice(0, 10)
-    const before = Math.round((cursor - start.getTime()) / 86_400_000)
-    const after = Math.round((end.getTime() - cursor) / 86_400_000)
-    options.push({
-      value,
-      label: `${value} · 前 ${before} 晚 + 后 ${after} 晚`,
-    })
-  }
-  return options
-}
-
-function openSplit(stay: StayOption) {
-  if (locked.value || !canSplit(stay)) return
-  if (editingSplitKey.value === stay.stayKey) {
-    editingSplitKey.value = null
-    splitDate.value = ''
-    return
-  }
-  editingSplitKey.value = stay.stayKey
-  splitDate.value = splitOptions(stay)[0]?.value || ''
-}
-
-function cancelSplit() {
-  if (locked.value) return
-  editingSplitKey.value = null
-  splitDate.value = ''
-}
-
-function confirmSplit(stay: StayOption) {
-  if (
-    locked.value
-    || editingSplitKey.value !== stay.stayKey
-    || !splitOptions(stay).some((option) => option.value === splitDate.value)
-  ) return
-  pendingAction.value = { kind: 'split', stayKey: stay.stayKey }
-  emit('hotel-split', {
-    artifact_id: props.artifact.id,
-    stay_key: stay.stayKey,
-    split_date: splitDate.value,
-  })
-}
-
 function mergeStay(stay: StayOption, index: number) {
   if (locked.value || !canMerge(stay, index)) return
   pendingAction.value = { kind: 'merge', stayKey: stay.stayKey }
@@ -338,6 +352,19 @@ function pendingFor(kind: PendingHotelAction['kind'], stayKey?: string): boolean
       <strong>按景点分配推荐酒店</strong>
       <p>每段住宿选 1 家；同一城市可拆分住宿、分别选择不同酒店，确认后会结合机票、景点和所选酒店生成最终行程。</p>
     </div>
+    <div class="options-action-bar">
+      <span class="options-progress">
+        已选 {{ selectedCount }} / {{ selectableStays.length }} 段
+      </span>
+      <button
+        type="button"
+        class="confirm-hotel-choice"
+        :disabled="!ready || locked"
+        @click="submit"
+      >
+        {{ pendingFor('choice') ? '正在提交…' : '确认酒店并生成最终行程' }}
+      </button>
+    </div>
     <section v-for="(stay, stayIndex) in stays" :key="stay.stayKey" class="stay-group">
       <header class="stay-header">
         <div class="stay-heading">
@@ -349,16 +376,8 @@ function pendingFor(kind: PendingHotelAction['kind'], stayKey?: string): boolean
             <MapPin :size="11" aria-hidden="true" />
             {{ nearbyLabel(stay) }}
           </span>
-          <div v-if="canSplit(stay) || canMerge(stay, stayIndex)" class="stay-actions">
+          <div v-if="canMerge(stay, stayIndex)" class="stay-actions">
             <button
-              v-if="canSplit(stay)"
-              type="button"
-              class="split-stay"
-              :disabled="locked"
-              @click="openSplit(stay)"
-            >{{ pendingFor('split', stay.stayKey) ? '正在拆分…' : '拆分/换酒店' }}</button>
-            <button
-              v-if="canMerge(stay, stayIndex)"
               type="button"
               class="merge-stay"
               :disabled="locked"
@@ -367,32 +386,6 @@ function pendingFor(kind: PendingHotelAction['kind'], stayKey?: string): boolean
           </div>
         </div>
       </header>
-      <div v-if="editingSplitKey === stay.stayKey" class="split-editor">
-        <label :for="`split-date-${stayIndex}`">选择拆分日期</label>
-        <select
-          :id="`split-date-${stayIndex}`"
-          v-model="splitDate"
-          class="split-date"
-          :disabled="locked"
-        >
-          <option
-            v-for="option in splitOptions(stay)"
-            :key="option.value"
-            :value="option.value"
-          >{{ option.label }}</option>
-        </select>
-        <div class="split-actions">
-          <button type="button" class="split-cancel" :disabled="locked" @click="cancelSplit">
-            取消
-          </button>
-          <button
-            type="button"
-            class="split-confirm"
-            :disabled="locked || !splitDate"
-            @click="confirmSplit(stay)"
-          >{{ pendingFor('split', stay.stayKey) ? '正在更新…' : '确认拆分' }}</button>
-        </div>
-      </div>
       <p v-if="!stay.hotels.length" class="stay-empty">
         {{ stay.message || '未查到酒店，暂时无法为该住宿段选择酒店。' }}
       </p>
@@ -446,7 +439,7 @@ function pendingFor(kind: PendingHotelAction['kind'], stayKey?: string): boolean
               :class="{ selected: selected[stay.stayKey] === index }"
               :aria-pressed="selected[stay.stayKey] === index"
               :disabled="locked"
-              @click="selectHotel(stay.stayKey, index)"
+              @click="selectHotel(stay, index)"
             >
               <Check v-if="selected[stay.stayKey] === index" :size="12" aria-hidden="true" />
               {{ selected[stay.stayKey] === index ? '已选择' : '选择这家' }}
@@ -459,19 +452,18 @@ function pendingFor(kind: PendingHotelAction['kind'], stayKey?: string): boolean
     <div v-if="notes.length" class="option-notes">
       <p v-for="note in notes" :key="note">{{ note }}</p>
     </div>
-    <footer class="options-footer">
-      <span class="options-progress">
-        已选 {{ selectedCount }} / {{ selectableStays.length }} 段
-      </span>
-      <button
-        type="button"
-        class="confirm-hotel-choice"
-        :disabled="!ready || locked"
-        @click="submit"
-      >
-        {{ pendingFor('choice') ? '正在提交…' : '确认酒店并生成最终行程' }}
-      </button>
-    </footer>
+    <HotelNightsModal
+      v-if="modalStay && modalHotel"
+      :hotel-name="modalHotel.name"
+      :city="modalStay.city"
+      :checkin="modalStay.checkin"
+      :checkout="modalStay.checkout"
+      :total-nights="modalStay.nights || 1"
+      :split-allowed="canSplit(modalStay)"
+      :busy="locked"
+      @cancel="cancelHotelNights"
+      @confirm="confirmHotelNights"
+    />
   </div>
 </template>
 
@@ -489,14 +481,6 @@ function pendingFor(kind: PendingHotelAction['kind'], stayKey?: string): boolean
 .stay-actions button { min-height: 24px; padding: 0 7px; border: 1px solid var(--app-border); border-radius: var(--app-radius-pill); background: var(--app-bg-card); color: var(--app-link); font-size: 9.5px; font-weight: 600; }
 .stay-actions button:disabled { opacity: .5; cursor: not-allowed; }
 .stay-nearby { display: inline-flex; flex: none; align-items: center; gap: 3px; padding: 1px 6px; border-radius: var(--app-radius-pill); background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 10px; font-weight: 600; }
-.split-editor { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 7px; align-items: center; margin: 7px 0; padding: 8px; border: 1px solid color-mix(in srgb, var(--app-brand) 28%, var(--app-border)); border-radius: var(--app-radius-lg); background: var(--app-brand-soft); font-size: 10.5px; }
-.split-editor label { color: var(--app-text-secondary); font-weight: 600; }
-.split-date { min-width: 0; min-height: 27px; padding: 0 6px; border: 1px solid var(--app-border); border-radius: var(--app-radius-lg); background: var(--app-bg-card); color: var(--app-text-primary); font-size: 10.5px; }
-.split-actions { display: flex; gap: 5px; }
-.split-actions button { min-height: 27px; padding: 0 8px; border-radius: var(--app-radius-lg); font-size: 10px; font-weight: 600; }
-.split-cancel { border: 1px solid var(--app-border); background: var(--app-bg-card); color: var(--app-text-secondary); }
-.split-confirm { border: 1px solid var(--app-brand); background: var(--app-brand); color: var(--app-text-inverse); }
-.split-actions button:disabled { opacity: .5; cursor: not-allowed; }
 .stay-empty { margin: 6px 0 0; color: var(--app-text-tertiary); font-size: 11px; line-height: 1.6; }
 .option-row { display: flex; justify-content: space-between; gap: 10px; padding: 10px 0; border-top: 1px solid var(--app-border-subtle); }
 .option-row:first-of-type { border-top: 0; }
@@ -522,7 +506,7 @@ function pendingFor(kind: PendingHotelAction['kind'], stayKey?: string): boolean
 .options-empty { margin: 0; color: var(--app-text-tertiary); font-size: 12px; }
 .option-notes { display: grid; gap: 3px; color: var(--app-text-tertiary); font-size: 9.5px; line-height: 1.5; }
 .option-notes p { margin: 0; }
-.options-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 10px; border-top: 1px solid var(--app-border-subtle); }
+.options-action-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 10px; border: 1px solid color-mix(in srgb, var(--app-brand) 22%, var(--app-border)); border-radius: var(--app-radius-lg); background: var(--app-brand-soft); }
 .options-progress { color: var(--app-text-tertiary); font-size: 10.5px; }
 .confirm-hotel-choice { min-height: 32px; padding: 0 12px; border: 1px solid var(--app-brand); border-radius: var(--app-radius-lg); background: var(--app-brand); color: #fff; font-size: 12px; font-weight: 600; }
 .confirm-hotel-choice:disabled { border-color: var(--app-border); background: var(--app-bg-hover); color: var(--app-text-tertiary); cursor: not-allowed; }
@@ -533,7 +517,6 @@ function pendingFor(kind: PendingHotelAction['kind'], stayKey?: string): boolean
   .stay-header { flex-direction: column; }
   .stay-tools { width: 100%; justify-items: start; }
   .stay-actions { justify-content: flex-start; }
-  .split-editor { grid-template-columns: 1fr; }
-  .options-footer { align-items: stretch; flex-direction: column; }
+  .options-action-bar { align-items: stretch; flex-direction: column; }
 }
 </style>

@@ -25,11 +25,17 @@ const emit = defineEmits<{
   party: [{ artifact_id: string; travelers: number; room_type: string }]
   'route-choice': [{ artifact_id: string; route_index: number; order: string[] }]
   'route-retry': [{ artifact_id: string }]
+  save: [{ artifact_id: string }]
   'hotel-choice': [payload: {
     artifact_id: string
     selections: Array<{ stay_key: string; hotel_index: number }>
   }]
-  'hotel-split': [{ artifact_id: string; stay_key: string; split_date: string }]
+  'hotel-select-nights': [{
+    artifact_id: string
+    stay_key: string
+    hotel_index: number
+    nights: number
+  }]
   'hotel-merge': [{ artifact_id: string; stay_key: string }]
   map: [artifact: Artifact]
   refresh: [artifact: Artifact]
@@ -74,8 +80,9 @@ const emit = defineEmits<{
         @party="emit('party', $event)"
         @route-choice="emit('route-choice', $event)"
         @route-retry="emit('route-retry', $event)"
+        @save="emit('save', $event)"
         @hotel-choice="emit('hotel-choice', $event)"
-        @hotel-split="emit('hotel-split', $event)"
+        @hotel-select-nights="emit('hotel-select-nights', $event)"
         @hotel-merge="emit('hotel-merge', $event)"
         @map="emit('map', $event)"
         @refresh="emit('refresh', $event)"

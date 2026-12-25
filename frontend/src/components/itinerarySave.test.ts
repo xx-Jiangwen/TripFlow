@@ -1,0 +1,86 @@
+// @vitest-environment happy-dom
+
+import { createApp, h, nextTick } from 'vue'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import ArtifactCard from './cards/ArtifactCard.vue'
+import ItineraryCard from './cards/ItineraryCard.vue'
+import type { Artifact } from '../types/chat'
+
+const mounted: Array<ReturnType<typeof createApp>> = []
+
+function itineraryArtifact(): Artifact {
+  return {
+    id: 'itinerary-1',
+    renderer: 'itinerary',
+    title: '成都三日',
+    provenance: { plugin: 'trip_planner' },
+    data: {
+      title: '成都三日',
+      days: [{
+        city: '成都',
+        date: '2026-12-25',
+        theme: '市区',
+        items: [{ name: '宽窄巷子', type: 'poi', time: '09:00' }],
+      }],
+    },
+  }
+}
+
+function mount(component: unknown, props: Record<string, unknown>) {
+  const target = document.createElement('div')
+  document.body.appendChild(target)
+  const app = createApp({ render: () => h(component as never, props) })
+  app.mount(target)
+  mounted.push(app)
+  return target
+}
+
+afterEach(() => {
+  while (mounted.length) mounted.pop()!.unmount()
+  document.body.innerHTML = ''
+})
+
+describe('itinerary save button', () => {
+  it('is shown by ItineraryCard and emits save', async () => {
+    const onSave = vi.fn()
+    const root = mount(ItineraryCard, {
+      data: itineraryArtifact().data,
+      onSave,
+    })
+    const button = root.querySelector<HTMLButtonElement>('.save-itinerary')!
+    expect(button.type).toBe('button')
+    expect(button.textContent).toContain('保存到我的行程')
+    button.click()
+    await nextTick()
+    expect(onSave).toHaveBeenCalledOnce()
+  })
+
+  it('forwards the artifact id from ArtifactCard and disables while busy', async () => {
+    const onSave = vi.fn()
+    const root = mount(ArtifactCard, {
+      artifact: itineraryArtifact(),
+      onSave,
+    })
+    root.querySelector<HTMLButtonElement>('.save-itinerary')!.click()
+    expect(onSave).toHaveBeenCalledWith({ artifact_id: 'itinerary-1' })
+
+    const busyRoot = mount(ArtifactCard, {
+      artifact: itineraryArtifact(),
+      busy: true,
+      onSave,
+    })
+    expect(busyRoot.querySelector<HTMLButtonElement>('.save-itinerary')!.disabled).toBe(true)
+  })
+
+  it('does not show the itinerary save action for another renderer', () => {
+    const artifact: Artifact = {
+      id: 'flight-1',
+      renderer: 'flight-list',
+      title: '航班',
+      provenance: { plugin: 'demo' },
+      data: { flights: [{ airline: '测试航空', price_cny: 500 }] },
+    }
+    const root = mount(ArtifactCard, { artifact })
+    expect(root.querySelector('.save-itinerary')).toBeNull()
+  })
+})

@@ -12,6 +12,7 @@ import {
   PanelRightOpen,
   Plane,
   Printer,
+  Save,
 } from '@lucide/vue'
 import type { Artifact } from '../../types/chat'
 import {
@@ -69,16 +70,19 @@ const props = withDefaults(defineProps<{
   flights?: FlightRow[]
   initialTab?: DetailTab
   expanded?: boolean
+  busy?: boolean
 }>(), {
   flights: () => [],
   initialTab: 'itinerary',
   expanded: false,
+  busy: false,
 })
 const emit = defineEmits<{
   close: []
   'toggle-expand': []
   'confirm-attraction': [artifactId: string]
   'route-retry': [artifactId: string]
+  save: [artifactId: string]
   notify: [message: string, tone?: 'neutral' | 'error']
 }>()
 
@@ -550,6 +554,17 @@ async function downloadHtml() {
         </button>
       </div>
       <div class="panel-actions">
+        <button
+          type="button"
+          class="panel-save"
+          aria-label="保存到我的行程"
+          title="保存到我的行程"
+          :disabled="busy"
+          @click="emit('save', artifact.id)"
+        >
+          <Save :size="15" aria-hidden="true" />
+          <span>保存行程</span>
+        </button>
         <div ref="exportWrap" class="export-wrap">
           <button
             type="button"
@@ -1030,6 +1045,8 @@ async function downloadHtml() {
 .panel-expand:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
 .panel-close { display: grid; width: 30px; height: 30px; flex: none; place-items: center; border-radius: 9px; background: transparent; color: var(--app-text-tertiary); }
 .panel-close:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
+.panel-save { display: inline-flex; min-height: 30px; align-items: center; gap: 5px; padding: 0 9px; border: 1px solid color-mix(in srgb, var(--app-brand) 35%, var(--app-border)); border-radius: 9px; background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 11px; font-weight: 650; white-space: nowrap; }
+.panel-save:disabled { opacity: .55; cursor: not-allowed; }
 .trip-view { min-height: 0; flex: 1; }
 .itinerary-view { display: flex; flex-direction: column; }
 .trip-heading { display: flex; flex: none; align-items: center; gap: 8px; padding: 7px 18px 4px; }
@@ -1108,7 +1125,7 @@ async function downloadHtml() {
   .trip-tab svg { width: 14px; height: 14px; }
   .panel-actions { gap: 0; }
   .panel-export span, .panel-expand span { display: none; }
-  .panel-export, .panel-expand, .panel-close {
+  .panel-save, .panel-export, .panel-expand, .panel-close {
     width: 30px;
     justify-content: center;
     padding: 0;
@@ -1119,7 +1136,7 @@ async function downloadHtml() {
   .trip-tabs { gap: 1px; padding: 2px; overflow: visible; }
   .trip-tab { gap: 2px; padding: 0 6px; font-size: 10.5px; }
   .trip-tab svg { width: 12px; height: 12px; }
-  .panel-export, .panel-expand, .panel-close { width: 27px; }
+  .panel-save, .panel-export, .panel-expand, .panel-close { width: 27px; }
 }
 @media (max-width: 1100px) {
   .panel-export span { display: none; }

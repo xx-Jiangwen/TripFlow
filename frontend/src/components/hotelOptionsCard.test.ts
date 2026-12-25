@@ -69,7 +69,7 @@ interface CardState {
 function mount(
   options: {
     onHotelChoice?: (payload: unknown) => void
-    onHotelSplit?: (payload: unknown) => void
+    onHotelSelectNights?: (payload: unknown) => void
     onHotelMerge?: (payload: unknown) => void
   } = {},
   provided?: CardState,
@@ -82,7 +82,7 @@ function mount(
       artifact: state.artifact,
       busy: state.busy,
       onHotelChoice: options.onHotelChoice,
-      onHotelSplit: options.onHotelSplit,
+      onHotelSelectNights: options.onHotelSelectNights,
       onHotelMerge: options.onHotelMerge,
     }),
   })
@@ -117,6 +117,12 @@ describe('HotelOptionsCard', () => {
     expect(confirm.disabled).toBe(true)
     expect(root.textContent).toContain('每段住宿选 1 家；同一城市可拆分住宿、分别选择不同酒店')
     expect(root.querySelector('.options-progress')?.textContent).toContain('已选 0 / 2 段')
+    expect(root.querySelector('.options-footer')).toBeNull()
+    const actionBar = root.querySelector('.options-action-bar')!
+    const intro = root.querySelector('.options-intro')!
+    const firstStay = root.querySelector('.stay-group')!
+    expect(intro.compareDocumentPosition(actionBar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(actionBar.compareDocumentPosition(firstStay) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 
     const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('.select-hotel'))
     expect(buttons.map((button) => button.textContent?.trim()))
@@ -124,11 +130,17 @@ describe('HotelOptionsCard', () => {
     buttons[0].click()
     await nextTick()
     expect(confirm.disabled).toBe(true)
+    expect(document.querySelector('.hotel-nights-modal')?.textContent).toContain('广州塔酒店')
+    expect(document.querySelector<HTMLSelectElement>('#hotel-nights-select')?.value).toBe('2')
+    document.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
+    await nextTick()
     expect(buttons[0].getAttribute('aria-pressed')).toBe('true')
     expect(buttons[0].textContent?.trim()).toBe('已选择')
     expect(root.querySelector('.options-progress')?.textContent).toContain('已选 1 / 2 段')
 
     buttons[2].click()
+    await nextTick()
+    document.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
     await nextTick()
     expect(confirm.disabled).toBe(false)
     confirm.click()
@@ -169,34 +181,122 @@ describe('HotelOptionsCard', () => {
     expect(root.querySelector<HTMLButtonElement>('.confirm-hotel-choice')?.disabled).toBe(true)
   })
 
-  it('offers every legal split date once and emits a pending hotel-split action', async () => {
-    const onHotelSplit = vi.fn()
-    const root = mount({ onHotelSplit })
-    const split = root.querySelector<HTMLButtonElement>('.split-stay')!
-    expect(root.querySelectorAll('.split-stay')).toHaveLength(2)
-    expect(root.querySelector('.merge-stay')).toBeNull()
+  it('opens a nights dialog, defaults to the full stay, cancels cleanly, and previews a split', async () => {
+    const onHotelSelectNights = vi.fn()
+    const root = mount({ onHotelSelectNights })
+    expect(root.querySelector('.split-stay')).toBeNull()
+    expect(root.querySelector('.split-editor')).toBeNull()
 
-    split.click()
+    root.querySelector<HTMLButtonElement>('.select-hotel')!.click()
     await nextTick()
-    const editor = root.querySelector('.split-editor')!
-    const select = editor.querySelector<HTMLSelectElement>('.split-date')!
-    expect([...select.options].map((option) => option.textContent?.trim())).toEqual([
-      '2026-12-24 · 前 1 晚 + 后 1 晚',
-    ])
-    editor.querySelector<HTMLButtonElement>('.split-confirm')!.click()
+    await nextTick()
+    let modal = document.querySelector<HTMLElement>('.hotel-nights-modal')!
+    expect(modal.getAttribute('role')).toBe('dialog')
+    expect(modal.getAttribute('aria-modal')).toBe('true')
+    expect(modal.textContent).toContain('住满本段')
+    expect(modal.textContent).toContain('2026-12-23')
+    expect(modal.textContent).toContain('2026-12-25')
+    expect(modal.querySelector<HTMLSelectElement>('#hotel-nights-select')?.value).toBe('2')
+    expect(document.activeElement).toBe(modal.querySelector('#hotel-nights-select'))
+    modal.querySelector<HTMLButtonElement>('.hotel-nights-cancel')!.click()
+    await nextTick()
+    expect(document.querySelector('.hotel-nights-modal')).toBeNull()
+    expect(root.querySelector('.option-row.selected')).toBeNull()
+    expect(onHotelSelectNights).not.toHaveBeenCalled()
+
+    root.querySelector<HTMLButtonElement>('.select-hotel')!.click()
+    await nextTick()
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await nextTick()
+    expect(document.querySelector('.hotel-nights-modal')).toBeNull()
+    root.querySelector<HTMLButtonElement>('.select-hotel')!.click()
+    await nextTick()
+    document.querySelector<HTMLElement>('.hotel-nights-backdrop')!
+      .dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+    expect(document.querySelector('.hotel-nights-modal')).toBeNull()
+    root.querySelector<HTMLButtonElement>('.select-hotel')!.click()
+    await nextTick()
+    modal = document.querySelector<HTMLElement>('.hotel-nights-modal')!
+    const select = modal.querySelector<HTMLSelectElement>('#hotel-nights-select')!
+    select.value = '1'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    await nextTick()
+    expect(modal.querySelector('.hotel-nights-preview')?.textContent).toContain('2026-12-23 → 2026-12-24')
+    expect(modal.querySelector('.hotel-nights-preview')?.textContent).toContain('2026-12-24 → 2026-12-25')
+    modal.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
     await nextTick()
 
-    expect(onHotelSplit).toHaveBeenCalledWith({
+    expect(onHotelSelectNights).toHaveBeenCalledWith({
       artifact_id: 'hotel-options-1',
       stay_key: '广州|2026-12-23|2026-12-25',
-      split_date: '2026-12-24',
+      hotel_index: 0,
+      nights: 1,
     })
     expect([...root.querySelectorAll<HTMLButtonElement>('.select-hotel')]
       .every((button) => button.disabled)).toBe(true)
-    expect([...root.querySelectorAll<HTMLButtonElement>('.stay-actions button')]
-      .every((button) => button.disabled)).toBe(true)
     expect(root.querySelector<HTMLButtonElement>('.confirm-hotel-choice')!.disabled).toBe(true)
-    root.querySelector<HTMLButtonElement>('.merge-stay')?.click()
+  })
+
+  it('selects a one-night stay directly and keeps the four-segment limit in the dialog', async () => {
+    const onHotelSelectNights = vi.fn()
+    const state = reactive<CardState>({ artifact: artifact(), busy: false })
+    const root = mount({ onHotelSelectNights }, state)
+    const first = (artifact().data.stays as Array<Record<string, unknown>>)[0]
+    state.artifact = {
+      ...artifact(),
+      data: {
+        stays: [0, 1, 2, 3].map((index) => ({
+          ...first,
+          checkin: `2026-12-${23 + index}`,
+          checkout: `2026-12-${24 + index}`,
+          nights: 1,
+          stayKey: `广州|2026-12-${23 + index}|2026-12-${24 + index}`,
+        })),
+        notes: [],
+      },
+    }
+    await nextTick()
+    root.querySelector<HTMLButtonElement>('.select-hotel')!.click()
+    await nextTick()
+    expect(document.querySelector('.hotel-nights-modal')).toBeNull()
+    expect(root.querySelector('.option-row.selected')).toBeTruthy()
+
+    const four = artifact()
+    const base = (four.data.stays as Array<Record<string, unknown>>)[0]
+    const fourStays = [0, 1, 2, 3].map((index) => ({
+      ...base,
+      checkin: `2026-12-${23 + index}`,
+      checkout: `2026-12-${24 + index}`,
+      nights: 1,
+      stayKey: `广州|2026-12-${23 + index}|2026-12-${24 + index}`,
+    }))
+    fourStays[0].checkout = '2026-12-26'
+    fourStays[0].nights = 3
+    fourStays[0].stayKey = '广州|2026-12-23|2026-12-26'
+    fourStays[1].checkin = '2026-12-26'
+    fourStays[1].checkout = '2026-12-27'
+    fourStays[1].stayKey = '广州|2026-12-26|2026-12-27'
+    fourStays[2].checkin = '2026-12-27'
+    fourStays[2].checkout = '2026-12-28'
+    fourStays[2].stayKey = '广州|2026-12-27|2026-12-28'
+    fourStays[3].checkin = '2026-12-28'
+    fourStays[3].checkout = '2026-12-29'
+    fourStays[3].stayKey = '广州|2026-12-28|2026-12-29'
+    four.data.stays = fourStays
+    state.artifact = four
+    await nextTick()
+    root.querySelector<HTMLButtonElement>('.select-hotel')!.click()
+    await nextTick()
+    const modal = document.querySelector<HTMLElement>('.hotel-nights-modal')!
+    expect(modal.textContent).toContain('该城市已达 4 段住宿上限')
+    const options = modal.querySelectorAll<HTMLOptionElement>('#hotel-nights-select option')
+    expect(options).toHaveLength(1)
+    expect(options[0].value).toBe('3')
+    modal.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
+    await nextTick()
+    expect(root.querySelector('.option-row.selected')).toBeTruthy()
+    expect(onHotelSelectNights).not.toHaveBeenCalled()
   })
 
   it('shows merge only between contiguous same-city stays and emits hotel-merge', async () => {
@@ -230,7 +330,6 @@ describe('HotelOptionsCard', () => {
     const root = mount({ onHotelMerge }, state)
     const groups = root.querySelectorAll('.stay-group')
     expect(groups[0].querySelector('.split-stay')).toBeNull()
-    expect(groups[1].querySelector('.split-stay')).not.toBeNull()
     expect(root.querySelectorAll('.merge-stay')).toHaveLength(2)
 
     groups[1].querySelector<HTMLButtonElement>('.merge-stay')!.click()
@@ -244,20 +343,30 @@ describe('HotelOptionsCard', () => {
     expect(onHotelMerge).toHaveBeenCalledTimes(1)
   })
 
-  it('hides split after four same-city segments and keeps selections for unaffected stays on in-place updates', async () => {
-    const onHotelSplit = vi.fn()
+  it('keeps the server-selected prefix and unaffected selections after a split update', async () => {
+    const onHotelSelectNights = vi.fn()
     const state = reactive<CardState>({ artifact: artifact(), busy: false })
-    const root = mount({ onHotelSplit }, state)
+    const root = mount({ onHotelSelectNights }, state)
     const initialButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('.select-hotel'))
-    initialButtons[0].click()
     initialButtons[2].click()
     await nextTick()
+    document.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
+    await nextTick()
 
-    root.querySelector<HTMLButtonElement>('.split-stay')!.click()
+    root.querySelector<HTMLButtonElement>('.select-hotel')!.click()
     await nextTick()
-    root.querySelector<HTMLButtonElement>('.split-confirm')!.click()
+    const select = document.querySelector<HTMLSelectElement>('#hotel-nights-select')!
+    select.value = '1'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
     await nextTick()
-    expect(root.querySelector('.split-editor')).toBeTruthy()
+    document.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
+    await nextTick()
+    expect(onHotelSelectNights).toHaveBeenCalledWith({
+      artifact_id: 'hotel-options-1',
+      stay_key: '广州|2026-12-23|2026-12-25',
+      hotel_index: 0,
+      nights: 1,
+    })
 
     const next = artifact()
     const original = next.data.stays as Array<Record<string, unknown>>
@@ -267,6 +376,8 @@ describe('HotelOptionsCard', () => {
       checkout: '2026-12-24',
       nights: 1,
       stayKey: '广州|2026-12-23|2026-12-24',
+      selectedHotelIndex: 0,
+      hotels: [(original[0].hotels as Array<Record<string, unknown>>)[0]],
     }
     const splitB = {
       ...original[0],
@@ -274,46 +385,26 @@ describe('HotelOptionsCard', () => {
       checkout: '2026-12-25',
       nights: 1,
       stayKey: '广州|2026-12-24|2026-12-25',
+      hotels: [{ name: '新推荐酒店', price_cny_per_night: 350 }],
     }
     next.data.stays = [splitA, splitB, original[1]]
     state.artifact = next
     await nextTick()
 
-    expect(root.querySelector('.split-editor')).toBeNull()
     const groups = Array.from(root.querySelectorAll<HTMLElement>('.stay-group'))
     expect(groups).toHaveLength(3)
+    expect(groups[0].querySelector('.select-hotel')?.getAttribute('aria-pressed')).toBe('true')
     const shanghai = groups.find((group) => group.textContent?.includes('上海'))!
     expect(shanghai.querySelector('.select-hotel')?.getAttribute('aria-pressed')).toBe('true')
-    expect(root.querySelectorAll('.option-row.selected')).toHaveLength(1)
-    expect(root.querySelector('.split-editor')).toBeNull()
+    expect(root.querySelectorAll('.option-row.selected')).toHaveLength(2)
+    expect(root.querySelector('.options-progress')?.textContent).toContain('已选 2 / 3 段')
     expect(root.querySelector<HTMLButtonElement>('.merge-stay')?.disabled).toBe(false)
     expect(root.querySelector<HTMLButtonElement>('.confirm-hotel-choice')?.disabled).toBe(true)
 
-    const four = artifact()
-    const base = (four.data.stays as Array<Record<string, unknown>>)[0]
-    const fourStays = [0, 1, 2, 3].map((index) => ({
-      ...base,
-      checkin: `2026-12-${23 + index}`,
-      checkout: `2026-12-${24 + index}`,
-      nights: 1,
-      stayKey: `广州|2026-12-${23 + index}|2026-12-${24 + index}`,
-    }))
-    fourStays[0].checkout = '2026-12-26'
-    fourStays[0].nights = 3
-    fourStays[0].stayKey = '广州|2026-12-23|2026-12-26'
-    fourStays[1].checkin = '2026-12-26'
-    fourStays[1].checkout = '2026-12-27'
-    fourStays[1].stayKey = '广州|2026-12-26|2026-12-27'
-    fourStays[2].checkin = '2026-12-27'
-    fourStays[2].checkout = '2026-12-28'
-    fourStays[2].stayKey = '广州|2026-12-27|2026-12-28'
-    fourStays[3].checkin = '2026-12-28'
-    fourStays[3].checkout = '2026-12-29'
-    fourStays[3].stayKey = '广州|2026-12-28|2026-12-29'
-    four.data.stays = fourStays
-    state.artifact = four
+    groups[1].querySelector<HTMLButtonElement>('.select-hotel')!.click()
     await nextTick()
-    expect(root.querySelectorAll('.split-stay')).toHaveLength(0)
+    expect(root.querySelector('.options-progress')?.textContent).toContain('已选 3 / 3 段')
+    expect(root.querySelector<HTMLButtonElement>('.confirm-hotel-choice')?.disabled).toBe(false)
   })
 
   it('does not block confirmation when an empty stay is not selectable', async () => {
@@ -333,7 +424,12 @@ describe('HotelOptionsCard', () => {
     const root = mount({ onHotelChoice }, state)
     const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('.select-hotel'))
     buttons[0].click()
+    await nextTick()
+    document.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
+    await nextTick()
     buttons[2].click()
+    await nextTick()
+    document.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
     await nextTick()
 
     const confirm = root.querySelector<HTMLButtonElement>('.confirm-hotel-choice')!

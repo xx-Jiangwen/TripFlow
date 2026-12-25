@@ -64,6 +64,14 @@ class HotelSplitAction(BaseModel):
     split_date: str = Field(min_length=1, max_length=32)
 
 
+class HotelSelectNightsAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    artifact_id: str = Field(min_length=1, max_length=128)
+    stay_key: str = Field(min_length=1, max_length=200)
+    hotel_index: int = Field(ge=0, le=1000)
+    nights: int = Field(ge=1, le=365)
+
+
 class HotelMergeAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
     artifact_id: str = Field(min_length=1, max_length=128)
@@ -77,6 +85,17 @@ class RouteRetryAction(BaseModel):
 class ArtifactRendererMismatch(TripError):
     code = "artifact_renderer_mismatch"
     http_status = 409
+
+
+class SaveItineraryInvalid(TripError):
+    code = "save_itinerary_invalid"
+    http_status = 422
+
+
+class SaveItineraryPending(TripError):
+    code = "confirm_pending"
+    http_status = 409
+
 
 class PartyUpdateInvalid(TripError):
     code = "party_update_invalid"
@@ -97,6 +116,11 @@ class HotelChoiceInvalid(TripError):
 
 class HotelSplitInvalid(TripError):
     code = "hotel_split_invalid"
+    http_status = 422
+
+
+class HotelSelectNightsInvalid(TripError):
+    code = "hotel_select_nights_invalid"
     http_status = 422
 
 
@@ -440,6 +464,147 @@ def _prepare_hotel_split(
     }
 
 
+def _hotel_price_for_nights(
+    value: Any,
+    *,
+    nights: int,
+) -> int | float | None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or value < 0
+    ):
+        return None
+    total = float(value) * nights
+    return int(total) if total.is_integer() else total
+
+
+def _selected_hotel_stay(
+    target: dict[str, Any],
+    *,
+    checkin: date,
+    checkout: date,
+    hotel_index: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build a retained prefix whose hotel keeps a coherent price."""
+    raw = target["raw"]
+    hotels = raw.get("hotels")
+    if not isinstance(hotels, list) or not 0 <= hotel_index < len(hotels):
+        raise HotelSelectNightsInvalid("所选酒店不存在")
+    chosen_raw = hotels[hotel_index]
+    if not isinstance(chosen_raw, dict) or not str(chosen_raw.get("name") or "").strip():
+        raise HotelSelectNightsInvalid("所选酒店信息不完整")
+    nights = (checkout - checkin).days
+    chosen = copy.deepcopy(chosen_raw)
+    price_per_night = chosen.get("price_cny_per_night")
+    if (
+        isinstance(price_per_night, bool)
+        or not isinstance(price_per_night, (int, float))
+        or price_per_night <= 0
+    ):
+        original_total = chosen.get("total_cny")
+        if (
+            not isinstance(original_total, bool)
+            and isinstance(original_total, (int, float))
+            and original_total >= 0
+            and target["nights"] > 0
+        ):
+            price_per_night = original_total / target["nights"]
+            chosen["price_cny_per_night"] = (
+                int(price_per_night)
+                if float(price_per_night).is_integer()
+                else price_per_night
+            )
+    total = _hotel_price_for_nights(price_per_night, nights=nights)
+    if total is not None:
+        chosen["total_cny"] = total
+    else:
+        chosen.pop("total_cny", None)
+    left = _hotel_stay_base(target["city"], checkin, checkout)
+    left.update({
+        "status": "ok",
+        "anchor": str(raw.get("anchor") or ""),
+        "anchor_matched": bool(raw.get("anchor_matched")),
+        "anchor_fallback": bool(raw.get("anchor_fallback")),
+        "message": "",
+        "hotels": [chosen],
+        "selectedHotelIndex": 0,
+    })
+    if total is not None:
+        left["price_cny_per_night"] = price_per_night
+        left["total_cny"] = total
+    return left, chosen
+
+
+def _prepare_hotel_select_nights(
+    data: Any,
+    stay_key: str,
+    hotel_index: int,
+    nights: int,
+) -> dict[str, Any]:
+    """Select a hotel for the first k nights and requery only the remainder."""
+    records = _validated_hotel_stays(data, HotelSelectNightsInvalid)
+    target_index = next(
+        (index for index, record in enumerate(records) if record["key"] == stay_key),
+        None,
+    )
+    if target_index is None:
+        raise HotelSelectNightsInvalid("所选住宿段不存在")
+    target = records[target_index]
+    if target["nights"] <= 1:
+        raise HotelSelectNightsInvalid("一晚住宿无需拆分，请直接选择酒店")
+    if (
+        type(nights) is not int
+        or nights < 1
+        or nights >= target["nights"]
+    ):
+        raise HotelSelectNightsInvalid(
+            f"入住晚数必须在 1 至 {target['nights'] - 1} 晚之间",
+        )
+    if (
+        type(hotel_index) is not int
+        or hotel_index < 0
+        or hotel_index >= len(target["raw"].get("hotels") or [])
+    ):
+        raise HotelSelectNightsInvalid("所选酒店不存在")
+    same_city = [record for record in records if record["city"] == target["city"]]
+    if len(same_city) >= 4:
+        raise HotelSelectNightsInvalid("每个城市最多拆分 4 段住宿")
+
+    boundary = target["checkin_date"] + timedelta(days=nights)
+    left, _ = _selected_hotel_stay(
+        target,
+        checkin=target["checkin_date"],
+        checkout=boundary,
+        hotel_index=hotel_index,
+    )
+    right = _hotel_stay_base(
+        target["city"], boundary, target["checkout_date"],
+    )
+    existing_keys = {record["key"] for record in records if record["key"] != stay_key}
+    if left["stayKey"] in existing_keys or right["stayKey"] in existing_keys:
+        raise HotelSelectNightsInvalid("拆分后的住宿段标识与现有住宿段重复")
+
+    stays = [copy.deepcopy(record["raw"]) for record in records[:target_index]]
+    stays.extend([copy.deepcopy(left), copy.deepcopy(right)])
+    stays.extend(copy.deepcopy(record["raw"]) for record in records[target_index + 1:])
+    return {
+        "kind": "select_nights",
+        "city": target["city"],
+        "stays": stays,
+        "affected_stays": [right],
+        "affected_keys": [right["stayKey"]],
+        "preserved_keys": [left["stayKey"]],
+        "selected_key": left["stayKey"],
+        "source_keys": [target["key"]],
+        "fallback_anchors": _stay_fallback_anchors(
+            records,
+            city=target["city"],
+            primary_keys=[target["key"]],
+        ),
+    }
+
+
 def _prepare_hotel_merge(data: Any, stay_key: str) -> dict[str, Any]:
     """Validate and merge a stay with its previous or next same-city stay."""
     records = _validated_hotel_stays(data, HotelMergeInvalid)
@@ -524,11 +689,11 @@ def _merge_hotel_stay_results(
     """Replace only affected stay records and refresh the flattened hotel list."""
     if not isinstance(data, dict) or not isinstance(prepared, dict):
         raise HotelSplitInvalid("酒店选择卡片数据不完整")
-    error_type = (
-        HotelMergeInvalid
-        if prepared.get("kind") == "merge"
-        else HotelSplitInvalid
-    )
+    kind = prepared.get("kind")
+    error_type = {
+        "merge": HotelMergeInvalid,
+        "select_nights": HotelSelectNightsInvalid,
+    }.get(kind, HotelSplitInvalid)
     affected_keys = [
         str(key) for key in (prepared.get("affected_keys") or []) if str(key)
     ]
@@ -560,8 +725,11 @@ def _merge_hotel_stay_results(
     if not isinstance(notes, list):
         notes = []
         out["notes"] = notes
-    action = "拆分" if prepared.get("kind") == "split" else "合并"
-    note = f"已按{action}后的住宿段重新推荐酒店，价格为参考价。"
+    if kind == "select_nights":
+        note = "已按所选晚数拆分住宿，并重新推荐剩余晚数的酒店，价格为参考价。"
+    else:
+        action = "拆分" if kind == "split" else "合并"
+        note = f"已按{action}后的住宿段重新推荐酒店，价格为参考价。"
     if note not in notes:
         notes.append(note)
     out["generated_at"] = datetime.now(

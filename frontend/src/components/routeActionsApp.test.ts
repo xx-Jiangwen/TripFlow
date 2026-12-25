@@ -203,6 +203,59 @@ afterEach(() => {
 })
 
 describe('route card actions in App', () => {
+  it('sends a structured save_itinerary action from both panel and inline itinerary cards', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const itinerary = {
+      id: 'itinerary-save-card',
+      renderer: 'itinerary',
+      title: '成都三日行程',
+      provenance: { plugin: 'trip_planner', tool: 'plan' },
+      data: {
+        title: '成都三日行程',
+        days: [{
+          city: '成都',
+          date: '2026-12-25',
+          theme: '市区',
+          items: [{ name: '宽窄巷子', type: 'poi', time: '09:00' }],
+        }],
+      },
+    }
+    const detail = conversationDetail({}, itinerary)
+    const fetchMock = baseFetch(chatBodies, detail, () => sseResponse([
+      { event: 'session', data: { session_id: 'c-route', turn_index: 2 } },
+      { event: 'text_delta', data: { agent: 'host', delta: '请确认是否将「成都三日行程」保存到旅行工作区。' } },
+      {
+        event: 'confirm_required',
+        data: {
+          call_id: 'save-confirm-1',
+          plugin: 'trip-workspace',
+          tool: 'save_itinerary',
+          args: { artifact_id: 'itinerary-save-card' },
+        },
+      },
+      { event: 'done', data: { reason: 'confirm' } },
+    ]))
+    const target = await mountApp(fetchMock)
+
+    const panelSave = target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-save')!
+    const inlineSave = target.querySelector<HTMLButtonElement>('.messages .inline-artifact .save-itinerary')!
+    expect(panelSave.textContent).toContain('保存行程')
+    expect(inlineSave.textContent).toContain('保存到我的行程')
+    panelSave.click()
+    await flush()
+
+    expect(chatBodies).toEqual([{
+      session_id: 'c-route',
+      save_itinerary: { artifact_id: 'itinerary-save-card' },
+    }])
+    expect(target.textContent).toContain('保存到我的行程')
+    expect(target.textContent).toContain('确认保存行程')
+    expect(target.textContent).toContain('确认保存')
+    expect(target.textContent).toContain('行程卡片：itinerary-save-card')
+    expect(panelSave.disabled).toBe(true)
+    expect(inlineSave.disabled).toBe(true)
+  })
+
   it('sends a structured route_retry payload from a route card with missing legs', async () => {
     const chatBodies: Array<Record<string, unknown>> = []
     const artifact = routeArtifact()
@@ -483,7 +536,7 @@ describe('route card actions in App', () => {
     expect(chatBodies).toHaveLength(0)
   })
 
-  it('sends hotel_split with the matching local user message and keeps the updated card open', async () => {
+  it('sends hotel_select_nights with the matching local user message and keeps the selected prefix', async () => {
     const chatBodies: Array<Record<string, unknown>> = []
     const original = hotelArtifact()
     const splitStays = [
@@ -493,6 +546,8 @@ describe('route card actions in App', () => {
         nights: 2,
         stayKey: '广州|2026-12-23|2026-12-25',
         anchor: '广州塔',
+        selectedHotelIndex: 0,
+        hotels: [original.data.stays[0].hotels[0]],
       },
       {
         ...original.data.stays[0],
@@ -506,38 +561,41 @@ describe('route card actions in App', () => {
     const fetchMock = baseFetch(chatBodies, conversationDetail({}, original), () => sseResponse([
       { event: 'session', data: { session_id: 'c-route', turn_index: 2 } },
       { event: 'artifact', data: updated },
-      { event: 'text_delta', data: { agent: 'host', delta: '已拆分住宿段并更新酒店推荐。' } },
+      { event: 'text_delta', data: { agent: 'host', delta: '已选择酒店并拆分住宿段，剩余住宿已更新。' } },
       { event: 'done', data: { reason: 'completed' } },
     ]))
     const target = await mountApp(fetchMock)
 
-    target.querySelector<HTMLButtonElement>('aside.artifact-panel .split-stay')!.click()
-    await flush()
-    const select = target.querySelector<HTMLSelectElement>('aside.artifact-panel .split-date')!
+    target.querySelector<HTMLButtonElement>('aside.artifact-panel .select-hotel')!.click()
+    await nextTick()
+    const select = document.querySelector<HTMLSelectElement>('#hotel-nights-select')!
     expect([...select.options].map((option) => option.value))
-      .toEqual(['2026-12-24', '2026-12-25', '2026-12-26'])
-    select.value = '2026-12-25'
+      .toEqual(['1', '2', '3', '4'])
+    select.value = '2'
     select.dispatchEvent(new Event('change', { bubbles: true }))
-    await flush()
-    target.querySelector<HTMLButtonElement>('aside.artifact-panel .split-confirm')!.click()
+    await nextTick()
+    document.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
     await flush()
     await flush()
 
     expect(chatBodies).toEqual([{
       session_id: 'c-route',
-      hotel_split: {
+      hotel_select_nights: {
         artifact_id: 'hotel-options-card',
         stay_key: '广州|2026-12-23|2026-12-27',
-        split_date: '2026-12-25',
+        hotel_index: 0,
+        nights: 2,
       },
     }])
-    expect(target.textContent).toContain('拆分住宿并更新酒店推荐')
-    expect(target.textContent).toContain('已拆分住宿段并更新酒店推荐')
+    expect(target.textContent).toContain('选择酒店并住 2 晚')
+    expect(target.textContent).toContain('已选择酒店并拆分住宿段，剩余住宿已更新')
     const panel = target.querySelector('aside.artifact-panel')!
     expect(panel.textContent).toContain('广州')
     expect(panel.querySelectorAll('.stay-group')).toHaveLength(2)
     expect(panel.textContent).toContain('2026-12-23 至 2026-12-25 · 2 晚')
     expect(panel.textContent).toContain('靠近 越秀公园')
+    expect(panel.querySelector('.option-row.selected')?.textContent).toContain('珠江酒店')
+    expect(panel.querySelector('.options-progress')?.textContent).toContain('已选 1 / 2 段')
     expect(panel.querySelector('.split-editor')).toBeNull()
   })
 

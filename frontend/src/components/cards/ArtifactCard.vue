@@ -34,11 +34,17 @@ const emit = defineEmits<{
   party: [{ artifact_id: string; travelers: number; room_type: string }]
   'route-choice': [{ artifact_id: string; route_index: number; order: string[] }]
   'route-retry': [{ artifact_id: string }]
+  save: [{ artifact_id: string }]
   'hotel-choice': [payload: {
     artifact_id: string
     selections: Array<{ stay_key: string; hotel_index: number }>
   }]
-  'hotel-split': [{ artifact_id: string; stay_key: string; split_date: string }]
+  'hotel-select-nights': [{
+    artifact_id: string
+    stay_key: string
+    hotel_index: number
+    nights: number
+  }]
   'hotel-merge': [{ artifact_id: string; stay_key: string }]
   map: [artifact: Artifact]
   open: [artifact: Artifact]
@@ -157,7 +163,7 @@ function temperatureRange(day: TianyiWeatherForecast): string {
         :artifact="artifact"
         :busy="busy"
         @hotel-choice="(payload) => emit('hotel-choice', payload)"
-        @hotel-split="emit('hotel-split', $event)"
+        @hotel-select-nights="emit('hotel-select-nights', $event)"
         @hotel-merge="emit('hotel-merge', $event)"
       />
       <FlightListCard
@@ -219,6 +225,8 @@ function temperatureRange(day: TianyiWeatherForecast): string {
         v-else-if="kind === 'itinerary'"
         :data="artifact.data || {}"
         :retry-available="canRetryFinal"
+        :busy="busy"
+        @save="emit('save', { artifact_id: artifact.id })"
         @map="emit('map', artifact)"
         @retry-route="emit('route-retry', { artifact_id: artifact.id })"
       />

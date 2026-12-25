@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { MapPin, RefreshCw } from '@lucide/vue'
+import { MapPin, RefreshCw, Save } from '@lucide/vue'
 
 interface ItineraryItem {
   name?: string
@@ -22,8 +22,9 @@ interface ItineraryDay {
 const props = defineProps<{
   data: { title?: string; status?: string; days?: ItineraryDay[] }
   retryAvailable?: boolean
+  busy?: boolean
 }>()
-const emit = defineEmits<{ map: []; 'retry-route': [] }>()
+const emit = defineEmits<{ save: []; map: []; 'retry-route': [] }>()
 const expanded = ref(false)
 const days = computed(() => props.data.days || [])
 const cityCount = computed(() => {
@@ -49,7 +50,13 @@ const hasCoords = computed(() =>
     <div class="summary">
       <span>{{ days.length }} 天{{ cityCount >= 2 ? ` · ${cityCount} 城` : '' }}</span>
       <span v-if="data.status">{{ data.status }}</span>
-      <button v-if="hasCoords" type="button" @click="emit('map')"><MapPin :size="14" /> 在地图中查看</button>
+      <button
+        type="button"
+        class="save-itinerary"
+        :disabled="busy"
+        @click="emit('save')"
+      ><Save :size="13" /> 保存到我的行程</button>
+      <button v-if="hasCoords" type="button" :disabled="busy" @click="emit('map')"><MapPin :size="14" /> 在地图中查看</button>
       <button v-if="retryAvailable" type="button" class="retry-route" @click="emit('retry-route')">
         <RefreshCw :size="13" /> 重试缺失航段
       </button>
@@ -83,6 +90,8 @@ const hasCoords = computed(() =>
 .summary { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; color: var(--app-text-tertiary); font-size: 11px; }
 .summary span { padding: 2px 7px; border-radius: var(--app-radius-pill); background: var(--app-bg-hover); }
 .summary button { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; padding: 4px 7px; border-radius: var(--app-radius-lg); background: var(--app-bg-hover); color: var(--app-text-secondary); font-size: 11px; }
+.summary .save-itinerary { border: 1px solid color-mix(in srgb, var(--app-brand) 32%, var(--app-border)); background: var(--app-brand-soft); color: var(--app-brand-deep); font-weight: 650; }
+.summary button:disabled { opacity: .55; cursor: not-allowed; }
 .day { padding: 9px 0; border-top: 1px solid var(--app-border-subtle); }
 .day:first-of-type { border-top: 0; }
 .day header { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; }

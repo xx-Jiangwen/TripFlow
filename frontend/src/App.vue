@@ -192,6 +192,13 @@ const optionSourceQuestion = computed(() => {
   return question.optionSources?.length ? question : null
 })
 const sourceOptionIndex = ref<number | null>(0)
+const pendingConfirmPresent = computed(() => (
+  chatState.value.feed.some((item) => item.kind === 'confirm')
+))
+const artifactActionsBusy = computed(() => (
+  chatState.value.busy || pendingConfirmPresent.value
+))
+const savePendingArtifactId = ref<string | null>(null)
 
 watch(
   () => optionSourceQuestion.value?.id ?? null,
@@ -781,6 +788,28 @@ async function lockArtifact(value: { artifact_id: string; item_index: number }) 
   await settleRun(await executeTurn({ lock: value }, { lock: value }))
 }
 
+async function saveItinerary(value: { artifact_id: string }) {
+  const sessionId = currentId.value || chatState.value.sessionId
+  const artifactId = value?.artifact_id
+  if (
+    !sessionId
+    || !artifactId
+    || artifactActionsBusy.value
+    || savePendingArtifactId.value
+  ) return
+  savePendingArtifactId.value = artifactId
+  try {
+    await settleRun(await executeTurn(
+      { save_itinerary: { artifact_id: artifactId } },
+      { localUser: '保存到我的行程' },
+    ))
+  } finally {
+    if (savePendingArtifactId.value === artifactId) {
+      savePendingArtifactId.value = null
+    }
+  }
+}
+
 async function editRouteParty(value: {
   artifact_id: string
   travelers: number
@@ -885,20 +914,22 @@ async function chooseHotels(value: {
   ))
 }
 
-async function splitHotelStay(value: {
+async function selectHotelNights(value: {
   artifact_id: string
   stay_key: string
-  split_date: string
+  hotel_index: number
+  nights: number
 }) {
   const sessionId = currentId.value || chatState.value.sessionId
   if (!sessionId || chatState.value.busy) return
-  const localUser = '拆分住宿并更新酒店推荐'
+  const localUser = `选择酒店并住 ${value.nights} 晚`
   await settleRun(await executeTurn(
     {
-      hotel_split: {
+      hotel_select_nights: {
         artifact_id: value.artifact_id,
         stay_key: value.stay_key,
-        split_date: value.split_date,
+        hotel_index: value.hotel_index,
+        nights: value.nights,
       },
     },
     { localUser },
@@ -1199,6 +1230,11 @@ onUnmounted(() => {
             @lock="lockArtifact"
             @party="editRouteParty"
             @route-choice="chooseRoute"
+            @route-retry="retryRoute"
+            @save="saveItinerary"
+            @hotel-choice="chooseHotels"
+            @hotel-select-nights="selectHotelNights"
+            @hotel-merge="mergeHotelStay"
             @map="openArtifactMap"
             @open="openArtifact"
             @refresh="refreshArtifact"
@@ -1262,10 +1298,12 @@ onUnmounted(() => {
           :flights="tripFlights"
           :initial-tab="detailTab"
           :expanded="detailExpanded"
+          :busy="artifactActionsBusy || Boolean(savePendingArtifactId)"
           @toggle-expand="detailExpanded = !detailExpanded"
           @close="closeDetailPanel"
           @confirm-attraction="confirmAttraction"
           @route-retry="retryRoute"
+          @save="saveItinerary({ artifact_id: $event })"
           @notify="showToast"
         />
         <ArtifactPanel
@@ -1273,7 +1311,7 @@ onUnmounted(() => {
           :artifact="detailArtifact"
           :locked-index="locked[detailArtifact.id]"
           :route-selection="detailRouteSelection"
-          :busy="chatState.busy"
+          :busy="artifactActionsBusy || Boolean(savePendingArtifactId)"
           :expanded="detailExpanded"
           @toggle-expand="detailExpanded = !detailExpanded"
           @close="closeDetailPanel"
@@ -1281,8 +1319,9 @@ onUnmounted(() => {
           @party="editRouteParty"
           @route-choice="chooseRoute"
           @route-retry="retryRoute"
+          @save="saveItinerary"
           @hotel-choice="chooseHotels"
-          @hotel-split="splitHotelStay"
+          @hotel-select-nights="selectHotelNights"
           @hotel-merge="mergeHotelStay"
           @map="openArtifactMap"
           @refresh="refreshArtifact"

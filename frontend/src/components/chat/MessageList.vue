@@ -4,6 +4,7 @@ import { PlugZap, RotateCcw } from '@lucide/vue'
 import type { Artifact, ChatItem, ChatState } from '../../types/chat'
 import { buildMessageDisplayItems } from '../../utils/messageDisplay'
 import type { DecisionOption } from '../../utils/questionOptions'
+import ArtifactCard from '../cards/ArtifactCard.vue'
 import AssistantMessage from './AssistantMessage.vue'
 import DecisionCard from './DecisionCard.vue'
 import ToolSteps from './ToolSteps.vue'
@@ -28,6 +29,19 @@ const emit = defineEmits<{
   lock: [{ artifact_id: string; item_index: number }]
   party: [{ artifact_id: string; travelers: number; room_type: string }]
   'route-choice': [{ artifact_id: string; route_index: number; order: string[] }]
+  'route-retry': [{ artifact_id: string }]
+  save: [{ artifact_id: string }]
+  'hotel-choice': [payload: {
+    artifact_id: string
+    selections: Array<{ stay_key: string; hotel_index: number }>
+  }]
+  'hotel-select-nights': [{
+    artifact_id: string
+    stay_key: string
+    hotel_index: number
+    nights: number
+  }]
+  'hotel-merge': [{ artifact_id: string; stay_key: string }]
   map: [artifact: Artifact]
   open: [artifact: Artifact]
   refresh: [artifact: Artifact]
@@ -41,6 +55,9 @@ let pinnedToBottom = true
 const scrollKeys = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ', 'Spacebar'])
 const userInitial = computed(() => (props.userEmail?.trim()[0] || 'U').toUpperCase())
 const displayItems = computed(() => buildMessageDisplayItems(props.state.feed))
+const artifactActionsBusy = computed(() => (
+  props.state.busy || props.state.feed.some((item) => item.kind === 'confirm')
+))
 const showThinkingBlock = computed(() => {
   if (!props.state.busy) return false
   const items = displayItems.value
@@ -91,8 +108,28 @@ const confirmOptions: DecisionOption[] = [
 ]
 
 function confirmDetail(item: Extract<ChatItem, { kind: 'confirm' }>): string {
+  if (item.plugin === 'trip-workspace' && item.tool === 'save_itinerary') {
+    const artifactId = typeof item.args.artifact_id === 'string'
+      ? item.args.artifact_id
+      : ''
+    return [
+      '保存行程到旅行工作区',
+      '确认后才会写入“我的行程”，之后可在行程页继续编辑。',
+      artifactId ? `行程卡片：${artifactId}` : '',
+    ].filter(Boolean).join('\n')
+  }
   const args = JSON.stringify(item.args, null, 2) || '{}'
   return `执行 ${item.plugin} · ${item.tool}\n${args}`
+}
+
+function confirmOptionsFor(item: Extract<ChatItem, { kind: 'confirm' }>): DecisionOption[] {
+  if (item.plugin === 'trip-workspace' && item.tool === 'save_itinerary') {
+    return [
+      { value: 'deny', label: '取消' },
+      { value: 'approve', label: '确认保存' },
+    ]
+  }
+  return confirmOptions
 }
 
 onMounted(async () => {
@@ -140,9 +177,12 @@ onUnmounted(() => resizeObserver?.disconnect())
               v-if="display.tools.length"
               :steps="display.tools"
               :locked="locked"
+              :busy="artifactActionsBusy"
               @lock="emit('lock', $event)"
               @party="emit('party', $event)"
               @route-choice="emit('route-choice', $event)"
+              @route-retry="emit('route-retry', $event)"
+              @save="emit('save', $event)"
               @map="emit('map', $event)"
               @open="emit('open', $event)"
               @refresh="emit('refresh', $event)"
@@ -157,6 +197,23 @@ onUnmounted(() => resizeObserver?.disconnect())
             @retry="emit('retry', { text: display.item.text, turnIndex: display.item.turnIndex })"
             @edit="emit('edit', { text: $event, turnIndex: display.item.turnIndex })"
           />
+          <ArtifactCard
+            v-else-if="display.item.kind === 'artifact' && display.item.artifact.renderer === 'itinerary'"
+            :artifact="display.item.artifact"
+            :locked-index="locked[display.item.artifact.id]"
+            :busy="artifactActionsBusy"
+            @lock="emit('lock', $event)"
+            @party="emit('party', $event)"
+            @route-choice="emit('route-choice', $event)"
+            @route-retry="emit('route-retry', $event)"
+            @save="emit('save', $event)"
+            @hotel-choice="emit('hotel-choice', $event)"
+            @hotel-select-nights="emit('hotel-select-nights', $event)"
+            @hotel-merge="emit('hotel-merge', $event)"
+            @map="emit('map', $event)"
+            @open="emit('open', $event)"
+            @refresh="emit('refresh', $event)"
+          />
           <div v-else-if="display.item.kind === 'intent'" class="intent-line">{{ display.item.text }}</div>
           <div v-else-if="display.item.kind === 'notice'" class="notice-line" :class="display.item.tone">
             {{ display.item.text }}
@@ -164,9 +221,11 @@ onUnmounted(() => resizeObserver?.disconnect())
           <DecisionCard
             v-else-if="display.item.kind === 'confirm'"
             class="decision-card"
-            question="需要你确认"
+            :question="display.item.plugin === 'trip-workspace' && display.item.tool === 'save_itinerary'
+              ? '确认保存行程'
+              : '需要你确认'"
             :detail="confirmDetail(display.item)"
-            :options="confirmOptions"
+            :options="confirmOptionsFor(display.item)"
             :recommended-index="-1"
             :free-text="false"
             @answer="emit('confirm', $event === 'approve')"

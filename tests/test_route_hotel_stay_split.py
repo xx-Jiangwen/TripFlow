@@ -445,6 +445,354 @@ def test_hotel_split_merge_actions_are_mutually_exclusive_and_forbid_extra_field
         AgentChatRequest(hotel_merge=merge)
 
 
+def test_hotel_select_nights_action_schema_is_exclusive_and_validated():
+    payload = {
+        "artifact_id": "hotel-1",
+        "stay_key": "广州|2026-12-23|2026-12-28",
+        "hotel_index": 1,
+        "nights": 2,
+    }
+    action = AgentChatRequest(
+        session_id="s", hotel_select_nights=payload,
+    )
+    assert action.hotel_select_nights is not None
+    assert action.hotel_select_nights.nights == 2
+    for invalid in (
+        {**payload, "nights": 0},
+        {**payload, "nights": -1},
+        {**payload, "nights": 366},
+        {**payload, "hotel_index": -1},
+        {**payload, "extra": True},
+    ):
+        with pytest.raises(ValidationError):
+            AgentChatRequest(session_id="s", hotel_select_nights=invalid)
+    with pytest.raises(ValidationError):
+        AgentChatRequest(hotel_select_nights=payload)
+    with pytest.raises(ValidationError):
+        AgentChatRequest(
+            session_id="s",
+            hotel_select_nights=payload,
+            hotel_merge={"artifact_id": "hotel-1", "stay_key": payload["stay_key"]},
+        )
+
+
+def test_prepare_hotel_select_nights_retains_chosen_prefix_and_requeries_only_remainder():
+    stays = _five_night_stays()
+    stays[0]["hotels"] = [
+        {"name": "塔景酒店", "price_cny_per_night": 400, "area": "海珠区"},
+        {"name": "江景酒店", "price_cny_per_night": 550, "area": "天河区"},
+    ]
+    data = _hotel_data(stays)
+
+    prepared = route_actions._prepare_hotel_select_nights(
+        data, stays[0]["stayKey"], 1, 2,
+    )
+
+    assert prepared["kind"] == "select_nights"
+    assert [stay["stayKey"] for stay in prepared["stays"]] == [
+        "广州|2026-12-23|2026-12-25",
+        "广州|2026-12-25|2026-12-28",
+        "上海|2026-12-28|2026-12-29",
+    ]
+    left, right, shanghai = prepared["stays"]
+    assert left["nights"] == 2
+    assert right["nights"] == 3
+    assert left["nights"] + right["nights"] == 5
+    assert left["selectedHotelIndex"] == 0
+    assert left["hotels"] == [{
+        "name": "江景酒店",
+        "price_cny_per_night": 550,
+        "area": "天河区",
+        "total_cny": 1100,
+    }]
+    assert left["price_cny_per_night"] == 550
+    assert left["total_cny"] == 1100
+    assert right["stayKey"] == "广州|2026-12-25|2026-12-28"
+    assert shanghai == stays[1]
+    assert [stay["stayKey"] for stay in prepared["affected_stays"]] == [
+        "广州|2026-12-25|2026-12-28",
+    ]
+    assert prepared["affected_keys"] == ["广州|2026-12-25|2026-12-28"]
+    assert prepared["preserved_keys"] == ["广州|2026-12-23|2026-12-25"]
+    assert prepared["selected_key"] == "广州|2026-12-23|2026-12-25"
+
+
+@pytest.mark.parametrize("nights", [-2, 0, 5, 6, 99])
+def test_prepare_hotel_select_nights_rejects_out_of_range_nights(nights):
+    stays = _five_night_stays()
+    with pytest.raises(route_actions.HotelSelectNightsInvalid):
+        route_actions._prepare_hotel_select_nights(
+            _hotel_data(stays), stays[0]["stayKey"], 0, nights,
+        )
+
+
+def test_prepare_hotel_select_nights_rejects_invalid_hotel_one_night_and_four_segments():
+    stays = _five_night_stays()
+    data = _hotel_data(stays)
+    for hotel_index in (-1, 1, 99):
+        with pytest.raises(route_actions.HotelSelectNightsInvalid):
+            route_actions._prepare_hotel_select_nights(
+                data, stays[0]["stayKey"], hotel_index, 2,
+            )
+    one_night = _stay("上海", "2026-12-28", "2026-12-29")
+    with pytest.raises(route_actions.HotelSelectNightsInvalid):
+        route_actions._prepare_hotel_select_nights(
+            _hotel_data([one_night]), one_night["stayKey"], 0, 1,
+        )
+
+    first = _stay("广州", "2026-12-23", "2026-12-26")
+    four = [first] + [
+        _stay("广州", f"2026-12-{day}", f"2026-12-{day + 1}")
+        for day in (26, 27, 28)
+    ]
+    with pytest.raises(route_actions.HotelSelectNightsInvalid):
+        route_actions._prepare_hotel_select_nights(
+            _hotel_data(four), first["stayKey"], 0, 1,
+        )
+
+
+@pytest.mark.asyncio
+async def test_hotel_select_nights_keeps_selection_and_requeries_only_remainder_end_to_end(
+    route_harness,
+    monkeypatch,
+):
+    calls: list[dict[str, Any]] = []
+    _force_mock_hotel_tool(monkeypatch)
+
+    async def fake_call_query(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        mount: str,
+        context: dict[str, Any],
+        refresh: bool = False,
+    ) -> ToolOutcome:
+        calls.append(copy.deepcopy(args))
+        return ToolOutcome(
+            ToolStatus.OK,
+            "酒店结果已展示",
+            artifact=Artifact(
+                id="query-remainder",
+                renderer="hotel-list",
+                title="查询结果",
+                data={"hotels": [{
+                    "name": "剩余晚数酒店",
+                    "area": "广州",
+                    "price_cny_per_night": 500,
+                    "link": "https://example.test/remainder",
+                }]},
+                provenance={
+                    "plugin": "flight-hotel-mock",
+                    "tool": "search_hotels",
+                    "demo": True,
+                },
+            ),
+            extra={"summary": "酒店结果已展示"},
+        )
+
+    monkeypatch.setattr(RouteWorkflow, "_call_route_query", fake_call_query)
+    async with route_harness() as h:
+        _seed_staged(h.store)
+        hotel = next(item for item in h.store.artifacts if item["id"] == "hotel-1")
+        hotel["data"]["stays"][0]["hotels"] = [
+            {
+                "name": "广州塔酒店",
+                "area": "海珠区",
+                "price_cny_per_night": 400,
+                "link": "https://example.test/tower",
+            },
+            {
+                "name": "珠江江景酒店",
+                "area": "天河区",
+                "price_cny_per_night": 550,
+                "link": "https://example.test/river",
+            },
+        ]
+        hotel["data"]["hotels"] = [
+            row
+            for stay in hotel["data"]["stays"]
+            for row in stay["hotels"]
+        ]
+
+        response = await h.post({
+            "session_id": "s-route",
+            "hotel_select_nights": {
+                "artifact_id": "hotel-1",
+                "stay_key": "广州|2026-12-23|2026-12-28",
+                "hotel_index": 1,
+                "nights": 2,
+            },
+        })
+        assert response.status_code == 200, response.text
+        events = parse_sse(response.text)
+        updated = next(data for event, data in events if event == "artifact")
+        assert updated["id"] == "hotel-1"
+        stays = updated["data"]["stays"]
+        assert [stay["stayKey"] for stay in stays] == [
+            "广州|2026-12-23|2026-12-25",
+            "广州|2026-12-25|2026-12-28",
+            "上海|2026-12-28|2026-12-29",
+        ]
+        assert [stay["nights"] for stay in stays] == [2, 3, 1]
+        left, remainder, shanghai = stays
+        assert left["selectedHotelIndex"] == 0
+        assert [hotel["name"] for hotel in left["hotels"]] == ["珠江江景酒店"]
+        assert left["total_cny"] == 1100
+        assert remainder["hotels"][0]["name"] == "剩余晚数酒店"
+        assert remainder["status"] == "ok"
+        assert shanghai == _five_night_stays()[1]
+        assert calls == [{
+            "city": "广州",
+            "checkin": "2026-12-25",
+            "checkout": "2026-12-28",
+            "keyword": "越秀公园",
+        }]
+        assert any(
+            "已按所选晚数拆分住宿" in note
+            for note in updated["data"]["notes"]
+        )
+        assert h.llms[-1].calls == []
+        assert [row["content"] for row in h.store.rows if row["role"] == "user"][-1] == (
+            "选择酒店并拆分剩余住宿"
+        )
+        assert "已选择酒店并拆分住宿段" in next(
+            data["delta"] for event, data in events if event == "text_delta"
+        )
+
+        h.script_agents(main=["已生成最终行程。"])
+        choice = await h.post({
+            "session_id": "s-route",
+            "hotel_choice": {
+                "artifact_id": "hotel-1",
+                "selections": [
+                    {"stay_key": left["stayKey"], "hotel_index": 0},
+                    {"stay_key": remainder["stayKey"], "hotel_index": 0},
+                    {"stay_key": shanghai["stayKey"], "hotel_index": 0},
+                ],
+            },
+        })
+        assert choice.status_code == 200, choice.text
+        final = next(
+            data for event, data in parse_sse(choice.text)
+            if event == "artifact" and data["renderer"] == "itinerary"
+        )
+        assert [row["name"] for row in final["data"]["hotels"]] == [
+            "珠江江景酒店",
+            "剩余晚数酒店",
+            "外滩酒店",
+        ]
+        assert [row["total_cny"] for row in final["data"]["hotels"]] == [
+            1100,
+            1500,
+            300,
+        ]
+
+
+@pytest.mark.asyncio
+async def test_hotel_select_nights_keeps_selected_prefix_when_remainder_query_fails(
+    route_harness,
+    monkeypatch,
+):
+    calls: list[dict[str, Any]] = []
+    _force_mock_hotel_tool(monkeypatch)
+
+    async def needs_auth(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        mount: str,
+        context: dict[str, Any],
+        refresh: bool = False,
+    ) -> ToolOutcome:
+        calls.append(copy.deepcopy(args))
+        return ToolOutcome(
+            ToolStatus.NEEDS_AUTH,
+            "需要先连接授权",
+            extra={"summary": "需要先连接授权"},
+        )
+
+    monkeypatch.setattr(RouteWorkflow, "_call_route_query", needs_auth)
+    async with route_harness() as h:
+        _seed_staged(h.store)
+        response = await h.post({
+            "session_id": "s-route",
+            "hotel_select_nights": {
+                "artifact_id": "hotel-1",
+                "stay_key": "广州|2026-12-23|2026-12-28",
+                "hotel_index": 0,
+                "nights": 2,
+            },
+        })
+        assert response.status_code == 200, response.text
+        events = parse_sse(response.text)
+        updated = next(data for event, data in events if event == "artifact")
+        left, remainder = updated["data"]["stays"][:2]
+        assert left["selectedHotelIndex"] == 0
+        assert left["hotels"][0]["name"] == "原广州锚点酒店"
+        assert remainder["status"] == "auth"
+        assert remainder["hotels"] == []
+        assert remainder["message"] == "需要先连接授权"
+        assert updated["data"]["stays"][-1] == _five_night_stays()[-1]
+        assert len(calls) == 1
+        assert calls[0]["checkin"] == "2026-12-25"
+        assert events[-1] == ("done", {"reason": "completed"})
+
+
+@pytest.mark.asyncio
+async def test_hotel_select_nights_rejects_invalid_artifacts_without_side_effects(
+    route_harness,
+):
+    async with route_harness() as h:
+        _seed_staged(h.store)
+        original = copy.deepcopy(h.store.artifacts)
+        rows_before = copy.deepcopy(h.store.rows)
+        base = {
+            "artifact_id": "hotel-1",
+            "stay_key": "广州|2026-12-23|2026-12-28",
+            "hotel_index": 0,
+            "nights": 2,
+        }
+        missing = await h.post({
+            "session_id": "s-route",
+            "hotel_select_nights": {**base, "artifact_id": "missing"},
+        })
+        assert missing.status_code == 404
+        foreign_session = await h.post({
+            "session_id": "unknown",
+            "hotel_select_nights": base,
+        })
+        assert foreign_session.status_code == 404
+        hotel = next(item for item in h.store.artifacts if item["id"] == "hotel-1")
+        hotel["renderer"] = "itinerary"
+        wrong_renderer = await h.post({
+            "session_id": "s-route",
+            "hotel_select_nights": base,
+        })
+        assert wrong_renderer.status_code == 409
+        assert wrong_renderer.json()["error"]["code"] == "artifact_renderer_mismatch"
+        hotel["renderer"] = "hotel-list"
+        hotel["provenance"]["stage"] = "final"
+        wrong_stage = await h.post({
+            "session_id": "s-route",
+            "hotel_select_nights": base,
+        })
+        assert wrong_stage.status_code == 422
+        assert wrong_stage.json()["error"]["code"] == "hotel_select_nights_invalid"
+        hotel["provenance"]["stage"] = "hotel_options"
+        for nights in (0, -1, 5):
+            invalid = await h.post({
+                "session_id": "s-route",
+                "hotel_select_nights": {**base, "nights": nights},
+            })
+            assert invalid.status_code == 422
+        no_session = await h.post({"hotel_select_nights": base})
+        assert no_session.status_code == 422
+        assert h.store.artifacts == original
+        assert h.store.rows == rows_before
+
+
 @pytest.mark.asyncio
 async def test_hotel_split_merge_end_to_end_updates_same_artifact_and_final_itinerary(
     route_harness,

@@ -32,6 +32,7 @@ const statusLabel: Record<string, string> = {
   NEEDS_AUTH: '需授权',
   DENIED: '已拒绝',
 }
+
 </script>
 
 <template>
