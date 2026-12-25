@@ -1,16 +1,39 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ArrowLeft, CalendarDays, Luggage, MapPin } from '@lucide/vue'
+import {
+  ArrowLeft,
+  CalendarDays,
+  ClipboardCopy,
+  Download,
+  FileText,
+  Luggage,
+  Map as MapIcon,
+  MapPin,
+  Printer,
+} from '@lucide/vue'
+import { ApiError } from '../../api/client'
+import {
+  copyItineraryForNotes,
+  downloadItineraryHtml,
+  printItinerary,
+} from '../../utils/itineraryExport'
 import { groupTrips, lifecycleLabel } from '../../utils/trips'
+import {
+  savedTripExportArtifact,
+  savedTripMapDays,
+} from '../../utils/tripWorkspace'
 import {
   tripsApi,
   type Day,
   type Item,
+  type ItemPatchPayload,
   type ItemPayload,
   type ItemType,
   type Trip,
   type TripDetail,
 } from '../../utils/tripsApi'
+import TripDocuments from './TripDocuments.vue'
+import TripMap from './TripMap.vue'
 
 interface TripForm {
   title: string
@@ -59,14 +82,33 @@ const movingItemId = ref<string | null>(null)
 const moveTargetDayId = ref('')
 const itemEditor = reactive<ItemForm>(blankItemForm())
 
+const showMap = ref(false)
+const selectedMapDayIndex = ref(0)
+const selectedMapStop = ref<number | null>(null)
+const exportOpen = ref(false)
+const exportBusy = ref<'print' | 'copy' | 'download' | null>(null)
+const exportMessage = ref('')
+const exportError = ref('')
+
 const groupedTrips = computed(() => groupTrips(trips.value, savedOnly.value))
 const itemsByDay = computed(() => {
   const map = new Map<string, Item[]>()
   for (const item of selected.value?.items || []) {
     map.set(item.day_id, [...(map.get(item.day_id) || []), item])
   }
+  for (const items of map.values()) {
+    items.sort((left, right) => (
+      left.sort_order - right.sort_order || left.item_id.localeCompare(right.item_id)
+    ))
+  }
   return map
 })
+const mapDays = computed(() => (
+  selected.value ? savedTripMapDays(selected.value) : []
+))
+const activeMapDay = computed(() => (
+  mapDays.value[selectedMapDayIndex.value] || mapDays.value[0] || null
+))
 
 function blankTripForm(): TripForm {
   return { title: '', destinations: '', start_date: '', end_date: '', notes: '' }
@@ -82,7 +124,11 @@ function dateRange(trip: Trip): string {
 }
 
 function errorText(exc: unknown, fallback: string): string {
-  return exc instanceof Error ? exc.message : fallback
+  if (exc instanceof ApiError) {
+    if (exc.status === 409) return `${fallback}：数据已被更新（版本冲突），请刷新后重试。`
+    return exc.message || fallback
+  }
+  return exc instanceof Error && exc.message ? exc.message : fallback
 }
 
 function parseDestinations(value: string): string[] {
@@ -131,6 +177,12 @@ function resetDetailEditors() {
   deletingItemId.value = null
   movingItemId.value = null
   moveTargetDayId.value = ''
+  showMap.value = false
+  selectedMapDayIndex.value = 0
+  selectedMapStop.value = null
+  exportOpen.value = false
+  exportMessage.value = ''
+  exportError.value = ''
 }
 
 async function runAction(fallback: string, action: () => Promise<void>) {
@@ -372,6 +424,25 @@ async function deleteItem(item: Item) {
   })
 }
 
+async function reorderItem(item: Item, targetIndex: number) {
+  if (!selected.value) return
+  const items = itemsByDay.value.get(item.day_id) || []
+  const currentIndex = items.findIndex((entry) => entry.item_id === item.item_id)
+  if (
+    currentIndex < 0
+    || targetIndex < 0
+    || targetIndex >= items.length
+    || targetIndex === currentIndex
+  ) return
+  const tripId = selected.value.trip_id
+  await runAction('调整项目顺序失败', async () => {
+    const payload: ItemPatchPayload = { sort_order: targetIndex }
+    await tripsApi.updateItem(tripId, item.item_id, payload, item.version)
+    await refreshSelected(tripId)
+    selectedMapStop.value = null
+  })
+}
+
 function beginMoveItem(item: Item) {
   deletingItemId.value = null
   editingItemId.value = null
@@ -393,6 +464,66 @@ async function moveItem(item: Item) {
     moveTargetDayId.value = ''
     await refreshSelected(tripId)
   })
+}
+
+function toggleMap() {
+  showMap.value = !showMap.value
+  exportOpen.value = false
+  exportMessage.value = ''
+  exportError.value = ''
+  if (showMap.value) {
+    selectedMapDayIndex.value = Math.min(
+      selectedMapDayIndex.value,
+      Math.max(mapDays.value.length - 1, 0),
+    )
+    selectedMapStop.value = null
+  }
+}
+
+function chooseMapDay(index: number) {
+  selectedMapDayIndex.value = index
+  selectedMapStop.value = null
+}
+
+function toggleExport() {
+  exportOpen.value = !exportOpen.value
+  if (exportOpen.value) showMap.value = false
+  exportMessage.value = ''
+  exportError.value = ''
+}
+
+async function runExport(kind: 'print' | 'copy' | 'download') {
+  if (!selected.value || exportBusy.value) return
+  const artifact = savedTripExportArtifact(selected.value)
+  exportBusy.value = kind
+  exportError.value = ''
+  exportMessage.value = ''
+  try {
+    if (kind === 'print') {
+      await printItinerary(artifact)
+      exportMessage.value = '已打开打印窗口，可选择“另存为 PDF”。'
+    } else if (kind === 'copy') {
+      const result = await copyItineraryForNotes(artifact)
+      exportMessage.value = result === 'rich'
+        ? '已复制带格式的行程文本，可直接粘贴。'
+        : '已复制纯文本行程，可直接粘贴。'
+    } else {
+      const filename = await downloadItineraryHtml(artifact)
+      exportMessage.value = `已下载 ${filename}`
+    }
+  } catch (exc) {
+    exportError.value = errorText(exc, '导出行程失败')
+  } finally {
+    exportBusy.value = null
+  }
+}
+
+async function documentsChanged() {
+  try {
+    await refreshSelected()
+  } catch (exc) {
+    error.value = errorText(exc, '刷新行程资料数量失败')
+  }
 }
 
 onMounted(loadTrips)
@@ -440,6 +571,91 @@ onMounted(loadTrips)
     </header>
 
     <div v-if="error" class="page-error">{{ error }}</div>
+
+    <section v-if="selected" class="workspace-tools" aria-label="已保存行程工具">
+      <div class="workspace-tools-copy">
+        <strong>行程工具</strong>
+        <span>地图与导出均读取已保存的日期、项目和坐标。</span>
+      </div>
+      <div class="workspace-tool-actions">
+        <button
+          type="button"
+          class="quiet-button tool-button"
+          :class="{ active: showMap }"
+          :aria-pressed="showMap"
+          @click="toggleMap"
+        ><MapIcon :size="14" />地图</button>
+        <div class="export-anchor">
+          <button
+            type="button"
+            class="quiet-button tool-button"
+            :class="{ active: exportOpen }"
+            aria-haspopup="menu"
+            :aria-expanded="exportOpen"
+            @click="toggleExport"
+          ><Download :size="14" />导出</button>
+          <div v-if="exportOpen" class="saved-export-menu" role="menu" aria-label="导出已保存行程">
+            <button type="button" role="menuitem" :disabled="exportBusy !== null" @click="runExport('print')">
+              <Printer :size="14" />{{ exportBusy === 'print' ? '正在准备打印…' : '导出 PDF' }}
+            </button>
+            <button type="button" role="menuitem" :disabled="exportBusy !== null" @click="runExport('copy')">
+              <ClipboardCopy :size="14" />{{ exportBusy === 'copy' ? '正在复制…' : '复制文本' }}
+            </button>
+            <button type="button" role="menuitem" :disabled="exportBusy !== null" @click="runExport('download')">
+              <FileText :size="14" />{{ exportBusy === 'download' ? '正在下载…' : '下载 HTML' }}
+            </button>
+          </div>
+        </div>
+      </div>
+      <p v-if="exportMessage" class="export-feedback" role="status">{{ exportMessage }}</p>
+      <p v-if="exportError" class="export-feedback error" role="alert">{{ exportError }}</p>
+    </section>
+
+    <section v-if="selected && showMap" class="saved-map" aria-labelledby="saved-map-heading">
+      <header>
+        <div>
+          <span>SAVED TRIP MAP</span>
+          <h3 id="saved-map-heading">已保存行程地图</h3>
+          <p>地点来自这份行程保存的项目坐标。</p>
+        </div>
+        <button type="button" class="quiet-button" @click="showMap = false">收起地图</button>
+      </header>
+      <div v-if="!mapDays.length" class="saved-map-empty">
+        <MapIcon :size="22" />
+        <strong>行程还是空的</strong>
+        <span>先添加日期和带坐标的项目，再回到这里查看路线。</span>
+      </div>
+      <template v-else>
+        <nav class="saved-map-days" aria-label="选择地图日期">
+          <button
+            v-for="(day, mapDayIndex) in mapDays"
+            :key="day.dayId"
+            type="button"
+            :class="{ selected: activeMapDay?.dayId === day.dayId }"
+            :aria-pressed="activeMapDay?.dayId === day.dayId"
+            @click="chooseMapDay(mapDayIndex)"
+          >
+            {{ day.label }}
+            <span>{{ day.stops.length }}</span>
+          </button>
+        </nav>
+        <div v-if="activeMapDay && activeMapDay.stops.length" class="saved-map-canvas">
+          <TripMap
+            :stops="activeMapDay.stops"
+            :selected-index="selectedMapStop"
+            @select="selectedMapStop = $event"
+          />
+        </div>
+        <div v-else class="saved-map-empty">
+          <MapPin :size="22" />
+          <strong>{{ activeMapDay?.itemCount ? '这一天的项目都没有完整坐标' : '这一天还没有安排项目' }}</strong>
+          <span>{{ activeMapDay?.itemCount ? '无坐标项目不会显示在地图上，可在行程中编辑项目补充坐标。' : '添加项目后即可在这里查看地点。' }}</span>
+        </div>
+        <p v-if="activeMapDay && activeMapDay.stops.length && activeMapDay.missingCoordinateCount" class="saved-map-note">
+          另有 {{ activeMapDay.missingCoordinateCount }} 个项目没有完整且有效的坐标，已在地图中忽略。
+        </p>
+      </template>
+    </section>
 
     <form v-if="!selected && creatingTrip" class="editor-card" @submit.prevent="createTrip">
       <h3>新建行程</h3>
@@ -582,13 +798,27 @@ onMounted(loadTrips)
         </form>
 
         <ol v-if="itemsByDay.get(day.day_id)?.length">
-          <li v-for="item in itemsByDay.get(day.day_id)" :key="item.item_id">
+          <li v-for="(item, itemIndex) in itemsByDay.get(day.day_id)" :key="item.item_id">
             <template v-if="editingItemId !== item.item_id">
               <div class="item-row">
                 <time>{{ item.start_time?.slice(0, 5) || '—' }}</time>
                 <div><strong>{{ item.title }}</strong><small>{{ [item.place_name, item.address, item.notes].filter(Boolean).join(' · ') }}</small></div>
                 <MapPin v-if="item.lat != null && item.lng != null" :size="13" />
                 <div class="item-actions">
+                  <button
+                    type="button"
+                    class="quiet-button sort-button"
+                    :disabled="actionBusy || itemIndex === 0"
+                    :aria-label="`上移 ${item.title}`"
+                    @click="reorderItem(item, itemIndex - 1)"
+                  >上移</button>
+                  <button
+                    type="button"
+                    class="quiet-button sort-button"
+                    :disabled="actionBusy || itemIndex === (itemsByDay.get(day.day_id)?.length || 1) - 1"
+                    :aria-label="`下移 ${item.title}`"
+                    @click="reorderItem(item, itemIndex + 1)"
+                  >下移</button>
                   <button type="button" class="quiet-button" :disabled="actionBusy" @click="beginEditItem(item)">编辑</button>
                   <button type="button" class="quiet-button" :disabled="actionBusy || selected.days.length < 2" @click="beginMoveItem(item)">移动</button>
                   <template v-if="deletingItemId !== item.item_id">
@@ -666,6 +896,12 @@ onMounted(loadTrips)
         </button>
       </section>
     </div>
+
+    <TripDocuments
+      v-if="selected"
+      :trip="selected"
+      @changed="documentsChanged"
+    />
   </section>
 </template>
 
@@ -714,6 +950,34 @@ h2 { margin: 7px 0 5px; font-size: 22px; font-weight: 500; }
 .version { color: var(--app-text-tertiary); font: 9px var(--app-font-mono); }
 .trip-days { display: grid; gap: 12px; }
 .day-toolbar { display: flex; justify-content: flex-end; }
+.workspace-tools { position: relative; display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px 16px; margin-bottom: 12px; padding: 11px 13px; border: 1px solid var(--app-border); border-radius: var(--app-radius-xl); background: var(--app-bg-card); }
+.workspace-tools-copy { display: grid; gap: 2px; }
+.workspace-tools-copy strong { font-size: 12px; font-weight: 600; }
+.workspace-tools-copy span { color: var(--app-text-tertiary); font-size: 10px; }
+.workspace-tool-actions { display: flex; align-items: center; gap: 6px; }
+.tool-button { display: inline-flex; align-items: center; gap: 5px; }
+.tool-button.active { border-color: var(--app-brand-deep); background: var(--app-brand-soft); color: var(--app-brand-deep); }
+.export-anchor { position: relative; }
+.saved-export-menu { position: absolute; z-index: 40; top: calc(100% + 6px); right: 0; display: grid; min-width: 152px; padding: 5px; border: 1px solid var(--app-border); border-radius: 12px; background: var(--app-bg-card); box-shadow: var(--app-shadow-md); }
+.saved-export-menu button { display: flex; align-items: center; gap: 7px; padding: 7px 8px; border-radius: 8px; color: var(--app-text-secondary); font-size: 11px; text-align: left; }
+.saved-export-menu button:hover:not(:disabled) { background: var(--app-bg-hover); color: var(--app-text-primary); }
+.saved-export-menu button:disabled { cursor: wait; opacity: .55; }
+.export-feedback { grid-column: 1 / -1; margin: 0; color: #237a34; font-size: 10px; }
+.export-feedback.error { color: var(--app-error); }
+.saved-map { margin-bottom: 12px; overflow: hidden; border: 1px solid var(--app-border); border-radius: var(--app-radius-xl); background: var(--app-bg-card); }
+.saved-map > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px 13px; border-bottom: 1px solid var(--app-border-subtle); }
+.saved-map header span { color: var(--app-brand-deep); font-size: 9px; font-weight: 600; letter-spacing: .12em; }
+.saved-map h3 { margin: 4px 0 2px; font-size: 13px; font-weight: 600; }
+.saved-map header p { margin: 0; color: var(--app-text-tertiary); font-size: 10px; }
+.saved-map-days { display: flex; gap: 5px; padding: 8px 10px; overflow-x: auto; border-bottom: 1px solid var(--app-border-subtle); background: var(--app-bg-content); scrollbar-width: none; }
+.saved-map-days button { display: inline-flex; flex: none; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid var(--app-border); border-radius: 999px; background: var(--app-bg-card); color: var(--app-text-secondary); font-size: 10px; }
+.saved-map-days button.selected { border-color: var(--app-brand-deep); background: var(--app-brand-soft); color: var(--app-brand-deep); }
+.saved-map-days button span { display: grid; min-width: 17px; height: 17px; place-items: center; border-radius: 50%; background: var(--app-bg-hover); font-size: 9px; }
+.saved-map-canvas { height: 340px; }
+.saved-map-canvas :deep(.trip-map) { height: 100%; }
+.saved-map-empty { display: grid; min-height: 170px; place-content: center; justify-items: center; gap: 5px; padding: 24px; color: var(--app-text-tertiary); font-size: 11px; text-align: center; }
+.saved-map-empty strong { color: var(--app-text-secondary); font-size: 12px; font-weight: 500; }
+.saved-map-note { margin: 0; padding: 8px 12px; border-top: 1px solid var(--app-border-subtle); color: var(--app-text-tertiary); font-size: 10px; }
 .day-card { padding: 14px; border: 1px solid var(--app-border); border-radius: var(--app-radius-xl); background: var(--app-bg-card); }
 .day-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .day-card header span { color: var(--app-brand-deep); font-size: 9px; font-weight: 600; letter-spacing: .1em; }
@@ -732,6 +996,7 @@ li { padding: 9px 0; border-top: 1px solid var(--app-border-subtle); }
 .item-row strong { font-size: 12px; font-weight: 500; }
 .item-row small { color: var(--app-text-tertiary); font-size: 10px; }
 .item-actions { flex: none; }
+.sort-button { color: var(--app-brand-deep); }
 .item-editor { display: flex; align-items: center; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .item-editor input { width: 126px; flex: 1; min-width: 96px; }
 .item-editor select { width: 78px; }
@@ -749,6 +1014,7 @@ li { padding: 9px 0; border-top: 1px solid var(--app-border-subtle); }
   .trips-page { padding: 24px 16px; }
   .trip-grid, .form-grid { grid-template-columns: 1fr; }
   .detail-header { grid-template-columns: 1fr; }
+  .workspace-tools { grid-template-columns: 1fr; }
   .page-header:not(.detail-header) { gap: 12px; }
   .day-header, .item-row { align-items: flex-start; flex-direction: column; }
   .move-row { margin-left: 0; }

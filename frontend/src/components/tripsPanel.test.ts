@@ -70,6 +70,10 @@ describe('trips CRUD', () => {
       const method = (init?.method || 'GET').toUpperCase()
       const body = init?.body ? JSON.parse(String(init.body)) : {}
       if (method === 'GET' && url.pathname === '/api/trips') return reply(trips)
+      if (
+        method === 'GET'
+        && url.pathname === '/api/trips/trip-1/documents'
+      ) return reply([])
       if (method === 'GET' && url.pathname.startsWith('/api/trips/')) {
         return reply(details.get(decodeURIComponent(url.pathname.split('/').pop()!)))
       }
@@ -192,6 +196,7 @@ describe('trips CRUD', () => {
 
       if (method === 'GET' && path === '/api/trips') return reply([trip])
       if (method === 'GET' && path === '/api/trips/trip-1') return reply(detail)
+      if (method === 'GET' && path === '/api/trips/trip-1/documents') return reply([])
 
       if (method === 'POST' && path === '/api/trips/trip-1/days') {
         const day = {
@@ -366,5 +371,124 @@ describe('trips CRUD', () => {
     )
     expect(call).toBeTruthy()
     expect(root.textContent).not.toContain('DAY 3')
+  })
+
+  it('reorders items within a day with optimistic versions and shows boundary and conflict states', async () => {
+    const now = '2026-12-17T08:00:00'
+    const trip = {
+      trip_id: 'trip-sort', title: '东京慢游', destinations: ['东京'],
+      start_date: '2026-12-20', end_date: '2026-12-20', notes: null,
+      origin: 'saved', status: 'active', lifecycle_state: 'planning',
+      version: 1, created_at: now, updated_at: now,
+    }
+    const makeItem = (id: string, title: string, sortOrder: number) => ({
+      item_id: id, trip_id: 'trip-sort', day_id: 'day-1', title,
+      item_type: 'poi', start_time: null, end_time: null, duration_min: null,
+      place_name: null, address: null, lat: null, lng: null, notes: null,
+      sort_order: sortOrder, version: 1, created_at: now, updated_at: now,
+    })
+    const detail = {
+      ...trip,
+      days: [
+        {
+          day_id: 'day-1', trip_id: 'trip-sort', day_index: 1,
+          day_date: '2026-12-20', notes: null, version: 1,
+          created_at: now, updated_at: now,
+        },
+        {
+          day_id: 'day-2', trip_id: 'trip-sort', day_index: 2,
+          day_date: '2026-12-21', notes: null, version: 1,
+          created_at: now, updated_at: now,
+        },
+      ],
+      items: [
+        makeItem('a', '浅草寺', 0),
+        makeItem('b', '上野公园', 1),
+        makeItem('c', '秋叶原', 2),
+      ],
+      document_count: 0,
+    }
+    let conflict = false
+    let detailReads = 0
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://test')
+      const method = (init?.method || 'GET').toUpperCase()
+      const path = url.pathname
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      if (method === 'GET' && path === '/api/trips') return reply([trip])
+      if (method === 'GET' && path === '/api/trips/trip-sort') {
+        detailReads += 1
+        return reply(detail)
+      }
+      if (method === 'GET' && path === '/api/trips/trip-sort/documents') return reply([])
+      if (method === 'PATCH' && path.startsWith('/api/trips/trip-sort/items/')) {
+        if (conflict) {
+          return reply({
+            error: { code: 'conflict', message: '版本已过期', details: {} },
+          }, 409)
+        }
+        const item = detail.items.find((entry) => path.endsWith(`/${entry.item_id}`))!
+        expect(body.expected_version).toBe(item.version)
+        const dayItems = detail.items
+          .filter((entry) => entry.day_id === item.day_id)
+          .sort((left, right) => left.sort_order - right.sort_order)
+        const target = body.sort_order as number
+        dayItems.splice(dayItems.indexOf(item), 1)
+        dayItems.splice(target, 0, item)
+        dayItems.forEach((entry, index) => { entry.sort_order = index })
+        item.version += 1
+        // The persisted response order must not be trusted over sort_order.
+        detail.items.reverse()
+        return reply(item)
+      }
+      throw new Error(`unexpected ${method} ${path}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const root = mount(TripsPanel, {})
+    await flush()
+    root.querySelector<HTMLButtonElement>('.trip-card')!.click()
+    await flush()
+    const dayOne = () => Array.from(root.querySelectorAll<HTMLElement>('.day-card'))
+      .find((element) => element.textContent?.includes('DAY 1'))!
+    const row = (title: string) => Array.from(dayOne().querySelectorAll<HTMLElement>('li'))
+      .find((element) => element.textContent?.includes(title))!
+    const titles = () => Array.from(dayOne().querySelectorAll<HTMLElement>('li strong'))
+      .map((element) => element.textContent?.trim())
+
+    expect(titles()).toEqual(['浅草寺', '上野公园', '秋叶原'])
+    expect(row('浅草寺').querySelector<HTMLButtonElement>('[aria-label="上移 浅草寺"]')!.disabled).toBe(true)
+    expect(row('秋叶原').querySelector<HTMLButtonElement>('[aria-label="下移 秋叶原"]')!.disabled).toBe(true)
+
+    row('浅草寺').querySelector<HTMLButtonElement>('[aria-label="下移 浅草寺"]')!.click()
+    await flush()
+    expect(titles()).toEqual(['上野公园', '浅草寺', '秋叶原'])
+    expect(detailReads).toBeGreaterThanOrEqual(2)
+    let patchCall = fetchMock.mock.calls.find(
+      ([url, init]) => String(url).endsWith('/items/a') && init?.method === 'PATCH',
+    )
+    expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({
+      sort_order: 1,
+      expected_version: 1,
+    })
+
+    row('上野公园').querySelector<HTMLButtonElement>('[aria-label="下移 上野公园"]')!.click()
+    await flush()
+    expect(titles()).toEqual(['浅草寺', '上野公园', '秋叶原'])
+    patchCall = fetchMock.mock.calls.find(
+      ([url, init]) => String(url).endsWith('/items/b') && init?.method === 'PATCH',
+    )
+    expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({
+      sort_order: 1,
+      expected_version: 1,
+    })
+
+    conflict = true
+    const readsBeforeConflict = detailReads
+    row('浅草寺').querySelector<HTMLButtonElement>('[aria-label="下移 浅草寺"]')!.click()
+    await flush()
+    expect(root.textContent).toContain('数据已被更新（版本冲突），请刷新后重试')
+    expect(titles()).toEqual(['浅草寺', '上野公园', '秋叶原'])
+    expect(detailReads).toBe(readsBeforeConflict)
   })
 })
