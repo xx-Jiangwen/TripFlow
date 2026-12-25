@@ -28,6 +28,13 @@ export interface Day {
 }
 
 export type ItemType = 'poi' | 'transport' | 'meal' | 'stay' | 'note'
+export type DocumentCategory =
+  | 'hotel'
+  | 'flight'
+  | 'ticket'
+  | 'transport'
+  | 'restaurant'
+  | 'other'
 
 export interface Item {
   item_id: string
@@ -74,6 +81,48 @@ export interface ItemPayload {
   place_name: string | null
   address: string | null
   notes: string | null
+  sort_order?: number | null
+  expected_version?: number
+}
+
+export type ItemPatchPayload = Partial<ItemPayload>
+
+export interface Document {
+  document_id: string
+  trip_id: string
+  day_id: string | null
+  item_id: string | null
+  category: DocumentCategory
+  title: string
+  event_start: string | null
+  event_end: string | null
+  address: string | null
+  url: string | null
+  confirmation_code: string | null
+  notes: string | null
+  version: number
+  created_at: string
+  updated_at: string
+}
+
+export interface DocumentCreatePayload {
+  title: string
+  category: DocumentCategory
+  day_id: string | null
+  item_id: string | null
+  event_start: string | null
+  event_end: string | null
+  address: string | null
+  url: string | null
+  confirmation_code: string | null
+  notes: string | null
+}
+
+export type DocumentPatchPayload = Partial<DocumentCreatePayload>
+
+export interface DocumentFilters {
+  category?: DocumentCategory | ''
+  day_id?: string
 }
 
 const json = (method: string, body: unknown): RequestInit => ({
@@ -133,7 +182,7 @@ export const tripsApi = {
   updateItem: (
     tripId: string,
     itemId: string,
-    payload: ItemPayload,
+    payload: ItemPatchPayload,
     expectedVersion: number,
   ): Promise<Item> =>
     apiRequest(`${tripPath(tripId)}/items/${encodeURIComponent(itemId)}`, json('PATCH', {
@@ -157,5 +206,47 @@ export const tripsApi = {
         target_day_id: targetDayId,
         ...(position == null ? {} : { position }),
       }),
+    ),
+  listDocuments: (
+    tripId: string,
+    filters: DocumentFilters = {},
+  ): Promise<Document[]> => {
+    const query = new URLSearchParams()
+    if (filters.category) query.set('category', filters.category)
+    if (filters.day_id) query.set('day_id', filters.day_id)
+    const search = query.toString()
+    const suffix = search ? `?${search}` : ''
+    return apiRequest(`${tripPath(tripId)}/documents${suffix}`)
+  },
+  getDocument: (tripId: string, documentId: string): Promise<Document> =>
+    apiRequest(
+      `${tripPath(tripId)}/documents/${encodeURIComponent(documentId)}`,
+    ),
+  createDocument: (
+    tripId: string,
+    payload: DocumentCreatePayload,
+  ): Promise<Document> =>
+    apiRequest(`${tripPath(tripId)}/documents`, json('POST', payload)),
+  updateDocument: (
+    tripId: string,
+    documentId: string,
+    payload: DocumentPatchPayload,
+    expectedVersion: number,
+  ): Promise<Document> =>
+    apiRequest(
+      `${tripPath(tripId)}/documents/${encodeURIComponent(documentId)}`,
+      json('PATCH', {
+        ...payload,
+        expected_version: expectedVersion,
+      }),
+    ),
+  removeDocument: (
+    tripId: string,
+    documentId: string,
+    expectedVersion: number,
+  ): Promise<void> =>
+    apiRequest(
+      `${tripPath(tripId)}/documents/${encodeURIComponent(documentId)}?expected_version=${expectedVersion}`,
+      { method: 'DELETE' },
     ),
 }
