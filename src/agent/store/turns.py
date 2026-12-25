@@ -234,6 +234,26 @@ class TurnQueries:
             await cur.execute('UPDATE conversations SET pending_confirm=NULL WHERE id=%s AND user_id=%s', (row['id'], user_id))
         return (row['id'], pending)
 
+    async def get_pending_confirm(self, user_id: str, call_id: str, conversation_id: str | None=None) -> tuple[str, dict[str, Any]]:
+        """Read a matching pending confirmation without consuming it."""
+        async with self._tx() as cur:
+            if conversation_id:
+                await cur.execute('SELECT id, pending_confirm FROM conversations WHERE id=%s AND user_id=%s', (conversation_id, user_id))
+            else:
+                await cur.execute("SELECT id, pending_confirm FROM conversations WHERE user_id=%s AND JSON_UNQUOTE(JSON_EXTRACT(pending_confirm, '$.call_id'))=%s", (user_id, call_id))
+            row = await cur.fetchone()
+        if not row:
+            raise ConversationNotFound('会话或待确认操作不存在')
+        pending = row['pending_confirm']
+        if isinstance(pending, (str, bytes, bytearray)):
+            try:
+                pending = json.loads(pending)
+            except (ValueError, TypeError):
+                pending = None
+        if not isinstance(pending, dict) or pending.get('call_id') != call_id:
+            raise Conflict('确认请求已失效，请重新发起操作')
+        return (row['id'], pending)
+
     async def replace_tool_result(self, user_id: str, conversation_id: str, call_id: str, *, content: str, summary: str, status: str, duration_ms: int) -> None:
         """Update the placeholder row left by a confirmation pause."""
         async with self._tx() as cur:

@@ -135,6 +135,29 @@ describe('export helpers', () => {
     expect(html).not.toContain('<皇城>')
   })
 
+  it('adds print pagination rules that keep itinerary items and images intact', () => {
+    const html = buildItineraryExportHtml(itinerary())
+    const styles = html.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? ''
+    const print = styles.slice(styles.indexOf('@media print'))
+
+    expect(print).toMatch(/\.export-day ol\s*\{\s*display:\s*block;/)
+    expect(print).toMatch(
+      /\.export-day li\s*\{[^}]*margin:\s*0 0 14px;[^}]*break-inside:\s*avoid-page;[^}]*page-break-inside:\s*avoid;/,
+    )
+    expect(print).toMatch(/\.export-day h2\s*\{[^}]*break-after:\s*avoid-page;[^}]*page-break-after:\s*avoid;/)
+    expect(print).toMatch(/\.item-head\s*\{[^}]*break-after:\s*avoid-page;[^}]*page-break-after:\s*avoid;/)
+    expect(print).toMatch(
+      /figure,\s*img,\s*\.item-images,\s*\.item-image\s*\{[^}]*break-inside:\s*avoid-page;[^}]*page-break-inside:\s*avoid;/,
+    )
+    expect(print).toMatch(
+      /\.item-copy,\s*\.item-notes\s*\{[^}]*break-inside:\s*avoid-page;[^}]*page-break-inside:\s*avoid;/,
+    )
+    expect(print).toMatch(
+      /\.item-image figcaption\s*\{[^}]*break-before:\s*avoid-page;[^}]*page-break-before:\s*avoid;/,
+    )
+    expect(print).not.toMatch(/\.export-day\s*\{[^}]*break-inside/)
+  })
+
   it('returns only the document body when fullDocument is false', () => {
     const html = buildItineraryExportHtml(itinerary(), { fullDocument: false })
 

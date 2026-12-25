@@ -178,6 +178,16 @@ class MemoryStore:
                 return cid, copy.deepcopy(pending)
         raise NotFound("会话或待确认操作不存在")
 
+    async def get_pending_confirm(self, user_id, call_id, conversation_id=None):
+        candidates = [conversation_id] if conversation_id else list(self.conversations)
+        for cid in candidates:
+            if self.conversations.get(cid) != user_id:
+                continue
+            pending = self.pending_confirm.get(cid)
+            if pending and pending.get("call_id") == call_id:
+                return cid, copy.deepcopy(pending)
+        raise NotFound("会话或待确认操作不存在")
+
     async def replace_tool_result(self, user_id, conversation_id, call_id, *, content, summary,
                                   status, duration_ms):
         for row in reversed(self.rows):

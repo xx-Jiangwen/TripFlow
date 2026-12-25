@@ -255,8 +255,14 @@ const EXPORT_STYLES = `
   .export-footer { margin-top: 26px; padding-top: 12px; border-top: 1px solid #e5e7eb; color: #9ca3af; font-size: 10px; }
   @media print {
     .export-doc { max-width: none; padding: 0; }
-    .export-day { break-inside: avoid-page; }
-    .export-day li { break-inside: avoid-page; }
+    .export-day ol { display: block; }
+    .export-day li { margin: 0 0 14px; break-inside: avoid-page; page-break-inside: avoid; }
+    .export-day li:last-child { margin-bottom: 0; }
+    .export-day h2 { break-after: avoid-page; page-break-after: avoid; }
+    .item-head { break-after: avoid-page; page-break-after: avoid; }
+    .item-copy, .item-notes { break-inside: avoid-page; page-break-inside: avoid; }
+    figure, img, .item-images, .item-image { break-inside: avoid-page; page-break-inside: avoid; }
+    .item-image figcaption { break-before: avoid-page; page-break-before: avoid; }
   }
 `
 

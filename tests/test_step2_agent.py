@@ -345,6 +345,129 @@ async def test_confirm_approve_and_deny_save_through_trip_service(api_db):
 
 
 @pytest.mark.asyncio
+async def test_confirm_with_session_id_executes_and_preserves_pending_on_errors(api_db):
+    pool = api_db
+    registry = await PluginRegistry().load()
+    store = MySQLConversationStore(pool)
+    user = "confirm-session-user"
+    seed = await store.begin_turn(user, None, "准备行程")
+    other = await store.begin_turn(user, None, "另一个会话")
+    artifact = _itinerary_artifact("a_confirm_session")
+    await store.save_artifact(
+        user, seed.conversation_id, seed.turn_index, "seed", artifact,
+    )
+    scripts = [
+        [call("trip_workspace__save_itinerary", {"artifact_id": artifact.id},
+              "save-session-approve")],
+        [],
+        [],
+        [],
+        [],
+        ["已保存到旅行工作区。"],
+        [],
+        [call("trip_workspace__save_itinerary", {"artifact_id": artifact.id},
+              "save-session-deny")],
+        ["已取消，没有保存。"],
+    ]
+
+    def runner():
+        host = PluginHost(registry, auth_store=AuthStore(pool),
+                          workspace_saver=partial(save_itinerary_artifact, pool=pool))
+        return AgentRunner(ScriptedLLM(scripts.pop(0)), host, AgentConfig())
+
+    app.dependency_overrides[get_agent_runner] = runner
+    headers = {**HEADERS, "X-User-Id": user}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        first = await client.post("/api/agent/chat", headers=headers, json={
+            "session_id": seed.conversation_id, "message": "保存这份行程",
+        })
+        events = parse_sse(first.text)
+        confirm = dict(events)["confirm_required"]
+        call_id = confirm["call_id"]
+
+        async def pending():
+            detail = await client.get(
+                f"/api/agent/conversations/{seed.conversation_id}", headers=headers,
+            )
+            return detail.json().get("pending_confirm")
+
+        assert (await pending())["call_id"] == call_id
+
+        wrong = await client.post("/api/agent/chat", headers=headers, json={
+            "session_id": "not-the-confirm-conversation",
+            "confirm": {"call_id": call_id, "approve": True},
+        })
+        assert wrong.status_code == 404
+        assert (await pending())["call_id"] == call_id
+
+        mismatch = await client.post("/api/agent/chat", headers=headers, json={
+            "session_id": other.conversation_id,
+            "confirm": {"call_id": call_id, "approve": True},
+        })
+        assert mismatch.status_code == 409
+        assert (await pending())["call_id"] == call_id
+
+        from src.agent.turns import TURN_REGISTRY
+
+        blocker = TURN_REGISTRY.open(seed.conversation_id)
+        try:
+            busy = await client.post("/api/agent/chat", headers=headers, json={
+                "session_id": seed.conversation_id,
+                "confirm": {"call_id": call_id, "approve": True},
+            })
+            assert busy.status_code == 409
+            assert busy.json()["error"]["code"] == "turn_in_progress"
+            assert (await pending())["call_id"] == call_id
+
+            busy_without_session = await client.post(
+                "/api/agent/chat", headers=headers, json={
+                    "confirm": {"call_id": call_id, "approve": True},
+                },
+            )
+            assert busy_without_session.status_code == 409
+            assert busy_without_session.json()["error"]["code"] == "turn_in_progress"
+            assert (await pending())["call_id"] == call_id
+        finally:
+            TURN_REGISTRY.close(blocker)
+
+        approved = await client.post("/api/agent/chat", headers=headers, json={
+            "session_id": seed.conversation_id,
+            "confirm": {"call_id": call_id, "approve": True},
+        })
+        assert approved.status_code == 200
+        assert parse_sse(approved.text)[-1] == ("done", {"reason": "completed"})
+        assert await pending() is None
+
+        stale = await client.post("/api/agent/chat", headers=headers, json={
+            "session_id": seed.conversation_id,
+            "confirm": {"call_id": call_id, "approve": True},
+        })
+        assert stale.status_code == 409
+        assert await pending() is None
+
+        second = await client.post("/api/agent/chat", headers=headers, json={
+            "session_id": seed.conversation_id, "message": "再保存一次，但先问我",
+        })
+        deny_call = dict(parse_sse(second.text))["confirm_required"]
+        assert (await pending())["call_id"] == deny_call["call_id"]
+
+        denied = await client.post("/api/agent/chat", headers=headers, json={
+            "session_id": seed.conversation_id,
+            "confirm": {"call_id": deny_call["call_id"], "approve": False},
+        })
+        assert denied.status_code == 200
+        assert parse_sse(denied.text)[-1] == ("done", {"reason": "completed"})
+        assert await pending() is None
+
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT trip_id FROM trips WHERE user_id=%s", (user,))
+            trips = await cur.fetchall()
+        await conn.commit()
+    assert len(trips) == 1
+
+
+@pytest.mark.asyncio
 async def test_save_itinerary_inherits_source_trip_metadata(api_db):
     pool = api_db
     store = MySQLConversationStore(pool)
