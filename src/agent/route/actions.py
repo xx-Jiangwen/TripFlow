@@ -1191,6 +1191,25 @@ def _merge_route_retry_results(
             route["total_cny"] = None
     if not touched:
         return out
+    notes = out.get("notes")
+    notes = [str(note) for note in notes] if isinstance(notes, list) else []
+    rate_limited = [
+        result
+        for result in normalized_results.values()
+        if str(result.get("status") or "").lower() == "rate_limited"
+    ]
+    if rate_limited:
+        source = (
+            "天翼出行"
+            if any(result.get("source") == "tianyi-travel" for result in rate_limited)
+            else "交通查询来源"
+        )
+        notice = f"{source}请求过于频繁，已暂停查询，请稍后重试。"
+        if notice not in notes:
+            notes.append(notice)
+    else:
+        notes = [note for note in notes if "请求过于频繁，已暂停查询" not in note]
+    out["notes"] = notes
     indexed = [
         (position, route) for position, route in enumerate(routes)
         if isinstance(route, dict)

@@ -10,6 +10,7 @@ import {
   Map as MapIcon,
   MapPin,
   Printer,
+  Trash2,
 } from '@lucide/vue'
 import { ApiError } from '../../api/client'
 import {
@@ -67,6 +68,7 @@ const savedOnly = ref(false)
 const creatingTrip = ref(false)
 const editingTrip = ref(false)
 const confirmDeleteTrip = ref(false)
+const listDeleteTripId = ref<string | null>(null)
 const newTrip = reactive<TripForm>(blankTripForm())
 const tripEditor = reactive<TripForm>(blankTripForm())
 
@@ -220,6 +222,7 @@ async function loadTrips() {
 }
 
 async function openTrip(trip: Trip) {
+  listDeleteTripId.value = null
   loading.value = true
   error.value = ''
   try {
@@ -293,6 +296,27 @@ async function deleteTrip() {
     selected.value = null
     confirmDeleteTrip.value = false
     editingTrip.value = false
+    await refreshTrips()
+  })
+}
+
+function beginListDelete(trip: Trip) {
+  if (actionBusy.value) return
+  error.value = ''
+  listDeleteTripId.value = trip.trip_id
+}
+
+function cancelListDelete() {
+  if (actionBusy.value) return
+  listDeleteTripId.value = null
+}
+
+async function confirmListDelete(trip: Trip) {
+  if (actionBusy.value || listDeleteTripId.value !== trip.trip_id) return
+  await runAction('删除行程失败', async () => {
+    await tripsApi.remove(trip.trip_id, trip.version)
+    if (selected.value?.trip_id === trip.trip_id) selected.value = null
+    listDeleteTripId.value = null
     await refreshTrips()
   })
 }
@@ -726,11 +750,44 @@ onMounted(loadTrips)
       <section v-if="groupedTrips.saved.length" class="trip-section">
         <header class="section-heading"><h3>已保存</h3><span>{{ groupedTrips.saved.length }}</span></header>
         <div class="trip-grid">
-          <button v-for="trip in groupedTrips.saved" :key="trip.trip_id" type="button" class="trip-card" @click="openTrip(trip)">
-            <span class="trip-icon"><Luggage :size="16" /></span>
-            <span class="trip-copy"><strong>{{ trip.title }}</strong><small>{{ trip.destinations.join(' · ') || '未设目的地' }}</small><em><CalendarDays :size="12" />{{ dateRange(trip) }}</em></span>
-            <span class="version">{{ lifecycleLabel(trip.lifecycle_state) }} · v{{ trip.version }}</span>
-          </button>
+          <article
+            v-for="trip in groupedTrips.saved"
+            :key="trip.trip_id"
+            class="trip-card"
+            @click="openTrip(trip)"
+          >
+            <button type="button" class="trip-card-main" @click.stop="openTrip(trip)">
+              <span class="trip-icon"><Luggage :size="16" /></span>
+              <span class="trip-copy"><strong>{{ trip.title }}</strong><small>{{ trip.destinations.join(' · ') || '未设目的地' }}</small><em><CalendarDays :size="12" />{{ dateRange(trip) }}</em></span>
+              <span class="version">{{ lifecycleLabel(trip.lifecycle_state) }} · v{{ trip.version }}</span>
+            </button>
+            <div class="trip-card-actions" @click.stop>
+              <template v-if="listDeleteTripId !== trip.trip_id">
+                <button
+                  type="button"
+                  class="trip-delete"
+                  :aria-label="`删除行程 ${trip.title}`"
+                  :title="`删除行程 ${trip.title}`"
+                  :disabled="actionBusy"
+                  @click.stop="beginListDelete(trip)"
+                ><Trash2 :size="14" aria-hidden="true" /><span>删除</span></button>
+              </template>
+              <div v-else class="trip-delete-confirm" role="group" :aria-label="`确认删除行程 ${trip.title}`">
+                <button
+                  type="button"
+                  class="trip-delete-confirmed"
+                  :disabled="actionBusy"
+                  @click.stop="confirmListDelete(trip)"
+                >{{ actionBusy ? '正在删除…' : '确认删除' }}</button>
+                <button
+                  type="button"
+                  class="trip-delete-cancel"
+                  :disabled="actionBusy"
+                  @click.stop="cancelListDelete"
+                >取消</button>
+              </div>
+            </div>
+          </article>
         </div>
       </section>
       <section v-if="groupedTrips.drafts.length" class="trip-section draft-section">
@@ -740,11 +797,44 @@ onMounted(loadTrips)
         </header>
         <p>这些行程只存在于对话中，确认保存前仍标记为草稿。</p>
         <div class="trip-grid">
-          <button v-for="trip in groupedTrips.drafts" :key="trip.trip_id" type="button" class="trip-card draft-card" @click="openTrip(trip)">
-            <span class="trip-icon"><Luggage :size="16" /></span>
-            <span class="trip-copy"><strong>{{ trip.title }}</strong><small>{{ trip.destinations.join(' · ') || '未设目的地' }}</small><em><CalendarDays :size="12" />{{ dateRange(trip) }}</em></span>
-            <span class="version">{{ lifecycleLabel(trip.lifecycle_state) }} · v{{ trip.version }}</span>
-          </button>
+          <article
+            v-for="trip in groupedTrips.drafts"
+            :key="trip.trip_id"
+            class="trip-card draft-card"
+            @click="openTrip(trip)"
+          >
+            <button type="button" class="trip-card-main" @click.stop="openTrip(trip)">
+              <span class="trip-icon"><Luggage :size="16" /></span>
+              <span class="trip-copy"><strong>{{ trip.title }}</strong><small>{{ trip.destinations.join(' · ') || '未设目的地' }}</small><em><CalendarDays :size="12" />{{ dateRange(trip) }}</em></span>
+              <span class="version">{{ lifecycleLabel(trip.lifecycle_state) }} · v{{ trip.version }}</span>
+            </button>
+            <div class="trip-card-actions" @click.stop>
+              <template v-if="listDeleteTripId !== trip.trip_id">
+                <button
+                  type="button"
+                  class="trip-delete"
+                  :aria-label="`删除行程 ${trip.title}`"
+                  :title="`删除行程 ${trip.title}`"
+                  :disabled="actionBusy"
+                  @click.stop="beginListDelete(trip)"
+                ><Trash2 :size="14" aria-hidden="true" /><span>删除</span></button>
+              </template>
+              <div v-else class="trip-delete-confirm" role="group" :aria-label="`确认删除行程 ${trip.title}`">
+                <button
+                  type="button"
+                  class="trip-delete-confirmed"
+                  :disabled="actionBusy"
+                  @click.stop="confirmListDelete(trip)"
+                >{{ actionBusy ? '正在删除…' : '确认删除' }}</button>
+                <button
+                  type="button"
+                  class="trip-delete-cancel"
+                  :disabled="actionBusy"
+                  @click.stop="cancelListDelete"
+                >取消</button>
+              </div>
+            </div>
+          </article>
         </div>
       </section>
       <div v-if="savedOnly && !groupedTrips.saved.length" class="empty-state filtered-empty">
@@ -939,8 +1029,17 @@ h2 { margin: 7px 0 5px; font-size: 22px; font-weight: 500; }
 .draft-section > p { margin: -3px 0 2px; color: var(--app-text-tertiary); font-size: 10px; }
 .draft-badge { padding: 3px 7px; border: 1px solid color-mix(in srgb, var(--app-brand-deep) 25%, var(--app-border)); border-radius: 999px; background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 9px; font-weight: 500; }
 .trip-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.trip-card { display: flex; min-height: 108px; align-items: flex-start; gap: 11px; padding: 13px; border: 1px solid var(--app-border); border-radius: var(--app-radius-xl); background: var(--app-bg-card); text-align: left; }
+.trip-card { display: grid; min-height: 108px; grid-template-columns: minmax(0, 1fr) auto; align-items: stretch; overflow: hidden; border: 1px solid var(--app-border); border-radius: var(--app-radius-xl); background: var(--app-bg-card); text-align: left; cursor: pointer; }
 .trip-card:hover { border-color: var(--app-border-solid); background: var(--app-bg-hover); }
+.trip-card-main { display: flex; min-width: 0; align-items: flex-start; gap: 11px; padding: 13px; background: transparent; text-align: left; }
+.trip-card-actions { display: flex; align-items: center; padding: 8px 9px; border-left: 1px solid var(--app-border-subtle); }
+.trip-delete { display: inline-flex; min-height: 29px; align-items: center; gap: 4px; padding: 0 8px; border: 1px solid transparent; border-radius: var(--app-radius-lg); background: transparent; color: var(--app-text-tertiary); font-size: 10px; }
+.trip-delete:hover:not(:disabled) { border-color: color-mix(in srgb, var(--app-error) 25%, var(--app-border)); background: var(--app-bg-card); color: var(--app-error); }
+.trip-delete-confirm { display: flex; align-items: center; gap: 4px; }
+.trip-delete-confirm button { min-height: 29px; padding: 0 8px; border-radius: var(--app-radius-lg); font-size: 10px; white-space: nowrap; }
+.trip-delete-confirmed { border: 1px solid var(--app-error); background: var(--app-error); color: #fff; }
+.trip-delete-cancel { border: 1px solid var(--app-border); background: var(--app-bg-card); color: var(--app-text-secondary); }
+.trip-delete:disabled, .trip-delete-confirm button:disabled { opacity: .5; cursor: not-allowed; }
 .draft-card { border-style: dashed; }
 .trip-icon { display: grid; width: 30px; height: 30px; flex: none; place-items: center; border-radius: var(--app-radius-lg); background: var(--app-brand-soft); color: var(--app-brand-deep); }
 .trip-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 4px; }

@@ -80,4 +80,25 @@ describe('tool node without progress bar', () => {
     expect(denied.textContent).toContain('已拒绝')
     expect(denied.querySelector('.tool-node')?.classList.contains('need-input')).toBe(false)
   })
+
+  it('describes artifact_get as reading an already shown card', async () => {
+    const root = mount(ToolNode, {
+      step: {
+        ...step('OK'),
+        callId: 'read-card',
+        tool: 'artifact_get',
+        displayName: '读取卡片',
+        summary: '景点搜索：19 个地点',
+      },
+      childrenByParent: {},
+      locked: {},
+    })
+
+    root.querySelector<HTMLButtonElement>('.tool-line')!.click()
+    await Promise.resolve()
+    expect(root.querySelector('.tool-detail')?.textContent)
+      .toContain('读取卡片：景点搜索（19 个地点）')
+    expect(root.textContent).not.toContain('artifact_get')
+    expect(root.querySelector('.tool-node')).toBeTruthy()
+  })
 })

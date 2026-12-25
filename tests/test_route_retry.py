@@ -20,6 +20,7 @@ from src.agent.store import MySQLConversationStore
 from src.agent.store import ResolverContext
 from src.agent.events import normalize_need_input
 from src.api import app
+from src.plugin_host.outcome import ToolStatus, failure
 from tests.agent_fakes import ScriptedLLM, parse_sse
 from tests.agent_fakes import MemoryStore
 from tests.test_route_party_choice import (
@@ -100,6 +101,40 @@ class _ResolverStore(MemoryStore):
 
     async def record_turn_intent(self, *args, **kwargs):
         return None
+
+
+class _RateLimitedOnceHost(RouteResumeHost):
+    def __init__(self):
+        super().__init__()
+        self.limited = True
+
+    async def call(
+        self,
+        name: str,
+        args: dict,
+        *,
+        mount: str,
+        refresh: bool = False,
+        **kwargs,
+    ):
+        if self.limited and name == "flight_hotel_mock__search_flights":
+            self.limited = False
+            self.calls.append({
+                "name": name,
+                "args": copy.deepcopy(args),
+                "mount": mount,
+                "refresh": bool(refresh),
+            })
+            outcome = failure(
+                ToolStatus.ERROR,
+                "请求过于频繁，请稍后重试",
+                code="rate_limited",
+            )
+            outcome.extra["retry_after_s"] = 0
+            return outcome
+        return await super().call(
+            name, args, mount=mount, refresh=refresh, **kwargs,
+        )
 
 
 @pytest.mark.parametrize(
@@ -300,6 +335,56 @@ async def test_route_retry_refreshes_only_missing_leg_and_bypasses_cache():
         "mount": "transport",
         "refresh": True,
     }]
+
+
+@pytest.mark.asyncio
+async def test_route_retry_surfaces_rate_limit_then_recovers_with_refresh(route_retry_harness):
+    host = _RateLimitedOnceHost()
+    async with route_retry_harness as h:
+        app.dependency_overrides[get_agent_runner] = lambda: AgentRunner(
+            ScriptedLLM([]), host, AgentConfig(),
+        )
+        seed_conversation(h.store)
+        h.store.artifacts[0]["data"] = _route_retry_fixture()
+        first = await h.post({
+            "session_id": "s-route",
+            "route_retry": {"artifact_id": "card-route"},
+        })
+        assert first.status_code == 200, first.text
+        first_events = parse_sse(first.text)
+        limited_artifact = next(
+            data for event, data in first_events if event == "artifact"
+        )
+        limited_leg = limited_artifact["data"]["routes"][0]["legs"][0]
+        assert limited_leg["status"] == "rate_limited"
+        assert "请求过于频繁" in limited_leg["message"]
+        assert any(
+            "请求过于频繁" in note for note in limited_artifact["data"]["notes"]
+        )
+        assert "上游当前请求过于频繁" in next(
+            data["delta"] for event, data in first_events
+            if event == "text_delta"
+        )
+        assert host.calls[-1]["refresh"] is True
+
+        recovered = await h.post({
+            "session_id": "s-route",
+            "route_retry": {"artifact_id": "card-route"},
+        })
+        assert recovered.status_code == 200, recovered.text
+        recovered_events = parse_sse(recovered.text)
+        recovered_artifact = next(
+            data for event, data in recovered_events if event == "artifact"
+        )
+        recovered_leg = recovered_artifact["data"]["routes"][0]["legs"][0]
+        assert recovered_leg["status"] == "ok"
+        assert recovered_leg["price_cny"] > 0
+        assert recovered_artifact["data"]["routes"][0]["complete"] is True
+        assert not any(
+            "请求过于频繁" in note for note in recovered_artifact["data"]["notes"]
+        )
+        assert len(host.calls) == 2
+        assert all(call["refresh"] is True for call in host.calls)
 
 
 @pytest.mark.asyncio

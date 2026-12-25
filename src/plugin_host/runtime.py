@@ -1116,7 +1116,7 @@ class PluginHost:
                 if user_id:
                     self.quota_store.remember(user_id, entry.plugin, outcome)
                 return outcome
-            if not is_auth_error(detail) and is_rate_limit_error(detail):
+            if is_rate_limit_error(detail):
                 return rate_limit_failure(duration_ms=ms())
             status = ToolStatus.NEEDS_AUTH if is_auth_error(detail) else ToolStatus.ERROR
             return failure(

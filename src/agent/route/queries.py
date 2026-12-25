@@ -62,7 +62,14 @@ ROUTE_RATE_LIMIT_MAX_PAUSE_S = 30.0
 
 ROUTE_RATE_LIMIT_RETRIES = 2
 
-ROUTE_RATE_LIMIT_MESSAGE = "请求太频繁，已暂停查询，请稍后重试"
+ROUTE_RATE_LIMIT_MESSAGE = "请求过于频繁，已暂停查询，请稍后重试"
+
+
+def route_rate_limit_message(source: str) -> str:
+    display = {
+        "tianyi-travel": "天翼出行",
+    }.get(source, "")
+    return f"{display}{ROUTE_RATE_LIMIT_MESSAGE}"
 
 @dataclass(frozen=True)
 class _RouteQuerySpec:
@@ -81,8 +88,13 @@ class _RoutePluginBlock:
     message: str
 
 class _RouteRateLimited(Exception):
-    def __init__(self, retry_after_s: float | None = None):
+    def __init__(
+        self,
+        retry_after_s: float | None = None,
+        message: str | None = None,
+    ):
         self.retry_after_s = retry_after_s
+        self.message = message or ROUTE_RATE_LIMIT_MESSAGE
         super().__init__("route plugin rate limited")
 
 @dataclass
@@ -508,7 +520,10 @@ class RouteQueriesMixin:
             retry_after = outcome.extra.get("retry_after_s")
             if isinstance(retry_after, bool) or not isinstance(retry_after, (int, float)):
                 retry_after = None
-            raise _RouteRateLimited(retry_after)
+            raise _RouteRateLimited(
+                retry_after,
+                route_rate_limit_message(spec.source),
+            )
         block: _RoutePluginBlock | None = None
         if (
             outcome.status is ToolStatus.NEEDS_AUTH
@@ -697,16 +712,24 @@ class RouteQueriesMixin:
                 mount="transport",
                 refresh=True,
             )
+            blocked = plugin_blocks.get(source)
+            if blocked is not None:
+                results[key] = self._blocked_route_result(spec, blocked)
+                continue
             try:
                 result = await self._perform_route_query(
                     spec, context, plugin_blocks,
                 )
-            except _RouteRateLimited:
+            except _RouteRateLimited as limited:
+                plugin_blocks[source] = _RoutePluginBlock(
+                    status="rate_limited",
+                    message=limited.message,
+                )
                 result = RouteQueryResult(
-                    status="error",
+                    status="rate_limited",
                     source=source,
                     demo=spec.demo,
-                    message=ROUTE_RATE_LIMIT_MESSAGE,
+                    message=limited.message,
                 )
             except asyncio.CancelledError:
                 raise
@@ -736,7 +759,13 @@ class RouteQueriesMixin:
                 "notes": [],
             }
         return RouteQueryResult(
-            status="auth" if block.status == "auth" else "error",
+            status=(
+                "auth"
+                if block.status == "auth"
+                else "rate_limited"
+                if block.status == "rate_limited"
+                else "error"
+            ),
             source=spec.source,
             demo=spec.demo,
             message=block.message,
@@ -745,6 +774,7 @@ class RouteQueriesMixin:
     @staticmethod
     def _rate_limited_route_result(
         spec: _RouteQuerySpec,
+        message: str | None = None,
     ) -> Any:
         if spec.kind == "guide":
             return {
@@ -754,10 +784,10 @@ class RouteQueriesMixin:
                 "notes": [],
             }
         return RouteQueryResult(
-            status="error",
+            status="rate_limited",
             source=spec.source,
             demo=spec.demo,
-            message=ROUTE_RATE_LIMIT_MESSAGE,
+            message=message or route_rate_limit_message(spec.source),
         )
 
 

@@ -232,6 +232,9 @@ const tripDuration = computed(() => {
 const extraNotes = computed(() =>
   payload.value.notes.filter((note) => note !== REFERENCE_NOTE && !note.startsWith('价格为参考价，实时变动')),
 )
+const rateLimitNotes = computed(() => (
+  extraNotes.value.filter((note) => note.includes('频繁') || note.includes('限流'))
+))
 
 const generatedTime = computed(() => formatTimestamp(payload.value.generatedAt))
 
@@ -335,6 +338,7 @@ function statusLabel(status: string): string {
   return {
     empty: '没查到',
     error: '查询失败',
+    rate_limited: '请求限流',
     timeout: '超时',
     auth: '授权失败',
     skipped: '无需查询',
@@ -432,6 +436,9 @@ function toggleRoute(index: number) {
         <small v-else-if="anyPending">价格计算中</small>
       </div>
     </section>
+    <p v-for="note in rateLimitNotes" :key="note" class="route-rate-alert" role="status">
+      {{ note }}
+    </p>
 
     <section class="route-section" aria-label="路线方案">
       <header class="section-heading">
@@ -689,8 +696,8 @@ function toggleRoute(index: number) {
 .route-list { display: grid; gap: 7px; }
 .route-item { overflow: hidden; border: 1px solid var(--app-border); border-radius: var(--app-radius-xl); background: var(--app-bg-card); }
 .route-item.incomplete { border-color: color-mix(in srgb, var(--app-warning) 28%, var(--app-border)); }
-.route-item.selected { border-color: color-mix(in srgb, var(--app-brand) 62%, var(--app-border)); box-shadow: inset 3px 0 0 var(--app-brand); background: color-mix(in srgb, var(--app-brand-soft) 24%, var(--app-bg-card)); }
-.route-item.selecting { background: linear-gradient(90deg, color-mix(in srgb, var(--app-brand-soft) 58%, var(--app-bg-card)), var(--app-bg-card) 72%); }
+.route-item.selected { border-color: color-mix(in srgb, var(--app-brand) 62%, var(--app-border)); background: var(--app-bg-card); }
+.route-item.selecting { border-color: var(--app-border); background: var(--app-bg-card); }
 .route-toggle {
   display: grid;
   width: 100%;
@@ -767,7 +774,7 @@ function toggleRoute(index: number) {
 .status-badge { padding: 1px 6px; border-radius: var(--app-radius-pill); font-size: 9px; font-weight: 700; white-space: nowrap; }
 .status-empty, .status-skipped, .status-unknown { background: var(--app-bg-hover); color: var(--app-text-secondary); }
 .status-pending { background: var(--app-brand-soft); color: var(--app-brand-deep); }
-.status-error, .status-timeout, .status-auth, .status-unavailable { background: color-mix(in srgb, var(--app-warning) 13%, var(--app-bg-card)); color: var(--app-warning); }
+.status-error, .status-rate_limited, .status-timeout, .status-auth, .status-unavailable { background: color-mix(in srgb, var(--app-warning) 13%, var(--app-bg-card)); color: var(--app-warning); }
 .status-auth { background: color-mix(in srgb, var(--app-error) 10%, var(--app-bg-card)); color: var(--app-error); }
 .leg-carrier { margin-top: 3px; color: var(--app-text-secondary); font-size: 10.5px; }
 .leg-schedule { display: flex; gap: 4px 8px; margin-top: 4px; flex-wrap: wrap; color: var(--app-text-tertiary); font-size: 10px; }
@@ -781,6 +788,7 @@ function toggleRoute(index: number) {
 .reference-footer { margin-top: 14px; padding: 9px 10px; border-radius: var(--app-radius-lg); background: var(--app-bg-hover); color: var(--app-text-tertiary); font-size: 9.5px; line-height: 1.5; }
 .reference-footer p { margin: 0; }
 .reference-footer p + p { margin-top: 2px; }
+.route-rate-alert { margin: 0 0 10px; padding: 7px 9px; border: 1px solid color-mix(in srgb, var(--app-warning) 30%, var(--app-border)); border-radius: var(--app-radius-lg); background: color-mix(in srgb, var(--app-warning) 9%, var(--app-bg-card)); color: var(--app-text-secondary); font-size: 10.5px; line-height: 1.5; }
 .fetched-at { display: flex; gap: 6px; margin-top: 4px; color: var(--app-text-secondary); }
 .fetched-at time { font-variant-numeric: tabular-nums; }
 @media (max-width: 520px) {

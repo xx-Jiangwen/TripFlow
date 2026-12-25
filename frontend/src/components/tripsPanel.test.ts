@@ -54,6 +54,119 @@ afterEach(() => {
 })
 
 describe('trips CRUD', () => {
+  it('deletes a trip from the list only after inline confirmation and refreshes without opening it', async () => {
+    const now = '2026-12-17T08:00:00'
+    const trips = [
+      {
+        trip_id: 'saved-1', title: '成都行程', destinations: ['成都'],
+        start_date: '2026-12-20', end_date: '2026-12-22', notes: null,
+        origin: 'saved', status: 'active', lifecycle_state: 'planning',
+        version: 3, created_at: now, updated_at: now,
+      },
+      {
+        trip_id: 'draft-1', title: '重庆草稿', destinations: ['重庆'],
+        start_date: '2026-12-23', end_date: '2026-12-24', notes: null,
+        origin: 'topic', status: 'draft', lifecycle_state: 'planning',
+        version: 1, created_at: now, updated_at: now,
+      },
+    ]
+    let listCalls = 0
+    let deleteCalls = 0
+    let releaseDelete: (() => void) | null = null
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://test')
+      const method = (init?.method || 'GET').toUpperCase()
+      if (method === 'GET' && url.pathname === '/api/trips') {
+        listCalls += 1
+        return reply(trips)
+      }
+      if (method === 'DELETE' && url.pathname === '/api/trips/saved-1') {
+        deleteCalls += 1
+        expect(url.searchParams.get('expected_version')).toBe('3')
+        await new Promise<void>((resolve) => { releaseDelete = resolve })
+        trips.splice(0, 1)
+        return reply(undefined, 204)
+      }
+      throw new Error(`unexpected ${method} ${url.pathname}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const root = mount(TripsPanel, {})
+    await flush()
+    const deleteButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('.trip-delete'))
+    expect(deleteButtons).toHaveLength(2)
+    expect(deleteButtons[0].getAttribute('aria-label')).toBe('删除行程 成都行程')
+    expect(deleteButtons[1].getAttribute('aria-label')).toBe('删除行程 重庆草稿')
+
+    deleteButtons[0].click()
+    await flush()
+    expect(root.querySelector('.trip-delete-confirmed')).toBeTruthy()
+    expect(deleteCalls).toBe(0)
+    expect(fetchMock.mock.calls.some(
+      ([url]) => String(url) === '/api/trips/saved-1',
+    )).toBe(false)
+    button(root, '取消')!.click()
+    await flush()
+    expect(root.querySelector('.trip-delete-confirmed')).toBeNull()
+
+    button(root, '删除')!.click()
+    await flush()
+    const confirm = root.querySelector<HTMLButtonElement>('.trip-delete-confirmed')!
+    confirm.click()
+    await Promise.resolve()
+    expect(deleteCalls).toBe(1)
+    expect(confirm.disabled).toBe(true)
+    confirm.click()
+    expect(deleteCalls).toBe(1)
+    releaseDelete!()
+    await flush()
+
+    expect(listCalls).toBe(2)
+    expect(root.textContent).not.toContain('成都行程')
+    expect(root.textContent).toContain('重庆草稿')
+    expect(root.querySelectorAll('.trip-delete')).toHaveLength(1)
+  })
+
+  it('shows a version conflict on list deletion and keeps the row for retry', async () => {
+    const now = '2026-12-17T08:00:00'
+    const trip = {
+      trip_id: 'conflict-1', title: '版本冲突行程', destinations: ['北京'],
+      start_date: '2026-12-20', end_date: '2026-12-22', notes: null,
+      origin: 'saved', status: 'active', lifecycle_state: 'planning',
+      version: 2, created_at: now, updated_at: now,
+    }
+    let listCalls = 0
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://test')
+      const method = (init?.method || 'GET').toUpperCase()
+      if (method === 'GET' && url.pathname === '/api/trips') {
+        listCalls += 1
+        return reply([trip])
+      }
+      if (method === 'DELETE' && url.pathname === '/api/trips/conflict-1') {
+        expect(url.searchParams.get('expected_version')).toBe('2')
+        return reply({
+          error: { code: 'trip_version_conflict', message: '数据版本冲突' },
+        }, 409)
+      }
+      throw new Error(`unexpected ${method} ${url.pathname}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const root = mount(TripsPanel, {})
+    await flush()
+    root.querySelector<HTMLButtonElement>('.trip-delete')!.click()
+    await flush()
+    root.querySelector<HTMLButtonElement>('.trip-delete-confirmed')!.click()
+    await flush()
+
+    expect(root.querySelector('.page-error')?.textContent).toContain('版本冲突')
+    expect(root.querySelector('.page-error')?.textContent).toContain('请刷新后重试')
+    expect(root.textContent).toContain('版本冲突行程')
+    expect(root.querySelector<HTMLButtonElement>('.trip-delete-confirmed')?.disabled).toBe(false)
+    expect(listCalls).toBe(1)
+  })
+
   it('creates, renames and confirms deletion of a trip, refreshing detail after changes', async () => {
     const now = '2026-12-17T08:00:00'
     const trips = [{

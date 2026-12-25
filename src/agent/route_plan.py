@@ -19,8 +19,8 @@ from .route_parsing import invalid_date_token_feedback, parse_date_value, parse_
 from .travel_state import parse_day_number, parse_day_range_from_text
 
 RouteLookupStatus = Literal[
-    "ok", "empty", "error", "timeout", "auth", "skipped", "unavailable",
-    "pending",
+    "ok", "empty", "error", "rate_limited", "timeout", "auth", "skipped",
+    "unavailable", "pending",
 ]
 _NUMBER_TEXT = r"(?:\d+|[一二两三四五六七八九十]+)"
 _USER_PRICE = re.compile(
@@ -1358,8 +1358,8 @@ def _status(result: Any) -> str:
     status = _value(result, "status", "ok")
     status = str(getattr(status, "value", status) or "error").lower()
     if status in {
-        "ok", "empty", "error", "timeout", "auth", "skipped",
-        "unavailable", "pending",
+        "ok", "empty", "error", "rate_limited", "timeout", "auth",
+        "skipped", "unavailable", "pending",
     }:
         return status
     return "error"
@@ -1372,6 +1372,7 @@ def _message(result: Any, status: str) -> str:
     return {
         "empty": "未查到结果",
         "error": "查询失败",
+        "rate_limited": "请求过于频繁，已暂停查询，请稍后重试",
         "timeout": "查询超时",
         "auth": "需要先连接授权",
         "unavailable": "查询来源不可用",

@@ -2430,6 +2430,14 @@ class TurnRuntime:
                     f"已重试 {total} 个缺失航段，其中 {success} 个查到结果，"
                     "路线参考价已更新。"
                 )
+            elif any(
+                str(getattr(result, "status", "")).lower() == "rate_limited"
+                for result in results.values()
+            ):
+                message = (
+                    f"已重试 {total} 个缺失航段，上游当前请求过于频繁，"
+                    "请稍后再次重试；价格保持如实留空。"
+                )
             else:
                 message = (
                     f"已重试 {total} 个缺失航段，仍没有查到可用结果；"

@@ -4,6 +4,7 @@ import { createApp, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import ArtifactCard from './cards/ArtifactCard.vue'
 import RouteCompareCard from './cards/RouteCompareCard.vue'
+import routeCompareCardSource from './cards/RouteCompareCard.vue?raw'
 import type { Artifact } from '../types/chat'
 
 const mounted: Array<ReturnType<typeof createApp>> = []
@@ -312,6 +313,50 @@ describe('route compare card', () => {
     expect(root.querySelector('.incomplete-note')?.textContent).toBe('不完整')
     expect(root.querySelector('.choose-route')?.textContent?.trim()).toBe('用这个方案做行程')
     expect(text).toContain('未查到航班')
+  })
+
+  it('shows rate limiting as an explicit failed query and keeps empty results distinct', () => {
+    const data = completeData()
+    const route = data.routes[0]
+    route.complete = false
+    route.total_cny = null
+    route.flight_cny = null
+    route.partial_cny = 5000
+    route.missing = [route.legs[0].key]
+    Object.assign(route.legs[0], {
+      mode: 'missing',
+      status: 'rate_limited',
+      price_cny: null,
+      carrier: '',
+      dep_time: '',
+      arr_time: '',
+      dep_place: '',
+      arr_place: '',
+      duration_min: null,
+      url: '',
+      message: '天翼出行请求过于频繁，已暂停查询，请稍后重试',
+    })
+    data.notes = ['天翼出行请求过于频繁，已暂停查询，请稍后重试。']
+
+    const root = mountArtifact(data)
+    const text = root.textContent || ''
+    expect(root.querySelector('.route-rate-alert')?.textContent)
+      .toContain('请求过于频繁，已暂停查询')
+    expect(root.querySelector('.status-rate_limited')?.textContent?.trim()).toBe('请求限流')
+    expect(root.querySelector('.leg-message')?.textContent)
+      .toContain('天翼出行请求过于频繁')
+    expect(text).not.toContain('没查到')
+    expect(text).not.toContain('未查到航班')
+
+    Object.assign(route.legs[0], {
+      status: 'empty',
+      message: '未查到航班',
+    })
+    data.notes = []
+    const emptyRoot = mountArtifact(data)
+    expect(emptyRoot.textContent).toContain('没查到')
+    expect(emptyRoot.textContent).toContain('未查到航班')
+    expect(emptyRoot.querySelector('.route-rate-alert')).toBeNull()
   })
 
   it('marks user-provided prices and train fallbacks without presenting them as live flight quotes', () => {
@@ -702,5 +747,14 @@ describe('route compare card', () => {
     expect(root.querySelector('.choose-route')?.getAttribute('aria-label')).toBe(
       '用这个方案做行程：出发地待确认，游玩顺序：成都 → 重庆',
     )
+  })
+
+  it('keeps selected and selecting route cards on the normal white surface', () => {
+    const selected = routeCompareCardSource.match(/\.route-item\.selected\s*\{([^}]*)\}/)?.[1] || ''
+    const selecting = routeCompareCardSource.match(/\.route-item\.selecting\s*\{([^}]*)\}/)?.[1] || ''
+    expect(selected).toContain('background: var(--app-bg-card)')
+    expect(selected).not.toContain('inset')
+    expect(selecting).toContain('background: var(--app-bg-card)')
+    expect(selecting).not.toContain('gradient')
   })
 })

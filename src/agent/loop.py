@@ -82,6 +82,12 @@ logger = logging.getLogger("tripflow")
 
 AGENTS_CONFIG = Path(__file__).resolve().parent.parent.parent / "config" / "agents.yaml"
 _SENTINEL = object()
+_INTERNAL_TOOL_NAMES = frozenset({
+    "artifact_get",
+    "history_search",
+    "memory_propose",
+    "load_skill",
+})
 
 
 
@@ -602,8 +608,8 @@ def _skills_section(
             f"\n- {skill.name}（{skill.plugin_display_name}）：{description}"
         )
     prompt += (
-        "\n\n需要完整说明时调用 `load_skill(name)`；说明里引用的模板、脚本、"
-        "参考文档用 `load_skill(name, resource)` 读取。"
+        "\n\n需要完整说明时，只对上面列出的技能名调用 `load_skill(name)`；"
+        "说明里引用的模板、脚本、参考文档用 `load_skill(name, resource)` 读取。"
     )
     for skill in entries:
         if skill.name not in preload_names:
@@ -2707,8 +2713,20 @@ class AgentRunner:
                             yield ev.ARTIFACT, {
                                 **outcome.artifact.to_event(), "call_id": c["id"],
                             }
+                    entry = (
+                        self.host.entry(c["name"])
+                        if hasattr(self.host, "entry")
+                        else None
+                    )
+                    external_source_tool = (
+                        entry is not None
+                        and "__" in c["name"]
+                        and c["name"] not in _INTERNAL_TOOL_NAMES
+                        and not c["name"].startswith("delegate_")
+                    )
                     if (
-                        outcome.status in (ToolStatus.TIMEOUT, ToolStatus.ERROR)
+                        external_source_tool
+                        and outcome.status in (ToolStatus.TIMEOUT, ToolStatus.ERROR)
                         and outcome.error_code != "bad_arguments"
                         and not (
                             c["name"] == "artifact_get"
@@ -2718,10 +2736,8 @@ class AgentRunner:
                         failures.append((
                             self._display(c["name"]), outcome.status, outcome.error_code,
                         ))
-                    if outcome.status is ToolStatus.NEEDS_AUTH:
-                        entry = self.host.entry(c["name"]) if hasattr(self.host, "entry") else None
-                        if entry is not None:
-                            needs_auth.setdefault(entry.plugin, entry.display_name)
+                    if outcome.status is ToolStatus.NEEDS_AUTH and entry is not None:
+                        needs_auth.setdefault(entry.plugin, entry.display_name)
             finally:
                 for task in tasks:
                     if not task.done():

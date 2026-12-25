@@ -645,7 +645,9 @@ async def test_raw_tool_error_with_rate_limit_features_is_rate_limited():
     async def rate_limited_tool(_server, _tool, _args):
         return SimpleNamespace(
             is_error=True,
-            content=[SimpleNamespace(text="该密钥请求过于频繁，请稍后再试")],
+            content=[SimpleNamespace(
+                text="HTTP 401：该密钥请求过于频繁，请稍后再试",
+            )],
         )
 
     registry = await PluginRegistry().load()

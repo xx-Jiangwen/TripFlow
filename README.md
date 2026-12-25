@@ -190,7 +190,7 @@ TRIPFLOW_XHS_DIR="$PWD/data/xhs_travel_dataset" \
 
 2026-12-25 在 MySQL / Redis / ES 可用、挂载完整攻略快照的隔离环境中，使用非敏感
 占位 `ARK_API_KEY=test-key`、`DASHSCOPE_API_KEY=test-key` 运行，当前基线为后端
-**1636 passed / 4 skipped / 0 failed**；前端 **44 个测试文件、270 passed**，
+**1653 passed / 4 skipped / 0 failed**；前端 **45 个测试文件、280 passed**，
 `npm run build` 通过。4 个跳过分别是：Kimi 模型不匹配、未配置
 `ANTHROPIC_API_KEY`、天翼出行 live 测试，以及默认跳过的 LLM live 测试；后两者
 分别需要 `TIANYI_TRAVEL_LIVE=1`、`TRIPFLOW_LLM_LIVE=1` 和各自有效 Key 显式开启。
@@ -203,7 +203,7 @@ TRIPFLOW_XHS_DIR="$PWD/data/xhs_travel_dataset" \
 真实 token 基准（会消耗模型额度，禁止放进 CI）：`.venv/bin/python scripts/bench_turns.py --base-url http://127.0.0.1:8010 --cleanup`
 离线提示词预算对照（不调用模型）：`.venv/bin/python scripts/prompt_budget_report.py`
 
-2026-12-24 在挂载完整攻略快照的环境中，`run_step3b_evals` 所有 gate 通过：
+2026-12-25 在挂载完整攻略快照的环境中，`run_step3b_evals` 所有 gate 通过：
 路由 15/15、话题归属 100%、出发地与目的地 15/15、歧义处理 6/6、已确认字段被误改
 0 次、记忆范围错误率 0.0%、带记忆内容的插件调用 0 次。
 

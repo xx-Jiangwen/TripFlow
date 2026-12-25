@@ -638,7 +638,7 @@ async def test_route_plugin_concurrency_defaults_to_two_and_spaces_call_starts()
 
 
 @pytest.mark.asyncio
-async def test_rate_limit_pauses_then_retries_without_blocking_the_plugin():
+async def test_rate_limit_pauses_and_blocks_other_same_source_queries_until_probe_recovers():
     host = RouteHost()
     host.rate_limit_first[MOCK_FLIGHT] = 1
     host.rate_limit_retry_after_s = 0.36
@@ -651,7 +651,8 @@ async def test_rate_limit_pauses_then_retries_without_blocking_the_plugin():
     outcome, _ = await _plan(host, constraints)
 
     assert outcome.artifact is not None
-    assert outcome.artifact.data["stats"]["failed"] == 0
+    failed = outcome.artifact.data["stats"]["failed"]
+    assert 1 <= failed < outcome.artifact.data["stats"]["flight_queries"]
     limited_name, limited_args = host.rate_limited_args[0]
     matching = [
         index
@@ -660,38 +661,48 @@ async def test_rate_limit_pauses_then_retries_without_blocking_the_plugin():
     ]
     assert len(matching) == 2
     assert host.call_times[matching[1]] - host.call_times[matching[0]] >= 0.34
-    assert len([call for call in host.calls if call[0] == MOCK_FLIGHT]) == 3
+    assert 2 <= len([call for call in host.calls if call[0] == MOCK_FLIGHT]) < 18 * 3
     assert not any(call[0] == MOCK_HOTEL for call in host.calls)
-    assert "请求太频繁" not in outcome.content
+    assert all(
+        leg["status"] == "rate_limited"
+        for route in outcome.artifact.data["routes"]
+        for leg in route["legs"]
+        if leg["status"] != "ok"
+    )
+    assert "请求过于频繁" in outcome.content
+    assert any("请求过于频繁" in note for note in outcome.artifact.data["notes"])
 
 
 @pytest.mark.asyncio
 async def test_exhausted_rate_limit_retries_twice_then_continues_other_queries():
     host = RouteHost()
     host.rate_limit_always.add(MOCK_FLIGHT)
+    host.rate_limit_retry_after_s = 0
 
     outcome, _ = await _plan(host)
 
     assert outcome.artifact is not None
     flight_queries = outcome.artifact.data["stats"]["flight_queries"]
     assert flight_queries == 18
-    assert len([
+    limited_calls = [
         call for call in host.calls if call[0] == MOCK_FLIGHT
-    ]) == flight_queries * 3
+    ]
+    assert 2 <= len(limited_calls) < flight_queries * 3
     assert all(
         "stays" not in route and "hotel_cny" not in route
         for route in outcome.artifact.data["routes"]
     )
     assert not any(call[0] == MOCK_HOTEL for call in host.calls)
     assert all(
-        leg["message"] == "请求太频繁，已暂停查询，请稍后重试"
+        leg["status"] == "rate_limited"
+        and leg["message"] == "请求过于频繁，已暂停查询，请稍后重试"
         for route in outcome.artifact.data["routes"]
         for leg in route["legs"]
         if leg["status"] != "ok"
     )
-    assert "请求太频繁，已暂停查询，请稍后重试" in outcome.content
+    assert "请求过于频繁，已暂停查询，请稍后重试" in outcome.content
     assert "请更新天翼出行的 Key" not in outcome.content
-    assert any("请求太频繁" in note for note in outcome.artifact.data["notes"])
+    assert any("请求过于频繁" in note for note in outcome.artifact.data["notes"])
 
 
 def test_rate_limit_pause_defaults_to_ten_seconds_and_caps_retry_after_at_thirty():

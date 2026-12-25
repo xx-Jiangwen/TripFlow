@@ -54,6 +54,7 @@ from .queries import (
     _elapsed_ms,
     _route_price,
     _route_today,
+    route_rate_limit_message,
 )
 
 logger = logging.getLogger("tripflow")
@@ -109,6 +110,7 @@ class _RoutePlannerRun:
         self.completed = {"flight": 0}
         self.failed = {"flight": 0}
         self.rate_limited_queries = False
+        self.rate_limited_sources: set[str] = set()
         self.request_payload: dict[str, Any] = {}
         self.pending_markers: set[tuple[str, ...]] = set()
         self.artifact: Artifact | None = None
@@ -172,7 +174,7 @@ class _RoutePlannerRun:
         if auth_failed:
             notes.append("天翼出行鉴权失败，请更新天翼出行的 Key 后重试。")
         if self.rate_limited_queries:
-            notes.append(ROUTE_RATE_LIMIT_MESSAGE + "。")
+            notes.append(f"天翼出行{ROUTE_RATE_LIMIT_MESSAGE}。")
         return notes
 
     def route_provenance(self) -> dict[str, Any]:
@@ -265,23 +267,47 @@ class _RoutePlannerRun:
         spec_item: _RouteQuerySpec,
     ) -> tuple[_RouteQuerySpec, Any]:
         schedule = self.schedule_for(spec_item.source)
+        owns_recovery = False
         for attempt in range(ROUTE_RATE_LIMIT_RETRIES + 1):
             await schedule.wait_for_pause()
             async with self.semaphore, schedule.semaphore:
                 block = self.plugin_blocks.get(spec_item.source)
                 if block is not None:
                     return spec_item, self.workflow._blocked_route_result(spec_item, block)
+                if (
+                    not owns_recovery
+                    and spec_item.source in self.rate_limited_sources
+                ):
+                    self.rate_limited_queries = True
+                    return spec_item, self.workflow._rate_limited_route_result(
+                        spec_item,
+                        route_rate_limit_message(spec_item.source),
+                    )
                 await schedule.prepare_start()
                 try:
-                    return spec_item, await self.workflow._perform_route_query(
+                    result = await self.workflow._perform_route_query(
                         spec_item, self.context, self.plugin_blocks,
                     )
                 except _RouteRateLimited as limited:
                     schedule.pause(limited.retry_after_s)
-                    if attempt < ROUTE_RATE_LIMIT_RETRIES:
+                    if (
+                        attempt < ROUTE_RATE_LIMIT_RETRIES
+                        and (
+                            owns_recovery
+                            or spec_item.source not in self.rate_limited_sources
+                        )
+                    ):
+                        owns_recovery = True
+                        self.rate_limited_sources.add(spec_item.source)
                         continue
+                    self.rate_limited_sources.add(spec_item.source)
                     self.rate_limited_queries = True
-                    return spec_item, self.workflow._rate_limited_route_result(spec_item)
+                    return spec_item, self.workflow._rate_limited_route_result(
+                        spec_item, limited.message,
+                    )
+                if owns_recovery:
+                    self.rate_limited_sources.discard(spec_item.source)
+                return spec_item, result
         raise AssertionError("unreachable route retry state")
 
     def accept_result(self, spec_item: _RouteQuerySpec, result: Any) -> None:

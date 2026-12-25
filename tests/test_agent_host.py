@@ -721,6 +721,79 @@ async def test_load_skill_returns_body_once_and_lists_resources(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_internal_load_skill_failures_stay_model_only(tmp_path):
+    host = await _host_with_files(
+        tmp_path, extra_files=_skill_files(), real=_fake_tf(),
+    )
+    llm = ScriptedLLM([
+        LLMResponse(tool_calls=[
+            ToolCall(
+                id="skill-missing",
+                name="load_skill",
+                arguments=json.dumps({"name": "missing-guide"}),
+            ),
+            ToolCall(
+                id="skill-invalid-args",
+                name="load_skill",
+                arguments="{not-json",
+            ),
+        ]),
+        "正常回答当前行程。",
+    ])
+    recorder = TurnRecorder()
+    events = [
+        item async for item in AgentRunner(
+            llm, host, AgentConfig(max_steps=3),
+        ).run(
+            [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "继续规划"},
+            ],
+            recorder,
+        )
+    ]
+
+    assert len(llm.calls) == 2
+    tool_messages = {
+        message["tool_call_id"]: message["content"]
+        for message in llm.calls[1]["messages"]
+        if message.get("role") == "tool"
+    }
+    assert "可用技能：travel-guide" in tool_messages["skill-missing"]
+    assert "合法 JSON" in tool_messages["skill-invalid-args"]
+    text = "".join(
+        data["delta"] for event, data in events if event == ev.TEXT_DELTA
+    )
+    assert text.strip() == "正常回答当前行程。"
+    assert "load_skill" not in text
+    assert "系统提示" not in text
+    assert "来源" not in text
+    assert events[-1] == (ev.DONE, {"reason": "completed"})
+
+
+@pytest.mark.asyncio
+async def test_external_plugin_failure_still_adds_source_notice():
+    host = FakeHost({
+        "utility__lookup": failure(
+            ToolStatus.ERROR,
+            "外部来源暂不可用",
+            code="upstream_error",
+        ),
+    })
+    llm = ScriptedLLM([
+        call("utility__lookup", {"query": "天气"}, "external-error"),
+        "暂时无法取得最新天气。",
+    ])
+    events, _ = await _run(llm, host, AgentConfig(max_steps=2))
+    text = "".join(
+        data["delta"] for event, data in events if event == ev.TEXT_DELTA
+    )
+    assert "系统提示" in text
+    assert "显示utility__lookup调用失败" in text
+    assert "来源的结果" in text
+
+
+@pytest.mark.asyncio
 async def test_load_skill_reads_whitelisted_resource_and_rejects_other_paths(tmp_path):
     host = await _host_with_files(
         tmp_path, extra_files=_skill_files(resource="RESOURCE-BODY"), real=_fake_tf(),

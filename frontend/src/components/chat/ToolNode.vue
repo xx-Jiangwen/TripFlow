@@ -33,6 +33,15 @@ const statusLabel: Record<string, string> = {
   DENIED: '已拒绝',
 }
 
+const summaryText = computed(() => {
+  if (props.step.tool !== 'artifact_get' || props.step.status !== 'OK') {
+    return props.step.summary
+  }
+  const summary = props.step.summary.trim()
+  if (!summary) return '读取已展示的卡片'
+  const [title, detail] = summary.split('：', 2)
+  return detail ? `读取卡片：${title}（${detail}）` : `读取卡片：${summary}`
+})
 </script>
 
 <template>
@@ -59,7 +68,7 @@ const statusLabel: Record<string, string> = {
     </button>
     <div v-if="expanded" class="tool-detail">
       <code v-if="step.argsPreview">{{ step.argsPreview }}</code>
-      <p v-if="step.summary">{{ step.summary }}</p>
+      <p v-if="summaryText">{{ summaryText }}</p>
     </div>
     <div v-if="children.length" class="child-tools">
       <ToolNode

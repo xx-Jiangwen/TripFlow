@@ -36,8 +36,8 @@ _AUTH_FAILURE_MARKERS = (
     "未授权", "令牌", "授权失效", "token 无效", "token无效",
 )
 QUOTA_MARKERS = (
-    "daily limit", "limit exceeded", "quota", "rate limit",
-    "额度", "次数", "限流",
+    "daily limit", "limit exceeded", "quota",
+    "额度", "次数",
 )
 RATE_LIMIT_ERROR_MARKERS = (
     "rate limit",
@@ -315,7 +315,7 @@ def normalize(result: Any, *, plugin: str, tool: str, display_name: str, spec: T
                 display_name, message,
                 sensitive_values=sensitive_values, duration_ms=duration_ms,
             )
-        if not is_auth_error(message) and is_rate_limit_error(message):
+        if is_rate_limit_error(message):
             return rate_limit_failure(duration_ms=duration_ms)
         status = ToolStatus.NEEDS_AUTH if is_auth_error(message) else ToolStatus.ERROR
         return failure(
