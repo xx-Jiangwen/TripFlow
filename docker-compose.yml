@@ -1,6 +1,9 @@
 # 本地开发三件套：Redis / MySQL / Elasticsearch(+IK)
-# 起法：./scripts/dev_up.sh   （会先拉 IK 插件包、构建镜像、等健康、建索引）
-# 或手动：./scripts/fetch_ik.sh && docker compose up -d --build
+# 推荐起法：./scripts/dev_up.sh。脚本先探测 localhost:9200：
+#   - 已有健康 ES：复用外部 ES，只启动 mysql / redis；
+#   - 没有健康 ES：启用 legacy-es profile，启动项目自带的 mysql / redis / es。
+# 需要手动使用项目 ES 时：
+#   ./scripts/fetch_ik.sh && docker compose --profile legacy-es up -d --build
 
 services:
   redis:
@@ -34,9 +37,8 @@ services:
       retries: 10
 
   es:
-    # 本机已改用公共 ES（~/Developer/shared-services/elasticsearch，容器 shared-es，同样占用 9200）。
-    # 这里加 profile，默认 `docker compose up` 不再启动它，避免与公共 ES 抢 9200 端口。
-    # 回退到项目自带 ES：先停掉 shared-es，再 `docker compose --profile legacy-es up -d es`。
+    # 默认 `docker compose up` 不启动它，避免与 localhost:9200 上已运行的外部 ES
+    # 抢端口。没有健康外部 ES 时，dev_up.sh 会显式启用 legacy-es profile。
     profiles: ["legacy-es"]
     # 镜像由 Dockerfile 构建：ES 8.19.23 + IK 8.19.23（版本成对，见 Dockerfile 注释）
     build:

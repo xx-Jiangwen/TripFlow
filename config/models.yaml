@@ -7,6 +7,9 @@ default_model: qwen
 # 打断，但真卡住时 5 分钟内必然抛错。max_retries=1 而非 SDK 默认的 2，是为了
 # 把最坏等待压到 timeout×(retries+1)=600s；业务层不要再对传输错误重试
 # （见 plan_agent 的修订循环）。
+#
+# temperature 为 null 时，请求中会省略该字段：部分供应商不接受显式的
+# temperature，不能用一个默认数值代替“未指定”。
 
 models:
   claude:
@@ -20,21 +23,21 @@ models:
 
   qwen:
     api_type: openai_compatible
-    model: qwen4-max
-    api_key_env: DASHSCOPE_API_KEY
-    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    model: deepseek-v4-1-flash-261214
+    api_key_env: ARK_API_KEY
+    base_url: https://ark.cn-beijing.volces.com/api/v3
     max_tokens: 30720
-    temperature: 0.3
+    temperature: null
     timeout: 300
     max_retries: 1
 
   qwen-fast:
     api_type: openai_compatible
-    model: qwen4-max   # was qwen-turbo (429 rate limit); name kept so agents.yaml needs no change
-    api_key_env: DASHSCOPE_API_KEY
-    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    model: deepseek-v4-1-flash-261214
+    api_key_env: ARK_API_KEY
+    base_url: https://ark.cn-beijing.volces.com/api/v3
     max_tokens: 4096
-    temperature: 0.3
+    temperature: null
     timeout: 120
     max_retries: 1
 

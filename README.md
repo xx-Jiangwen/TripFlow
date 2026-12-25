@@ -112,43 +112,96 @@
 
 ## 快速开始
 
-前置：Docker Desktop、Python 3.12、Node。
+前置：Docker Desktop、Python 3.12、`uv`、Node / npm。后端依赖统一声明在
+`pyproject.toml`，前端锁定依赖在 `frontend/package-lock.json`。在干净 clone 的
+仓库根目录先安装：
 
 ```bash
-cp .env.example .env        # 填 DASHSCOPE_API_KEY
-# 另加两行：
-#   TRIPFLOW_SECRET_KEY=<任意足够长的随机串>   # 加密插件凭据
-#   TRIPFLOW_COOKIE_SECURE=0                    # 本地 http 调试
-./scripts/dev_up.sh         # 首次：拉 IK 分词、构建 ES 镜像、起 MySQL/Redis/ES、建索引
-./scripts/start_all.sh      # 日常：起依赖 + 后端 :8000 + 前端 :5173
+uv venv --python 3.12
+uv pip install -e ".[dev]"
+(cd frontend && npm ci)
 ```
+
+若 `npm` 不在 PATH，而本机 Node 安装在 `~/.local/node`：
+
+```bash
+export PATH="$HOME/.local/node/bin:$PATH"
+(cd frontend && npm ci)
+```
+
+复制配置样例并填写自己的值（不要把 `.env` 或真实密钥提交到 git）：
+
+```bash
+cp .env.example .env
+```
+
+- `ARK_API_KEY`：必填，默认 `qwen` / `qwen-fast` 聊天模型走火山引擎 Ark。
+- `DASHSCOPE_API_KEY`：必填，向量与语义检索的 embedding 仍走 DashScope。
+- `TRIPFLOW_SECRET_KEY`：必填，用于插件凭据加密；填任意足够长的随机串。
+- `TRIPFLOW_COOKIE_SECURE=0`：本地 HTTP 调试使用；HTTPS 部署不设或设为 `1`。
+- 可选聊天模型 key（`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`）在 `.env.example` 中保留为注释。
+
+攻略快照不在 git 中，运行和完整测试需要 `data/xhs_travel_dataset/posts.csv`，且仓库
+不会自动下载它。若已有快照，可链接到默认目录（脚本也支持已有的
+`TRIPFLOW_XHS_DIR` 环境变量）：
+
+```bash
+TRIPFLOW_XHS_DATASET_SOURCE=/path/to/existing/xhs_travel_dataset \
+  ./scripts/link_dataset.sh
+# 或在已设置 TRIPFLOW_XHS_DIR 的 shell 中：
+TRIPFLOW_XHS_DIR=/path/to/existing/xhs_travel_dataset ./scripts/link_dataset.sh
+```
+
+也可以不建软链，直接在 `.env` 中把 `TRIPFLOW_XHS_DIR` 指向包含 `posts.csv` 的快照。
+快照缺失时后端会明确报错；只有明确接受无攻略模式时才设
+`TRIPFLOW_ALLOW_MISSING_XHS=1`。
+
+```bash
+./scripts/dev_up.sh    # 准备 MySQL / Redis / ES，并初始化 ES 索引
+./scripts/start_all.sh # 启动 MySQL / Redis、后端 :8000、前端 :5173
+```
+
+`dev_up.sh` 启动前先探测 `http://localhost:9200`：已有 green / yellow 的健康 ES
+时直接复用，不启动或构建项目自带的 `es`；没有健康 ES 时显式启用
+`--profile legacy-es`，准备 IK、构建并启动项目 ES，等待 MySQL / Redis / ES
+健康后运行 `scripts/init_es.py`。项目 ES 失败时可按脚本提示查看
+`docker compose --profile legacy-es logs --tail=100 es`。
+
+`start_all.sh` 会静态预检 `.env` 中三个必填变量，启动 compose 默认启用的
+MySQL / Redis，并要求 `localhost:9200` 已有健康 ES；没有时脚本报错并提示先运行
+`./scripts/dev_up.sh` 或启动外部 ES。后端启动后，脚本只以
+`GET http://127.0.0.1:8000/api/ready` 的 HTTP 200 判断就绪；失败会打印
+`logs/backend.log` 路径和末尾并以非零状态退出。`/api/health` 仅表示进程存活，
+`/api/ready` 则并行、限时检查 MySQL `trips` 表可读、Redis `ping` 和 ES `ping`，
+全部成功返回 200 / `ready`，任一失败返回 503 / `not_ready`，不暴露异常详情。
+停止前后端仍用 `./scripts/start_all.sh stop`。
 
 打开 http://localhost:5173 ，注册后在左侧「插件」里连接天翼出行并填入 API Key，即可真实查询。模型在 `config/models.yaml` 里配置。
 
 ## 测试与评测
 
 ```bash
-TRIPFLOW_XHS_DIR=/Users/xiaoxin/Developer/TripFlow/data/xhs_travel_dataset \
-  .venv/bin/python -m pytest tests -q          # 后端全量测试
-cd frontend && npm test && npm run build       # 前端：229 个测试
+TRIPFLOW_XHS_DIR="$PWD/data/xhs_travel_dataset" \
+  .venv/bin/python -m pytest tests -q           # 后端全量测试
+(cd frontend && npm test && npm run build)      # 前端测试与生产构建
 
 .venv/bin/python -m evals.run_step3b_evals     # 离线评测（录制的模型响应，不花钱）
 ```
 
-2026-12-24 在本机 MySQL / Elasticsearch 可用、未配置真实模型 Key 的环境中，将
-`TRIPFLOW_XHS_DIR` 挂载到主仓库完整攻略快照后，迁移前基线（`e9cf6ab`）为
-**1744 通过、3 失败、23 跳过**。移除旧 LangGraph 链路及其专用测试/评测后，
-当前全量为 **1531 通过、3 失败、9 跳过**（共收集 1543 项）。3 个失败仍全部位于
-`tests/test_route_party_choice.py`，与迁移前基线一致，属于既有 route-choice
-问题；本轮迁移没有新增失败。前端未改动，仍为 40 个测试文件共 229 项通过。
+2026-12-25 在完整本机配置（MySQL / Redis / ES、完整攻略快照与所需测试 Key）下，
+当前基线为后端 **1576 passed / 3 skipped / 0 failed**；前端 **41 个测试文件、
+253 passed**，`npm run build` 通过。3 个跳过分别是：Kimi 模型不匹配、未配置
+`ANTHROPIC_API_KEY`、天翼出行 live 测试需要 `TIANYI_TRAVEL_LIVE=1` 和对应 Key。
+这些 Key 不随仓库提交；缺少 API Key 时还会有更多集成用例 skip。
 
-攻略快照是验收环境的一部分：未挂载时目的地与攻略数据相关用例会跳过或因缺少
-资料而降级；请使用上面的 `TRIPFLOW_XHS_DIR` 命令复现当前口径。
+攻略快照是验收环境的一部分：上面的测试命令默认使用
+`$PWD/data/xhs_travel_dataset/posts.csv`。未挂载时目的地与攻略数据相关用例会跳过
+或因缺少资料而降级，先按「快速开始」链接快照可以复现当前口径。
 
 真实 token 基准（会消耗模型额度，禁止放进 CI）：`.venv/bin/python scripts/bench_turns.py --base-url http://127.0.0.1:8010 --cleanup`
 离线提示词预算对照（不调用模型）：`.venv/bin/python scripts/prompt_budget_report.py`
 
-2026-12-24 在挂载上述完整攻略快照的环境中，`run_step3b_evals` 所有 gate 通过：
+2026-12-24 在挂载完整攻略快照的环境中，`run_step3b_evals` 所有 gate 通过：
 路由 15/15、话题归属 100%、出发地与目的地 15/15、歧义处理 6/6、已确认字段被误改
 0 次、记忆范围错误率 0.0%、带记忆内容的插件调用 0 次。
 

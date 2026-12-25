@@ -1,13 +1,15 @@
 """TripFlow FastAPI 后端 — 工作区、认证、Agent、插件与记忆 API。"""
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from src.knowledge.paths import xhs_available, xhs_dir
 
 logger = logging.getLogger("tripflow")
@@ -96,6 +98,93 @@ async def get_xhs_image(
 @app.get("/api/health")
 async def health():
     return {"status": "ok"}
+
+
+_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "config.yaml"
+_READY_CHECK_TIMEOUT_S = 2.0
+_DEFAULT_REDIS_URL = "redis://localhost:6379/0"
+
+
+def _configured_redis_url() -> str:
+    """Read the Redis URL used by the readiness probe."""
+    import yaml
+
+    data = yaml.safe_load(_CONFIG_PATH.read_text(encoding="utf-8")) or {}
+    memory = data.get("memory") if isinstance(data, dict) else None
+    configured = memory.get("redis_url") if isinstance(memory, dict) else None
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
+    return _DEFAULT_REDIS_URL
+
+
+async def _check_mysql(pool) -> bool:
+    if pool is None:
+        return False
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cursor:
+            # Also verifies that migrations created the core workspace table.
+            await cursor.execute("SELECT 1 FROM trips LIMIT 1")
+            await cursor.fetchone()
+        # Return a clean connection to the pool (autocommit is disabled).
+        await conn.rollback()
+    return True
+
+
+async def _check_redis() -> bool:
+    from redis.asyncio import from_url
+
+    client = from_url(
+        _configured_redis_url(),
+        socket_connect_timeout=_READY_CHECK_TIMEOUT_S,
+        socket_timeout=_READY_CHECK_TIMEOUT_S,
+    )
+    try:
+        return bool(await client.ping())
+    finally:
+        await client.aclose()
+
+
+async def _check_elasticsearch(index) -> bool:
+    if index is None:
+        return False
+    return bool(await index.ping())
+
+
+async def _bounded_ready_check(check) -> bool:
+    try:
+        return bool(await asyncio.wait_for(
+            check, timeout=_READY_CHECK_TIMEOUT_S,
+        ))
+    except Exception:
+        # Readiness is intentionally opaque: never expose URLs, credentials,
+        # driver exceptions, or backend error text to an unauthenticated caller.
+        return False
+
+
+@app.get("/api/ready")
+async def ready():
+    """Readiness probe for dependencies required by the full local v1 stack."""
+    results = await asyncio.gather(
+        _bounded_ready_check(_check_mysql(
+            getattr(app.state, "trip_pool", None),
+        )),
+        _bounded_ready_check(_check_redis()),
+        _bounded_ready_check(_check_elasticsearch(
+            getattr(app.state, "search_index", None),
+        )),
+    )
+    checks = {
+        name: ("ok" if healthy else "error")
+        for name, healthy in zip(("mysql", "redis", "elasticsearch"), results)
+    }
+    is_ready = all(results)
+    return JSONResponse(
+        status_code=200 if is_ready else 503,
+        content={
+            "status": "ready" if is_ready else "not_ready",
+            "checks": checks,
+        },
+    )
 
 
 # --- 旅行工作区（不依赖 AI）------------------------------------------------
