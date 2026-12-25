@@ -848,8 +848,24 @@ async def test_forget_chat_note_same_turn_block_and_unsuppress_over_api(api_pool
     )
     events = await _post("别再记我的饮食，我不吃牛肉", user_id)
     text = "".join(data.get("delta", "") for data in _event(events, "text_delta"))
-    assert '已按你的要求不再记录 饮食，共归档 1 条。' in text
-    assert '可以在"我的偏好"的已归档里恢复或彻底删除。' in text
+    assert "已按你的要求不再记录" not in text
+    assert '可以在"我的偏好"的已归档里' not in text
+    session_id = _event(events, "session")[0]["session_id"]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        detail = await client.get(
+            f"/api/agent/conversations/{session_id}",
+            headers={**HEADERS, "X-User-Id": user_id},
+        )
+    assert detail.status_code == 200, detail.text
+    assistant_text = "\n".join(
+        str(message.get("text") or "")
+        for message in detail.json()["messages"]
+        if message.get("role") == "assistant"
+    )
+    assert "已按你的要求不再记录" not in assistant_text
+    assert '可以在"我的偏好"的已归档里' not in assistant_text
     active = await store.list_items(user_id, status="active")
     assert all(item.category != "diet" for item in active)
     assert await store.suppressed_categories(user_id) == {"diet"}
