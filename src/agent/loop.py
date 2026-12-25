@@ -1028,8 +1028,21 @@ def transport_missing_input(
                     question = "请问您要去哪个城市？"
                     field = "dest"
                 return {"question": question, "options": [], "field": field}
-        if not grounded_dates or (payload_dates and not payload_dates <= grounded_dates):
+        if not grounded_dates:
             return date_question("请问您计划哪天出发？", "start_date")
+        if payload_dates and not payload_dates <= grounded_dates:
+            try:
+                ordered_payload = sorted(
+                    date.fromisoformat(value) for value in payload_dates
+                )
+            except ValueError:
+                ordered_payload = []
+            if (
+                not ordered_payload
+                or ordered_payload[0].isoformat() not in grounded_dates
+            ):
+                return date_question("请问您计划哪天出发？", "start_date")
+            return date_question("请问您哪天返程？", "end_date")
 
     if "hotel" in kinds:
         city = (

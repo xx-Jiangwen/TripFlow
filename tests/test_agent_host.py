@@ -1443,6 +1443,173 @@ def test_transport_guard_requires_user_supplied_date_and_route():
     ) is None
 
 
+def test_transport_guard_asks_return_date_when_departure_is_grounded():
+    ref = date(2026, 12, 20)
+    return_missing = {
+        "question": "请问您哪天返程？",
+        "options": [],
+        "field": "end_date",
+        "input_type": "date",
+        "min": "2026-12-20",
+        "max": "2027-12-20",
+    }
+    assert transport_missing_input(
+        "查询 2026-12-26 北京→成都 及 2026-12-28 成都→北京的航班",
+        {
+            "出发地": "北京",
+            "目的地": "成都",
+            "outbound_date": "2026-12-26",
+            "return_date": "2026-12-28",
+        },
+        user_text="2026-12-26 从北京出发去成都",
+        state={"dest": {"value": "成都"}, "days": {"value": 3}},
+        reference=ref,
+    ) == return_missing
+
+    assert transport_missing_input(
+        "查询 2026-12-26 北京到成都及 2026-12-27 成都到北京的高铁票",
+        {
+            "出发地": "北京",
+            "目的地": "成都",
+            "去程日期": "2026-12-26",
+            "返程日期": "2026-12-27",
+        },
+        user_text="2026-12-26 从北京出发去成都",
+        state=None,
+        reference=ref,
+    ) == return_missing
+
+    # An ungrounded departure date must still ask for departure, not return.
+    assert transport_missing_input(
+        "查询 2026-12-26 北京→成都 及 2026-12-28 成都→北京的航班",
+        {
+            "出发地": "北京",
+            "目的地": "成都",
+            "outbound_date": "2026-12-26",
+            "return_date": "2026-12-28",
+        },
+        user_text="2026-12-25 从北京出发去成都",
+        state={"dest": {"value": "成都"}},
+        reference=ref,
+    ) == {
+        "question": "请问您计划哪天出发？",
+        "options": [],
+        "field": "start_date",
+        "input_type": "date",
+        "min": "2026-12-20",
+        "max": "2027-12-20",
+    }
+
+    assert transport_missing_input(
+        "查询 2026-12-26 北京→成都 及 2026-12-28 成都→北京的航班",
+        {
+            "出发地": "北京",
+            "目的地": "成都",
+            "outbound_date": "2026-12-26",
+            "return_date": "2026-12-28",
+        },
+        user_text="2026-12-26 从北京出发去成都，2026-12-28 返程",
+        state=None,
+        reference=ref,
+    ) is None
+
+    assert transport_missing_input(
+        "查询 2026-12-26 北京→成都 及 2026-12-28 成都→北京的航班",
+        {
+            "出发地": "北京",
+            "目的地": "成都",
+            "outbound_date": "2026-12-26",
+            "return_date": "2026-12-28",
+        },
+        user_text="帮我再查一下航班",
+        state={
+            "origin": {"value": "北京"},
+            "dest": {"value": "成都"},
+            "start_date": {"value": "2026-12-26"},
+            "end_date": {"value": "2026-12-28"},
+        },
+        reference=ref,
+    ) is None
+
+    assert transport_missing_input(
+        "查询 2026-12-26 北京→成都的航班",
+        {
+            "出发地": "北京",
+            "目的地": "成都",
+            "出发日期": "2026-12-26",
+        },
+        user_text="2026-12-26 从北京出发去成都",
+        state=None,
+        reference=ref,
+    ) is None
+
+    # A missing return date must not relax destination validation.
+    assert transport_missing_input(
+        "查询航班",
+        {
+            "出发地": "北京",
+            "目的地": "成都",
+            "outbound_date": "2026-12-26",
+            "return_date": "2026-12-28",
+        },
+        user_text="2026-12-26 从北京出发",
+        state=None,
+        reference=ref,
+    ) == {"question": "请问您要去哪个城市？", "options": [], "field": "dest"}
+
+
+def test_transport_guard_orders_payload_dates_across_year_boundary():
+    ref = date(2026, 12, 20)
+    task = "查询 2027-01-02 成都→北京 及 2026-12-30 北京→成都 的航班"
+    context = {
+        "出发地": "北京",
+        "目的地": "成都",
+        "legs": [
+            {"date": "2027-01-02", "route": "成都→北京"},
+            {"date": "2026-12-30", "route": "北京→成都"},
+        ],
+    }
+
+    return_missing = transport_missing_input(
+        task,
+        context,
+        user_text="2026-12-30 从北京出发去成都",
+        state=None,
+        reference=ref,
+    )
+    assert return_missing == {
+        "question": "请问您哪天返程？",
+        "options": [],
+        "field": "end_date",
+        "input_type": "date",
+        "min": "2026-12-20",
+        "max": "2027-12-20",
+    }
+    assert transport_missing_input(
+        task,
+        context,
+        user_text="2026-12-30 从北京出发去成都，2027-01-02 返程",
+        state=None,
+        reference=ref,
+    ) is None
+    # The earliest payload date is the departure; a later grounded date alone
+    # must not be accepted as the departure date.
+    assert transport_missing_input(
+        task,
+        context,
+        user_text="2027-01-02 从北京出发去成都",
+        state=None,
+        reference=ref,
+    )["field"] == "start_date"
+    assert transport_missing_input(
+        task,
+        context,
+        user_text="2026-12-29 从北京出发去成都",
+        state=None,
+        reference=ref,
+    )["field"] == "start_date"
+
+
 def test_transport_guard_requires_hotel_dates_and_weather_city_date():
     ref = date(2026, 12, 17)
     assert transport_missing_input(
