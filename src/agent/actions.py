@@ -30,6 +30,48 @@ def _time(value: Any) -> time | None:
         return None
 
 
+def _json_value(value: Any) -> Any:
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return None
+    return value
+
+
+def _unique_strings(values: Any) -> list[str]:
+    if not isinstance(values, (list, tuple)):
+        return []
+    out: list[str] = []
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        text = value.strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _field_value(value: Any) -> Any:
+    if isinstance(value, dict) and "value" in value:
+        return value["value"]
+    return value
+
+
+def _travel_state_destinations(value: Any) -> list[str]:
+    state = _json_value(value)
+    if not isinstance(state, dict):
+        return []
+    raw_destinations = _field_value(state.get("destinations"))
+    if isinstance(raw_destinations, (str, bytes, bytearray)):
+        raw_destinations = _json_value(raw_destinations)
+    destinations = _unique_strings(raw_destinations)
+    if destinations:
+        return destinations
+    raw_dest = _field_value(state.get("dest"))
+    return _unique_strings([raw_dest]) if isinstance(raw_dest, str) else []
+
+
 async def save_itinerary_artifact(*, pool: Any, user_id: str, conversation_id: str,
                                   args: dict[str, Any]) -> dict[str, Any]:
     """Load an owned artifact and persist it through the normal TripService."""
@@ -54,26 +96,27 @@ async def save_itinerary_artifact(*, pool: Any, user_id: str, conversation_id: s
     async with pool.acquire() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
-                "SELECT t.destinations, t.start_date, t.end_date "
+                "SELECT t.destinations, t.start_date, t.end_date, t.travel_state "
                 "FROM conversations c JOIN trips t ON t.trip_id=c.current_trip_id "
                 "WHERE c.id=%s AND c.user_id=%s",
                 (conversation_id, user_id),
             )
             source = await cur.fetchone()
         await conn.commit()
-    raw_destinations = source.get("destinations") if source else None
-    if isinstance(raw_destinations, (str, bytes, bytearray)):
-        try:
-            raw_destinations = json.loads(raw_destinations)
-        except (TypeError, ValueError):
-            raw_destinations = []
-    destinations = [
-        str(value) for value in (raw_destinations or [])
-        if isinstance(value, str) and value.strip()
+    source = source if isinstance(source, dict) else {}
+    destinations = _unique_strings([
+        day.get("city") for day in days if isinstance(day, dict)
+    ])
+    if not destinations:
+        destinations = _unique_strings(_json_value(source.get("destinations")))
+    if not destinations:
+        destinations = _travel_state_destinations(source.get("travel_state"))
+    day_dates = [
+        parsed for day in days if isinstance(day, dict)
+        if (parsed := _date(day.get("date"))) is not None
     ]
-    day_dates = [_date(day.get("date")) for day in days if isinstance(day, dict) and day.get("date")]
-    start = min(day_dates) if day_dates else _date(source.get("start_date") if source else None)
-    end = max(day_dates) if day_dates else _date(source.get("end_date") if source else None)
+    start = min(day_dates) if day_dates else _date(source.get("start_date"))
+    end = max(day_dates) if day_dates else _date(source.get("end_date"))
     if end is None and start is not None:
         end = start + timedelta(days=max(0, len(days) - 1))
     service = TripService(TripStore(pool))
@@ -84,12 +127,15 @@ async def save_itinerary_artifact(*, pool: Any, user_id: str, conversation_id: s
             start_date=start, end_date=end,
         ),
     )
-    for day_index, day in enumerate(days, start=1):
+    for day_position, day in enumerate(days):
         if not isinstance(day, dict):
             continue
+        day_date = _date(day.get("date"))
+        if day_date is None and start is not None:
+            day_date = start + timedelta(days=day_position)
         created_day = await service.create_day(
             trip["trip_id"], user_id,
-            schemas.DayCreate(day_date=_date(day.get("date")), day_index=day_index,
+            schemas.DayCreate(day_date=day_date, day_index=day_position + 1,
                               notes=str(day.get("theme") or "")[:200] or None),
         )
         items = day.get("items") if isinstance(day.get("items"), list) else []
