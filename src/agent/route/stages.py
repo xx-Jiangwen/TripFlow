@@ -41,7 +41,6 @@ from ..route_tools import (
 from ..subagents import DelegateSpec, SubAgentReport
 from .queries import (
     ROUTE_PLUGIN_MIN_INTERVAL_S,
-    ROUTE_RATE_LIMIT_MESSAGE,
     ROUTE_RATE_LIMIT_RETRIES,
     _RoutePluginSchedule,
     _elapsed_ms,
@@ -49,6 +48,7 @@ from .queries import (
     _public_hotel_rows,
     _route_money,
     _route_today,
+    route_rate_limit_message,
 )
 
 logger = logging.getLogger("tripflow")
@@ -167,7 +167,7 @@ class RouteStagesMixin:
                     if attempt < ROUTE_RATE_LIMIT_RETRIES:
                         continue
                     rate_limited = True
-                    return "error", [], outcome, ROUTE_RATE_LIMIT_MESSAGE
+                    return "error", [], outcome, route_rate_limit_message(hotel_source)
                 if (
                     outcome.status is ToolStatus.NEEDS_AUTH
                     or outcome.error_code == "quota_exceeded"
@@ -360,7 +360,7 @@ class RouteStagesMixin:
         if any_demo:
             notes.append("演示数据 · 非真实报价，不可作为预订依据。")
         if rate_limited:
-            notes.append(f"天翼出行{ROUTE_RATE_LIMIT_MESSAGE}。")
+            notes.append(f"{route_rate_limit_message(hotel_source)}。")
         if block_message is not None:
             notes.append(f"酒店查询未完成：{block_message[1]}。")
         provenance = {

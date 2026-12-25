@@ -654,7 +654,7 @@ async def test_hotel_select_nights_keeps_selection_and_requeries_only_remainder_
         )
         assert h.llms[-1].calls == []
         assert [row["content"] for row in h.store.rows if row["role"] == "user"][-1] == (
-            "选择酒店并拆分剩余住宿"
+            "选择酒店并住 2 晚"
         )
         assert "已选择酒店并拆分住宿段" in next(
             data["delta"] for event, data in events if event == "text_delta"

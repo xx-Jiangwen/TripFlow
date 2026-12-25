@@ -1152,6 +1152,47 @@ async def test_hotel_auth_failure_does_not_fail_itinerary_or_query_other_cities(
     assert "酒店查询未完成" in " ".join(artifacts[1]["data"]["notes"])
 
 
+@pytest.mark.asyncio
+async def test_hotel_rate_limit_note_names_the_real_source(monkeypatch):
+    from src.agent.route import stages
+
+    monkeypatch.setattr(stages, "ROUTE_PLUGIN_MIN_INTERVAL_S", 0.0)
+    shared = SharedPlannerState(delay=0.005)
+    host = HotelStageHost(
+        lambda args: ToolOutcome(
+            ToolStatus.ERROR,
+            "[ERROR] 请求过于频繁，请稍后重试",
+            error_code="rate_limited",
+            extra={"retry_after_s": 0, "summary": "请求过于频繁，请稍后重试"},
+        ),
+    )
+    runner = AgentRunner(
+        ScriptedLLM([]),
+        host,
+        AgentConfig(),
+        planner_factory=_factory(shared),
+    )
+
+    outcome, nested = await runner._run_trip_planner(
+        DELEGATE_SPECS["trip_planner"],
+        {"request": "生成逐日行程", "constraints": copy.deepcopy(FULL_CONSTRAINTS)},
+        _context(),
+        "plan-hotel-rate-limit",
+    )
+
+    assert outcome.status is ToolStatus.OK
+    artifacts = [data for event, data in nested if event == "artifact"]
+    assert [item["renderer"] for item in artifacts] == ["itinerary", "hotel-list"]
+    hotel_data = artifacts[1]["data"]
+    assert [stay["status"] for stay in hotel_data["stays"]] == ["error"] * 3
+    assert all(
+        stay["message"] == "演示交通请求过于频繁，已暂停查询，请稍后重试"
+        for stay in hotel_data["stays"]
+    )
+    assert "演示交通请求过于频繁，已暂停查询，请稍后重试。" in hotel_data["notes"]
+    assert not any("天翼出行" in note for note in hotel_data["notes"])
+
+
 def test_itinerary_hotel_stays_and_anchors_work_from_serialized_artifact_data():
     itinerary = Itinerary(
         title="广州上海北京",

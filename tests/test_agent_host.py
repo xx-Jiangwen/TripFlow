@@ -1064,7 +1064,7 @@ async def test_rate_limited_is_not_retried_within_the_same_turn():
     host = FakeHost({
         "p__t0": failure(
             ToolStatus.ERROR,
-            "请求太频繁，请稍后重试",
+            "请求过于频繁，请稍后重试",
             code="rate_limited",
         ),
     })
@@ -1081,7 +1081,7 @@ async def test_rate_limited_is_not_retried_within_the_same_turn():
     assert len(results) == 2
     assert results[0]["error_code"] == "rate_limited"
     assert results[1]["error_code"] == "not_retried"
-    assert "请求太频繁" in llm.calls[2]["messages"][-1]["content"]
+    assert "请求过于频繁" in llm.calls[2]["messages"][-1]["content"]
     assert "不要重试" in llm.calls[2]["messages"][-1]["content"]
 
 

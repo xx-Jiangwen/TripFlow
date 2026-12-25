@@ -19,11 +19,14 @@ interface ItineraryDay {
   items?: ItineraryItem[]
 }
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   data: { title?: string; status?: string; days?: ItineraryDay[] }
   retryAvailable?: boolean
   busy?: boolean
-}>()
+  saveAvailable?: boolean
+}>(), {
+  saveAvailable: true,
+})
 const emit = defineEmits<{ save: []; map: []; 'retry-route': [] }>()
 const expanded = ref(false)
 const days = computed(() => props.data.days || [])
@@ -51,6 +54,7 @@ const hasCoords = computed(() =>
       <span>{{ days.length }} 天{{ cityCount >= 2 ? ` · ${cityCount} 城` : '' }}</span>
       <span v-if="data.status">{{ data.status }}</span>
       <button
+        v-if="saveAvailable"
         type="button"
         class="save-itinerary"
         :disabled="busy"

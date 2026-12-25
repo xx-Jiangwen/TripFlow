@@ -555,6 +555,7 @@ async function downloadHtml() {
       </div>
       <div class="panel-actions">
         <button
+          v-if="!isAttractionDraft"
           type="button"
           class="panel-save"
           aria-label="保存到我的行程"

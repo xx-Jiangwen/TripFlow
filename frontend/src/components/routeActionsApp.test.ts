@@ -114,6 +114,28 @@ function hotelArtifact(
   }
 }
 
+function saveItineraryArtifact(stage?: string) {
+  return {
+    id: stage === 'attraction' ? 'attraction-draft' : 'itinerary-save-card',
+    renderer: 'itinerary',
+    title: stage === 'attraction' ? '成都三日 · 景点分配草案' : '成都三日行程',
+    provenance: {
+      plugin: 'trip_planner',
+      tool: stage === 'attraction' ? 'attraction_plan' : 'plan',
+      ...(stage ? { stage } : {}),
+    },
+    data: {
+      title: '成都三日行程',
+      days: [{
+        city: '成都',
+        date: '2026-12-25',
+        theme: '市区',
+        items: [{ name: '宽窄巷子', type: 'poi', time: '09:00' }],
+      }],
+    },
+  }
+}
+
 function conversationDetail(
   extra: Record<string, unknown> = {},
   artifact: Record<string, unknown> = routeArtifact(),
@@ -254,6 +276,80 @@ describe('route card actions in App', () => {
     expect(target.textContent).toContain('行程卡片：itinerary-save-card')
     expect(panelSave.disabled).toBe(true)
     expect(inlineSave.disabled).toBe(true)
+  })
+
+  it('clears a stale confirm on a normal message and allows saving again', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    let saveCount = 0
+    const fetchMock = baseFetch(
+      chatBodies,
+      conversationDetail({}, saveItineraryArtifact()),
+      () => {
+        const body = chatBodies[chatBodies.length - 1] || {}
+        if ('save_itinerary' in body) {
+          saveCount += 1
+          return sseResponse([
+            { event: 'session', data: { session_id: 'c-route', turn_index: saveCount + 1 } },
+            {
+              event: 'text_delta',
+              data: { agent: 'host', delta: '请确认是否保存到旅行工作区。' },
+            },
+            {
+              event: 'confirm_required',
+              data: {
+                call_id: `save-confirm-${saveCount}`,
+                plugin: 'trip-workspace',
+                tool: 'save_itinerary',
+                args: { artifact_id: 'itinerary-save-card' },
+              },
+            },
+            { event: 'done', data: { reason: 'confirm' } },
+          ])
+        }
+        return sseResponse([
+          { event: 'session', data: { session_id: 'c-route', turn_index: 4 } },
+          { event: 'text_delta', data: { agent: 'main', delta: '先看北京方案。' } },
+          { event: 'done', data: { reason: 'completed' } },
+        ])
+      },
+    )
+    const target = await mountApp(fetchMock)
+
+    target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-save')!.click()
+    await flush()
+    expect(target.querySelector('.decision-card')).toBeTruthy()
+    expect(target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-save')!.disabled)
+      .toBe(true)
+
+    const textarea = target.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="给 TripFlow 发消息"]',
+    )!
+    textarea.value = '先看北京方案'
+    textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+    target.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click()
+    await flush()
+
+    expect(chatBodies[1]).toEqual({
+      session_id: 'c-route',
+      message: '先看北京方案',
+    })
+    expect(target.querySelector('.decision-card')).toBeNull()
+    expect(target.textContent).toContain('先看北京方案。')
+    const recoveredSave = target.querySelector<HTMLButtonElement>(
+      '.trip-detail-panel .panel-save',
+    )!
+    expect(recoveredSave.disabled).toBe(false)
+
+    recoveredSave.click()
+    await flush()
+    expect(chatBodies[2]).toEqual({
+      session_id: 'c-route',
+      save_itinerary: { artifact_id: 'itinerary-save-card' },
+    })
+    expect(target.querySelectorAll('.decision-card')).toHaveLength(1)
+    expect(target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-save')!.disabled)
+      .toBe(true)
   })
 
   it('sends a structured route_retry payload from a route card with missing legs', async () => {
@@ -1332,6 +1428,8 @@ describe('route card actions in App', () => {
 
     const target = await mountApp(fetchMock)
     expect(target.querySelector('aside.trip-detail-panel')).toBeTruthy()
+    expect(target.querySelector('.trip-detail-panel .panel-save')).toBeNull()
+    expect(target.querySelector('.messages .inline-artifact .save-itinerary')).toBeNull()
     expect(target.querySelector('.confirm-attraction')?.textContent?.trim())
       .toBe('确认景点，去选酒店')
     target.querySelector<HTMLButtonElement>('.confirm-attraction')!.click()
@@ -1368,6 +1466,7 @@ describe('route card actions in App', () => {
     expect(target.querySelector('aside.artifact-panel')).toBeNull()
     expect(target.querySelector('.trip-detail-panel .stage-pill.final')?.textContent)
       .toBe('最终版')
+    expect(target.querySelector('.trip-detail-panel .panel-save')).toBeTruthy()
     const hotelsTab = Array.from(target.querySelectorAll<HTMLButtonElement>('.trip-tab'))
       .find((tab) => tab.textContent?.trim() === '酒店')!
     hotelsTab.click()

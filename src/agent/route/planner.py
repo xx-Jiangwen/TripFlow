@@ -111,6 +111,7 @@ class _RoutePlannerRun:
         self.failed = {"flight": 0}
         self.rate_limited_queries = False
         self.rate_limited_sources: set[str] = set()
+        self.limited_sources_seen: set[str] = set()
         self.request_payload: dict[str, Any] = {}
         self.pending_markers: set[tuple[str, ...]] = set()
         self.artifact: Artifact | None = None
@@ -174,8 +175,14 @@ class _RoutePlannerRun:
         if auth_failed:
             notes.append("天翼出行鉴权失败，请更新天翼出行的 Key 后重试。")
         if self.rate_limited_queries:
-            notes.append(f"天翼出行{ROUTE_RATE_LIMIT_MESSAGE}。")
+            notes.extend(f"{message}。" for message in self.rate_limit_messages())
         return notes
+
+    def rate_limit_messages(self) -> list[str]:
+        sources = sorted(self.limited_sources_seen) or [""]
+        return list(dict.fromkeys(
+            route_rate_limit_message(source) for source in sources
+        ))
 
     def route_provenance(self) -> dict[str, Any]:
         all_specs = [*self.specs, *self.train_specs]
@@ -289,6 +296,7 @@ class _RoutePlannerRun:
                         spec_item, self.context, self.plugin_blocks,
                     )
                 except _RouteRateLimited as limited:
+                    self.limited_sources_seen.add(spec_item.source)
                     schedule.pause(limited.retry_after_s)
                     if (
                         attempt < ROUTE_RATE_LIMIT_RETRIES
@@ -779,6 +787,16 @@ class RoutePlannerMixin:
         if run.auth_failed or draft.suppress_missing_questions:
             return None
         keys = list(run.missing_legs)
+        reason_labels = {
+            "timeout": "查询超时",
+            "error": "查询失败",
+            "empty": "没查到",
+            "rate_limited": "上游限流（请求过于频繁）",
+            "auth": "需要先连接授权",
+            "unavailable": "查询来源暂不可用",
+            "pending": "仍在查询",
+            "skipped": "无需查询",
+        }
         if len(keys) > 3:
             if draft.many_legs_asked:
                 return None
@@ -786,9 +804,11 @@ class RoutePlannerMixin:
             draft.pending = "leg"
             draft.pending_leg = None
             draft.pending_legs = keys
-            reasons = list(dict.fromkeys({
-                "timeout": "超时", "error": "查询失败", "empty": "没查到",
-            }.get(run.missing_legs[key].status, run.missing_legs[key].status)
+            reasons = list(dict.fromkeys(
+                reason_labels.get(
+                    run.missing_legs[key].status,
+                    "查询暂未完成",
+                )
                 for key in keys))
             options = []
             if run.capabilities.train:
@@ -800,7 +820,7 @@ class RoutePlannerMixin:
             return with_route_feedback(Question(
                 kind="leg",
                 question=(
-                    f"有 {len(keys)} 个航段没查到"
+                    f"有 {len(keys)} 个航段暂未取得可用交通结果"
                     f"（原因：{'、'.join(reasons)}），要怎么处理？"
                 ),
                 options=options,
@@ -827,9 +847,21 @@ class RoutePlannerMixin:
                 if run.capabilities.train
                 else "要放弃，还是直接输入这一段的价格？"
             )
+        elif leg.status == "rate_limited":
+            prompt = (
+                f"{date_label} {leg.origin}→{leg.dest} 请求过于频繁"
+                "（上游限流）。"
+            )
+            prompt += (
+                "要稍后重试、改用火车、放弃，还是直接输入这一段的价格？"
+                if run.capabilities.train
+                else "要稍后重试、放弃，还是直接输入这一段的价格？"
+            )
         else:
-            reason = "超时" if leg.status == "timeout" else "查询失败"
-            prompt = f"{date_label} {leg.origin}→{leg.dest} 查询失败（{reason}）。"
+            prompt = (
+                f"{date_label} {leg.origin}→{leg.dest} "
+                f"{reason_labels.get(leg.status, '查询暂未完成')}。"
+            )
             prompt += (
                 "要稍后重试、改用火车、放弃，还是直接输入这一段的价格？"
                 if run.capabilities.train
@@ -896,7 +928,7 @@ class RoutePlannerMixin:
         if run.auth_failed:
             digest += "\n天翼出行鉴权失败，请更新天翼出行的 Key 后重试；本轮不再查询。"
         if run.rate_limited_queries:
-            digest += f"\n天翼出行{ROUTE_RATE_LIMIT_MESSAGE}。"
+            digest += "\n" + "；".join(run.rate_limit_messages()) + "。"
         complete = sum(1 for item in run.ranked if item.complete)
         summary = f"已比较 {len(run.ranked)} 条路线，其中 {complete} 条交通价格完整"
         if run.ranked:
@@ -904,7 +936,7 @@ class RoutePlannerMixin:
         if run.auth_failed:
             summary += "；鉴权失败，请更新天翼出行的 Key"
         if run.rate_limited_queries:
-            summary += f"；{ROUTE_RATE_LIMIT_MESSAGE}"
+            summary += "；" + "；".join(run.rate_limit_messages())
         if run.question is not None:
             need_input = {
                 "question": run.question.question,
@@ -920,7 +952,8 @@ class RoutePlannerMixin:
             report = SubAgentReport(
                 status="NEED_INPUT",
                 summary=(
-                    f"{run.question.question}；{ROUTE_RATE_LIMIT_MESSAGE}"
+                    f"{run.question.question}；"
+                    + "；".join(run.rate_limit_messages())
                     if run.rate_limited_queries
                     else run.question.question
                 ),

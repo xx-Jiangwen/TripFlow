@@ -83,4 +83,29 @@ describe('itinerary save button', () => {
     const root = mount(ArtifactCard, { artifact })
     expect(root.querySelector('.save-itinerary')).toBeNull()
   })
+
+  it('hides save for an attraction draft in both card layers', () => {
+    const draft = itineraryArtifact()
+    draft.provenance = {
+      plugin: 'trip_planner',
+      tool: 'attraction_plan',
+      stage: 'attraction',
+    }
+    const itineraryRoot = mount(ItineraryCard, {
+      data: draft.data,
+      saveAvailable: false,
+    })
+    expect(itineraryRoot.querySelector('.save-itinerary')).toBeNull()
+
+    const artifactRoot = mount(ArtifactCard, { artifact: draft })
+    expect(artifactRoot.querySelector('.save-itinerary')).toBeNull()
+
+    const finalRoot = mount(ArtifactCard, {
+      artifact: {
+        ...draft,
+        provenance: { ...draft.provenance, tool: 'final_itinerary', stage: 'final' },
+      },
+    })
+    expect(finalRoot.querySelector('.save-itinerary')).toBeTruthy()
+  })
 })

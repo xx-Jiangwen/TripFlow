@@ -472,7 +472,7 @@ async def test_401_with_rate_limit_body_is_rate_limited(
 
     assert outcome.status is ToolStatus.ERROR
     assert outcome.error_code == "rate_limited"
-    assert "请求太频繁，请稍后重试" in outcome.summary
+    assert "请求过于频繁，请稍后重试" in outcome.summary
     assert "上游返回 401" in outcome.summary
     assert "授权已失效" not in outcome.summary
     assert "不要重试" in outcome.content
@@ -499,7 +499,7 @@ async def test_429_is_rate_limited_with_a_bounded_diagnostic(
 
     assert outcome.status is ToolStatus.ERROR
     assert outcome.error_code == "rate_limited"
-    assert outcome.summary.startswith("请求太频繁，请稍后重试")
+    assert outcome.summary.startswith("请求过于频繁，请稍后重试")
     assert "上游返回 429" in outcome.summary
     assert "top-secret-value" not in outcome.summary
     assert len(outcome.summary) < 380
@@ -535,7 +535,7 @@ async def test_403_rate_limit_body_is_not_needs_auth_and_redacts_credentials(
 
     assert outcome.status is ToolStatus.ERROR
     assert outcome.error_code == "rate_limited"
-    assert "请求太频繁" in outcome.summary
+    assert "请求过于频繁" in outcome.summary
     assert "上游返回 403" in outcome.summary
     assert "good-secret" not in outcome.summary
     assert "[REDACTED]" in outcome.summary
@@ -614,7 +614,7 @@ async def test_structured_tool_error_with_rate_limit_features_is_rate_limited(
 
     assert outcome.status is ToolStatus.ERROR
     assert outcome.error_code == "rate_limited"
-    assert "请求太频繁，请稍后重试" in outcome.summary
+    assert "请求过于频繁，请稍后重试" in outcome.summary
     assert "不要重试" in outcome.content
     assert tool_calls == ["rate_limit_json"]
 
@@ -636,7 +636,7 @@ async def test_structured_tool_error_with_quota_overlap_remains_quota_exceeded(
     assert outcome.status is ToolStatus.ERROR
     assert outcome.error_code == "quota_exceeded"
     assert "今日额度已用完" in outcome.summary
-    assert "请求太频繁" not in outcome.summary
+    assert "请求过于频繁" not in outcome.summary
     assert tool_calls == ["quota_exceeded"]
 
 
@@ -664,7 +664,7 @@ async def test_raw_tool_error_with_rate_limit_features_is_rate_limited():
 
     assert outcome.status is ToolStatus.ERROR
     assert outcome.error_code == "rate_limited"
-    assert "请求太频繁，请稍后重试" in outcome.summary
+    assert "请求过于频繁，请稍后重试" in outcome.summary
     assert "不要重试" in outcome.content
 
 

@@ -168,7 +168,7 @@ def is_rate_limit_error(message: str) -> bool:
 
 
 def rate_limit_failure(
-    message: str = "请求太频繁，请稍后重试",
+    message: str = "请求过于频繁，请稍后重试",
     *,
     duration_ms: int = 0,
 ) -> ToolOutcome:

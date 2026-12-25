@@ -1077,7 +1077,7 @@ class PluginHost:
                 )
                 if limited:
                     out = rate_limit_failure(
-                        f"请求太频繁，请稍后重试（{diagnostic}）",
+                        f"请求过于频繁，请稍后重试（{diagnostic}）",
                         duration_ms=ms(),
                     )
                 elif status_code in (401, 403):

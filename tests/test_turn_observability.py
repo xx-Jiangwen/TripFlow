@@ -93,7 +93,8 @@ async def test_migration_creates_trace_contract_columns_and_indexes(trip_pool):
     async with trip_pool.acquire() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
-                "SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE FROM information_schema.COLUMNS "
+                "SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH "
+                "FROM information_schema.COLUMNS "
                 "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='agent_turn_traces'"
             )
             columns = {row["COLUMN_NAME"]: row for row in await cur.fetchall()}
@@ -113,8 +114,54 @@ async def test_migration_creates_trace_contract_columns_and_indexes(trip_pool):
     }
     assert columns["total_tokens"]["IS_NULLABLE"] == "YES"
     assert columns["first_token_ms"]["IS_NULLABLE"] == "YES"
+    assert columns["request_kind"]["CHARACTER_MAXIMUM_LENGTH"] == 32
+    assert columns["request_kind"]["IS_NULLABLE"] == "NO"
     assert indexes["idx_turn_traces_user_started"] == "user_id,started_at"
     assert indexes["idx_turn_traces_conversation_turn"] == "conversation_id,turn_index"
+
+
+@pytest.mark.asyncio
+async def test_trace_request_kind_migration_accepts_every_structured_action(trip_pool):
+    from src.trips.migrate import MIGRATIONS_DIR, split_statements
+
+    migration = MIGRATIONS_DIR / "017_turn_trace_request_kind_width.sql"
+    statements = split_statements(migration.read_text(encoding="utf-8"))
+    async with trip_pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            # MODIFY COLUMN is safe to replay if a previous run changed the
+            # column but failed before recording the migration version.
+            for _ in range(2):
+                for statement in statements:
+                    await cur.execute(statement)
+        await conn.commit()
+
+    user = "trace-structured-request-kinds"
+    await MySQLConversationStore(trip_pool).begin_turn(user, None, "seed")
+    kinds = [
+        "message",
+        "confirm",
+        "lock",
+        "resume",
+        "party",
+        "route_choice",
+        "attraction_confirm",
+        "hotel_choice",
+        "hotel_split",
+        "hotel_select_nights",
+        "hotel_merge",
+        "route_retry",
+        "save_itinerary",
+        "refresh",
+    ]
+    store = TurnTraceStore(trip_pool)
+    for kind in kinds:
+        await store.save(_row(user, request_kind=kind))
+
+    rows = await _trace_rows(trip_pool, user)
+    assert len(rows) == len(kinds)
+    assert {row["request_kind"] for row in rows} == set(kinds)
+    assert "hotel_select_nights" in {row["request_kind"] for row in rows}
+    assert "attraction_confirm" in {row["request_kind"] for row in rows}
 
 
 @pytest.mark.asyncio

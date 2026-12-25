@@ -98,6 +98,14 @@ export function clearPausedTask(state: ChatState): ChatState {
   return state.pausedTask === null ? state : { ...state, pausedTask: null }
 }
 
+export function clearPendingConfirm(state: ChatState): ChatState {
+  if (!state.feed.some((item) => item.kind === 'confirm')) return state
+  return {
+    ...state,
+    feed: state.feed.filter((item) => item.kind !== 'confirm'),
+  }
+}
+
 function lastUserIndex(feed: ChatItem[]): number {
   for (let index = feed.length - 1; index >= 0; index -= 1) {
     if (feed[index].kind === 'user') return index
@@ -147,13 +155,17 @@ function dedupeArtifactCards(feed: ChatItem[]): ChatItem[] {
 
 export function beginUserTurn(state: ChatState, text: string, sessionId: string | null): ChatState {
   const createdAt = new Date().toISOString()
+  const cleared = clearPendingConfirm(state)
   return {
-    ...state,
+    ...cleared,
     sessionId,
     busy: true,
     stopped: false,
     error: null,
-    feed: [...state.feed, { id: itemId('user'), kind: 'user', text, createdAt }],
+    feed: [
+      ...cleared.feed,
+      { id: itemId('user'), kind: 'user', text, createdAt },
+    ],
   }
 }
 

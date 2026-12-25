@@ -65,11 +65,19 @@ ROUTE_RATE_LIMIT_RETRIES = 2
 ROUTE_RATE_LIMIT_MESSAGE = "请求过于频繁，已暂停查询，请稍后重试"
 
 
-def route_rate_limit_message(source: str) -> str:
-    display = {
+def route_source_label(source: str) -> str:
+    return {
         "tianyi-travel": "天翼出行",
-    }.get(source, "")
-    return f"{display}{ROUTE_RATE_LIMIT_MESSAGE}"
+        "flight-hotel-mock": "演示交通",
+        "flight_hotel_mock": "演示交通",
+        "ctrip-wendao": "携程问道",
+        "guide-search": "攻略搜索",
+        "poi-search": "景点搜索",
+    }.get(str(source or ""), "交通查询来源")
+
+
+def route_rate_limit_message(source: str) -> str:
+    return f"{route_source_label(source)}{ROUTE_RATE_LIMIT_MESSAGE}"
 
 @dataclass(frozen=True)
 class _RouteQuerySpec:

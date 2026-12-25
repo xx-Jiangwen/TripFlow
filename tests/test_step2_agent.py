@@ -27,7 +27,7 @@ from src.api import app
 from src.llm import LLMResponse, ToolCall
 from src.plugin_host.auth import AuthStore
 from src.plugin_host.cache import clear_plugin_state, get_tool_result_cache
-from src.plugin_host.outcome import Artifact, ToolStatus
+from src.plugin_host.outcome import Artifact, ToolStatus, failure
 from src.plugin_host.registry import PluginRegistry
 from src.plugin_host.runtime import PluginHost, close_remote_sessions
 from src.progress import init_progress, set_step_active
@@ -482,11 +482,17 @@ async def test_structured_save_itinerary_rejects_foreign_missing_and_wrong_rende
         data={"flights": []},
         provenance={"plugin": "demo", "tool": "flights"},
     )
+    draft = _itinerary_artifact("a_save_attraction_draft")
+    draft.provenance["stage"] = "attraction"
+    draft.provenance["tool"] = "attraction_plan"
     await store.save_artifact(
         owner, seed.conversation_id, seed.turn_index, "itinerary", itinerary,
     )
     await store.save_artifact(
         owner, seed.conversation_id, seed.turn_index, "flight", flight,
+    )
+    await store.save_artifact(
+        owner, seed.conversation_id, seed.turn_index, "draft", draft,
     )
     host = PluginHost(
         registry,
@@ -514,6 +520,16 @@ async def test_structured_save_itinerary_rejects_foreign_missing_and_wrong_rende
         })
         assert wrong.status_code == 409
         assert wrong.json()["error"]["code"] == "artifact_renderer_mismatch"
+        attraction = await client.post("/api/agent/chat", headers={
+            **HEADERS, "X-User-Id": owner,
+        }, json={
+            "session_id": seed.conversation_id,
+            "save_itinerary": {"artifact_id": draft.id},
+        })
+        assert attraction.status_code == 422
+        assert attraction.json()["error"]["code"] == "save_itinerary_invalid"
+        assert "草案" in attraction.json()["error"]["message"]
+        assert "最终行程" in attraction.json()["error"]["message"]
         foreign = await client.post("/api/agent/chat", headers={
             **HEADERS, "X-User-Id": outsider,
         }, json={
@@ -534,6 +550,46 @@ async def test_structured_save_itinerary_rejects_foreign_missing_and_wrong_rende
             count = (await cur.fetchone())["count"]
         await conn.commit()
     assert count == 0
+
+
+@pytest.mark.asyncio
+async def test_structured_save_itinerary_hides_internal_host_failure(api_db):
+    pool = api_db
+    store = MySQLConversationStore(pool)
+    user = "save-safe-failure"
+    seed = await store.begin_turn(user, None, "准备行程")
+    artifact = _itinerary_artifact("a_save_safe_failure")
+    await store.save_artifact(
+        user, seed.conversation_id, seed.turn_index, "seed", artifact,
+    )
+
+    class BrokenWorkspaceHost:
+        async def call(self, _name, _args, **_kwargs):
+            return failure(
+                ToolStatus.DENIED,
+                "trip_workspace__save_itinerary not_mounted",
+                code="not_mounted",
+            )
+
+    app.dependency_overrides[get_agent_runner] = lambda: AgentRunner(
+        ScriptedLLM([]), BrokenWorkspaceHost(), AgentConfig(),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        response = await client.post("/api/agent/chat", headers={
+            **HEADERS, "X-User-Id": user,
+        }, json={
+            "session_id": seed.conversation_id,
+            "save_itinerary": {"artifact_id": artifact.id},
+        })
+
+    assert response.status_code == 422
+    message = response.json()["error"]["message"]
+    assert message == "保存行程暂不可用，请确认旅行工作区已启用后重试"
+    assert "trip_workspace" not in message
+    assert "not_mounted" not in message
+    assert "save_itinerary" not in message
 
 
 def headers_for(user: str) -> dict[str, str]:

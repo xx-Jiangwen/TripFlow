@@ -66,7 +66,6 @@ _INTERRUPT_WAIT_S = 5.0
 _PERSIST_WAIT_S = 5.0
 _HOTEL_STAY_MESSAGES = {
     "split": "拆分住宿并更新酒店推荐",
-    "select_nights": "选择酒店并拆分剩余住宿",
     "merge": "合并住宿段并更新酒店推荐",
 }
 
@@ -631,6 +630,12 @@ class TurnRuntime:
             raise route_actions.ArtifactRendererMismatch(
                 "该结果卡片不是行程，无法保存到旅行工作区",
             )
+        provenance = artifact.get("provenance")
+        provenance = provenance if isinstance(provenance, dict) else {}
+        if provenance.get("stage") == "attraction":
+            raise route_actions.SaveItineraryInvalid(
+                "景点分配还是草案，请先确认景点并生成最终行程后再保存",
+            )
         payload = artifact.get("data")
         payload = payload if isinstance(payload, dict) else {}
         itinerary = (
@@ -664,9 +669,13 @@ class TurnRuntime:
         )
         confirm = outcome.extra.get("confirm_required")
         if outcome.error_code != "confirm_required" or not isinstance(confirm, dict):
-            detail = str(outcome.summary or "").strip()
+            logger.warning(
+                "[agent] save itinerary confirmation unavailable: status=%s code=%s",
+                outcome.status,
+                outcome.error_code,
+            )
             raise route_actions.SaveItineraryInvalid(
-                detail or "保存行程暂不可用，请稍后再试",
+                "保存行程暂不可用，请确认旅行工作区已启用后重试",
             )
         call_id = f"host_save_itinerary_{uuid.uuid4().hex[:12]}"
         confirm_args = confirm.get("args")
@@ -757,22 +766,22 @@ class TurnRuntime:
             city = str(raw.get("city") or "")
             checkin = str(raw.get("checkin") or "")
             checkout = str(raw.get("checkout") or "")
-            nights = raw.get("nights")
+            stay_nights = raw.get("nights")
             stay_key_value = str(raw.get("stayKey") or "")
             if (
                 not city
                 or not checkin
                 or not checkout
                 or not stay_key_value
-                or type(nights) is not int
-                or nights <= 0
+                or type(stay_nights) is not int
+                or stay_nights <= 0
             ):
                 raise error_type("拆分或合并后的住宿段数据不完整")
             affected_stays.append(HotelStay(
                 city=city,
                 checkin=checkin,
                 checkout=checkout,
-                nights=nights,
+                nights=stay_nights,
             ))
             keyword = itinerary_anchor_keyword_for_stay(
                 draft_data, city, checkin, checkout,
@@ -799,7 +808,11 @@ class TurnRuntime:
         route_artifact_id = provenance.get("route_artifact_id")
         self.hotel_stay_action = {
             "kind": kind,
-            "message": _HOTEL_STAY_MESSAGES[kind],
+            "message": (
+                f"选择酒店并住 {nights} 晚"
+                if kind == "select_nights"
+                else _HOTEL_STAY_MESSAGES[kind]
+            ),
             "artifact": artifact,
             "artifact_id": str(artifact.get("id") or artifact_id),
             "prepared": prepared,

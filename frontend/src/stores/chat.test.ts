@@ -74,6 +74,27 @@ describe('stream state reducer', () => {
     expect(users.map((item) => (item.kind === 'user' ? item.turnIndex : null))).toEqual([3, 4])
   })
 
+  it('drops a stale confirm card as soon as a non-confirm user turn begins', () => {
+    let state = beginUserTurn(emptyChatState(), '先保存', 'c1')
+    state = apply(state, 'confirm_required', {
+      call_id: 'confirm-old',
+      plugin: 'trip-workspace',
+      tool: 'save_itinerary',
+      args: { artifact_id: 'itinerary-1' },
+    })
+    state = apply(state, 'done', { reason: 'confirm' })
+    expect(state.feed.some((item) => item.kind === 'confirm')).toBe(true)
+
+    state = beginUserTurn(state, '先查另一个方案', 'c1')
+
+    expect(state.feed.some((item) => item.kind === 'confirm')).toBe(false)
+    expect(state.feed[state.feed.length - 1]).toMatchObject({
+      kind: 'user',
+      text: '先查另一个方案',
+    })
+    expect(state.busy).toBe(true)
+  })
+
   it('makes error, stop, and max-step completion visible', () => {
     let state = beginUserTurn(emptyChatState(), 'hello', 'c1')
     state = apply(state, 'error', { code: 'session_store_unavailable', message: 'raw' })

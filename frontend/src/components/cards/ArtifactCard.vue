@@ -52,6 +52,9 @@ const emit = defineEmits<{
 }>()
 
 const kind = computed(() => cardKindForRenderer(props.artifact.renderer))
+const canSaveItinerary = computed(() => (
+  kind.value === 'itinerary' && props.artifact.provenance?.stage !== 'attraction'
+))
 const collapsed = ref(false)
 const tianyiFlights = computed(() => tianyiFlightRows(props.artifact))
 const tianyiHotels = computed(() => tianyiHotelRows(props.artifact))
@@ -226,6 +229,7 @@ function temperatureRange(day: TianyiWeatherForecast): string {
         :data="artifact.data || {}"
         :retry-available="canRetryFinal"
         :busy="busy"
+        :save-available="canSaveItinerary"
         @save="emit('save', { artifact_id: artifact.id })"
         @map="emit('map', artifact)"
         @retry-route="emit('route-retry', { artifact_id: artifact.id })"

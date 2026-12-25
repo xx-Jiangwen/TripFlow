@@ -23,6 +23,7 @@ import TopBar from './components/shell/TopBar.vue'
 import {
   appendNotice,
   beginUserTurn,
+  clearPendingConfirm,
   clearPausedTask,
   hydrateConversation,
   parsePausedTask,
@@ -475,6 +476,9 @@ async function runStream(
 ): Promise<RunResult> {
   const resumeRun = entry.kind === 'resume'
   let optimisticUserId: string | null = null
+  if (!('confirm' in action)) {
+    setChatState(clearPendingConfirm(chatState.value))
+  }
   if (options.localUser) {
     setChatState(beginUserTurn(
       chatState.value,

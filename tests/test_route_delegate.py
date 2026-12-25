@@ -130,7 +130,7 @@ class RouteHost:
             self.rate_limited_args.append((name, dict(args)))
             outcome = failure(
                 ToolStatus.ERROR,
-                "请求太频繁，请稍后重试",
+                "请求过于频繁，请稍后重试",
                 code="rate_limited",
             )
             outcome.extra["retry_after_s"] = self.rate_limit_retry_after_s
@@ -576,6 +576,61 @@ async def test_missing_flight_statuses_are_distinct_and_never_priced_as_zero(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("tool_status", "expected"),
+    [
+        (ToolStatus.TIMEOUT, "查询超时"),
+        (ToolStatus.ERROR, "查询失败"),
+    ],
+)
+async def test_single_missing_leg_question_uses_clear_non_duplicated_reason(
+    tool_status, expected,
+):
+    host = RouteHost()
+    host.overrides[("flight", "成都", "北京", "2027-10-01")] = tool_status
+
+    outcome, _ = await _plan(host)
+
+    question = outcome.extra["need_input"]["question"]
+    assert expected in question
+    assert "查询失败（查询失败）" not in question
+    assert "查询失败（查询超时）" not in question
+
+
+@pytest.mark.asyncio
+async def test_single_missing_leg_rate_limit_question_explains_upstream_limit():
+    host = RouteHost()
+    host.rate_limit_always.add(MOCK_FLIGHT)
+    constraints = _constraints(
+        destinations=["北京"],
+        days_total=2,
+        days_per_city=[2],
+    )
+
+    outcome, _ = await _plan(host, constraints)
+
+    question = outcome.extra["need_input"]["question"]
+    assert "请求过于频繁" in question
+    assert "上游限流" in question
+    assert "rate_limited" not in question
+    assert "查询失败（查询失败）" not in question
+
+
+@pytest.mark.asyncio
+async def test_many_rate_limited_legs_question_is_user_facing():
+    host = RouteHost()
+    host.rate_limit_always.add(MOCK_FLIGHT)
+
+    outcome, _ = await _plan(host)
+
+    question = outcome.extra["need_input"]["question"]
+    assert question.startswith("有 18 个航段暂未取得可用交通结果")
+    assert "上游限流（请求过于频繁）" in question
+    assert "rate_limited" not in question
+    assert "没查到（原因：rate_limited）" not in question
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("failure_kind", "expected_status", "message"),
     [
         ("auth", "auth", "需要连接授权"),
@@ -695,14 +750,21 @@ async def test_exhausted_rate_limit_retries_twice_then_continues_other_queries()
     assert not any(call[0] == MOCK_HOTEL for call in host.calls)
     assert all(
         leg["status"] == "rate_limited"
-        and leg["message"] == "请求过于频繁，已暂停查询，请稍后重试"
+        and leg["message"] == "演示交通请求过于频繁，已暂停查询，请稍后重试"
         for route in outcome.artifact.data["routes"]
         for leg in route["legs"]
         if leg["status"] != "ok"
     )
-    assert "请求过于频繁，已暂停查询，请稍后重试" in outcome.content
+    assert "演示交通请求过于频繁，已暂停查询，请稍后重试" in outcome.content
     assert "请更新天翼出行的 Key" not in outcome.content
-    assert any("请求过于频繁" in note for note in outcome.artifact.data["notes"])
+    assert any(
+        note == "演示交通请求过于频繁，已暂停查询，请稍后重试。"
+        for note in outcome.artifact.data["notes"]
+    )
+    assert not any("天翼出行" in note for note in outcome.artifact.data["notes"])
+    assert route_queries.route_rate_limit_message("tianyi-travel") == (
+        "天翼出行请求过于频繁，已暂停查询，请稍后重试"
+    )
 
 
 def test_rate_limit_pause_defaults_to_ten_seconds_and_caps_retry_after_at_thirty():

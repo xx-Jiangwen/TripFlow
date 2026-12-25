@@ -1463,7 +1463,8 @@ async def test_retry_refreshes_only_the_missing_leg(monkeypatch):
     initial, _, saved = await _invoke_planner(host, _one_city_draft())
     assert initial.extra["need_input"]["field"] == "route_leg"
     assert initial.extra["need_input"]["options"][0] == "稍后重试｜只重查这一段"
-    assert "查询失败（超时）" in initial.extra["need_input"]["question"]
+    assert "查询超时" in initial.extra["need_input"]["question"]
+    assert "查询失败（查询超时）" not in initial.extra["need_input"]["question"]
     before_effective = len(host.effective)
     before_calls = len(host.calls)
 
@@ -1541,7 +1542,7 @@ async def test_more_than_three_missing_legs_ask_once_and_look_now_stops_question
     assert group.artifact is not None
     need = group.extra["need_input"]
     assert need["field"] == "route_leg"
-    assert need["question"].startswith("有 18 个航段没查到")
+    assert need["question"].startswith("有 18 个航段暂未取得可用交通结果")
     assert need["options"] == [
         "全部改用火车｜逐段查火车",
         "稍后重试｜只重查缺失的航段",
@@ -1586,7 +1587,7 @@ async def test_auth_failure_shows_card_without_options_or_train_queries():
     assert outcome.extra.get("need_input") is None
     assert "更新天翼出行的 Key" in outcome.content
     assert "更新天翼出行的 Key" in outcome.summary
-    assert "请求太频繁" not in outcome.content
+    assert "请求过于频繁" not in outcome.content
     assert any("更新天翼出行的 Key" in note for note in outcome.artifact.data["notes"])
     assert saved[-1]["pending"] is None
     assert all(

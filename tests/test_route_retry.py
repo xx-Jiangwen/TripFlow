@@ -358,8 +358,13 @@ async def test_route_retry_surfaces_rate_limit_then_recovers_with_refresh(route_
         limited_leg = limited_artifact["data"]["routes"][0]["legs"][0]
         assert limited_leg["status"] == "rate_limited"
         assert "请求过于频繁" in limited_leg["message"]
+        assert "演示交通" in limited_leg["message"]
         assert any(
-            "请求过于频繁" in note for note in limited_artifact["data"]["notes"]
+            note == "演示交通请求过于频繁，已暂停查询，请稍后重试。"
+            for note in limited_artifact["data"]["notes"]
+        )
+        assert not any(
+            "天翼出行" in note for note in limited_artifact["data"]["notes"]
         )
         assert "上游当前请求过于频繁" in next(
             data["delta"] for event, data in first_events

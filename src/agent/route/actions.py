@@ -19,6 +19,7 @@ from ..route_itinerary import (
     itinerary_hotel_stays,
     resolve_plan,
 )
+from .queries import route_rate_limit_message
 
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -1199,12 +1200,12 @@ def _merge_route_retry_results(
         if str(result.get("status") or "").lower() == "rate_limited"
     ]
     if rate_limited:
-        source = (
-            "天翼出行"
-            if any(result.get("source") == "tianyi-travel" for result in rate_limited)
-            else "交通查询来源"
-        )
-        notice = f"{source}请求过于频繁，已暂停查询，请稍后重试。"
+        sources = sorted({
+            str(result.get("source") or "") for result in rate_limited
+        })
+        notice = "；".join(dict.fromkeys(
+            route_rate_limit_message(source) for source in sources
+        )) + "。"
         if notice not in notes:
             notes.append(notice)
     else:
