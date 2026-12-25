@@ -6,6 +6,7 @@ import json
 from datetime import date, time, timedelta
 from typing import Any
 
+from src.agent.route_parsing import parse_route
 from src.agent.store import MySQLConversationStore
 from src.trips import schemas
 from src.trips.service import TripService
@@ -72,6 +73,30 @@ def _travel_state_destinations(value: Any) -> list[str]:
     return _unique_strings([raw_dest]) if isinstance(raw_dest, str) else []
 
 
+def _travel_state_origin(value: Any) -> str | None:
+    state = _json_value(value)
+    if not isinstance(state, dict):
+        return None
+    raw_origin = _field_value(state.get("origin"))
+    if not isinstance(raw_origin, str):
+        return None
+    return raw_origin.strip() or None
+
+
+def _title_destinations(value: Any, origin: str | None) -> list[str]:
+    if not isinstance(value, str) or not value.strip():
+        return []
+    route = parse_route(value)
+    candidates = list(route.destinations) if route.destination else list(route.mentioned)
+    excluded = {city for city in (origin, route.origin) if city}
+    destinations = _unique_strings([
+        city for city in candidates if city not in excluded
+    ])
+    if destinations:
+        return destinations
+    return _unique_strings([route.destination]) if route.destination else []
+
+
 async def save_itinerary_artifact(*, pool: Any, user_id: str, conversation_id: str,
                                   args: dict[str, Any]) -> dict[str, Any]:
     """Load an owned artifact and persist it through the normal TripService."""
@@ -96,7 +121,7 @@ async def save_itinerary_artifact(*, pool: Any, user_id: str, conversation_id: s
     async with pool.acquire() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
-                "SELECT t.destinations, t.start_date, t.end_date, t.travel_state "
+                "SELECT t.title, t.destinations, t.start_date, t.end_date, t.travel_state "
                 "FROM conversations c JOIN trips t ON t.trip_id=c.current_trip_id "
                 "WHERE c.id=%s AND c.user_id=%s",
                 (conversation_id, user_id),
@@ -111,6 +136,12 @@ async def save_itinerary_artifact(*, pool: Any, user_id: str, conversation_id: s
         destinations = _unique_strings(_json_value(source.get("destinations")))
     if not destinations:
         destinations = _travel_state_destinations(source.get("travel_state"))
+    if not destinations:
+        origin = _travel_state_origin(source.get("travel_state"))
+        for candidate_title in (title, source.get("title")):
+            destinations = _title_destinations(candidate_title, origin)
+            if destinations:
+                break
     day_dates = [
         parsed for day in days if isinstance(day, dict)
         if (parsed := _date(day.get("date"))) is not None
