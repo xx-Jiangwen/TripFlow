@@ -189,6 +189,9 @@ const journeySummary = computed(() => {
   const request = payload.value.request
   const routes = payload.value.routes
   if (routes.length === 1 && routes[0].order.length) {
+    if (!request.origin) {
+      return `出发地待确认 · 游玩顺序：${routes[0].order.join(' → ')}`
+    }
     const cities = [request.origin, ...routes[0].order].filter(Boolean)
     if (request.returnToOrigin && request.origin) cities.push(request.origin)
     return cities.length ? cities.join(' → ') : '路线待确认'
@@ -197,9 +200,26 @@ const journeySummary = computed(() => {
     const scope = request.returnToOrigin ? `${request.origin}往返` : `${request.origin}出发`
     return `${scope} · ${request.destinations.join(' / ')}`
   }
-  const cities = [request.origin, ...request.destinations].filter(Boolean)
-  if (request.returnToOrigin && request.origin && request.destinations.length) cities.push(request.origin)
-  return cities.length ? cities.join(' → ') : '路线待确认'
+  if (request.destinations.length) {
+    return `出发地待确认 · 目的地：${request.destinations.join(' / ')}`
+  }
+  return '路线待确认'
+})
+
+const journeyContext = computed(() => {
+  const request = payload.value.request
+  const routes = payload.value.routes
+  const parts: string[] = []
+  if (request.origin) {
+    parts.push(`从${request.origin}出发`)
+    parts.push(request.returnToOrigin ? `返程回${request.origin}` : '单程')
+  } else {
+    parts.push('出发地待确认')
+  }
+  if (request.origin && routes.length === 1 && routes[0].order.length) {
+    parts.push(`游玩顺序：${routes[0].order.join(' → ')}`)
+  }
+  return parts.join(' · ')
 })
 
 const tripDuration = computed(() => {
@@ -283,6 +303,19 @@ function formatDuration(minutes: number | null): string {
 
 function routeOrder(order: string[]): string {
   return order.length ? order.join(' → ') : '顺序未注明'
+}
+
+function routeOrderLabel(order: string[]): string {
+  return `游玩顺序：${routeOrder(order)}`
+}
+
+function routePlanContext(order: string[]): string {
+  const request = payload.value.request
+  const origin = request.origin ? `从${request.origin}出发` : '出发地待确认'
+  const returning = request.origin && request.returnToOrigin
+    ? `，返程回${request.origin}`
+    : ''
+  return `${origin}${returning}，游玩顺序：${routeOrder(order)}`
 }
 
 function endpointLabel(leg: LegView): string {
@@ -371,10 +404,11 @@ function toggleRoute(index: number) {
 
 <template>
   <div class="route-compare">
-    <section v-if="!anyPending" class="trip-summary">
+    <section class="trip-summary">
       <div class="summary-copy">
         <span class="eyebrow">{{ payload.routes.length > 1 ? '行程范围' : '行程摘要' }}</span>
         <strong>{{ journeySummary }}</strong>
+        <p class="journey-context">{{ journeyContext }}</p>
         <div class="summary-meta">
           <span>{{ dateRange(payload.request.startDate, payload.request.endDate) }}</span>
           <span v-if="tripDuration">{{ tripDuration }}</span>
@@ -442,7 +476,7 @@ function toggleRoute(index: number) {
           >
             <span class="rank placeholder" aria-hidden="true" />
             <div class="placeholder-copy">
-              <span class="route-order">{{ routeOrder(route.order) }}</span>
+              <span class="route-order">{{ routeOrderLabel(route.order) }}</span>
               <span class="skeleton-bar wide" aria-hidden="true" />
               <span class="skeleton-bar narrow" aria-hidden="true" />
             </div>
@@ -466,7 +500,7 @@ function toggleRoute(index: number) {
                 aria-hidden="true"
               >{{ route.rank ?? routeIndex + 1 }}</span>
               <span class="route-summary-copy">
-                <span class="route-order">{{ routeOrder(route.order) }}</span>
+                <span class="route-order">{{ routeOrderLabel(route.order) }}</span>
                 <span
                   v-if="isSelected(routeIndex)"
                   class="selected-status"
@@ -501,8 +535,8 @@ function toggleRoute(index: number) {
                 class="choose-route"
                 :disabled="actionsLocked"
                 :aria-label="isSelected(routeIndex)
-                  ? `${selectionPending ? '已选择，正在生成景点分配' : '已选择'}：${routeOrder(route.order)}`
-                  : `用这个方案做行程：${routeOrder(route.order)}`"
+                  ? `${selectionPending ? '已选择，正在生成景点分配' : '已选择'}：${routePlanContext(route.order)}`
+                  : `用这个方案做行程：${routePlanContext(route.order)}`"
                 @click.stop="chooseRoute(route, routeIndex)"
               >{{
                 isSelected(routeIndex)
@@ -614,6 +648,7 @@ function toggleRoute(index: number) {
 .summary-copy { min-width: 0; }
 .eyebrow { display: block; margin-bottom: 4px; color: var(--app-brand-deep); font-size: 9px; font-weight: 700; letter-spacing: .1em; }
 .summary-copy > strong { display: block; overflow-wrap: anywhere; font-size: 15px; line-height: 1.45; }
+.journey-context { margin: 4px 0 0; color: var(--app-brand-deep); font-size: 10.5px; font-weight: 600; line-height: 1.45; }
 .summary-meta { display: flex; gap: 5px 9px; margin-top: 7px; flex-wrap: wrap; color: var(--app-text-tertiary); font-size: 10.5px; }
 .summary-meta span { display: inline-flex; align-items: center; gap: 9px; }
 .summary-meta span + span::before { width: 2px; height: 2px; border-radius: 50%; background: var(--app-text-tertiary); content: ""; }

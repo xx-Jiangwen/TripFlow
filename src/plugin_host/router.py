@@ -15,7 +15,7 @@ from src.plugin_host.auth import AuthStore, CredentialStoreUnavailable
 from src.plugin_host.cache import purge_plugin_state
 from src.plugin_host.manifest import ManifestError
 from src.plugin_host.registry import get_registry_for_user, sanitize_tool_schema
-from src.plugin_host.runtime import list_remote_tools
+from src.plugin_host.runtime import find_remote_http_error, list_remote_tools
 from src.plugin_host.security import RemoteURLRejected
 from src.plugin_host.settings import plugin_settings
 from src.plugin_host.user_plugins import (
@@ -49,6 +49,10 @@ class EnabledBody(BaseModel):
 
 class AuthBody(BaseModel):
     model_config = ConfigDict(extra="allow")
+    credentials: dict[str, Any] | None = None
+
+
+class ConnectionTestBody(BaseModel):
     credentials: dict[str, Any] | None = None
 
 
@@ -133,8 +137,7 @@ def _requires_auth(manifest) -> bool:
     return any(server.auth_type == "token" for server in manifest.servers.values())
 
 
-async def _headers_for(manifest, auth_store: AuthStore, user_id: str) -> dict[str, str]:
-    credentials = await auth_store.get_credentials(user_id, manifest.name)
+def _headers_for_credentials(manifest, credentials: dict[str, str] | None) -> dict[str, str]:
     if not credentials:
         return {}
     for server in manifest.servers.values():
@@ -150,6 +153,46 @@ async def _headers_for(manifest, auth_store: AuthStore, user_id: str) -> dict[st
                 headers[header] = f"{binding.get('prefix', '')}{value}"
         return headers
     return {}
+
+
+def _candidate_credentials(
+    manifest,
+    supplied: dict[str, Any],
+) -> dict[str, str]:
+    allowed = set(manifest.token_fields)
+    credentials = {
+        key: value for key, value in supplied.items()
+        if key in allowed and isinstance(value, str) and value.strip()
+    }
+    missing = [
+        key for key, spec in manifest.token_fields.items()
+        if spec.get("required", False) and not credentials.get(key)
+    ]
+    if missing:
+        raise ValidationFailed("缺少必填授权字段", details={"fields": missing})
+    return credentials
+
+
+async def _test_credentials(
+    manifest,
+    auth_store: AuthStore,
+    user_id: str,
+    body: ConnectionTestBody | None,
+) -> dict[str, str] | None:
+    supplied = body.credentials if body is not None else None
+    if supplied:
+        return _candidate_credentials(manifest, supplied)
+    try:
+        return await auth_store.get_credentials(user_id, manifest.name)
+    except Exception as exc:  # noqa: BLE001 - connection tests expose a stable domain error
+        raise PluginConnectionError(_connection_failure_message(exc)) from None
+
+
+def _connection_failure_message(exc: Exception) -> str:
+    http_error = find_remote_http_error(exc)
+    if http_error is not None and http_error.status_code in (401, 403):
+        return "插件连接失败：API Key 无效或未授权"
+    return "插件连接失败"
 
 
 def _form_from_create(body: CustomPluginCreate) -> CustomPluginForm:
@@ -337,10 +380,12 @@ async def test_custom_plugin(
     plugin_id: str,
     user_id: Annotated[str, Depends(get_principal)],
     auth_store: Annotated[AuthStore, Depends(get_auth_store)],
+    body: ConnectionTestBody | None = None,
 ):
     package = get_user_package(user_id, plugin_id)
     registry = await get_registry_for_user(user_id)
     manifest = _plugin(registry, plugin_id)
+    credentials = await _test_credentials(manifest, auth_store, user_id, body)
     tools: list[dict[str, Any]] = []
     try:
         for server in manifest.servers.values():
@@ -348,7 +393,7 @@ async def test_custom_plugin(
                 raise PluginConnectionError("用户插件只能是远程 MCP")
             headers = {}
             if server.auth_type == "token":
-                headers = await _headers_for(manifest, auth_store, user_id)
+                headers = _headers_for_credentials(manifest, credentials)
                 if not headers:
                     raise PluginConnectionError("请先连接插件")
             remote = await list_remote_tools(
@@ -372,7 +417,7 @@ async def test_custom_plugin(
         raise PluginConnectionError(str(exc)) from None
     except Exception as exc:  # noqa: BLE001
         logger.warning("[plugins] %s connection test failed: %s", plugin_id, type(exc).__name__)
-        raise PluginConnectionError("插件连接失败") from None
+        raise PluginConnectionError(_connection_failure_message(exc)) from None
     record_tool_contract(user_id, plugin_id, tools)
     await get_registry_for_user(user_id, refresh=True)
     return {
@@ -460,19 +505,21 @@ async def test_plugin(
     user_id: Annotated[str, Depends(get_principal)],
     auth_store: Annotated[AuthStore, Depends(get_auth_store)],
     registry: Annotated[Any, Depends(get_plugin_registry)],
+    body: ConnectionTestBody | None = None,
 ):
     manifest = _plugin(registry, plugin_id)
     if not manifest.builtin:
-        return await test_custom_plugin(plugin_id, user_id, auth_store)
+        return await test_custom_plugin(plugin_id, user_id, auth_store, body)
     if manifest.name in registry.load_errors and not manifest.servers:
         raise PluginConnectionError("插件未成功加载")
+    credentials = await _test_credentials(manifest, auth_store, user_id, body)
     tools = []
     try:
         for server in manifest.servers.values():
             if server.type == "streamable-http":
                 headers = {}
                 if server.auth_type == "token":
-                    headers = await _headers_for(manifest, auth_store, user_id)
+                    headers = _headers_for_credentials(manifest, credentials)
                     if not headers:
                         raise PluginConnectionError("请先连接插件")
                 remote = await list_remote_tools(
@@ -505,5 +552,5 @@ async def test_plugin(
         raise PluginConnectionError(str(exc)) from None
     except Exception as exc:  # noqa: BLE001
         logger.warning("[plugins] %s connection test failed: %s", plugin_id, type(exc).__name__)
-        raise PluginConnectionError("插件连接失败") from None
+        raise PluginConnectionError(_connection_failure_message(exc)) from None
     return {"id": plugin_id, "ok": True, "tools": tools}

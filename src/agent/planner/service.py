@@ -12,8 +12,10 @@ import copy
 import logging
 import time
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
+from src.agent.travel_state import coerce_travel_state
 from src.llm import LLM
 from src.models import (
     Itinerary,
@@ -23,7 +25,7 @@ from src.models import (
     TaskReport,
 )
 from src.progress import init_progress, set_step_active, set_step_done
-from src.state import TravelState
+from src.state import LockedItem, TravelState
 from src.validation import (
     REASK_FIELDS,
     Remedy,
@@ -85,10 +87,24 @@ def _copy(value: Any) -> Any:
         return value
 
 
-def _locked_items(travel_state: TravelState | None) -> list | None:
+def _locked_items(
+    travel_state: TravelState | Mapping[str, Any] | None,
+) -> list[LockedItem] | None:
     if travel_state is None:
         return None
-    return list(travel_state.locked_items)
+    if isinstance(travel_state, TravelState):
+        return list(travel_state.locked_items)
+    if not isinstance(travel_state, Mapping):
+        raise TypeError(f"unsupported travel_state type: {type(travel_state).__name__}")
+    raw_locks = travel_state.get("locked_items")
+    if raw_locks is None:
+        return []
+    if not isinstance(raw_locks, (list, tuple)):
+        raise TypeError("travel_state.locked_items 必须是列表")
+    return [
+        item if isinstance(item, LockedItem) else LockedItem.model_validate(item)
+        for item in raw_locks
+    ]
 
 
 def _reask_fields(report_errors: list) -> list[str]:
@@ -275,12 +291,13 @@ class HostTripPlanner:
         user_id: Any,
         session_id: Any,
         request_id: str,
-        travel_state: TravelState | None,
+        travel_state: TravelState | Mapping[str, Any] | str | bytes | bytearray | None,
         skip_transport: bool,
         thread_id: str | None,
     ) -> PlannerResult:
         # skip_transport 只为接入期调用签名兼容；宿主 planner 永不查询机酒。
         del user_id, session_id, skip_transport
+        travel_state = coerce_travel_state(travel_state)
         rid = request_id
         init_progress(rid)
         baseline = time.perf_counter()
@@ -558,13 +575,14 @@ class HostTripPlanner:
         user_id: Any = None,
         session_id: Any = None,
         request_id: str | None = None,
-        travel_state: TravelState | None = None,
+        travel_state: TravelState | Mapping[str, Any] | str | bytes | bytearray | None = None,
         skip_transport: bool = False,
         thread_id: str | None = None,
     ) -> PlannerResult:
         """执行一次完整规划；``thread_id`` 非空时保留可取消恢复的快照。"""
 
         rid = request_id or f"req_{uuid.uuid4().hex[:8]}"
+        travel_state = coerce_travel_state(travel_state)
         if thread_id:
             _CHECKPOINTS[thread_id] = self._checkpoint(
                 query=query,

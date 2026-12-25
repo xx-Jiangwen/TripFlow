@@ -50,6 +50,17 @@ def test_city_order_follows_text_not_supported_city_set_order():
     assert parsed["origin"] == "成都"
 
 
+def test_reported_route_request_keeps_beijing_as_origin_and_play_order_cities():
+    parsed = parse_request(
+        "1月10日从北京出发，去成都和重庆玩 5 天，先帮我比较怎么走方便",
+        TODAY,
+    )
+
+    assert parsed["origin"] == "北京"
+    assert parsed["destinations"] == ["成都", "重庆"]
+    assert parsed["days_total"] == 5
+
+
 @pytest.mark.parametrize(
     "text",
     [

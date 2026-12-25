@@ -159,6 +159,7 @@ export function customPluginError(error: unknown): string {
     if (/MCP 地址被拒绝|private|loopback|metadata|HTTPS|https/i.test(error.message)) {
       return `连接被安全策略拒绝：${error.message}`
     }
+    if (error.message.startsWith('插件连接失败')) return error.message
     return `插件连接失败：${error.message}`
   }
   if (error.status === 409) return `操作冲突：${error.message}`

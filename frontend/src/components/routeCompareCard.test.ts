@@ -419,12 +419,15 @@ describe('route compare card', () => {
     const root = mountArtifact(data)
     const text = root.textContent || ''
 
-    expect(root.querySelector('.trip-summary')).toBeNull()
+    expect(root.querySelector('.trip-summary')).toBeTruthy()
     expect(root.querySelectorAll('.route-item.placeholder')).toHaveLength(1)
     expect(root.querySelector('.route-placeholder')).toBeTruthy()
     expect(root.querySelector('.route-placeholder .rank.placeholder')).toBeTruthy()
     expect(root.querySelector('.route-placeholder .skeleton-bar')).toBeTruthy()
-    expect(text).toContain('北京 → 上海 → 广州')
+    expect(root.querySelector('.route-placeholder .route-order')?.textContent)
+      .toBe('游玩顺序：北京 → 上海 → 广州')
+    expect(text).toContain('从成都出发')
+    expect(text).toContain('游玩顺序：北京 → 上海 → 广州')
     expect(text).toContain('价格计算中')
     expect(root.querySelector('.leg-row')).toBeNull()
     expect(root.querySelector('.stay-row')).toBeNull()
@@ -457,12 +460,14 @@ describe('route compare card', () => {
 
     expect(root.querySelectorAll('.route-item.placeholder')).toHaveLength(1)
     expect(root.querySelectorAll('.route-toggle')).toHaveLength(1)
-    expect(root.querySelector('.trip-summary')).toBeNull()
+    expect(root.querySelector('.trip-summary')).toBeTruthy()
     expect(root.querySelector('.route-toggle .rank.placeholder')).toBeTruthy()
     expect(root.querySelector('.tag-skeleton')).toBeTruthy()
     expect(root.querySelector('.cheapest-tag')).toBeNull()
     expect(text).not.toContain('最低交通组合')
     expect(text).not.toContain('最低交通参考价')
+    expect(text).toContain('成都往返 · 北京 / 上海 / 广州')
+    expect(text).toContain('从成都出发 · 返程回成都')
     expect(text).toContain('价格计算中')
   })
 
@@ -523,8 +528,12 @@ describe('route compare card', () => {
     expect(toggles[1].getAttribute('aria-expanded')).toBe('false')
     expect(chooses).toHaveLength(2)
     expect(chooses[0].textContent?.trim()).toBe('用这个方案做行程')
-    expect(chooses[0].getAttribute('aria-label')).toBe('用这个方案做行程：北京 → 上海 → 广州')
-    expect(chooses[1].getAttribute('aria-label')).toBe('用这个方案做行程：上海 → 北京 → 广州')
+    expect(chooses[0].getAttribute('aria-label')).toBe(
+      '用这个方案做行程：从成都出发，返程回成都，游玩顺序：北京 → 上海 → 广州',
+    )
+    expect(chooses[1].getAttribute('aria-label')).toBe(
+      '用这个方案做行程：从成都出发，返程回成都，游玩顺序：上海 → 北京 → 广州',
+    )
 
     chooses[1].click()
     await nextTick()
@@ -632,5 +641,66 @@ describe('route compare card', () => {
     function choose(index: number) {
       chooses[index].dispatchEvent(new MouseEvent('click', { bubbles: true }))
     }
+  })
+
+  it('keeps origin and play order visible while pending and in route actions', () => {
+    const pending = completeData()
+    Object.assign(pending.request, {
+      origin: '北京',
+      destinations: ['成都', '重庆'],
+      return_to_origin: true,
+    })
+    pending.routes[0].order = ['成都', '重庆']
+    Object.assign(pending.routes[0].legs[0], {
+      origin: '北京',
+      dest: '成都',
+      status: 'pending',
+      price_cny: null,
+    })
+
+    const pendingRoot = mountArtifact(pending)
+    const pendingText = pendingRoot.textContent || ''
+    expect(pendingRoot.querySelector('.trip-summary')).toBeTruthy()
+    expect(pendingRoot.querySelector('.summary-copy strong')?.textContent)
+      .toBe('北京 → 成都 → 重庆 → 北京')
+    expect(pendingText).toContain('从北京出发 · 返程回北京 · 游玩顺序：成都 → 重庆')
+    expect(pendingText).toContain('价格计算中')
+    expect(pendingRoot.querySelector('.route-placeholder .route-order')?.textContent)
+      .toBe('游玩顺序：成都 → 重庆')
+
+    const complete = completeData()
+    Object.assign(complete.request, {
+      origin: '北京',
+      destinations: ['成都', '重庆'],
+      return_to_origin: true,
+    })
+    complete.routes[0].order = ['成都', '重庆']
+    const completeRoot = mountArtifact(complete)
+    expect(completeRoot.querySelector('.route-order')?.textContent)
+      .toBe('游玩顺序：成都 → 重庆')
+    expect(completeRoot.querySelector('.choose-route')?.getAttribute('aria-label')).toBe(
+      '用这个方案做行程：从北京出发，返程回北京，游玩顺序：成都 → 重庆',
+    )
+  })
+
+  it('marks an unknown origin instead of treating the first destination as departure', () => {
+    const data = completeData()
+    Object.assign(data.request, {
+      origin: '',
+      destinations: ['成都', '重庆'],
+      return_to_origin: true,
+    })
+    data.routes[0].order = ['成都', '重庆']
+
+    const root = mountArtifact(data)
+
+    expect(root.querySelector('.summary-copy strong')?.textContent)
+      .toBe('出发地待确认 · 游玩顺序：成都 → 重庆')
+    expect(root.querySelector('.journey-context')?.textContent)
+      .toBe('出发地待确认')
+    expect(root.querySelector('.route-order')?.textContent).toBe('游玩顺序：成都 → 重庆')
+    expect(root.querySelector('.choose-route')?.getAttribute('aria-label')).toBe(
+      '用这个方案做行程：出发地待确认，游玩顺序：成都 → 重庆',
+    )
   })
 })

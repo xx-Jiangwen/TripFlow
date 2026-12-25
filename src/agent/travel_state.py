@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from pydantic import Field
@@ -125,6 +126,24 @@ class AgentTravelState(TravelState):
     travelers: FieldValue = Field(default_factory=FieldValue)
     room_type: FieldValue = Field(default_factory=FieldValue)
     party_confirmed: FieldValue = Field(default_factory=FieldValue)
+
+
+def coerce_travel_state(value: Any) -> AgentTravelState | None:
+    """Normalize persisted/context state without dropping agent-side fields."""
+    if value is None:
+        return None
+    if isinstance(value, AgentTravelState):
+        return value
+    if isinstance(value, TravelState):
+        return AgentTravelState.model_validate(value.model_dump(mode="python"))
+    if isinstance(value, (str, bytes, bytearray)):
+        raw = bytes(value).strip() if isinstance(value, (bytes, bytearray)) else value.strip()
+        if not raw:
+            return None
+        return AgentTravelState.model_validate_json(raw)
+    if isinstance(value, Mapping):
+        return AgentTravelState.model_validate(dict(value))
+    raise TypeError(f"unsupported travel_state type: {type(value).__name__}")
 
 
 def ensure_day_fields(state: AgentTravelState) -> None:
