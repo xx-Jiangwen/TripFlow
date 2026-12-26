@@ -877,6 +877,75 @@ async def test_save_itinerary_inherits_source_trip_metadata(api_db):
 
 
 @pytest.mark.asyncio
+async def test_save_itinerary_persists_canonical_order_and_transport_arrival(api_db):
+    pool = api_db
+    store = MySQLConversationStore(pool)
+    user = "save-canonical-transport"
+    seed = await store.begin_turn(user, None, "保存最终行程")
+    await store.create_topic(
+        user, seed.conversation_id, turn_index=seed.turn_index,
+        title="北京旅行", destination="北京", start_date="2027-12-21",
+    )
+    artifact = Artifact(
+        id="a_save_canonical_transport",
+        renderer="itinerary",
+        title="北京旅行",
+        data={
+            "itinerary": {
+                "title": "北京旅行",
+                "days": [{
+                    "day_index": 1,
+                    "city": "北京",
+                    "date": "2027-12-21",
+                    "theme": "抵达日",
+                    "items": [
+                        {
+                            "type": "poi", "name": "晚间散步",
+                            "time": "17:30", "source": "llm:推理",
+                        },
+                        {
+                            "type": "transport", "name": "东航 MU6644 成都→北京",
+                            "time": "11:50", "end_time": "14:30",
+                            "duration_min": 160, "source": "confirmed:flight",
+                        },
+                    ],
+                }],
+            },
+        },
+        provenance={"plugin": "trip_planner", "tool": "plan"},
+    )
+    await store.save_artifact(
+        user, seed.conversation_id, seed.turn_index, "seed", artifact,
+    )
+
+    saved = await save_itinerary_artifact(
+        pool=pool, user_id=user, conversation_id=seed.conversation_id,
+        args={"artifact_id": artifact.id},
+    )
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT title, start_time, end_time, sort_order "
+                "FROM itinerary_items WHERE trip_id=%s ORDER BY sort_order",
+                (saved["trip_id"],),
+            )
+            rows = await cur.fetchall()
+        await conn.commit()
+    assert [
+        (
+            row["title"],
+            str(row["start_time"]),
+            str(row["end_time"]) if row["end_time"] is not None else None,
+            row["sort_order"],
+        )
+        for row in rows
+    ] == [
+        ("东航 MU6644 成都→北京", "11:50:00", "14:30:00", 0),
+        ("晚间散步", "17:30:00", None, 1),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_save_itinerary_backfills_single_city_destination_and_day_dates(api_db):
     pool = api_db
     store = MySQLConversationStore(pool)

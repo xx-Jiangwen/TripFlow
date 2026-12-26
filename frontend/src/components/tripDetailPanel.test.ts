@@ -246,6 +246,21 @@ describe('TripDetailPanel', () => {
     expect(root.querySelector('.stop-images')).toBeNull()
   })
 
+  it('renders a transport item using both departure and arrival clocks', () => {
+    const artifact = itinerary()
+    const data = artifact.data as { days: Array<{ items: Array<Record<string, unknown>> }> }
+    data.days[0].items = [{
+      time: '11:50',
+      end_time: '14:30',
+      name: '东航 MU6644 成都 11:50 → 北京 14:30',
+      type: 'transport',
+    }]
+    const root = mount({ artifact })
+
+    expect(root.querySelector('.item-heading strong')?.textContent?.trim())
+      .toBe('11:50–14:30 · 东航 MU6644 成都 11:50 → 北京 14:30')
+  })
+
   it('emits close from the close button', async () => {
     const onClose = vi.fn()
     const root = mount({}, { onClose })

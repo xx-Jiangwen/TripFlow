@@ -181,6 +181,7 @@ async def save_itinerary_artifact(*, pool: Any, user_id: str, conversation_id: s
                     title=title_value or "行程项目",
                     item_type=item_type,
                     start_time=_time(item.get("time")),
+                    end_time=_time(item.get("end_time")),
                     duration_min=item.get("duration_min") if isinstance(item.get("duration_min"), int) else None,
                     place_name=str(item.get("name") or "")[:200] or None,
                     lat=item.get("lat") if isinstance(item.get("lat"), (int, float)) else None,

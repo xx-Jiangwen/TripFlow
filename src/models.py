@@ -129,6 +129,9 @@ class PlanItem(BaseModel):
     type: str  # poi / transport / meal / stay
     name: str
     time: Optional[str] = None
+    # Optional clock range for transport. ``time`` remains departure/start;
+    # ``end_time`` is arrival/end in the same local-day representation.
+    end_time: Optional[str] = None
     duration_min: Optional[int] = None
     cost: float = 0
     lat: Optional[float] = None

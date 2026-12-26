@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as clock_time, timedelta
 from typing import Any
 
 from pydantic import ValidationError
@@ -217,6 +217,146 @@ def _hotel_link_value(value: Any) -> str:
     return text
 
 
+def _clock_minutes(value: Any) -> int | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        parsed = clock_time.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.hour * 60 + parsed.minute
+
+
+def _clock_text(minutes: int | None) -> str:
+    if minutes is None:
+        return ""
+    return f"{(minutes // 60) % 24:02d}:{minutes % 60:02d}"
+
+
+def _transport_clocks(raw: Mapping[str, Any]) -> tuple[str, str, int | None]:
+    """Return display/departure clock, arrival clock and absolute arrival minute.
+
+    Route data uses local wall-clock strings. Same-day arrivals are kept as-is;
+    an arrival clock earlier than departure is treated conservatively as a
+    next-day arrival for activity filtering. Once the mod-24 text is handed to
+    the workspace, existing clock semantics are retained.
+    """
+    departure = _clock_minutes(raw.get("dep_time"))
+    explicit_arrival = _clock_minutes(raw.get("arr_time"))
+    duration_value = raw.get("duration_min")
+    duration: int | None = None
+    if (
+        isinstance(duration_value, (int, float))
+        and not isinstance(duration_value, bool)
+        and duration_value > 0
+    ):
+        duration = int(round(duration_value))
+
+    arrival = explicit_arrival
+    if arrival is None and departure is not None and duration is not None:
+        arrival = departure + duration
+    arrival_absolute: int | None = None
+    if arrival is not None:
+        arrival_absolute = arrival
+        if departure is not None and arrival <= departure:
+            arrival_absolute += 1_440
+    if departure is None and arrival is None:
+        return "", "", None
+    depart_text = _clock_text(departure)
+    arrive_text = _clock_text(arrival)
+    return depart_text, arrive_text, arrival_absolute
+
+
+def _item_interval_minutes(item: PlanItem) -> tuple[int, int] | None:
+    start = _clock_minutes(item.time)
+    if start is None:
+        return None
+    duration = item.duration_min if isinstance(item.duration_min, int) else None
+    if duration is None:
+        end = _clock_minutes(item.end_time)
+        if end is not None:
+            duration = (end - start) % 1_440
+    return start, max(0, duration or 0)
+
+
+def _items_overlap(left: PlanItem, right: PlanItem) -> bool:
+    a = _item_interval_minutes(left)
+    b = _item_interval_minutes(right)
+    if a is None or b is None:
+        return False
+    a_start, a_duration = a
+    b_start, b_duration = b
+    if a_duration == 0 and b_duration == 0:
+        return a_start == b_start
+    return a_start < b_start + b_duration and b_start < a_start + a_duration
+
+
+def _day_has_capacity(day: Any, candidate: PlanItem) -> bool:
+    return not any(_items_overlap(candidate, existing) for existing in day.items)
+
+
+def _remaining_day_labels(day: Any) -> list[str]:
+    preferred = [
+        item.name.strip() for item in day.items
+        if item.type == "poi" and isinstance(item.name, str) and item.name.strip()
+    ]
+    labels = preferred or [
+        item.name.strip() for item in day.items
+        if item.type not in {"transport", "stay"}
+        and isinstance(item.name, str) and item.name.strip()
+    ]
+    return list(dict.fromkeys(labels))
+
+
+def _relocate_or_drop_early_activities(
+    days: list[Any],
+    day_index: int,
+    displaced: list[PlanItem],
+) -> None:
+    """Remove activities that cannot follow arrival; move them only to a
+    later same-city day whose timed schedule has no overlap.
+    """
+    if not displaced:
+        return
+    source = days[day_index]
+    added: dict[int, list[str]] = {}
+    for item in displaced:
+        target_index = None
+        for index in range(day_index + 1, len(days)):
+            candidate = days[index]
+            if _normalize_city(candidate.city) != _normalize_city(source.city):
+                continue
+            if _day_has_capacity(candidate, item):
+                target_index = index
+                break
+        if target_index is None:
+            continue
+        days[target_index].items.append(item)
+        added.setdefault(target_index, []).append(item.name)
+
+    # An arrival-day title/summary must describe what remains, never a removed
+    # attraction. Keep relocated destinations explicit as supplementary items.
+    labels = _remaining_day_labels(source)
+    source.theme = (
+        f"抵达日：{'—'.join(labels[:6])}" if labels else "抵达日"
+    )
+    for index, names in added.items():
+        day = days[index]
+        unique = list(dict.fromkeys(name.strip() for name in names if name.strip()))
+        if not unique:
+            continue
+        suffix = f"补排：{'、'.join(unique[:6])}"
+        day.theme = f"{day.theme.rstrip()} · {suffix}" if day.theme else suffix
+
+
+def _itinerary_item_key(item: PlanItem) -> tuple[int, int]:
+    minutes = _clock_minutes(item.time)
+    return (1, 0) if minutes is None else (0, minutes)
+
+
 def compose_final_itinerary(
     draft: Any,
     *,
@@ -230,14 +370,22 @@ def compose_final_itinerary(
     days = final.days
 
     def day_for(date_value: str, city_value: str) -> Any | None:
+        lowered = _normalize_city(city_value)
+        if date_value:
+            for day in days:
+                if (
+                    str(day.date or "") == date_value
+                    and lowered
+                    and _normalize_city(day.city) == lowered
+                ):
+                    return day
+        if lowered:
+            for day in days:
+                if _normalize_city(day.city) == lowered:
+                    return day
         if date_value:
             for day in days:
                 if str(day.date or "") == date_value:
-                    return day
-        if city_value:
-            lowered = _normalize_city(city_value)
-            for day in days:
-                if _normalize_city(day.city) == lowered:
                     return day
         return None
 
@@ -256,8 +404,7 @@ def compose_final_itinerary(
         date_value = str(raw.get("date") or "")
         mode = str(raw.get("mode") or "flight")
         carrier = str(raw.get("carrier") or ("火车" if mode == "train" else "航班"))
-        dep_time = str(raw.get("dep_time") or "")
-        arr_time = str(raw.get("arr_time") or "")
+        dep_time, arr_time, arrival_minutes = _transport_clocks(raw)
         dep_place = str(raw.get("dep_place") or "")
         arr_place = str(raw.get("arr_place") or "")
         duration_min = raw.get("duration_min")
@@ -295,17 +442,59 @@ def compose_final_itinerary(
             flight_cost += cost
             item = PlanItem(
                 type="transport",
-                name=f"{carrier} {origin}→{dest}",
-                time=dep_time or None,
+                name=(
+                    f"{carrier} {origin} {dep_time or '出发待定'}"
+                    f" → {dest} {arr_time or '到达待定'}"
+                ),
+                time=dep_time or arr_time or None,
+                end_time=(
+                    arr_time
+                    if arrival_minutes is not None and arr_time != dep_time
+                    else None
+                ),
                 duration_min=duration,
                 cost=cost,
                 source="confirmed:flight",
                 description=description or None,
             )
-            if day.city and _normalize_city(day.city) == _normalize_city(origin):
-                day.items.append(item)
-            else:
-                day.items.insert(0, item)
+            is_origin_day = (
+                bool(day.city)
+                and _normalize_city(day.city) == _normalize_city(origin)
+            )
+            day.items.append(item)
+            if not is_origin_day:
+                # Do not leave same-day local activities earlier than a flight's
+                # arrival. An unknown arrival is treated conservatively: timed
+                # local activities are moved/dropped, while flexible untimed
+                # items remain after the transport.
+                cutover = arrival_minutes
+                displaced: list[PlanItem] = []
+                retained: list[PlanItem] = []
+                for existing in day.items:
+                    if existing is item or existing.type == "stay":
+                        retained.append(existing)
+                        continue
+                    if existing.source == "confirmed:flight":
+                        retained.append(existing)
+                        continue
+                    start = _clock_minutes(existing.time)
+                    too_early = (
+                        start is not None
+                        and (cutover is None or start < cutover)
+                    )
+                    if too_early:
+                        displaced.append(existing)
+                    else:
+                        retained.append(existing)
+                day.items = retained
+                _relocate_or_drop_early_activities(
+                    days,
+                    next(
+                        index for index, candidate in enumerate(days)
+                        if candidate is day
+                    ),
+                    displaced,
+                )
 
     final_hotels: list[dict[str, Any]] = []
     hotel_cost = 0.0
@@ -377,6 +566,12 @@ def compose_final_itinerary(
                 source="confirmed:hotel",
                 description=description,
             ))
+
+    # Both transport and hotel rows are injected after the per-city draft was
+    # validated. Sort every day again after the last injection so the artifact
+    # itself is chronological before persistence.
+    for day in days:
+        day.items.sort(key=_itinerary_item_key)
 
     title = final.title.rstrip()
     if "最终版" not in title:

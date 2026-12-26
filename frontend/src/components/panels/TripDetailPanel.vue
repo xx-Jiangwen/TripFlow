@@ -52,6 +52,7 @@ interface ItineraryItem {
   title?: string
   type?: string
   time?: string
+  end_time?: string
   notes?: string
   description?: string
   images?: ItineraryImage[]
@@ -222,6 +223,7 @@ const days = computed<ItineraryDay[]>(() =>
             title: text(item.title),
             type: text(item.type),
             time: text(item.time),
+            end_time: text(item.end_time),
             notes: text(item.notes),
             description: text(item.description),
             images: parseImages(item.images),
@@ -362,6 +364,13 @@ const citationByItem = computed(() => {
 })
 
 const citationTargets = computed(() => Array.from(citationByItem.value.values()))
+
+function itemTimeLabel(item: ItineraryItem) {
+  const start = text(item.time)?.slice(0, 5) || ''
+  const end = text(item.end_time)?.slice(0, 5) || ''
+  if (start && end && start !== end) return `${start}–${end}`
+  return start || end || '—'
+}
 
 function itemCitation(item: ItineraryItem): CitationTarget | null {
   return citationByItem.value.get(item) || null
@@ -709,7 +718,7 @@ async function downloadHtml() {
             <li v-for="(item, itemIndex) in day.items" :key="itemIndex">
               <div class="item-heading">
                 <strong>
-                  {{ item.time || '—' }} ·
+                  {{ itemTimeLabel(item) }} ·
                   <template v-if="itemCitation(item)">
                     <a
                       v-if="citationHref(itemCitation(item))"
