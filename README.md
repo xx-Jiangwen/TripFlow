@@ -188,9 +188,9 @@ TRIPFLOW_XHS_DIR="$PWD/data/xhs_travel_dataset" \
 .venv/bin/python -m evals.run_step3b_evals     # 离线评测（录制的模型响应，不花钱）
 ```
 
-2026-12-25 在 MySQL / Redis / ES 可用、挂载完整攻略快照的隔离环境中，使用非敏感
+2026-12-26 在 MySQL / Redis / ES 可用、挂载完整攻略快照的隔离环境中，使用非敏感
 占位 `ARK_API_KEY=test-key`、`DASHSCOPE_API_KEY=test-key` 运行，当前基线为后端
-**1660 passed / 4 skipped / 0 failed**；前端 **45 个测试文件、283 passed**，
+**1671 passed / 4 skipped / 0 failed**；前端 **46 个测试文件、300 passed**，
 `npm run build` 通过。4 个跳过分别是：Kimi 模型不匹配、未配置
 `ANTHROPIC_API_KEY`、天翼出行 live 测试，以及默认跳过的 LLM live 测试；后两者
 分别需要 `TIANYI_TRAVEL_LIVE=1`、`TRIPFLOW_LLM_LIVE=1` 和各自有效 Key 显式开启。

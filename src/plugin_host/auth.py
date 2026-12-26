@@ -11,8 +11,9 @@ from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from .requirements import is_required_plugin
 from .settings import plugin_settings
-from src.errors import TripError
+from src.errors import RequiredPluginCannotDisable, TripError
 
 logger = logging.getLogger("tripflow")
 
@@ -95,6 +96,10 @@ class AuthStore:
                             (user_id, plugin))
 
     async def is_enabled(self, user_id: str | None, plugin: str) -> bool:
+        # Core storage stays available even when a deployment default or a
+        # stale per-user row says it was disabled by an older release.
+        if is_required_plugin(plugin):
+            return True
         if not user_id or self.pool is None:
             return plugin not in plugin_settings().disabled_by_default
         async with self.pool.acquire() as conn:
@@ -134,6 +139,8 @@ class AuthStore:
         return row is not None
 
     async def set_enabled(self, user_id: str, plugin: str, enabled: bool) -> None:
+        if is_required_plugin(plugin) and not enabled:
+            raise RequiredPluginCannotDisable("旅行工作区是必需功能，不能停用")
         if self.pool is None:
             raise CredentialStoreUnavailable("插件状态存储不可用")
         async with self.pool.acquire() as conn:

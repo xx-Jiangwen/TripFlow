@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import {
   ExternalLink,
   MessageSquare,
+  PanelRightClose,
   PanelRightOpen,
 } from '@lucide/vue'
 import type { ChatItem } from '../../types/chat'
@@ -21,6 +22,7 @@ const props = withDefaults(defineProps<{
 })
 const emit = defineEmits<{
   'toggle-expand': []
+  close: []
 }>()
 
 const parsedOptions = computed(() => parseQuestionOptions(props.question.options || []))
@@ -54,14 +56,23 @@ const optionPosition = computed(() => (
         <button
           type="button"
           class="panel-expand"
-          :aria-label="expanded ? '显示对话' : '展开选项来源'"
+          :aria-label="expanded ? '收起选项来源' : '展开选项来源'"
           :aria-expanded="expanded"
-          :title="expanded ? '显示对话' : '展开'"
+          :title="expanded ? '收起' : '展开'"
           @click="emit('toggle-expand')"
         >
           <MessageSquare v-if="expanded" :size="15" aria-hidden="true" />
           <PanelRightOpen v-else :size="15" aria-hidden="true" />
-          <span>{{ expanded ? '显示对话' : '展开' }}</span>
+          <span>{{ expanded ? '收起' : '展开' }}</span>
+        </button>
+        <button
+          type="button"
+          class="panel-close"
+          aria-label="关闭选项来源"
+          title="关闭"
+          @click="emit('close')"
+        >
+          <PanelRightClose :size="16" aria-hidden="true" />
         </button>
       </div>
     </header>
@@ -141,6 +152,8 @@ header {
 .panel-actions { display: inline-flex; flex: none; align-items: center; gap: 4px; }
 .panel-expand { display: inline-flex; min-height: 30px; align-items: center; gap: 5px; padding: 0 8px; border-radius: 9px; background: transparent; color: var(--app-text-secondary); font-size: 11px; font-weight: 550; white-space: nowrap; }
 .panel-expand:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
+.panel-close { display: grid; width: 30px; height: 30px; flex: none; place-items: center; border-radius: 9px; background: transparent; color: var(--app-text-tertiary); }
+.panel-close:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
 .header-copy > span { color: var(--app-brand-deep); font-size: 9px; font-weight: 600; letter-spacing: .1em; }
 h2 { margin: 4px 0; font-size: 14px; font-weight: 600; line-height: 1.45; }
 header p { margin: 0; color: var(--app-text-tertiary); font-size: 10px; }

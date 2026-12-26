@@ -54,6 +54,7 @@ const emit = defineEmits<{
     stay_key: string
     hotel_index: number
     nights: number
+    start_night: number
   }]
   'hotel-merge': [{ artifact_id: string; stay_key: string }]
 }>()
@@ -254,6 +255,7 @@ const modalHotel = computed(() => {
 
 function selectHotel(stay: StayOption, index: number) {
   if (locked.value) return
+  if (selected[stay.stayKey] === index) return
   if ((stay.nights || 1) <= 1) {
     selected[stay.stayKey] = index
     return
@@ -268,31 +270,36 @@ function cancelHotelNights() {
   modalHotelIndex.value = null
 }
 
-function confirmHotelNights(nights: number) {
+function confirmHotelNights(selection: { start_night: number; nights: number }) {
   const stay = modalStay.value
   const hotelIndex = modalHotelIndex.value
+  const nights = selection.nights
+  const startNight = selection.start_night
+  const totalNights = stay?.nights || 0
   if (
     locked.value
     || !stay
     || hotelIndex === null
     || !Number.isInteger(nights)
+    || !Number.isInteger(startNight)
     || nights < 1
-    || nights > (stay.nights || 0)
+    || startNight < 0
+    || startNight + nights > totalNights
   ) return
-  if (nights === stay.nights) {
+  const extraSegments = Number(startNight > 0) + Number(startNight + nights < totalNights)
+  if (extraSegments > 4 - cityStayCount(stay.city) || (extraSegments > 0 && !canSplit(stay))) return
+  if (startNight === 0 && nights === totalNights) {
     selected[stay.stayKey] = hotelIndex
-    modalStayKey.value = null
-    modalHotelIndex.value = null
-    return
+  } else {
+    pendingAction.value = { kind: 'select_nights', stayKey: stay.stayKey }
   }
-  if (!canSplit(stay)) return
-  pendingAction.value = { kind: 'select_nights', stayKey: stay.stayKey }
   modalStayKey.value = null
   modalHotelIndex.value = null
   emit('hotel-select-nights', {
     artifact_id: props.artifact.id,
     stay_key: stay.stayKey,
     hotel_index: hotelIndex,
+    start_night: startNight,
     nights,
   })
 }
@@ -460,6 +467,7 @@ function pendingFor(kind: PendingHotelAction['kind'], stayKey?: string): boolean
       :checkout="modalStay.checkout"
       :total-nights="modalStay.nights || 1"
       :split-allowed="canSplit(modalStay)"
+      :max-extra-segments="Math.max(0, 4 - cityStayCount(modalStay.city))"
       :busy="locked"
       @cancel="cancelHotelNights"
       @confirm="confirmHotelNights"

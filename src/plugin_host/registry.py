@@ -188,13 +188,26 @@ class PluginRegistry:
     # -- projection -----------------------------------------------------
 
     def tools_for(self, mount: str) -> list[ToolEntry]:
-        return [e for e in self.entries.values() if mount in e.mounts and e.plugin not in self.disabled]
+        from .requirements import is_required_plugin
+
+        return [
+            entry for entry in self.entries.values()
+            if mount in entry.mounts
+            and (
+                entry.plugin not in self.disabled
+                or is_required_plugin(entry.plugin)
+            )
+        ]
 
     def skills_for(self, mount: str) -> list[SkillEntry]:
         """Prompt-visible skills for plugins mounted on ``mount``."""
+        from .requirements import is_required_plugin
+
         out: list[SkillEntry] = []
         for m in self.manifests.values():
-            if mount in m.mounts and m.name not in self.disabled:
+            if mount in m.mounts and (
+                m.name not in self.disabled or is_required_plugin(m.name)
+            ):
                 out.extend(
                     SkillEntry(
                         plugin=m.name,

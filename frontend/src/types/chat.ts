@@ -131,6 +131,7 @@ export interface ChatState {
   stopped: boolean
   feed: ChatItem[]
   error: string | null
+  errorCode: string | null
   pausedTask: PausedTask | null
 }
 
@@ -209,6 +210,7 @@ export function emptyChatState(): ChatState {
     stopped: false,
     feed: [],
     error: null,
+    errorCode: null,
     pausedTask: null,
   }
 }

@@ -457,6 +457,7 @@ def test_hotel_select_nights_action_schema_is_exclusive_and_validated():
     )
     assert action.hotel_select_nights is not None
     assert action.hotel_select_nights.nights == 2
+    assert action.hotel_select_nights.start_night == 0
     for invalid in (
         {**payload, "nights": 0},
         {**payload, "nights": -1},
@@ -517,7 +518,7 @@ def test_prepare_hotel_select_nights_retains_chosen_prefix_and_requeries_only_re
     assert prepared["selected_key"] == "广州|2026-12-23|2026-12-25"
 
 
-@pytest.mark.parametrize("nights", [-2, 0, 5, 6, 99])
+@pytest.mark.parametrize("nights", [-2, 0, 6, 99])
 def test_prepare_hotel_select_nights_rejects_out_of_range_nights(nights):
     stays = _five_night_stays()
     with pytest.raises(route_actions.HotelSelectNightsInvalid):
@@ -526,7 +527,109 @@ def test_prepare_hotel_select_nights_rejects_out_of_range_nights(nights):
         )
 
 
-def test_prepare_hotel_select_nights_rejects_invalid_hotel_one_night_and_four_segments():
+def test_prepare_hotel_select_nights_retains_last_two_nights():
+    stays = _five_night_stays()
+    stays[0]["hotels"] = [{"name": "后段酒店", "price_cny_per_night": 500}]
+    prepared = route_actions._prepare_hotel_select_nights(
+        _hotel_data(stays), stays[0]["stayKey"], 0, 2, 3,
+    )
+
+    assert [stay["stayKey"] for stay in prepared["stays"]] == [
+        "广州|2026-12-23|2026-12-26",
+        "广州|2026-12-26|2026-12-28",
+        "上海|2026-12-28|2026-12-29",
+    ]
+    left, selected, _ = prepared["stays"]
+    assert left["nights"] == 3 and left.get("hotels", []) == []
+    assert selected["nights"] == 2
+    assert selected["hotels"] == [{
+        "name": "后段酒店",
+        "price_cny_per_night": 500,
+        "total_cny": 1000,
+    }]
+    assert prepared["selected_key"] == selected["stayKey"]
+    assert prepared["affected_keys"] == [left["stayKey"]]
+    assert prepared["preserved_keys"] == [selected["stayKey"]]
+
+
+def test_prepare_hotel_select_nights_supports_middle_window_and_both_sides():
+    stays = _five_night_stays()
+    stays[0]["hotels"] = [{"name": "中段酒店", "price_cny_per_night": 450}]
+    prepared = route_actions._prepare_hotel_select_nights(
+        _hotel_data(stays), stays[0]["stayKey"], 0, 2, 1,
+    )
+
+    before, selected, after = prepared["stays"][:3]
+    assert [before["nights"], selected["nights"], after["nights"]] == [1, 2, 2]
+    assert [before["stayKey"], selected["stayKey"], after["stayKey"]] == [
+        "广州|2026-12-23|2026-12-24",
+        "广州|2026-12-24|2026-12-26",
+        "广州|2026-12-26|2026-12-28",
+    ]
+    assert before["checkout"] == selected["checkin"]
+    assert selected["checkout"] == after["checkin"]
+    assert selected["hotels"][0]["name"] == "中段酒店"
+    assert selected["selectedHotelIndex"] == 0
+    assert prepared["affected_keys"] == [before["stayKey"], after["stayKey"]]
+    assert prepared["preserved_keys"] == [selected["stayKey"]]
+    assert [stay["stayKey"] for stay in prepared["affected_stays"]] == prepared["affected_keys"]
+
+
+def test_prepare_hotel_select_nights_full_window_is_a_local_selection_without_requery():
+    stays = _five_night_stays()
+    stays[0]["hotels"] = [
+        {"name": "整段酒店", "price_cny_per_night": 600},
+        {"name": "另一家", "price_cny_per_night": 700},
+    ]
+    prepared = route_actions._prepare_hotel_select_nights(
+        _hotel_data(stays), stays[0]["stayKey"], 1, 5, 0,
+    )
+
+    assert prepared["needs_query"] is False
+    assert prepared["affected_stays"] == []
+    assert prepared["affected_keys"] == []
+    assert len(prepared["stays"]) == 2
+    selected = prepared["stays"][0]
+    assert selected["stayKey"] == stays[0]["stayKey"]
+    assert selected["nights"] == 5
+    assert selected["hotels"] == [{
+        "name": "另一家",
+        "price_cny_per_night": 700,
+        "total_cny": 3500,
+    }]
+    assert selected["selectedHotelIndex"] == 0
+    assert prepared["preserved_keys"] == [selected["stayKey"]]
+
+
+@pytest.mark.parametrize("start,nights", [(-1, 2), (0, 6), (4, 2), (5, 1)])
+def test_prepare_hotel_select_nights_rejects_invalid_window(start, nights):
+    stays = _five_night_stays()
+    with pytest.raises(
+        route_actions.HotelSelectNightsInvalid,
+        match="所选时间段",
+    ):
+        route_actions._prepare_hotel_select_nights(
+            _hotel_data(stays), stays[0]["stayKey"], 0, nights, start,
+        )
+
+
+def test_prepare_hotel_select_nights_enforces_four_segments_after_middle_split():
+    first = _stay("广州", "2026-12-23", "2026-12-28")
+    stays = [
+        first,
+        _stay("广州", "2026-12-28", "2026-12-29"),
+        _stay("广州", "2026-12-29", "2026-12-30"),
+    ]
+    with pytest.raises(
+        route_actions.HotelSelectNightsInvalid,
+        match="最多拆分 4 段",
+    ):
+        route_actions._prepare_hotel_select_nights(
+            _hotel_data(stays), first["stayKey"], 0, 2, 1,
+        )
+
+
+def test_prepare_hotel_select_nights_handles_one_night_and_rejects_hotel_and_four_segments():
     stays = _five_night_stays()
     data = _hotel_data(stays)
     for hotel_index in (-1, 1, 99):
@@ -535,10 +638,11 @@ def test_prepare_hotel_select_nights_rejects_invalid_hotel_one_night_and_four_se
                 data, stays[0]["stayKey"], hotel_index, 2,
             )
     one_night = _stay("上海", "2026-12-28", "2026-12-29")
-    with pytest.raises(route_actions.HotelSelectNightsInvalid):
-        route_actions._prepare_hotel_select_nights(
-            _hotel_data([one_night]), one_night["stayKey"], 0, 1,
-        )
+    one = route_actions._prepare_hotel_select_nights(
+        _hotel_data([one_night]), one_night["stayKey"], 0, 1,
+    )
+    assert one["needs_query"] is False
+    assert one["stays"][0]["hotels"][0]["name"] == "上海酒店"
 
     first = _stay("广州", "2026-12-23", "2026-12-26")
     four = [first] + [
@@ -649,7 +753,7 @@ async def test_hotel_select_nights_keeps_selection_and_requeries_only_remainder_
             "keyword": "越秀公园",
         }]
         assert any(
-            "已按所选晚数拆分住宿" in note
+            "已按所选时间段保留酒店" in note
             for note in updated["data"]["notes"]
         )
         assert h.llms[-1].calls == []
@@ -687,6 +791,66 @@ async def test_hotel_select_nights_keeps_selection_and_requeries_only_remainder_
             1500,
             300,
         ]
+
+
+@pytest.mark.asyncio
+async def test_hotel_select_nights_full_stay_updates_without_querying(
+    route_harness,
+    monkeypatch,
+):
+    calls: list[dict[str, Any]] = []
+
+    async def should_not_query(*_args, **_kwargs):
+        calls.append({"unexpected": True})
+        raise AssertionError("整段选择不应重新查询酒店")
+
+    monkeypatch.setattr(RouteWorkflow, "_call_route_query", should_not_query)
+    async with route_harness() as h:
+        _seed_staged(h.store)
+        hotel = next(item for item in h.store.artifacts if item["id"] == "hotel-1")
+        hotel["data"]["stays"][0]["hotels"] = [
+            {
+                "name": "整段保留酒店",
+                "area": "海珠区",
+                "price_cny_per_night": 450,
+                "link": "https://example.test/full",
+            },
+        ]
+        hotel["data"]["hotels"] = [
+            row for stay in hotel["data"]["stays"] for row in stay["hotels"]
+        ]
+        response = await h.post({
+            "session_id": "s-route",
+            "hotel_select_nights": {
+                "artifact_id": "hotel-1",
+                "stay_key": "广州|2026-12-23|2026-12-28",
+                "hotel_index": 0,
+                "nights": 5,
+                "start_night": 0,
+            },
+        })
+
+        assert response.status_code == 200, response.text
+        assert calls == []
+        events = parse_sse(response.text)
+        updated = next(data for event, data in events if event == "artifact")
+        guangzhou, shanghai = updated["data"]["stays"]
+        assert guangzhou["stayKey"] == "广州|2026-12-23|2026-12-28"
+        assert guangzhou["nights"] == 5
+        assert guangzhou["selectedHotelIndex"] == 0
+        assert guangzhou["hotels"][0]["name"] == "整段保留酒店"
+        assert guangzhou["hotels"][0]["total_cny"] == 2250
+        assert shanghai == _five_night_stays()[1]
+        assert any(
+            "已选择该酒店并保留整段住宿" in note
+            for note in updated["data"]["notes"]
+        )
+        assert "已选择该酒店并保留整段住宿" in next(
+            data["delta"] for event, data in events if event == "text_delta"
+        )
+        assert [row["content"] for row in h.store.rows if row["role"] == "user"][-1] == (
+            "选择酒店并住 5 晚"
+        )
 
 
 @pytest.mark.asyncio
@@ -781,12 +945,19 @@ async def test_hotel_select_nights_rejects_invalid_artifacts_without_side_effect
         assert wrong_stage.status_code == 422
         assert wrong_stage.json()["error"]["code"] == "hotel_select_nights_invalid"
         hotel["provenance"]["stage"] = "hotel_options"
-        for nights in (0, -1, 5):
+        for nights in (0, -1, 6):
             invalid = await h.post({
                 "session_id": "s-route",
                 "hotel_select_nights": {**base, "nights": nights},
             })
             assert invalid.status_code == 422
+        for start_night in (-1, 4):
+            invalid_window = await h.post({
+                "session_id": "s-route",
+                "hotel_select_nights": {**base, "start_night": start_night},
+            })
+            assert invalid_window.status_code == 422
+            assert invalid_window.json()["error"]["code"] == "hotel_select_nights_invalid"
         no_session = await h.post({"hotel_select_nights": base})
         assert no_session.status_code == 422
         assert h.store.artifacts == original

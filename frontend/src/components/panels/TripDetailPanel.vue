@@ -564,7 +564,7 @@ async function downloadHtml() {
           @click="emit('save', artifact.id)"
         >
           <Save :size="15" aria-hidden="true" />
-          <span>保存行程</span>
+          <span>保存到我的行程</span>
         </button>
         <div ref="exportWrap" class="export-wrap">
           <button
@@ -596,14 +596,14 @@ async function downloadHtml() {
         <button
           type="button"
           class="panel-expand"
-          :aria-label="expanded ? '显示对话' : '展开行程面板'"
+          :aria-label="expanded ? '收起行程面板' : '展开行程面板'"
           :aria-expanded="expanded"
-          :title="expanded ? '显示对话' : '展开'"
+          :title="expanded ? '收起' : '展开'"
           @click="emit('toggle-expand')"
         >
           <MessageSquare v-if="expanded" :size="15" aria-hidden="true" />
           <PanelRightOpen v-else :size="15" aria-hidden="true" />
-          <span>{{ expanded ? '显示对话' : '展开' }}</span>
+          <span>{{ expanded ? '收起' : '展开' }}</span>
         </button>
         <button
           type="button"
@@ -1046,7 +1046,7 @@ async function downloadHtml() {
 .panel-expand:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
 .panel-close { display: grid; width: 30px; height: 30px; flex: none; place-items: center; border-radius: 9px; background: transparent; color: var(--app-text-tertiary); }
 .panel-close:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
-.panel-save { display: inline-flex; min-height: 30px; align-items: center; gap: 5px; padding: 0 9px; border: 1px solid color-mix(in srgb, var(--app-brand) 35%, var(--app-border)); border-radius: 9px; background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 11px; font-weight: 650; white-space: nowrap; }
+.panel-save { display: inline-flex; min-height: 30px; flex: none; align-items: center; gap: 5px; padding: 0 9px; border: 1px solid color-mix(in srgb, var(--app-brand) 35%, var(--app-border)); border-radius: 9px; background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 11px; font-weight: 650; white-space: nowrap; }
 .panel-save:disabled { opacity: .55; cursor: not-allowed; }
 .trip-view { min-height: 0; flex: 1; }
 .itinerary-view { display: flex; flex-direction: column; }
@@ -1125,7 +1125,7 @@ async function downloadHtml() {
   .trip-tab { gap: 3px; padding: 0 7px; font-size: 11.5px; }
   .trip-tab svg { width: 14px; height: 14px; }
   .panel-actions { gap: 0; }
-  .panel-export span, .panel-expand span { display: none; }
+  .panel-save span, .panel-export span, .panel-expand span { display: none; }
   .panel-save, .panel-export, .panel-expand, .panel-close {
     width: 30px;
     justify-content: center;

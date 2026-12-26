@@ -78,6 +78,11 @@ class Forbidden(TripError):
     http_status = 403
 
 
+class RequiredPluginCannotDisable(TripError):
+    code = "required_plugin"
+    http_status = 409
+
+
 class RateLimited(TripError):
     code = "rate_limited"
     http_status = 429

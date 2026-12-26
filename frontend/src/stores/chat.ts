@@ -162,6 +162,7 @@ export function beginUserTurn(state: ChatState, text: string, sessionId: string 
     busy: true,
     stopped: false,
     error: null,
+    errorCode: null,
     feed: [
       ...cleared.feed,
       { id: itemId('user'), kind: 'user', text, createdAt },
@@ -521,6 +522,7 @@ export function reduceChatEvent(
         ...next,
         busy: false,
         error: message,
+        errorCode: code || null,
         pausedTask: options.resume ? null : next.pausedTask,
         feed: [...state.feed, { id: itemId('error'), kind: 'notice', text: message, tone: 'error' }],
       }

@@ -53,6 +53,7 @@ from .outcome import (
     redact_sensitive,
 )
 from .registry import PluginRegistry
+from .requirements import is_required_plugin
 from .security import RemoteURLRejected, secure_http_client, validate_remote_url
 from .settings import plugin_settings
 from .cache import get_quota_store, get_tool_result_cache
@@ -807,7 +808,10 @@ class PluginHost:
             manifest = self.registry.manifests.get(entry.plugin)
             if manifest is None:
                 continue
-            if not await self.auth_store.is_enabled(user_id, entry.plugin):
+            if (
+                not is_required_plugin(entry.plugin)
+                and not await self.auth_store.is_enabled(user_id, entry.plugin)
+            ):
                 continue
             if entry not in out:
                 out.append(entry)
@@ -819,11 +823,17 @@ class PluginHost:
         """Return prompt-visible skills for plugins usable by this user."""
         out: list[SkillEntry] = []
         for manifest in self.registry.manifests.values():
-            if mount not in manifest.mounts or manifest.name in self.registry.disabled:
+            if mount not in manifest.mounts or (
+                manifest.name in self.registry.disabled
+                and not is_required_plugin(manifest.name)
+            ):
                 continue
             if self.auth_store is not None:
                 try:
-                    if not await self.auth_store.is_enabled(user_id, manifest.name):
+                    if (
+                        not is_required_plugin(manifest.name)
+                        and not await self.auth_store.is_enabled(user_id, manifest.name)
+                    ):
                         continue
                 except Exception:  # noqa: BLE001 - prompt must fail closed
                     continue
@@ -903,9 +913,17 @@ class PluginHost:
         entry = self.registry.entries.get(name)
         if entry is None or mount not in entry.mounts:
             return failure(ToolStatus.DENIED, f"工具 {name} 不在当前 Agent 的可用范围内", code="not_mounted")
-        if entry.plugin in self.registry.disabled:
+        if (
+            entry.plugin in self.registry.disabled
+            and not is_required_plugin(entry.plugin)
+        ):
             return failure(ToolStatus.SKIPPED, f"插件 {entry.plugin} 未启用", code="disabled")
-        if self.auth_store is not None and user_id and not await self.auth_store.is_enabled(user_id, entry.plugin):
+        if (
+            self.auth_store is not None
+            and user_id
+            and not is_required_plugin(entry.plugin)
+            and not await self.auth_store.is_enabled(user_id, entry.plugin)
+        ):
             return failure(ToolStatus.SKIPPED, f"插件 {entry.plugin} 未启用", code="disabled")
         manifest = self.registry.manifests.get(entry.plugin)
         server = manifest.servers.get(entry.server) if manifest else None

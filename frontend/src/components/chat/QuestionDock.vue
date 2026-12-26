@@ -8,11 +8,13 @@ type NeedInputQuestion = Extract<ChatItem, { kind: 'need_input' }>
 
 const props = defineProps<{
   question: NeedInputQuestion
+  showSources?: boolean
 }>()
 const emit = defineEmits<{
   answer: [value: string]
   dismiss: []
   'select-option': [index: number | null]
+  'show-sources': []
 }>()
 
 const options = computed(() => parseQuestionOptions(props.question.options || []))
@@ -31,9 +33,11 @@ const decisionInputType = computed(() =>
       :input-type="decisionInputType"
       :min="question.min"
       :max="question.max"
+      :show-sources="Boolean(showSources)"
       @answer="emit('answer', $event)"
       @dismiss="emit('dismiss')"
       @select-option="emit('select-option', $event)"
+      @show-sources="emit('show-sources')"
     />
     <p class="question-disclaimer">内容由 AI 生成，请核实重要信息</p>
   </div>

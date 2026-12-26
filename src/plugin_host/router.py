@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.auth.deps import get_principal, require_csrf
 from src.plugin_host.auth import AuthStore, CredentialStoreUnavailable
+from src.plugin_host.requirements import is_required_plugin
 from src.plugin_host.cache import purge_plugin_state
 from src.plugin_host.manifest import ManifestError
 from src.plugin_host.registry import get_registry_for_user, sanitize_tool_schema
@@ -27,7 +28,7 @@ from src.plugin_host.user_plugins import (
     record_tool_contract,
     update_user_plugin,
 )
-from src.errors import NotFound, TripError, ValidationFailed
+from src.errors import NotFound, RequiredPluginCannotDisable, TripError, ValidationFailed
 
 logger = logging.getLogger("tripflow")
 router = APIRouter(prefix="/api/plugins", tags=["plugins"])
@@ -294,6 +295,7 @@ async def list_plugins(
         ]
         installed = (
             source == "user"
+            or is_required_plugin(manifest.name)
             or await auth_store.has_user_installation(user_id, manifest.name)
         )
         items.append({
@@ -303,6 +305,7 @@ async def list_plugins(
             "source": source,
             "builtin": manifest.builtin,
             "enabled": await auth_store.is_enabled(user_id, manifest.name),
+            "required": is_required_plugin(manifest.name),
             "installed": installed,
             "connected": connected,
             "requires_auth": requires_auth,
@@ -450,6 +453,8 @@ async def set_plugin_enabled(
     registry: Annotated[Any, Depends(get_plugin_registry)],
 ):
     _plugin(registry, plugin_id)
+    if is_required_plugin(plugin_id) and not body.enabled:
+        raise RequiredPluginCannotDisable("旅行工作区是必需功能，不能停用")
     await auth_store.set_enabled(user_id, plugin_id, body.enabled)
     return {"id": plugin_id, "enabled": body.enabled}
 

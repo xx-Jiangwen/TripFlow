@@ -192,6 +192,11 @@ const optionSourceQuestion = computed(() => {
   if (!question || question.inputType === 'party') return null
   return question.optionSources?.length ? question : null
 })
+const hiddenOptionSourceQuestionId = ref<string | null>(null)
+const optionSourceVisible = computed(() => (
+  Boolean(optionSourceQuestion.value)
+  && hiddenOptionSourceQuestionId.value !== optionSourceQuestion.value?.id
+))
 const sourceOptionIndex = ref<number | null>(0)
 const pendingConfirmPresent = computed(() => (
   chatState.value.feed.some((item) => item.kind === 'confirm')
@@ -205,9 +210,23 @@ watch(
   () => optionSourceQuestion.value?.id ?? null,
   () => {
     sourceOptionIndex.value = 0
+    hiddenOptionSourceQuestionId.value = null
     if (optionSourceQuestion.value) detailExpanded.value = false
   },
 )
+
+function hideOptionSources() {
+  const questionId = optionSourceQuestion.value?.id
+  if (!questionId) return
+  hiddenOptionSourceQuestionId.value = questionId
+  detailExpanded.value = false
+}
+
+function showOptionSources() {
+  if (!optionSourceQuestion.value) return
+  hiddenOptionSourceQuestionId.value = null
+  detailExpanded.value = false
+}
 
 function latestArtifact(state = chatState.value): Artifact | null {
   let hotelFallback: Artifact | null = null
@@ -561,14 +580,24 @@ async function runStream(
         if (message.event === 'error') streamError = true
         if (message.event === 'artifact') {
           const artifact = data as unknown as Artifact
-          const hotelOptions = artifact.renderer === 'hotel-list'
-            && artifact.provenance?.stage === 'hotel_options'
-          if (hotelOptions) {
-            detailArtifact.value = artifact
-            detailExpanded.value = false
-          } else if (!(artifact.renderer === 'hotel-list' && detailArtifact.value?.renderer === 'itinerary')) {
-            detailArtifact.value = artifact
-            if (artifact.renderer === 'itinerary') detailTab.value = 'itinerary'
+          const alreadyInFeed = chatState.value.feed.some((item) => (
+            (item.kind === 'artifact' && item.artifact.id === artifact.id)
+            || (item.kind === 'tool' && item.step.artifact?.id === artifact.id)
+          ))
+          if (alreadyInFeed) {
+            if (detailArtifact.value?.id === artifact.id) {
+              detailArtifact.value = artifact
+            }
+          } else {
+            const hotelOptions = artifact.renderer === 'hotel-list'
+              && artifact.provenance?.stage === 'hotel_options'
+            if (hotelOptions) {
+              detailArtifact.value = artifact
+              detailExpanded.value = false
+            } else if (!(artifact.renderer === 'hotel-list' && detailArtifact.value?.renderer === 'itinerary')) {
+              detailArtifact.value = artifact
+              if (artifact.renderer === 'itinerary') detailTab.value = 'itinerary'
+            }
           }
         }
         setChatState(reduceChatEvent(chatState.value, message.event, data, { resume: resumeRun }))
@@ -923,6 +952,7 @@ async function selectHotelNights(value: {
   stay_key: string
   hotel_index: number
   nights: number
+  start_night: number
 }) {
   const sessionId = currentId.value || chatState.value.sessionId
   if (!sessionId || chatState.value.busy) return
@@ -933,6 +963,7 @@ async function selectHotelNights(value: {
         artifact_id: value.artifact_id,
         stay_key: value.stay_key,
         hotel_index: value.hotel_index,
+        start_night: value.start_night,
         nights: value.nights,
       },
     },
@@ -971,10 +1002,14 @@ async function refreshArtifact(_artifact: Artifact) {
 }
 
 function openArtifact(artifact: Artifact) {
+  if (optionSourceQuestion.value) {
+    hiddenOptionSourceQuestionId.value = optionSourceQuestion.value.id
+  }
   detailArtifact.value = artifact
   mapArtifact.value = null
   detailTab.value = 'itinerary'
   detailPanelKey.value += 1
+  detailExpanded.value = true
 }
 
 function openArtifactMap(artifact: Artifact) {
@@ -1258,9 +1293,11 @@ onUnmounted(() => {
             v-if="pendingQuestion && !partyQuestion"
             :key="pendingQuestion.id"
             :question="pendingQuestion"
+            :show-sources="Boolean(optionSourceQuestion)"
             @answer="answerNeedInput"
             @dismiss="dismissNeedInput"
             @select-option="sourceOptionIndex = $event"
+            @show-sources="showOptionSources"
           />
           <PartyConfirmModal
             v-if="partyQuestion"
@@ -1270,6 +1307,14 @@ onUnmounted(() => {
             @answer="answerNeedInput"
             @dismiss="dismissNeedInput"
           />
+          <div
+            v-if="chatState.errorCode === 'trip_workspace_disabled'"
+            class="save-action-error"
+            role="alert"
+          >
+            <span>{{ chatState.error || '旅行工作区已关闭，请到插件中开启后再保存' }}</span>
+            <button type="button" @click="openPlugins('trip-workspace')">去开启旅行工作区</button>
+          </div>
           <Composer
             v-show="!pendingQuestion"
             v-model="draft"
@@ -1287,12 +1332,13 @@ onUnmounted(() => {
         <div v-else-if="view === 'preferences'" class="page-shell"><PreferencesPanel /></div>
         <div v-else class="page-shell"><TripsPanel /></div>
         <OptionSourcePanel
-          v-if="optionSourceQuestion && !mapArtifact"
+          v-if="optionSourceQuestion && optionSourceVisible && !mapArtifact"
           :key="optionSourceQuestion.id"
           :question="optionSourceQuestion"
           :selected-index="sourceOptionIndex"
           :expanded="detailExpanded"
           @toggle-expand="detailExpanded = !detailExpanded"
+          @close="hideOptionSources"
         />
         <TripDetailPanel
           v-else-if="detailArtifact && !mapArtifact && detailArtifact.renderer === 'itinerary'"
@@ -1380,6 +1426,32 @@ onUnmounted(() => {
 .typing-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--app-text-tertiary); animation: bounce 1s infinite; }
 .typing-dot:nth-child(2) { animation-delay: .14s; }
 .typing-dot:nth-child(3) { animation-delay: .28s; }
+.save-action-error {
+  display: flex;
+  width: min(var(--app-content-max), calc(100% - 48px));
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 auto 8px;
+  padding: 9px 10px;
+  border: 1px solid color-mix(in srgb, var(--app-error) 35%, var(--app-border));
+  border-radius: var(--app-radius-lg);
+  background: color-mix(in srgb, var(--app-error) 7%, var(--app-bg-card));
+  color: var(--app-error);
+  font-size: 11px;
+}
+.save-action-error button {
+  min-height: 30px;
+  flex: none;
+  padding: 0 10px;
+  border: 1px solid var(--app-brand);
+  border-radius: var(--app-radius-lg);
+  background: var(--app-brand);
+  color: var(--app-text-inverse);
+  font-size: 11px;
+  font-weight: 600;
+}
 @keyframes bounce { 50% { opacity: .3; transform: translateY(-2px); } }
 @media (max-width: 860px) {
   .app { --app-sidebar-w: 236px; }

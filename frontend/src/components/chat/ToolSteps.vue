@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { ChevronDown } from '@lucide/vue'
 import type { Artifact, ToolStep } from '../../types/chat'
-import ArtifactCard from '../cards/ArtifactCard.vue'
+import ItinerarySummaryBar from './ItinerarySummaryBar.vue'
 import ToolNode from './ToolNode.vue'
 
 const props = withDefaults(defineProps<{
@@ -35,7 +35,7 @@ const roots = computed(() => {
   return props.steps.filter((step) => !step.parentCallId || !ids.has(step.parentCallId))
 })
 const hasRunning = computed(() => props.steps.some((step) => step.status === 'RUNNING'))
-const inlineArtifacts = computed(() => {
+const itineraryArtifacts = computed(() => {
   const seen = new Set<string>()
   return props.steps.flatMap((step) => {
     const artifact = step.artifact
@@ -70,21 +70,13 @@ const summary = computed(() => {
       <ChevronDown :size="13" :class="{ open: expanded }" />
       <span>{{ summary }}</span>
     </button>
-    <ArtifactCard
-      v-for="artifact in inlineArtifacts"
+    <ItinerarySummaryBar
+      v-for="artifact in itineraryArtifacts"
       :key="artifact.id"
-      class="inline-artifact"
       :artifact="artifact"
-      :locked-index="locked[artifact.id]"
       :busy="busy"
-      @lock="emit('lock', $event)"
-      @party="emit('party', $event)"
-      @route-choice="emit('route-choice', $event)"
-      @route-retry="emit('route-retry', $event)"
       @save="emit('save', $event)"
-      @map="emit('map', $event)"
       @open="emit('open', $event)"
-      @refresh="emit('refresh', $event)"
     />
     <div v-show="expanded" class="tool-steps-body">
       <ToolNode
@@ -121,5 +113,4 @@ const summary = computed(() => {
 .tool-steps-toggle svg { transition: transform var(--app-dur-fast) var(--app-ease); }
 .tool-steps-toggle svg.open { transform: rotate(180deg); }
 .tool-steps-body { margin-top: 2px; }
-.inline-artifact { margin: 4px 0 8px 19px; }
 </style>

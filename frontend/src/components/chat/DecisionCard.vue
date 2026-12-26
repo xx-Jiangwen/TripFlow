@@ -23,6 +23,7 @@ const props = withDefaults(defineProps<{
   placeholder?: string
   detail?: string
   submitLabel?: string
+  showSources?: boolean
 }>(), {
   inputType: 'text',
   min: '',
@@ -31,12 +32,14 @@ const props = withDefaults(defineProps<{
   freeText: true,
   placeholder: '',
   submitLabel: '提交',
+  showSources: false,
 })
 
 const emit = defineEmits<{
   answer: [value: string]
   dismiss: []
   'select-option': [index: number | null]
+  'show-sources': []
 }>()
 
 function recommendedSelection(): number | null {
@@ -183,6 +186,16 @@ function onKeydown(event: KeyboardEvent) {
         <span>{{ question }}</span>
       </div>
       <div class="decision-header-actions">
+        <button
+          v-if="showSources"
+          type="button"
+          class="decision-sources"
+          aria-label="查看选项来源"
+          title="查看选项来源"
+          @click="emit('show-sources')"
+        >
+          查看选项来源
+        </button>
         <button
           type="button"
           class="decision-collapse"
@@ -392,6 +405,21 @@ function onKeydown(event: KeyboardEvent) {
   border-radius: var(--app-radius-md);
   background: transparent;
   color: var(--app-text-tertiary);
+}
+
+.decision-sources {
+  min-height: 26px;
+  padding: 0 7px;
+  border-radius: var(--app-radius-md);
+  background: transparent;
+  color: var(--app-brand-deep);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.decision-sources:hover {
+  background: var(--app-bg-hover);
 }
 
 .decision-collapse:hover,

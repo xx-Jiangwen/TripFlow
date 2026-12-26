@@ -47,7 +47,7 @@ afterEach(() => {
 })
 
 describe('ArtifactPanel', () => {
-  it('toggles between expand and show-conversation controls', async () => {
+  it('toggles between expand and collapse controls', async () => {
     const onToggleExpand = vi.fn()
     const root = mount({}, { onToggleExpand })
     const panel = root.querySelector('.artifact-panel')!
@@ -63,11 +63,11 @@ describe('ArtifactPanel', () => {
     expect(onToggleExpand).toHaveBeenCalledOnce()
 
     const expandedRoot = mount({ expanded: true })
-    const expanded = buttonByText(expandedRoot, '显示对话')
+    const expanded = buttonByText(expandedRoot, '收起')
     expect(expandedRoot.querySelector('.artifact-panel')?.classList.contains('expanded')).toBe(true)
-    expect(expanded.getAttribute('aria-label')).toBe('显示对话')
+    expect(expanded.getAttribute('aria-label')).toBe('收起结果预览')
     expect(expanded.getAttribute('aria-expanded')).toBe('true')
-    expect(expanded.getAttribute('title')).toBe('显示对话')
+    expect(expanded.getAttribute('title')).toBe('收起')
   })
 
   it('forwards route-choice events with the panel artifact id', async () => {

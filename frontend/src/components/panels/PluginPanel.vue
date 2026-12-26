@@ -32,6 +32,7 @@ interface Plugin {
   source: 'builtin' | 'user'
   builtin: boolean
   enabled: boolean
+  required?: boolean
   installed: boolean
   connected: boolean
   requires_auth: boolean
@@ -358,6 +359,7 @@ watch(
               安装
             </button>
             <span v-else-if="tab === 'market'" class="installed-label">已安装</span>
+            <span v-else-if="plugin.required" class="required-label">必需 · 已启用</span>
             <label v-else class="switch" :title="plugin.enabled ? '停用插件' : '启用插件'">
               <input type="checkbox" :checked="plugin.enabled" :disabled="busyId === plugin.id" @change="toggleEnabled(plugin)" />
               <span />
@@ -465,6 +467,7 @@ header p { margin: 0; color: var(--app-text-tertiary); font-size: 11px; }
 .install-button:hover:not(:disabled) { background: var(--app-brand); color: #fff; }
 .install-button:disabled { opacity: .45; }
 .installed-label { flex: none; color: var(--app-text-tertiary); font-size: 10px; white-space: nowrap; }
+.required-label { flex: none; padding: 2px 7px; border-radius: var(--app-radius-pill); background: var(--app-brand-soft); color: var(--app-brand-deep); font-size: 9.5px; font-weight: 600; white-space: nowrap; }
 .expand-button { display: grid; width: 24px; height: 24px; flex: none; place-items: center; border-radius: var(--app-radius-md); background: transparent; color: var(--app-text-tertiary); }
 .expand-button:hover { background: var(--app-bg-selected); }
 .expand-button svg { transition: transform var(--app-dur-fast) var(--app-ease); }

@@ -256,7 +256,25 @@ describe('TripDetailPanel', () => {
     expect(onClose).toHaveBeenCalledOnce()
   })
 
-  it('toggles between expand and show-conversation without persisting state', async () => {
+  it('keeps one accessible save label and reserves icon-button width in compact toolbars', () => {
+    const root = mount()
+    const save = root.querySelector<HTMLButtonElement>('.panel-save')!
+    expect(save.getAttribute('aria-label')).toBe('保存到我的行程')
+    expect(save.getAttribute('title')).toBe('保存到我的行程')
+    expect(save.textContent?.trim()).toBe('保存到我的行程')
+    expect(tripDetailPanelSource).toContain('flex: none')
+    expect(tripDetailPanelSource).toContain(
+      '@container trip-detail (max-width: 430px)',
+    )
+    expect(tripDetailPanelSource).toMatch(
+      /@container trip-detail \(max-width: 430px\)[\s\S]*?\.panel-save span, \.panel-export span, \.panel-expand span \{ display: none; \}/,
+    )
+    expect(tripDetailPanelSource).toMatch(
+      /@container trip-detail \(max-width: 340px\)[\s\S]*?\.panel-save, \.panel-export, \.panel-expand, \.panel-close \{ width: 27px; \}/,
+    )
+  })
+
+  it('toggles between expand and collapse without persisting state', async () => {
     const onToggleExpand = vi.fn()
     const setItem = vi.fn()
     vi.stubGlobal('localStorage', { setItem })
@@ -273,9 +291,9 @@ describe('TripDetailPanel', () => {
     expect(onToggleExpand).toHaveBeenCalledOnce()
 
     const expandedRoot = mount({ expanded: true })
-    const expanded = buttonByText(expandedRoot, '显示对话')
+    const expanded = buttonByText(expandedRoot, '收起')
     expect(expandedRoot.querySelector('.trip-detail-panel')?.classList.contains('expanded')).toBe(true)
-    expect(expanded.getAttribute('aria-label')).toBe('显示对话')
+    expect(expanded.getAttribute('aria-label')).toBe('收起行程面板')
     expect(expanded.getAttribute('aria-expanded')).toBe('true')
     expect(setItem).not.toHaveBeenCalled()
   })

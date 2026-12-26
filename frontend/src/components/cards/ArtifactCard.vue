@@ -44,6 +44,7 @@ const emit = defineEmits<{
     stay_key: string
     hotel_index: number
     nights: number
+    start_night: number
   }]
   'hotel-merge': [{ artifact_id: string; stay_key: string }]
   map: [artifact: Artifact]

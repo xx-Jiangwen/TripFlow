@@ -168,6 +168,59 @@ describe('assistant tool grouping', () => {
       .toContain('已调用 3 个工具 · 48 毫秒')
   })
 
+  it('keeps only the compact itinerary summary beside an inline tool result', async () => {
+    const onOpen = vi.fn()
+    const onSave = vi.fn()
+    const artifact = {
+      id: 'step-itinerary',
+      renderer: 'itinerary',
+      title: '成都三日行程',
+      provenance: { plugin: 'trip_planner', stage: 'final' },
+      data: { days: [{ items: [] }, { items: [] }, { items: [] }] },
+    }
+    const root = mount(ToolSteps, {
+      steps: [{ ...toolStep('plan', 'OK', 20), artifact }],
+      locked: {},
+      onOpen,
+      onSave,
+    })
+    expect(root.querySelector('.artifact-card')).toBeNull()
+    expect(root.querySelector('.tool-steps-toggle')?.textContent)
+      .toContain('已调用 1 个工具 · 20 毫秒')
+    expect(root.querySelector('.itinerary-summary-bar')?.textContent)
+      .toContain('成都三日行程')
+    root.querySelector<HTMLButtonElement>('.itinerary-summary-open')!.click()
+    root.querySelector<HTMLButtonElement>('.itinerary-summary-save')!.click()
+    await nextTick()
+    expect(onOpen).toHaveBeenCalledWith(artifact)
+    expect(onSave).toHaveBeenCalledWith({ artifact_id: 'step-itinerary' })
+  })
+
+  it('renders a standalone itinerary artifact as a summary instead of a full card', () => {
+    const root = mount(MessageList, {
+      state: {
+        ...emptyChatState(),
+        feed: [{
+          id: 'artifact-summary',
+          kind: 'artifact',
+          artifact: {
+            id: 'itinerary-summary',
+            renderer: 'itinerary',
+            title: '广州两日行程',
+            provenance: { plugin: 'trip_planner', stage: 'attraction' },
+            data: { days: [{ items: [] }, { items: [] }] },
+          },
+        }],
+      },
+      locked: {},
+    })
+    expect(root.querySelector('.artifact-card')).toBeNull()
+    expect(root.querySelector('.itinerary-summary-bar')?.textContent)
+      .toContain('广州两日行程')
+    expect(root.querySelector('.itinerary-summary-open')).toBeTruthy()
+    expect(root.querySelector('.itinerary-summary-save')).toBeNull()
+  })
+
   it('shows an empty assistant block with thinking dots while waiting for the first event', () => {
     const root = mount(MessageList, {
       state: {

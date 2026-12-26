@@ -71,6 +71,36 @@ afterEach(() => {
 })
 
 describe('plugin market tabs', () => {
+  it('shows the core travel workspace as required without offering a disable switch', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      if (String(input) === '/api/plugins') {
+        return response({
+          plugins: [plugin(
+            'trip-workspace',
+            '旅行工作区',
+            'builtin',
+            true,
+            false,
+            { required: true },
+          )],
+        })
+      }
+      throw new Error(`unexpected request ${String(input)}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const root = mount(PluginPanel, { open: true, focusPlugin: null })
+    await flush()
+    button(root, '我的')!.click()
+    await flush()
+
+    const workspace = card(root, '旅行工作区')!
+    expect(workspace.textContent).toContain('必需 · 已启用')
+    expect(workspace.querySelector('.switch')).toBeNull()
+    expect(workspace.querySelector('input[type="checkbox"]')).toBeNull()
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false)
+  })
+
   it('shows all builtins in market, installs explicitly, and filters 我的 by installed state', async () => {
     const plugins = [
       plugin('tianyi-travel', '天翼出行', 'builtin', false, true),

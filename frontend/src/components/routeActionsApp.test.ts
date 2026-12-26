@@ -225,7 +225,7 @@ afterEach(() => {
 })
 
 describe('route card actions in App', () => {
-  it('sends a structured save_itinerary action from both panel and inline itinerary cards', async () => {
+  it('sends a structured save_itinerary action from the panel and keeps the summary action busy', async () => {
     const chatBodies: Array<Record<string, unknown>> = []
     const itinerary = {
       id: 'itinerary-save-card',
@@ -260,9 +260,10 @@ describe('route card actions in App', () => {
     const target = await mountApp(fetchMock)
 
     const panelSave = target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-save')!
-    const inlineSave = target.querySelector<HTMLButtonElement>('.messages .inline-artifact .save-itinerary')!
-    expect(panelSave.textContent).toContain('保存行程')
+    const inlineSave = target.querySelector<HTMLButtonElement>('.messages .itinerary-summary-save')!
+    expect(panelSave.textContent).toContain('保存到我的行程')
     expect(inlineSave.textContent).toContain('保存到我的行程')
+    expect(target.querySelector('.messages .artifact-card')).toBeNull()
     panelSave.click()
     await flush()
 
@@ -276,6 +277,29 @@ describe('route card actions in App', () => {
     expect(target.textContent).toContain('行程卡片：itinerary-save-card')
     expect(panelSave.disabled).toBe(true)
     expect(inlineSave.disabled).toBe(true)
+  })
+
+  it('sends a structured save_itinerary action from the compact chat summary', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const fetchMock = baseFetch(
+      chatBodies,
+      conversationDetail({}, saveItineraryArtifact()),
+      () => sseResponse([
+        { event: 'session', data: { session_id: 'c-route' } },
+        { event: 'done', data: { reason: 'completed' } },
+      ]),
+    )
+    const target = await mountApp(fetchMock)
+    const summarySave = target.querySelector<HTMLButtonElement>(
+      '.messages .itinerary-summary-save',
+    )!
+    expect(summarySave.textContent).toContain('保存到我的行程')
+    summarySave.click()
+    await flush()
+    expect(chatBodies).toEqual([{
+      session_id: 'c-route',
+      save_itinerary: { artifact_id: 'itinerary-save-card' },
+    }])
   })
 
   it('clears a stale confirm on a normal message and allows saving again', async () => {
@@ -664,11 +688,12 @@ describe('route card actions in App', () => {
 
     target.querySelector<HTMLButtonElement>('aside.artifact-panel .select-hotel')!.click()
     await nextTick()
-    const select = document.querySelector<HTMLSelectElement>('#hotel-nights-select')!
-    expect([...select.options].map((option) => option.value))
-      .toEqual(['1', '2', '3', '4'])
-    select.value = '2'
-    select.dispatchEvent(new Event('change', { bubbles: true }))
+    const checkin = document.querySelector<HTMLInputElement>('#hotel-nights-checkin')!
+    const checkout = document.querySelector<HTMLInputElement>('#hotel-nights-checkout')!
+    expect(checkin.value).toBe('2026-12-23')
+    expect(checkout.value).toBe('2026-12-27')
+    checkout.value = '2026-12-25'
+    checkout.dispatchEvent(new Event('input', { bubbles: true }))
     await nextTick()
     document.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
     await flush()
@@ -681,6 +706,7 @@ describe('route card actions in App', () => {
         stay_key: '广州|2026-12-23|2026-12-27',
         hotel_index: 0,
         nights: 2,
+        start_night: 0,
       },
     }])
     expect(target.textContent).toContain('选择酒店并住 2 晚')
@@ -693,6 +719,48 @@ describe('route card actions in App', () => {
     expect(panel.querySelector('.option-row.selected')?.textContent).toContain('珠江酒店')
     expect(panel.querySelector('.options-progress')?.textContent).toContain('已选 1 / 2 段')
     expect(panel.querySelector('.split-editor')).toBeNull()
+  })
+
+  it('sends a full-stay time selection as hotel_select_nights instead of a local no-op', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const original = hotelArtifact()
+    const stay = {
+      ...original.data.stays[0],
+      selectedHotelIndex: 0,
+      hotels: [original.data.stays[0].hotels[0]],
+    }
+    const updated = hotelArtifact([stay])
+    const fetchMock = baseFetch(chatBodies, conversationDetail({}, original), () => sseResponse([
+      { event: 'session', data: { session_id: 'c-route', turn_index: 2 } },
+      { event: 'artifact', data: updated },
+      {
+        event: 'text_delta',
+        data: { agent: 'host', delta: '已选择该酒店并保留整段住宿，无需重新推荐。' },
+      },
+      { event: 'done', data: { reason: 'completed' } },
+    ]))
+    const target = await mountApp(fetchMock)
+    target.querySelector<HTMLButtonElement>('aside.artifact-panel .select-hotel')!.click()
+    await nextTick()
+    expect(document.querySelector<HTMLInputElement>('#hotel-nights-checkin')?.value)
+      .toBe('2026-12-23')
+    expect(document.querySelector<HTMLInputElement>('#hotel-nights-checkout')?.value)
+      .toBe('2026-12-27')
+    document.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
+    await flush()
+
+    expect(chatBodies).toEqual([{
+      session_id: 'c-route',
+      hotel_select_nights: {
+        artifact_id: 'hotel-options-card',
+        stay_key: '广州|2026-12-23|2026-12-27',
+        hotel_index: 0,
+        nights: 4,
+        start_night: 0,
+      },
+    }])
+    expect(target.textContent).toContain('选择酒店并住 4 晚')
+    expect(target.querySelector('.option-row.selected')?.textContent).toContain('珠江酒店')
   })
 
   it('sends hotel_merge from a contiguous same-city segment and refreshes the same panel card', async () => {
@@ -879,9 +947,9 @@ describe('route card actions in App', () => {
     const conversation = target.querySelector<HTMLElement>('.conversation-view')!
     expect(conversation.style.display).toBe('none')
     const collapse = expandedPanel.querySelector<HTMLButtonElement>('.panel-expand')!
-    expect(collapse.getAttribute('aria-label')).toBe('显示对话')
+    expect(collapse.getAttribute('aria-label')).toBe('收起选项来源')
     expect(collapse.getAttribute('aria-expanded')).toBe('true')
-    expect(collapse.textContent).toContain('显示对话')
+    expect(collapse.textContent).toContain('收起')
     collapse.click()
     await flush()
     expect(target.querySelector('.option-source-panel')!.classList.contains('expanded')).toBe(false)
@@ -1475,5 +1543,251 @@ describe('route card actions in App', () => {
     expect(target.querySelector('#trip-panel-hotels')?.textContent).toContain('广州塔酒店')
     expect(target.querySelector('#trip-panel-hotels')?.textContent).toContain('外滩酒店')
     expect(target.querySelectorAll('#trip-panel-hotels .actions button')).toHaveLength(0)
+  })
+
+  it('reopens the full itinerary panel from its compact chat summary', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const itinerary = saveItineraryArtifact()
+    const fetchMock = baseFetch(
+      chatBodies,
+      conversationDetail({}, itinerary),
+      () => sseResponse([{ event: 'done', data: { reason: 'completed' } }]),
+    )
+    const target = await mountApp(fetchMock)
+    expect(target.querySelector('.messages .artifact-card')).toBeNull()
+    target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-close')!.click()
+    await flush()
+    expect(target.querySelector('.trip-detail-panel')).toBeNull()
+
+    const summary = target.querySelector<HTMLElement>('.messages .itinerary-summary-bar')!
+    expect(summary.textContent).toContain('成都三日行程')
+    summary.querySelector<HTMLButtonElement>('.itinerary-summary-open')!.click()
+    await flush()
+
+    expect(target.querySelector('.trip-detail-panel.expanded')).toBeTruthy()
+    expect(target.querySelector<HTMLElement>('.conversation-view')?.style.display).toBe('none')
+    expect(target.querySelector('.trip-detail-panel .panel-save')).toBeTruthy()
+    expect(target.querySelector('.messages .artifact-card')).toBeNull()
+  })
+
+  it('keeps an expanded panel open when the same artifact id updates in place', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const updated = { ...routeArtifact(), title: '更新后的路线参考价' }
+    const fetchMock = baseFetch(chatBodies, conversationDetail(), () => sseResponse([
+      { event: 'session', data: { session_id: 'c-route' } },
+      { event: 'artifact', data: updated },
+      { event: 'done', data: { reason: 'completed' } },
+    ]))
+    const target = await mountApp(fetchMock)
+    target.querySelector<HTMLButtonElement>('.artifact-panel .panel-expand')!.click()
+    await flush()
+    expect(target.querySelector('.artifact-panel.expanded')).toBeTruthy()
+    target.querySelector<HTMLButtonElement>('.artifact-panel .choose-route')!.click()
+    await flush()
+
+    expect(target.querySelector('.artifact-panel.expanded')).toBeTruthy()
+    expect(target.querySelector('.artifact-panel h2')?.textContent).toBe('更新后的路线参考价')
+    expect(target.querySelector<HTMLElement>('.conversation-view')?.style.display).toBe('none')
+  })
+
+  it('does not switch away from an itinerary panel for a background hotel update', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const itinerary = saveItineraryArtifact()
+    const backgroundHotel = {
+      id: 'background-hotels',
+      renderer: 'hotel-list',
+      title: '后台酒店推荐',
+      provenance: { plugin: 'demo' },
+      data: { stays: [], hotels: [] },
+    }
+    const detail = conversationDetail({
+      messages: [
+        { id: 1, role: 'user', text: '规划行程', turn_index: 1, seq: 0 },
+        {
+          id: 2,
+          role: 'tool',
+          text: '',
+          summary: '',
+          turn_index: 1,
+          seq: 1,
+          tool_steps: [
+            {
+              call_id: 'trip-1',
+              tool: 'plan',
+              display_name: '行程规划',
+              status: 'OK',
+              summary: '',
+              artifact: itinerary,
+            },
+            {
+              call_id: 'hotel-1',
+              tool: 'hotels',
+              display_name: '酒店推荐',
+              status: 'OK',
+              summary: '',
+              artifact: backgroundHotel,
+            },
+          ],
+        },
+      ],
+    })
+    const fetchMock = baseFetch(chatBodies, detail, () => sseResponse([
+      { event: 'session', data: { session_id: 'c-route' } },
+      { event: 'artifact', data: { ...backgroundHotel, title: '后台酒店推荐已更新' } },
+      { event: 'done', data: { reason: 'completed' } },
+    ]))
+    const target = await mountApp(fetchMock)
+    expect(target.querySelector('.trip-detail-panel h2')?.textContent).toBe('成都三日行程')
+    target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-expand')!.click()
+    await flush()
+    target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-save')!.click()
+    await flush()
+
+    expect(target.querySelector('.trip-detail-panel.expanded')).toBeTruthy()
+    expect(target.querySelector('.trip-detail-panel h2')?.textContent).toBe('成都三日行程')
+    expect(target.querySelector('.artifact-panel')).toBeNull()
+  })
+
+  it('auto-opens only a newly appearing artifact after the right panel was closed', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const fresh = {
+      ...saveItineraryArtifact(),
+      id: 'fresh-itinerary',
+      title: '刚刚生成的新行程',
+    }
+    const fetchMock = baseFetch(chatBodies, conversationDetail(), () => sseResponse([
+      { event: 'session', data: { session_id: 'c-route' } },
+      { event: 'artifact', data: fresh },
+      { event: 'done', data: { reason: 'completed' } },
+    ]))
+    const target = await mountApp(fetchMock)
+    target.querySelector<HTMLButtonElement>('.artifact-panel .panel-close')!.click()
+    await flush()
+    expect(target.querySelector('.artifact-panel')).toBeNull()
+
+    const composer = target.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="给 TripFlow 发消息"]',
+    )!
+    composer.value = '重新生成行程'
+    composer.dispatchEvent(new Event('input', { bubbles: true }))
+    await flush()
+    target.querySelector<HTMLButtonElement>('.conversation-view .composer .send')!.click()
+    await flush()
+
+    expect(target.querySelector('.trip-detail-panel h2')?.textContent).toBe('刚刚生成的新行程')
+    expect(target.querySelector('.artifact-panel')).toBeNull()
+  })
+
+  it('hides option sources without dismissing the question and restores them for a new question', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    let deletes = 0
+    const sources = [{
+      city: '北京',
+      reason: '慢逛五天',
+      snapshot_date: '2026-12-01',
+      notes: [{
+        title: '北京五日慢游笔记',
+        author: '作者甲',
+        url: 'https://example.test/guide-bj',
+        likes: 8,
+        excerpt: '慢逛胡同',
+      }],
+    }]
+    const detail = conversationDetail({
+      pending_need_input: {
+        question: '每个城市各玩几天？',
+        options: ['北京 5 天｜慢逛五天'],
+        slot: 'route_days_per_city',
+        input_type: 'text',
+        option_sources: [sources],
+      },
+    })
+    const fetchMock = baseFetch(chatBodies, detail, () => sseResponse([
+      { event: 'session', data: { session_id: 'c-route' } },
+      {
+        event: 'need_input',
+        data: {
+          question: '返程更想上午还是下午？',
+          options: ['上午｜下午返程', '下午｜晚上返程'],
+          field: 'return_time',
+          input_type: 'text',
+          option_sources: [sources, [{
+            ...sources[0],
+            city: '上海',
+            reason: '下午返程',
+            notes: [{ ...sources[0].notes[0], title: '上海返程笔记' }],
+          }]],
+        },
+      },
+      { event: 'done', data: { reason: 'need_input' } },
+    ]), () => { deletes += 1 })
+    const target = await mountApp(fetchMock)
+    expect(target.querySelector('.option-source-panel')).toBeTruthy()
+
+    target.querySelector<HTMLButtonElement>('.option-source-panel .panel-close')!.click()
+    await flush()
+    expect(target.querySelector('.option-source-panel')).toBeNull()
+    expect(target.querySelector('.question-dock .decision-card')).toBeTruthy()
+    expect(deletes).toBe(0)
+    expect(chatBodies).toHaveLength(0)
+
+    target.querySelector<HTMLButtonElement>('button[aria-label="查看选项来源"]')!.click()
+    await flush()
+    expect(target.querySelector('.option-source-panel')).toBeTruthy()
+    target.querySelector<HTMLButtonElement>('.option-source-panel .panel-close')!.click()
+    await flush()
+    target.querySelector<HTMLButtonElement>('.question-dock .decision-submit')!.click()
+    await flush()
+
+    expect(deletes).toBe(0)
+    expect(target.querySelector('.option-source-panel')).toBeTruthy()
+    expect(target.querySelector('.decision-question')?.textContent)
+      .toContain('返程更想上午还是下午')
+  })
+
+  it('shows an actionable workspace CTA for a structured disabled-save error', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const fetchMock = baseFetch(chatBodies, conversationDetail({}, saveItineraryArtifact()), () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({
+        error: {
+          code: 'trip_workspace_disabled',
+          message: '旅行工作区已关闭，请到插件中开启后再保存',
+        },
+      }),
+    }) as Response)
+    const target = await mountApp(fetchMock)
+    target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-save')!.click()
+    await flush()
+
+    const alert = target.querySelector<HTMLElement>('.save-action-error')!
+    expect(alert.textContent).toContain('旅行工作区已关闭')
+    const cta = alert.querySelector<HTMLButtonElement>('button')!
+    expect(cta.textContent).toBe('去开启旅行工作区')
+    cta.click()
+    await flush()
+    expect(target.querySelector('.plugin-panel')).toBeTruthy()
+  })
+
+  it('keeps generic red feedback without a workspace CTA for a 503 save failure', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const fetchMock = baseFetch(chatBodies, conversationDetail({}, saveItineraryArtifact()), () => ({
+      ok: false,
+      status: 503,
+      json: async () => ({
+        error: {
+          code: 'save_itinerary_unavailable',
+          message: '保存行程暂不可用，请稍后重试',
+        },
+      }),
+    }) as Response)
+    const target = await mountApp(fetchMock)
+    target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-save')!.click()
+    await flush()
+
+    expect(target.querySelector('.save-action-error')).toBeNull()
+    expect(target.querySelector('.notice-line.error')?.textContent)
+      .toContain('保存行程暂不可用，请稍后重试')
   })
 })

@@ -71,6 +71,9 @@ class HotelSelectNightsAction(BaseModel):
     stay_key: str = Field(min_length=1, max_length=200)
     hotel_index: int = Field(ge=0, le=1000)
     nights: int = Field(ge=1, le=365)
+    # Window bounds depend on the selected stay; the route validates them and
+    # returns the domain error code instead of a generic schema error.
+    start_night: int = 0
 
 
 class HotelMergeAction(BaseModel):
@@ -96,6 +99,16 @@ class SaveItineraryInvalid(TripError):
 class SaveItineraryPending(TripError):
     code = "confirm_pending"
     http_status = 409
+
+
+class TripWorkspaceDisabled(TripError):
+    code = "trip_workspace_disabled"
+    http_status = 409
+
+
+class SaveItineraryUnavailable(TripError):
+    code = "save_itinerary_unavailable"
+    http_status = 503
 
 
 class PartyUpdateInvalid(TripError):
@@ -542,8 +555,9 @@ def _prepare_hotel_select_nights(
     stay_key: str,
     hotel_index: int,
     nights: int,
+    start_night: int = 0,
 ) -> dict[str, Any]:
-    """Select a hotel for the first k nights and requery only the remainder."""
+    """Retain one chosen window and requery only the affected side(s)."""
     records = _validated_hotel_stays(data, HotelSelectNightsInvalid)
     target_index = next(
         (index for index, record in enumerate(records) if record["key"] == stay_key),
@@ -552,15 +566,15 @@ def _prepare_hotel_select_nights(
     if target_index is None:
         raise HotelSelectNightsInvalid("所选住宿段不存在")
     target = records[target_index]
-    if target["nights"] <= 1:
-        raise HotelSelectNightsInvalid("一晚住宿无需拆分，请直接选择酒店")
     if (
         type(nights) is not int
+        or type(start_night) is not int
         or nights < 1
-        or nights >= target["nights"]
+        or start_night < 0
+        or start_night + nights > target["nights"]
     ):
         raise HotelSelectNightsInvalid(
-            f"入住晚数必须在 1 至 {target['nights'] - 1} 晚之间",
+            f"所选时间段必须在 {target['nights']} 晚的原住宿范围内，且至少住 1 晚",
         )
     if (
         type(hotel_index) is not int
@@ -568,35 +582,49 @@ def _prepare_hotel_select_nights(
         or hotel_index >= len(target["raw"].get("hotels") or [])
     ):
         raise HotelSelectNightsInvalid("所选酒店不存在")
+    window_start = target["checkin_date"] + timedelta(days=start_night)
+    window_end = window_start + timedelta(days=nights)
+    has_left = window_start > target["checkin_date"]
+    has_right = window_end < target["checkout_date"]
+    pieces = 1 + int(has_left) + int(has_right)
     same_city = [record for record in records if record["city"] == target["city"]]
-    if len(same_city) >= 4:
+    if len(same_city) - 1 + pieces > 4:
         raise HotelSelectNightsInvalid("每个城市最多拆分 4 段住宿")
 
-    boundary = target["checkin_date"] + timedelta(days=nights)
-    left, _ = _selected_hotel_stay(
+    selected, _ = _selected_hotel_stay(
         target,
-        checkin=target["checkin_date"],
-        checkout=boundary,
+        checkin=window_start,
+        checkout=window_end,
         hotel_index=hotel_index,
     )
-    right = _hotel_stay_base(
-        target["city"], boundary, target["checkout_date"],
+    left = (
+        _hotel_stay_base(target["city"], target["checkin_date"], window_start)
+        if has_left else None
     )
+    right = (
+        _hotel_stay_base(target["city"], window_end, target["checkout_date"])
+        if has_right else None
+    )
+    affected = [stay for stay in (left, right) if stay is not None]
+    new_stays = [
+        stay for stay in (left, selected, right) if stay is not None
+    ]
     existing_keys = {record["key"] for record in records if record["key"] != stay_key}
-    if left["stayKey"] in existing_keys or right["stayKey"] in existing_keys:
+    if any(stay["stayKey"] in existing_keys for stay in new_stays):
         raise HotelSelectNightsInvalid("拆分后的住宿段标识与现有住宿段重复")
 
     stays = [copy.deepcopy(record["raw"]) for record in records[:target_index]]
-    stays.extend([copy.deepcopy(left), copy.deepcopy(right)])
+    stays.extend(copy.deepcopy(new_stays))
     stays.extend(copy.deepcopy(record["raw"]) for record in records[target_index + 1:])
     return {
         "kind": "select_nights",
         "city": target["city"],
         "stays": stays,
-        "affected_stays": [right],
-        "affected_keys": [right["stayKey"]],
-        "preserved_keys": [left["stayKey"]],
-        "selected_key": left["stayKey"],
+        "affected_stays": affected,
+        "affected_keys": [stay["stayKey"] for stay in affected],
+        "preserved_keys": [selected["stayKey"]],
+        "selected_key": selected["stayKey"],
+        "needs_query": bool(affected),
         "source_keys": [target["key"]],
         "fallback_anchors": _stay_fallback_anchors(
             records,
@@ -727,7 +755,10 @@ def _merge_hotel_stay_results(
         notes = []
         out["notes"] = notes
     if kind == "select_nights":
-        note = "已按所选晚数拆分住宿，并重新推荐剩余晚数的酒店，价格为参考价。"
+        if affected_keys:
+            note = "已按所选时间段保留酒店，并重新推荐其余晚数的酒店，价格为参考价。"
+        else:
+            note = "已选择该酒店并保留整段住宿。"
     else:
         action = "拆分" if kind == "split" else "合并"
         note = f"已按{action}后的住宿段重新推荐酒店，价格为参考价。"

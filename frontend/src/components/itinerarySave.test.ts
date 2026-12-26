@@ -4,6 +4,7 @@ import { createApp, h, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import ArtifactCard from './cards/ArtifactCard.vue'
 import ItineraryCard from './cards/ItineraryCard.vue'
+import ItinerarySummaryBar from './chat/ItinerarySummaryBar.vue'
 import type { Artifact } from '../types/chat'
 
 const mounted: Array<ReturnType<typeof createApp>> = []
@@ -41,6 +42,40 @@ afterEach(() => {
 })
 
 describe('itinerary save button', () => {
+  it('renders a compact chat summary with open and save actions, without the full card', async () => {
+    const onOpen = vi.fn()
+    const onSave = vi.fn()
+    const artifact = itineraryArtifact()
+    const root = mount(ItinerarySummaryBar, {
+      artifact,
+      onOpen,
+      onSave,
+    })
+    expect(root.querySelector('.artifact-card')).toBeNull()
+    expect(root.querySelector('.itinerary-summary-bar')?.textContent)
+      .toContain('成都三日 · 1 天')
+    root.querySelector<HTMLButtonElement>('.itinerary-summary-open')!.click()
+    root.querySelector<HTMLButtonElement>('.itinerary-summary-save')!.click()
+    await nextTick()
+    expect(onOpen).toHaveBeenCalledWith(artifact)
+    expect(onSave).toHaveBeenCalledWith({ artifact_id: 'itinerary-1' })
+  })
+
+  it('hides save on attraction drafts and disables it while busy', () => {
+    const draft = itineraryArtifact()
+    draft.provenance = { plugin: 'trip_planner', stage: 'attraction' }
+    const draftRoot = mount(ItinerarySummaryBar, { artifact: draft })
+    expect(draftRoot.querySelector('.itinerary-summary-open')).toBeTruthy()
+    expect(draftRoot.querySelector('.itinerary-summary-save')).toBeNull()
+
+    const busyRoot = mount(ItinerarySummaryBar, {
+      artifact: itineraryArtifact(),
+      busy: true,
+    })
+    expect(busyRoot.querySelector<HTMLButtonElement>('.itinerary-summary-save')?.disabled)
+      .toBe(true)
+  })
+
   it('is shown by ItineraryCard and emits save', async () => {
     const onSave = vi.fn()
     const root = mount(ItineraryCard, {

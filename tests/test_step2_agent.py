@@ -584,12 +584,57 @@ async def test_structured_save_itinerary_hides_internal_host_failure(api_db):
             "save_itinerary": {"artifact_id": artifact.id},
         })
 
-    assert response.status_code == 422
-    message = response.json()["error"]["message"]
-    assert message == "保存行程暂不可用，请确认旅行工作区已启用后重试"
+    assert response.status_code == 503
+    error = response.json()["error"]
+    message = error["message"]
+    assert error["code"] == "save_itinerary_unavailable"
+    assert message == "保存行程暂不可用，请稍后重试"
     assert "trip_workspace" not in message
     assert "not_mounted" not in message
     assert "save_itinerary" not in message
+
+
+@pytest.mark.asyncio
+async def test_structured_save_itinerary_reports_disabled_workspace_as_actionable_409(
+    api_db,
+):
+    pool = api_db
+    store = MySQLConversationStore(pool)
+    user = "save-disabled-workspace"
+    seed = await store.begin_turn(user, None, "准备行程")
+    artifact = _itinerary_artifact("a_save_disabled")
+    await store.save_artifact(
+        user, seed.conversation_id, seed.turn_index, "seed", artifact,
+    )
+
+    class DisabledWorkspaceHost:
+        async def call(self, _name, _args, **_kwargs):
+            return failure(
+                ToolStatus.SKIPPED,
+                "trip_workspace__save_itinerary disabled",
+                code="disabled",
+            )
+
+    app.dependency_overrides[get_agent_runner] = lambda: AgentRunner(
+        ScriptedLLM([]), DisabledWorkspaceHost(), AgentConfig(),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        response = await client.post("/api/agent/chat", headers={
+            **HEADERS, "X-User-Id": user,
+        }, json={
+            "session_id": seed.conversation_id,
+            "save_itinerary": {"artifact_id": artifact.id},
+        })
+
+    assert response.status_code == 409
+    error = response.json()["error"]
+    assert error["code"] == "trip_workspace_disabled"
+    assert error["message"] == "旅行工作区已关闭，请到插件中开启后再保存"
+    assert "trip_workspace" not in error["message"]
+    assert "save_itinerary" not in error["message"]
+    assert "disabled" not in error["message"]
 
 
 def headers_for(user: str) -> dict[str, str]:

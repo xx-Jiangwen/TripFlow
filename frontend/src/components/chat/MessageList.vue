@@ -4,9 +4,9 @@ import { PlugZap, RotateCcw } from '@lucide/vue'
 import type { Artifact, ChatItem, ChatState } from '../../types/chat'
 import { buildMessageDisplayItems } from '../../utils/messageDisplay'
 import type { DecisionOption } from '../../utils/questionOptions'
-import ArtifactCard from '../cards/ArtifactCard.vue'
 import AssistantMessage from './AssistantMessage.vue'
 import DecisionCard from './DecisionCard.vue'
+import ItinerarySummaryBar from './ItinerarySummaryBar.vue'
 import ToolSteps from './ToolSteps.vue'
 import UserBubble from './UserBubble.vue'
 
@@ -40,6 +40,7 @@ const emit = defineEmits<{
     stay_key: string
     hotel_index: number
     nights: number
+    start_night: number
   }]
   'hotel-merge': [{ artifact_id: string; stay_key: string }]
   map: [artifact: Artifact]
@@ -197,22 +198,12 @@ onUnmounted(() => resizeObserver?.disconnect())
             @retry="emit('retry', { text: display.item.text, turnIndex: display.item.turnIndex })"
             @edit="emit('edit', { text: $event, turnIndex: display.item.turnIndex })"
           />
-          <ArtifactCard
+          <ItinerarySummaryBar
             v-else-if="display.item.kind === 'artifact' && display.item.artifact.renderer === 'itinerary'"
             :artifact="display.item.artifact"
-            :locked-index="locked[display.item.artifact.id]"
             :busy="artifactActionsBusy"
-            @lock="emit('lock', $event)"
-            @party="emit('party', $event)"
-            @route-choice="emit('route-choice', $event)"
-            @route-retry="emit('route-retry', $event)"
             @save="emit('save', $event)"
-            @hotel-choice="emit('hotel-choice', $event)"
-            @hotel-select-nights="emit('hotel-select-nights', $event)"
-            @hotel-merge="emit('hotel-merge', $event)"
-            @map="emit('map', $event)"
             @open="emit('open', $event)"
-            @refresh="emit('refresh', $event)"
           />
           <div v-else-if="display.item.kind === 'intent'" class="intent-line">{{ display.item.text }}</div>
           <div v-else-if="display.item.kind === 'notice'" class="notice-line" :class="display.item.tone">

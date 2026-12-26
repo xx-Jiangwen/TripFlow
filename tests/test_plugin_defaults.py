@@ -10,6 +10,7 @@ from src.plugin_host import settings as plugin_settings_module
 from src.plugin_host.auth import AuthStore
 from src.plugin_host.registry import PluginRegistry
 from src.plugin_host.runtime import PluginHost
+from src.plugin_host.settings import PluginSettings
 from src.trips.router import get_principal
 
 HEADERS = {"X-Requested-With": "XMLHttpRequest"}
@@ -182,6 +183,116 @@ async def test_installed_tracks_explicit_state_or_stored_credentials(
             )
             assert ctrip["enabled"] is False
             assert ctrip["installed"] is True
+    finally:
+        app.dependency_overrides.clear()
+        app.state.trip_pool = previous_pool
+
+
+@pytest.mark.asyncio
+async def test_trip_workspace_is_always_enabled_despite_defaults_and_stale_rows(
+    trip_pool,
+    monkeypatch,
+):
+    import src.plugin_host.auth as auth_module
+
+    settings = PluginSettings(
+        disabled_by_default=("trip-workspace", "ctrip-wendao"),
+    )
+    monkeypatch.setattr(auth_module, "plugin_settings", lambda: settings)
+    assert await AuthStore(None).is_enabled(None, "trip-workspace") is True
+    assert await AuthStore(None).is_enabled(None, "ctrip-wendao") is False
+
+    auth = AuthStore(trip_pool)
+    user = "core-plugin-stale-row"
+    await auth._execute(
+        "INSERT INTO plugin_user_state (user_id, plugin_id, enabled) "
+        "VALUES (%s,%s,%s) ON DUPLICATE KEY UPDATE enabled=VALUES(enabled)",
+        (user, "trip-workspace", 0),
+    )
+    assert await auth.is_enabled(user, "trip-workspace") is True
+
+    registry = await PluginRegistry().load()
+    registry.disabled.add("trip-workspace")
+    assert "trip_workspace__save_itinerary" in {
+        entry.name for entry in registry.tools_for("main")
+    }
+    host = PluginHost(registry, auth_store=auth)
+    assert "trip_workspace__save_itinerary" in {
+        entry.name for entry in await host.tools_for_async("main", user)
+    }
+    gate = await host.call(
+        "trip_workspace__save_itinerary",
+        {"artifact_id": "itinerary-save-gate"},
+        mount="main",
+        user_id=user,
+        confirmed=False,
+    )
+    assert gate.error_code == "confirm_required"
+
+
+@pytest.mark.asyncio
+async def test_plugin_api_rejects_disabling_required_plugin_without_changing_others(
+    trip_pool,
+    monkeypatch,
+):
+    registry = await PluginRegistry().load()
+    auth = AuthStore(trip_pool)
+    user = "core-plugin-api"
+
+    async def fake_registry(_user_id):
+        return registry
+
+    import src.plugin_host.router as plugin_router
+
+    monkeypatch.setattr(plugin_router, "get_registry_for_user", fake_registry)
+    previous_pool = getattr(app.state, "trip_pool", None)
+    app.state.trip_pool = trip_pool
+    app.dependency_overrides[get_principal] = lambda: user
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            listing = await client.get("/api/plugins", headers=HEADERS)
+            workspace = next(
+                item for item in listing.json()["plugins"]
+                if item["id"] == "trip-workspace"
+            )
+            assert workspace["required"] is True
+            assert workspace["enabled"] is True
+            assert workspace["installed"] is True
+
+            await auth._execute(
+                "INSERT INTO plugin_user_state (user_id, plugin_id, enabled) "
+                "VALUES (%s,%s,%s) ON DUPLICATE KEY UPDATE enabled=VALUES(enabled)",
+                (user, "trip-workspace", 0),
+            )
+            stale_listing = await client.get("/api/plugins", headers=HEADERS)
+            stale_workspace = next(
+                item for item in stale_listing.json()["plugins"]
+                if item["id"] == "trip-workspace"
+            )
+            assert stale_workspace["enabled"] is True
+            assert stale_workspace["installed"] is True
+
+            rejected = await client.put(
+                "/api/plugins/trip-workspace/enabled",
+                headers=HEADERS,
+                json={"enabled": False},
+            )
+            assert rejected.status_code == 409
+            assert rejected.json()["error"]["code"] == "required_plugin"
+            assert "旅行工作区" in rejected.json()["error"]["message"]
+            assert await auth.is_enabled(user, "trip-workspace") is True
+
+            other = await client.put(
+                "/api/plugins/tianyi-travel/enabled",
+                headers=HEADERS,
+                json={"enabled": False},
+            )
+            assert other.status_code == 200
+            assert other.json()["enabled"] is False
+            assert await auth.is_enabled(user, "tianyi-travel") is False
     finally:
         app.dependency_overrides.clear()
         app.state.trip_pool = previous_pool

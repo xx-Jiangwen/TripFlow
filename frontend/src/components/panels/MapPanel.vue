@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { MapPin, X } from '@lucide/vue'
+import { MapPin, PanelRightClose } from '@lucide/vue'
 import type * as Leaflet from 'leaflet'
 import type { MapPoint } from '../../utils/map'
 
@@ -66,7 +66,7 @@ onBeforeUnmount(() => {
   <aside class="map-panel" aria-label="地图详情">
     <header>
       <div><span>地图</span><h2>{{ title }}</h2><p><MapPin :size="12" />{{ points.length }} 个带坐标的地点</p></div>
-      <button type="button" class="icon-button" aria-label="关闭地图" @click="emit('close')"><X :size="16" /></button>
+      <button type="button" class="panel-close" aria-label="关闭地图" title="关闭" @click="emit('close')"><PanelRightClose :size="16" aria-hidden="true" /></button>
     </header>
     <div ref="host" class="map-host" />
     <div class="map-legend">
@@ -81,6 +81,8 @@ header { display: flex; align-items: flex-start; justify-content: space-between;
 header span { color: var(--app-brand-deep); font-size: 9px; font-weight: 600; letter-spacing: .1em; }
 h2 { margin: 4px 0; overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 header p { display: flex; align-items: center; gap: 4px; margin: 0; color: var(--app-text-tertiary); font-size: 10px; }
+.panel-close { display: grid; width: 30px; height: 30px; flex: none; place-items: center; border-radius: 9px; background: transparent; color: var(--app-text-tertiary); }
+.panel-close:hover { background: var(--app-bg-hover); color: var(--app-text-primary); }
 .map-host { min-height: 280px; flex: 1; background: var(--app-bg-page); }
 .map-host :deep(.leaflet-container) { height: 100%; font-family: var(--app-font); }
 .map-host :deep(.leaflet-tile) { filter: saturate(.62) contrast(.95); }

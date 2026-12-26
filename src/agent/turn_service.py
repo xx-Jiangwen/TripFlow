@@ -166,6 +166,8 @@ def _hotel_stay_update_summary(
             lines.append(f"{prefix}{detail}")
     body = "；".join(lines) or "住宿段已更新"
     if kind == "select_nights":
+        if not affected_keys:
+            return "已选择该酒店并保留整段住宿，无需重新推荐。"
         return f"已选择酒店并拆分住宿段，剩余住宿更新如下：{body}。"
     return f"已{action}住宿段并更新酒店推荐：{body}。"
 
@@ -612,6 +614,7 @@ class TurnRuntime:
                 req.hotel_select_nights.stay_key,
                 hotel_index=req.hotel_select_nights.hotel_index,
                 nights=req.hotel_select_nights.nights,
+                start_night=req.hotel_select_nights.start_night,
             )
         if req.hotel_merge is not None:
             await self._prepare_hotel_stay_action(
@@ -674,8 +677,17 @@ class TurnRuntime:
                 outcome.status,
                 outcome.error_code,
             )
-            raise route_actions.SaveItineraryInvalid(
-                "保存行程暂不可用，请确认旅行工作区已启用后重试",
+            logger.debug(
+                "[agent] save itinerary host detail: plugin=%s reason=%s",
+                "trip-workspace",
+                str(outcome.content or "")[:240],
+            )
+            if outcome.error_code == "disabled":
+                raise route_actions.TripWorkspaceDisabled(
+                    "旅行工作区已关闭，请到插件中开启后再保存",
+                )
+            raise route_actions.SaveItineraryUnavailable(
+                "保存行程暂不可用，请稍后重试",
             )
         call_id = f"host_save_itinerary_{uuid.uuid4().hex[:12]}"
         confirm_args = confirm.get("args")
@@ -703,6 +715,7 @@ class TurnRuntime:
         *,
         hotel_index: int | None = None,
         nights: int | None = None,
+        start_night: int = 0,
     ) -> None:
         error_type = {
             "merge": route_actions.HotelMergeInvalid,
@@ -729,6 +742,7 @@ class TurnRuntime:
                 stay_key,
                 int(hotel_index) if hotel_index is not None else -1,
                 int(nights) if nights is not None else 0,
+                int(start_night),
             )
         else:
             prepared = route_actions._prepare_hotel_split(
@@ -745,12 +759,6 @@ class TurnRuntime:
         if draft.get("renderer") != "itinerary" or not isinstance(draft_data, dict):
             raise error_type("对应的景点分配卡片格式不正确，无法调整住宿")
 
-        entries = await self.runner.route._deps.mount_entries(
-            "transport", self.principal,
-        )
-        if resolve_hotel_tool(entries) is None:
-            raise error_type("酒店查询暂不可用，请稍后再试")
-
         city_anchors = itinerary_anchor_keywords(draft_data)
         fallback_anchors = [
             str(anchor).strip()[:40]
@@ -760,6 +768,12 @@ class TurnRuntime:
         used_anchors: set[str] = set()
         anchors: dict[str, str] = {}
         affected_stays: list[HotelStay] = []
+        if prepared.get("needs_query", True):
+            entries = await self.runner.route._deps.mount_entries(
+                "transport", self.principal,
+            )
+            if resolve_hotel_tool(entries) is None:
+                raise error_type("酒店查询暂不可用，请稍后再试")
         for raw in prepared.get("affected_stays") or []:
             if not isinstance(raw, dict):
                 continue
@@ -802,7 +816,7 @@ class TurnRuntime:
             if keyword:
                 anchors[stay_key_value] = keyword
                 used_anchors.add(keyword)
-        if not affected_stays:
+        if prepared.get("needs_query", True) and not affected_stays:
             raise error_type("拆分或合并后的住宿段数据不完整")
 
         route_artifact_id = provenance.get("route_artifact_id")
@@ -2277,28 +2291,31 @@ class TurnRuntime:
                 "turn_index": self.tix,
             }
             cfg = self.runner.route._deps.load_config("trip_planner")
-            hotel_artifact, _stage_events, digest = (
-                await self.runner.route._run_itinerary_hotel_stage(
-                    None,
-                    None,
-                    context,
-                    cfg=cfg,
-                    parent_call_id=f"hotel_stays:{self.tix}",
-                    stays=action["affected_stays"],
-                    anchors=action["anchors"],
-                    itinerary_artifact_id=action["itinerary_artifact_id"],
-                    route_artifact_id=action["route_artifact_id"],
+            if action["prepared"].get("needs_query", True):
+                hotel_artifact, _stage_events, digest = (
+                    await self.runner.route._run_itinerary_hotel_stage(
+                        None,
+                        None,
+                        context,
+                        cfg=cfg,
+                        parent_call_id=f"hotel_stays:{self.tix}",
+                        stays=action["affected_stays"],
+                        anchors=action["anchors"],
+                        itinerary_artifact_id=action["itinerary_artifact_id"],
+                        route_artifact_id=action["route_artifact_id"],
+                    )
                 )
-            )
-            if hotel_artifact is None or not isinstance(hotel_artifact.data, dict):
-                raise route_actions.HotelSplitInvalid(
-                    digest.strip() or "酒店查询暂不可用，请稍后再试",
-                )
-            query_records = hotel_artifact.data.get("stays")
-            if not isinstance(query_records, list):
-                raise route_actions.HotelSplitInvalid(
-                    "酒店查询结果不完整，住宿方案未更新",
-                )
+                if hotel_artifact is None or not isinstance(hotel_artifact.data, dict):
+                    raise route_actions.HotelSplitInvalid(
+                        digest.strip() or "酒店查询暂不可用，请稍后再试",
+                    )
+                query_records = hotel_artifact.data.get("stays")
+                if not isinstance(query_records, list):
+                    raise route_actions.HotelSplitInvalid(
+                        "酒店查询结果不完整，住宿方案未更新",
+                    )
+            else:
+                query_records = []
             artifact = action["artifact"]
             new_data = route_actions._merge_hotel_stay_results(
                 artifact.get("data"),

@@ -3,6 +3,7 @@
 import { createApp, h, nextTick, reactive } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import ArtifactCard from './cards/ArtifactCard.vue'
+import HotelNightsModal from './cards/HotelNightsModal.vue'
 import type { Artifact } from '../types/chat'
 
 const mounted: Array<ReturnType<typeof createApp>> = []
@@ -98,6 +99,63 @@ afterEach(() => {
 })
 
 describe('HotelOptionsCard', () => {
+  it('shows the chosen middle window, both remaining sides, and validates dates', async () => {
+    const onConfirm = vi.fn()
+    const target = document.createElement('div')
+    document.body.appendChild(target)
+    const app = createApp({
+      render: () => h(HotelNightsModal, {
+        hotelName: '中段酒店',
+        city: '广州',
+        checkin: '2026-12-23',
+        checkout: '2026-12-27',
+        totalNights: 4,
+        maxExtraSegments: 2,
+        onConfirm,
+      }),
+    })
+    app.mount(target)
+    mounted.push(app)
+    const checkin = target.ownerDocument.querySelector<HTMLInputElement>(
+      '#hotel-nights-checkin',
+    )!
+    const checkout = target.ownerDocument.querySelector<HTMLInputElement>(
+      '#hotel-nights-checkout',
+    )!
+    expect(checkin.min).toBe('2026-12-23')
+    expect(checkin.max).toBe('2026-12-27')
+    expect(checkout.min).toBe('2026-12-23')
+    expect(checkout.max).toBe('2026-12-27')
+    expect(target.ownerDocument.querySelector('.hotel-nights-preview')).toBeNull()
+    expect(target.ownerDocument.querySelector('.hotel-nights-full')?.textContent)
+      .toContain('2026-12-23 → 2026-12-27')
+
+    checkin.value = '2026-12-24'
+    checkin.dispatchEvent(new Event('input', { bubbles: true }))
+    checkout.value = '2026-12-24'
+    checkout.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    expect(target.ownerDocument.querySelector<HTMLButtonElement>('.hotel-nights-confirm')?.disabled)
+      .toBe(true)
+    expect(target.ownerDocument.querySelector('.hotel-nights-error')?.textContent)
+      .toContain('退房日期必须晚于入住日期')
+
+    checkout.value = '2026-12-26'
+    checkout.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    const preview = target.ownerDocument.querySelector('.hotel-nights-preview')!
+    expect(preview.textContent).toContain('需重新推荐前段 · 1 晚')
+    expect(preview.textContent).toContain('2026-12-23 → 2026-12-24')
+    expect(preview.textContent).toContain('所选时间段 · 共 2 晚')
+    expect(preview.textContent).toContain('2026-12-24 → 2026-12-26')
+    expect(preview.textContent).toContain('需重新推荐后段 · 1 晚')
+    expect(preview.textContent).toContain('2026-12-26 → 2026-12-27')
+    expect(preview.textContent).not.toContain('start_night')
+    target.ownerDocument.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
+    await nextTick()
+    expect(onConfirm).toHaveBeenCalledWith({ start_night: 1, nights: 2 })
+  })
+
   it('shows stays with anchors, filters bad rows, and requires one hotel per stay', async () => {
     const onHotelChoice = vi.fn()
     const root = mount({ onHotelChoice })
@@ -131,7 +189,10 @@ describe('HotelOptionsCard', () => {
     await nextTick()
     expect(confirm.disabled).toBe(true)
     expect(document.querySelector('.hotel-nights-modal')?.textContent).toContain('广州塔酒店')
-    expect(document.querySelector<HTMLSelectElement>('#hotel-nights-select')?.value).toBe('2')
+    expect(document.querySelector<HTMLInputElement>('#hotel-nights-checkin')?.value)
+      .toBe('2026-12-23')
+    expect(document.querySelector<HTMLInputElement>('#hotel-nights-checkout')?.value)
+      .toBe('2026-12-25')
     document.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
     await nextTick()
     expect(buttons[0].getAttribute('aria-pressed')).toBe('true')
@@ -181,7 +242,7 @@ describe('HotelOptionsCard', () => {
     expect(root.querySelector<HTMLButtonElement>('.confirm-hotel-choice')?.disabled).toBe(true)
   })
 
-  it('opens a nights dialog, defaults to the full stay, cancels cleanly, and previews a split', async () => {
+  it('opens a time-range dialog, defaults to the full stay, cancels cleanly, and previews a split', async () => {
     const onHotelSelectNights = vi.fn()
     const root = mount({ onHotelSelectNights })
     expect(root.querySelector('.split-stay')).toBeNull()
@@ -193,11 +254,14 @@ describe('HotelOptionsCard', () => {
     let modal = document.querySelector<HTMLElement>('.hotel-nights-modal')!
     expect(modal.getAttribute('role')).toBe('dialog')
     expect(modal.getAttribute('aria-modal')).toBe('true')
-    expect(modal.textContent).toContain('住满本段')
+    expect(modal.textContent).toContain('选择入住时间段')
     expect(modal.textContent).toContain('2026-12-23')
     expect(modal.textContent).toContain('2026-12-25')
-    expect(modal.querySelector<HTMLSelectElement>('#hotel-nights-select')?.value).toBe('2')
-    expect(document.activeElement).toBe(modal.querySelector('#hotel-nights-select'))
+    const checkin = modal.querySelector<HTMLInputElement>('#hotel-nights-checkin')!
+    const checkout = modal.querySelector<HTMLInputElement>('#hotel-nights-checkout')!
+    expect(checkin.value).toBe('2026-12-23')
+    expect(checkout.value).toBe('2026-12-25')
+    expect(document.activeElement).toBe(checkin)
     modal.querySelector<HTMLButtonElement>('.hotel-nights-cancel')!.click()
     await nextTick()
     expect(document.querySelector('.hotel-nights-modal')).toBeNull()
@@ -218,9 +282,9 @@ describe('HotelOptionsCard', () => {
     root.querySelector<HTMLButtonElement>('.select-hotel')!.click()
     await nextTick()
     modal = document.querySelector<HTMLElement>('.hotel-nights-modal')!
-    const select = modal.querySelector<HTMLSelectElement>('#hotel-nights-select')!
-    select.value = '1'
-    select.dispatchEvent(new Event('change', { bubbles: true }))
+    const modalCheckout = modal.querySelector<HTMLInputElement>('#hotel-nights-checkout')!
+    modalCheckout.value = '2026-12-24'
+    modalCheckout.dispatchEvent(new Event('input', { bubbles: true }))
     await nextTick()
     expect(modal.querySelector('.hotel-nights-preview')?.textContent).toContain('2026-12-23 → 2026-12-24')
     expect(modal.querySelector('.hotel-nights-preview')?.textContent).toContain('2026-12-24 → 2026-12-25')
@@ -232,13 +296,14 @@ describe('HotelOptionsCard', () => {
       stay_key: '广州|2026-12-23|2026-12-25',
       hotel_index: 0,
       nights: 1,
+      start_night: 0,
     })
     expect([...root.querySelectorAll<HTMLButtonElement>('.select-hotel')]
       .every((button) => button.disabled)).toBe(true)
     expect(root.querySelector<HTMLButtonElement>('.confirm-hotel-choice')!.disabled).toBe(true)
   })
 
-  it('selects a one-night stay directly and keeps the four-segment limit in the dialog', async () => {
+  it('selects a one-night stay directly and limits four city segments to the full stay', async () => {
     const onHotelSelectNights = vi.fn()
     const state = reactive<CardState>({ artifact: artifact(), busy: false })
     const root = mount({ onHotelSelectNights }, state)
@@ -290,13 +355,22 @@ describe('HotelOptionsCard', () => {
     await nextTick()
     const modal = document.querySelector<HTMLElement>('.hotel-nights-modal')!
     expect(modal.textContent).toContain('该城市已达 4 段住宿上限')
-    const options = modal.querySelectorAll<HTMLOptionElement>('#hotel-nights-select option')
-    expect(options).toHaveLength(1)
-    expect(options[0].value).toBe('3')
+    expect(modal.querySelector<HTMLInputElement>('#hotel-nights-checkin')?.disabled).toBe(true)
+    expect(modal.querySelector<HTMLInputElement>('#hotel-nights-checkout')?.disabled).toBe(true)
+    expect(modal.querySelector<HTMLInputElement>('#hotel-nights-checkin')?.value)
+      .toBe('2026-12-23')
+    expect(modal.querySelector<HTMLInputElement>('#hotel-nights-checkout')?.value)
+      .toBe('2026-12-26')
     modal.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
     await nextTick()
     expect(root.querySelector('.option-row.selected')).toBeTruthy()
-    expect(onHotelSelectNights).not.toHaveBeenCalled()
+    expect(onHotelSelectNights).toHaveBeenCalledWith({
+      artifact_id: 'hotel-options-1',
+      stay_key: '广州|2026-12-23|2026-12-26',
+      hotel_index: 0,
+      nights: 3,
+      start_night: 0,
+    })
   })
 
   it('shows merge only between contiguous same-city stays and emits hotel-merge', async () => {
@@ -355,9 +429,9 @@ describe('HotelOptionsCard', () => {
 
     root.querySelector<HTMLButtonElement>('.select-hotel')!.click()
     await nextTick()
-    const select = document.querySelector<HTMLSelectElement>('#hotel-nights-select')!
-    select.value = '1'
-    select.dispatchEvent(new Event('change', { bubbles: true }))
+    const checkout = document.querySelector<HTMLInputElement>('#hotel-nights-checkout')!
+    checkout.value = '2026-12-24'
+    checkout.dispatchEvent(new Event('input', { bubbles: true }))
     await nextTick()
     document.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
     await nextTick()
@@ -366,6 +440,7 @@ describe('HotelOptionsCard', () => {
       stay_key: '广州|2026-12-23|2026-12-25',
       hotel_index: 0,
       nights: 1,
+      start_night: 0,
     })
 
     const next = artifact()
