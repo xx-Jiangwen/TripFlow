@@ -218,7 +218,7 @@ async def _trip_with_day(svc, user_id, n_items=0):
 
 async def _timed_item(
     svc, user_id, trip_id, day_id, title, *, start, end=None,
-    duration_min=None, item_type="poi", notes=None,
+    duration_min=None, item_type="poi", notes=None, sort_order=None,
 ):
     return await svc.create_item(
         trip_id, user_id, day_id,
@@ -229,6 +229,7 @@ async def _timed_item(
             end_time=end,
             duration_min=duration_min,
             notes=notes,
+            sort_order=sort_order,
         ),
     )
 
@@ -544,13 +545,39 @@ async def test_fixed_flight_cannot_move_but_can_edit_and_delete(svc, user_id):  
         )
     assert (await svc.get_trip_detail(t["trip_id"], user_id))["items"][0] == before
 
+    rewritten = await svc.update_item(
+        t["trip_id"], user_id, flight["item_id"],
+        schemas.ItemPatch(notes="靠窗 · 已值机", expected_version=1),
+    )
+    assert rewritten["notes"] == "靠窗 · 已值机 · confirmed:flight"
+    assert rewritten["version"] == 2
+    with pytest.raises(ValidationFailed, match="固定航班不能调整顺序"):
+        await svc.reorder_item(
+            t["trip_id"], user_id, flight["item_id"],
+            schemas.ItemReorder(
+                direction="up", neighbor_item_id="unused",
+                expected_version=2, neighbor_expected_version=1,
+            ),
+        )
+    with pytest.raises(ValidationFailed, match="固定航班不能移动"):
+        await svc.move_item(
+            t["trip_id"], user_id, flight["item_id"],
+            schemas.ItemMove(target_day_id=d2["day_id"]),
+        )
+    cleared = await svc.update_item(
+        t["trip_id"], user_id, flight["item_id"],
+        schemas.ItemPatch(notes="", expected_version=2),
+    )
+    assert cleared["notes"] == "confirmed:flight"
+    assert cleared["version"] == 3
+
     edited = await svc.update_item(
         t["trip_id"], user_id, flight["item_id"],
-        schemas.ItemPatch(title="固定航班（已编辑）", expected_version=1),
+        schemas.ItemPatch(title="固定航班（已编辑）", expected_version=3),
     )
     assert edited["title"] == "固定航班（已编辑）"
-    assert edited["version"] == 2
-    await svc.delete_item(t["trip_id"], user_id, flight["item_id"], 2)
+    assert edited["version"] == 4
+    await svc.delete_item(t["trip_id"], user_id, flight["item_id"], 4)
     assert (await svc.get_trip_detail(t["trip_id"], user_id))["items"] == []
 
 
@@ -560,7 +587,7 @@ async def test_ordinary_transport_can_still_reorder(svc, user_id):  # noqa: F811
     bus = await _timed_item(
         svc, user_id, t["trip_id"], d["day_id"], "机场大巴",
         start=time(10, 0), duration_min=60, item_type="transport",
-        notes="llm:推理",
+        notes="notconfirmed:flight",
     )
     poi = await _timed_item(
         svc, user_id, t["trip_id"], d["day_id"], "景点",
@@ -797,6 +824,213 @@ async def test_created_items_are_persisted_in_canonical_time_order(svc, user_id)
     ]
     assert late["item_id"] != early["item_id"]
     assert flexible["item_id"] not in {late["item_id"], early["item_id"]}
+
+
+async def test_default_append_timed_items_go_before_trailing_untimed_hotels(svc, user_id):  # noqa: F811
+    t = await svc.create_trip(user_id, schemas.TripCreate(title="default append"))
+    d1 = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    await _timed_item(
+        svc, user_id, t["trip_id"], d1["day_id"], "八点",
+        start=time(8, 0), duration_min=30,
+    )
+    await _timed_item(
+        svc, user_id, t["trip_id"], d1["day_id"], "酒店",
+        start=None, item_type="stay",
+    )
+    await _timed_item(
+        svc, user_id, t["trip_id"], d1["day_id"], "十点",
+        start=time(10, 0), duration_min=30,
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    assert [row["title"] for row in detail["items"]] == ["八点", "十点", "酒店"]
+
+    await _timed_item(
+        svc, user_id, t["trip_id"], d1["day_id"], "七点",
+        start=time(7, 0), duration_min=30,
+    )
+    await _timed_item(
+        svc, user_id, t["trip_id"], d1["day_id"], "八点同刻",
+        start=time(8, 0), duration_min=20,
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    assert [row["title"] for row in detail["items"]] == [
+        "七点", "八点", "八点同刻", "十点", "酒店",
+    ]
+
+    d2 = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    await _timed_item(
+        svc, user_id, t["trip_id"], d2["day_id"], "仅酒店日酒店",
+        start=None, item_type="stay",
+    )
+    await _timed_item(
+        svc, user_id, t["trip_id"], d2["day_id"], "仅酒店日八点",
+        start=time(8, 0), duration_min=30,
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    day_two = sorted(
+        (row for row in detail["items"] if row["day_id"] == d2["day_id"]),
+        key=lambda row: row["sort_order"],
+    )
+    assert [row["title"] for row in day_two] == ["仅酒店日八点", "仅酒店日酒店"]
+
+    # Explicit sort_order keeps the legacy meaning: it first establishes the
+    # requested T/U slot pattern, then timed T slots are sorted by clock.
+    d3 = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    await _timed_item(
+        svc, user_id, t["trip_id"], d3["day_id"], "显式八点",
+        start=time(8, 0), duration_min=30,
+    )
+    await _timed_item(
+        svc, user_id, t["trip_id"], d3["day_id"], "显式酒店",
+        start=None, item_type="stay",
+    )
+    await _timed_item(
+        svc, user_id, t["trip_id"], d3["day_id"], "显式十点",
+        start=time(10, 0), duration_min=30, sort_order=2,
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    day_three = sorted(
+        (row for row in detail["items"] if row["day_id"] == d3["day_id"]),
+        key=lambda row: row["sort_order"],
+    )
+    assert [row["title"] for row in day_three] == [
+        "显式八点", "显式酒店", "显式十点",
+    ]
+
+
+async def test_default_move_timed_item_inserts_before_trailing_hotel(svc, user_id):  # noqa: F811
+    t = await svc.create_trip(user_id, schemas.TripCreate(title="default move"))
+    target = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    source = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    late_source = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    explicit_source = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    only_hotel_source = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    untimed_source = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    await _timed_item(
+        svc, user_id, t["trip_id"], target["day_id"], "九点",
+        start=time(9, 0), duration_min=30,
+    )
+    await _timed_item(
+        svc, user_id, t["trip_id"], target["day_id"], "目标酒店",
+        start=None, item_type="stay",
+    )
+    earlier = await _timed_item(
+        svc, user_id, t["trip_id"], source["day_id"], "八点",
+        start=time(8, 0), duration_min=30,
+    )
+    await svc.move_item(
+        t["trip_id"], user_id, earlier["item_id"],
+        schemas.ItemMove(target_day_id=target["day_id"]),
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    target_rows = sorted(
+        (row for row in detail["items"] if row["day_id"] == target["day_id"]),
+        key=lambda row: row["sort_order"],
+    )
+    assert [row["title"] for row in target_rows] == ["八点", "九点", "目标酒店"]
+
+    later_item = await _timed_item(
+        svc, user_id, t["trip_id"], late_source["day_id"], "十点",
+        start=time(10, 0), duration_min=30,
+    )
+    await svc.move_item(
+        t["trip_id"], user_id, later_item["item_id"],
+        schemas.ItemMove(target_day_id=target["day_id"]),
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    target_rows = sorted(
+        (row for row in detail["items"] if row["day_id"] == target["day_id"]),
+        key=lambda row: row["sort_order"],
+    )
+    assert [row["title"] for row in target_rows] == [
+        "八点", "九点", "十点", "目标酒店",
+    ]
+
+    only_hotel_target = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    await _timed_item(
+        svc, user_id, t["trip_id"], only_hotel_target["day_id"], "唯一酒店",
+        start=None, item_type="stay",
+    )
+    moved_t8 = await _timed_item(
+        svc, user_id, t["trip_id"], only_hotel_source["day_id"], "移到仅酒店日",
+        start=time(8, 0), duration_min=30,
+    )
+    await svc.move_item(
+        t["trip_id"], user_id, moved_t8["item_id"],
+        schemas.ItemMove(target_day_id=only_hotel_target["day_id"]),
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    only_hotel_rows = sorted(
+        (row for row in detail["items"] if row["day_id"] == only_hotel_target["day_id"]),
+        key=lambda row: row["sort_order"],
+    )
+    assert [row["title"] for row in only_hotel_rows] == ["移到仅酒店日", "唯一酒店"]
+
+    untimed = await _timed_item(
+        svc, user_id, t["trip_id"], untimed_source["day_id"], "新酒店",
+        start=None, item_type="stay",
+    )
+    await svc.move_item(
+        t["trip_id"], user_id, untimed["item_id"],
+        schemas.ItemMove(target_day_id=only_hotel_target["day_id"]),
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    only_hotel_rows = sorted(
+        (row for row in detail["items"] if row["day_id"] == only_hotel_target["day_id"]),
+        key=lambda row: row["sort_order"],
+    )
+    assert [row["title"] for row in only_hotel_rows] == [
+        "移到仅酒店日", "唯一酒店", "新酒店",
+    ]
+
+    # Same-day default move must not treat the existing hotel as the insertion
+    # point and flip it ahead of the moved timed row.
+    same_day = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    same_timed = await _timed_item(
+        svc, user_id, t["trip_id"], same_day["day_id"], "同日九点",
+        start=time(9, 0), duration_min=30,
+    )
+    await _timed_item(
+        svc, user_id, t["trip_id"], same_day["day_id"], "同日酒店",
+        start=None, item_type="stay",
+    )
+    await svc.move_item(
+        t["trip_id"], user_id, same_timed["item_id"],
+        schemas.ItemMove(target_day_id=same_day["day_id"]),
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    same_day_rows = sorted(
+        (row for row in detail["items"] if row["day_id"] == same_day["day_id"]),
+        key=lambda row: row["sort_order"],
+    )
+    assert [row["title"] for row in same_day_rows] == ["同日九点", "同日酒店"]
+
+    # Explicit position still establishes an intentional middle T slot.
+    explicit_target = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    await _timed_item(
+        svc, user_id, t["trip_id"], explicit_target["day_id"], "显式目标九点",
+        start=time(9, 0), duration_min=30,
+    )
+    await _timed_item(
+        svc, user_id, t["trip_id"], explicit_target["day_id"], "显式目标酒店",
+        start=None, item_type="stay",
+    )
+    explicit_t10 = await _timed_item(
+        svc, user_id, t["trip_id"], explicit_source["day_id"], "显式十点",
+        start=time(10, 0), duration_min=30,
+    )
+    await svc.move_item(
+        t["trip_id"], user_id, explicit_t10["item_id"],
+        schemas.ItemMove(target_day_id=explicit_target["day_id"], position=2),
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    explicit_rows = sorted(
+        (row for row in detail["items"] if row["day_id"] == explicit_target["day_id"]),
+        key=lambda row: row["sort_order"],
+    )
+    assert [row["title"] for row in explicit_rows] == [
+        "显式目标九点", "显式目标酒店", "显式十点",
+    ]
 
 
 async def test_equal_start_times_keep_stable_relative_order(svc, user_id):  # noqa: F811

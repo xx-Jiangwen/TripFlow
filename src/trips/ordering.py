@@ -17,15 +17,49 @@ to 01:00 still belongs at 23:00; ``end_time`` never moves it to the next day.
 
 from __future__ import annotations
 
+import re
 from datetime import time, timedelta
 from typing import Any, Iterable
 
 FIXED_FLIGHT_MARKER = "confirmed:flight"
+_FIXED_FLIGHT_TOKEN = re.compile(
+    r"(?:^|[^A-Za-z0-9_:-])confirmed:flight(?=$|[^A-Za-z0-9_:-])",
+    re.IGNORECASE,
+)
 
 
 def is_fixed_flight(row: dict[str, Any]) -> bool:
     """A confirmed flight cannot be manually reordered across days or items."""
-    return FIXED_FLIGHT_MARKER in str(row.get("notes") or "").lower()
+    return bool(_FIXED_FLIGHT_TOKEN.search(str(row.get("notes") or "")))
+
+
+def preserve_fixed_flight_marker(original: dict[str, Any], new_notes: Any) -> Any:
+    """Keep fixed-flight protection when an existing fixed row edits notes."""
+    if not is_fixed_flight(original):
+        return new_notes
+    text = str(new_notes or "").strip()
+    if _FIXED_FLIGHT_TOKEN.search(text):
+        return text
+    return f"{text} · {FIXED_FLIGHT_MARKER}" if text else FIXED_FLIGHT_MARKER
+
+
+def default_append_index(rows: Iterable[dict[str, Any]], start_time: Any) -> int:
+    """Default timed append goes before the trailing untimed block.
+
+    Explicit insertion positions still come from the caller and deliberately
+    establish their own T/U pattern. Only omitted positions use this helper:
+    untimed items append at the end; timed items append after existing timed
+    slots but before a trailing block of hotels/other untimed items.
+    """
+    copied = list(rows)
+    if time_seconds(start_time) is None:
+        return len(copied)
+    trailing_untimed = 0
+    for row in reversed(copied):
+        if time_seconds(row.get("start_time")) is not None:
+            break
+        trailing_untimed += 1
+    return len(copied) - trailing_untimed
 
 
 def time_seconds(value: Any) -> int | None:

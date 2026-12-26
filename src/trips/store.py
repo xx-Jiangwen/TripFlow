@@ -45,7 +45,9 @@ from typing import Any, Iterable
 from src.errors import Conflict, ValidationFailed
 from src.trips.ordering import (
     canonical_rows,
+    default_append_index,
     is_fixed_flight,
+    preserve_fixed_flight_marker,
     renumber_canonical,
     time_seconds,
 )
@@ -714,14 +716,17 @@ class TripStore:
                         return None
                     rows = await self._lock_day_rows(cur, day_id, trip_id)
                     ids = [row["item_id"] for row in rows]
-                    pos = data.get("sort_order")
-                    if pos is None:
-                        pos = len(ids)
-                    if pos > len(ids):
+                    explicit_pos = data.get("sort_order")
+                    if explicit_pos is not None and explicit_pos > len(ids):
                         raise Conflict(
-                            f"sort_order {pos} 超出范围（当日可插入 0..{len(ids)}）",
+                            f"sort_order {explicit_pos} 超出范围（当日可插入 0..{len(ids)}）",
                             details={"max_sort_order": len(ids)},
                         )
+                    pos = (
+                        default_append_index(rows, data.get("start_time"))
+                        if explicit_pos is None
+                        else explicit_pos
+                    )
                     cols = ["item_id", "trip_id", "day_id", "item_type", "title",
                             "start_time", "end_time", "duration_min", "place_name",
                             "address", "lat", "lng", "notes", "sort_order"]
@@ -792,6 +797,10 @@ class TripStore:
                         )
                     if expected_version is not None and row["version"] != expected_version:
                         return None
+                    if "notes" in fields and is_fixed_flight(row):
+                        fields["notes"] = preserve_fixed_flight_marker(
+                            row, fields["notes"],
+                        )
                     old_sort = row["sort_order"]
 
                     if fields:
@@ -1102,8 +1111,13 @@ class TripStore:
                         )
                         intended[current_pos] = updated
                         intended.pop(current_pos)
-                        want = (len(intended) if position is None
-                                else min(position, len(intended)))
+                        want = (
+                            default_append_index(
+                                intended, updated.get("start_time"),
+                            )
+                            if position is None
+                            else min(position, len(intended))
+                        )
                         intended.insert(want, updated)
                         await self._canonicalize_locked_day(
                             cur, src_day, intended,
@@ -1118,8 +1132,13 @@ class TripStore:
                         )
                         updated["day_id"] = target_day_id
                         intended_target = list(locked[target_day_id])
-                        want = (len(intended_target) if position is None
-                                else min(position, len(intended_target)))
+                        want = (
+                            default_append_index(
+                                intended_target, updated.get("start_time"),
+                            )
+                            if position is None
+                            else min(position, len(intended_target))
+                        )
                         intended_target.insert(want, updated)
                         await self._canonicalize_locked_day(
                             cur, target_day_id, intended_target,

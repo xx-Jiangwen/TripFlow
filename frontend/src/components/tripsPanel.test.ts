@@ -806,6 +806,9 @@ describe('trips CRUD', () => {
         makeItem('early', '早项', 0, '08:00:00', 'poi'),
         makeItem('flight', '东航 MU6644', 1, '11:50:00', 'transport', 'confirmed:flight'),
         makeItem('hotel', '酒店入住', 2, null, 'stay'),
+        makeItem(
+          'lookalike', '伪航班', 3, '20:00:00', 'transport', 'notconfirmed:flight',
+        ),
       ],
       document_count: 0,
     }
@@ -835,6 +838,10 @@ describe('trips CRUD', () => {
 
     expect(row('早项').querySelector<HTMLButtonElement>('[aria-label="下移 早项"]')!.disabled).toBe(true)
     expect(row('酒店入住').querySelector<HTMLButtonElement>('[aria-label="上移 酒店入住"]')!.disabled).toBe(true)
+    const lookalike = row('伪航班')
+    expect(lookalike.querySelector<HTMLButtonElement>('[aria-label="上移 伪航班"]')!.disabled).toBe(false)
+    expect(lookalike.querySelector<HTMLButtonElement>('[aria-label="下移 伪航班"]')!.disabled).toBe(true)
+    expect(Array.from(lookalike.querySelectorAll('button')).some((entry) => entry.textContent?.trim() === '移动')).toBe(true)
     expect(fetchMock.mock.calls.some(
       ([url, init]) => String(url).endsWith('/reorder') || init?.method === 'POST',
     )).toBe(false)

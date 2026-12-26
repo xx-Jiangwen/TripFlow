@@ -480,7 +480,7 @@ function itemTimeLabel(item: Item) {
 }
 
 function isFixedFlight(item: Item) {
-  return Boolean(item.notes?.toLowerCase().includes('confirmed:flight'))
+  return /(?:^|[^A-Za-z0-9_:-])confirmed:flight(?=$|[^A-Za-z0-9_:-])/i.test(item.notes || '')
 }
 
 function canReorderItem(item: Item, targetIndex: number) {

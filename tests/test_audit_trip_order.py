@@ -187,6 +187,14 @@ async def test_audit_distinguishes_departure_day_and_inferred_arrival(trip_pool)
             end_time=time(21, 0), notes="confirmed:flight",
         ),
     )
+    await service.create_item(
+        trip["trip_id"], user, day["day_id"],
+        schemas.ItemCreate(
+            title="伪航班 北京 19:00 → 成都 22:00",
+            item_type="transport", start_time=time(19, 0),
+            end_time=time(22, 0), notes="notconfirmed:flight",
+        ),
+    )
     departure_report = await build_audit(trip_pool, trip_id=trip["trip_id"])
     assert departure_report["summary"]["arrival_conflicts"] == 0
     assert departure_report["summary"]["possible_departure_days"] == 1

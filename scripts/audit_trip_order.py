@@ -27,7 +27,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.trips.db import close_pool, create_pool  # noqa: E402
-from src.trips.ordering import canonical_rows, time_seconds  # noqa: E402
+from src.trips.ordering import canonical_rows, is_fixed_flight, time_seconds  # noqa: E402
 from src.trips.store import TripStore  # noqa: E402
 
 
@@ -55,16 +55,7 @@ def _order_changed(rows: list[dict[str, Any]]) -> bool:
 
 
 def _looks_like_confirmed_flight(row: dict[str, Any]) -> bool:
-    source = str(row.get("notes") or "").lower()
-    title = str(row.get("title") or "")
-    return (
-        "confirmed:flight" in source
-        or (
-            row.get("item_type") == "transport"
-            and "→" in title
-            and any(token in title.lower() for token in ("航班", "航空", "flight"))
-        )
-    )
+    return is_fixed_flight(row)
 
 
 def _arrival_seconds(row: dict[str, Any]) -> tuple[int | None, str]:
