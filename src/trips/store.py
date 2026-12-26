@@ -45,6 +45,7 @@ from typing import Any, Iterable
 from src.errors import Conflict, ValidationFailed
 from src.trips.ordering import (
     canonical_rows,
+    is_fixed_flight,
     renumber_canonical,
     time_seconds,
 )
@@ -694,8 +695,9 @@ class TripStore:
                           data: dict) -> dict | None:
         """Create an item and persist its canonical timeline position.
 
-        ``sort_order`` may still express the intended relative position of an
-        untimed item. Timed items are always placed by ``start_time``.
+        The proposed insertion establishes the new T/U slot pattern. Timed
+        items then fill T slots by clock; untimed items keep their proposed
+        relative placement.
         """
         committed = False
         async with self.pool.acquire() as conn:
@@ -758,8 +760,8 @@ class TripStore:
                           expected_version: int | None) -> dict | None:
         """Update fields and persist the day's canonical timeline order.
 
-        ``sort_order`` remains accepted for older clients. It can reorder
-        untimed items, but it cannot move a timed item across clock order.
+        ``sort_order`` remains accepted for older clients. It can insert an
+        untimed item into any slot, but timed items still fill T slots by clock.
         """
         new_sort = fields.pop("sort_order", None)
         committed = False
@@ -783,6 +785,11 @@ class TripStore:
                     )
                     if row is None:
                         return None
+                    if new_sort is not None and is_fixed_flight(row):
+                        raise ValidationFailed(
+                            "固定航班不能调整顺序",
+                            details={"reason": "confirmed_flight_is_fixed"},
+                        )
                     if expected_version is not None and row["version"] != expected_version:
                         return None
                     old_sort = row["sort_order"]
@@ -839,8 +846,8 @@ class TripStore:
 
         两项都有有效开始时间时，交换条目位置与开始时间槽；每个项目保留
         自身 ``duration_min``，已有 ``end_time`` 按该项目开始时间的位移作
-        当日取模平移，因此区间跨度不变。两项都无时间时只交换顺序；一项
-        有、一项无时间时拒绝，以免把无时间项移到定时项之前。
+        当日取模平移，因此区间跨度不变。两者都无时间或只有一项有时间时，
+        仅交换 T/U 槽位，不修改任何时间字段。固定航班不能参与交换。
 
         当天全部项目按固定顺序加 ``FOR UPDATE``，让并发重排串行化；两项版本
         在同一锁内校验，因此 409 前不会留下时间或顺序的部分更新。
@@ -867,6 +874,12 @@ class TripStore:
                         return None
 
                     current_pos = ids.index(item_id)
+                    current = rows[current_pos]
+                    if is_fixed_flight(current):
+                        raise ValidationFailed(
+                            "固定航班不能调整顺序",
+                            details={"reason": "confirmed_flight_is_fixed"},
+                        )
                     target_pos = current_pos - 1 if direction == "up" else current_pos + 1
                     if target_pos < 0 or target_pos >= len(rows):
                         edge = "前" if direction == "up" else "后"
@@ -874,7 +887,6 @@ class TripStore:
                             f"当前项目已经是当天第{edge}一项，无法继续移动"
                         )
 
-                    current = rows[current_pos]
                     neighbor = rows[target_pos]
                     if neighbor["item_id"] != neighbor_item_id:
                         raise Conflict(
@@ -884,6 +896,11 @@ class TripStore:
                                 "actual_neighbor_item_id": neighbor["item_id"],
                             },
                         )
+                    if is_fixed_flight(neighbor):
+                        raise ValidationFailed(
+                            "固定航班不能调整顺序",
+                            details={"reason": "confirmed_flight_is_fixed"},
+                        )
                     if (
                         current["version"] != expected_version
                         or neighbor["version"] != neighbor_expected_version
@@ -892,11 +909,6 @@ class TripStore:
 
                     current_start = _time_seconds(current.get("start_time"))
                     neighbor_start = _time_seconds(neighbor.get("start_time"))
-                    if (current_start is None) != (neighbor_start is None):
-                        raise ValidationFailed(
-                            "定时项目与无时间项目不能直接交换，请先调整开始时间",
-                            details={"timed_group": "无时间项目须排在所有定时项目之后"},
-                        )
                     ordered_rows = list(rows)
                     ordered_rows[current_pos], ordered_rows[target_pos] = (
                         ordered_rows[target_pos],
@@ -1033,8 +1045,8 @@ class TripStore:
                         position: int | None) -> dict | None:
         """Move an item and persist canonical order on source/target days.
 
-        ``position`` can still choose relative order among untimed items, but
-        a timed item is always inserted at its clock position in the target day.
+        ``position`` establishes the destination's proposed T/U slot pattern;
+        timed items then fill T slots by clock. Fixed flights cannot move.
         """
         committed = False
         async with self.pool.acquire() as conn:
@@ -1069,6 +1081,11 @@ class TripStore:
                     )
                     if moved_row is None:
                         return None
+                    if is_fixed_flight(moved_row):
+                        raise ValidationFailed(
+                            "固定航班不能移动",
+                            details={"reason": "confirmed_flight_is_fixed"},
+                        )
                     updated = dict(moved_row)
                     updated["version"] = int(moved_row["version"]) + 1
 

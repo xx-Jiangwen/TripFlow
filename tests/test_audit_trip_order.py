@@ -223,3 +223,84 @@ async def test_audit_distinguishes_departure_day_and_inferred_arrival(trip_pool)
     assert conflict["arrival_source"] == "inferred_from_duration"
     assert conflict["arrival_time"] == "13:00"
     assert "推算" in conflict["reason"]
+
+
+@pytest.mark.asyncio
+async def test_audit_and_apply_preserve_manual_untimed_interleaving(
+    trip_pool, tmp_path,
+):
+    service = TripService(TripStore(trip_pool))
+    user = "audit-interleaving"
+    trip = await service.create_trip(user, schemas.TripCreate(title="酒店穿插"))
+    day = await service.create_day(
+        trip["trip_id"], user, schemas.DayCreate(day_date=date(2027, 12, 21)),
+    )
+    morning = await service.create_item(
+        trip["trip_id"], user, day["day_id"],
+        schemas.ItemCreate(title="早项", start_time=time(8, 0)),
+    )
+    evening = await service.create_item(
+        trip["trip_id"], user, day["day_id"],
+        schemas.ItemCreate(title="晚项", start_time=time(18, 0)),
+    )
+    hotel = await service.create_item(
+        trip["trip_id"], user, day["day_id"],
+        schemas.ItemCreate(title="酒店", item_type="stay"),
+    )
+    await service.reorder_item(
+        trip["trip_id"], user, hotel["item_id"],
+        schemas.ItemReorder(
+            direction="up", neighbor_item_id=evening["item_id"],
+            expected_version=hotel["version"], neighbor_expected_version=1,
+        ),
+    )
+    detail = await service.get_trip_detail(trip["trip_id"], user)
+    assert [row["title"] for row in detail["items"]] == ["早项", "酒店", "晚项"]
+
+    report = await build_audit(trip_pool, trip_id=trip["trip_id"])
+    assert report["summary"]["out_of_order_days"] == 0, (
+        "T,U,T 是用户手动插入的合法槽位模式，不能误报乱序"
+    )
+    result = await apply_audit(
+        trip_pool, report, backup_path=tmp_path / "should-not-exist.json",
+    )
+    assert result["applied_days"] == 0
+    assert not (tmp_path / "should-not-exist.json").exists()
+    after = await service.get_trip_detail(trip["trip_id"], user)
+    assert [row["title"] for row in after["items"]] == ["早项", "酒店", "晚项"]
+    assert after["items"][0]["item_id"] == morning["item_id"]
+
+    # If only the timed slots are out of order, backfill fixes them without
+    # moving the valid middle U slot to the end.
+    async with trip_pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE itinerary_items SET sort_order=sort_order+100000 "
+                "WHERE day_id=%s",
+                (day["day_id"],),
+            )
+            await cur.execute(
+                "UPDATE itinerary_items SET sort_order=0 WHERE item_id=%s",
+                (evening["item_id"],),
+            )
+            await cur.execute(
+                "UPDATE itinerary_items SET sort_order=1 WHERE item_id=%s",
+                (hotel["item_id"],),
+            )
+            await cur.execute(
+                "UPDATE itinerary_items SET sort_order=2 WHERE item_id=%s",
+                (morning["item_id"],),
+            )
+        await conn.commit()
+    dirty = await build_audit(trip_pool, trip_id=trip["trip_id"])
+    assert dirty["summary"]["out_of_order_days"] == 1
+    assert [row["title"] for row in dirty["out_of_order_days"][0]["canonical"]] == [
+        "早项", "酒店", "晚项",
+    ]
+    repaired = await apply_audit(
+        trip_pool, dirty, backup_path=tmp_path / "interleaved-backup.json",
+    )
+    assert repaired["applied_days"] == 1
+    fixed = await service.get_trip_detail(trip["trip_id"], user)
+    assert [row["title"] for row in fixed["items"]] == ["早项", "酒店", "晚项"]
+    assert [row["sort_order"] for row in fixed["items"]] == [0, 1, 2]

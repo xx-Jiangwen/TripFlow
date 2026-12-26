@@ -458,6 +458,7 @@ async function reorderItem(item: Item, targetIndex: number) {
     || targetIndex === currentIndex
   ) return
   const neighbor = items[targetIndex]
+  if (isFixedFlight(item) || isFixedFlight(neighbor)) return
   const tripId = selected.value.trip_id
   await runAction('调整项目顺序失败', async () => {
     await tripsApi.reorderItem(tripId, item.item_id, {
@@ -478,14 +479,19 @@ function itemTimeLabel(item: Item) {
   return start || '—'
 }
 
-function canSwapTimedGroup(item: Item, targetIndex: number) {
+function isFixedFlight(item: Item) {
+  return Boolean(item.notes?.toLowerCase().includes('confirmed:flight'))
+}
+
+function canReorderItem(item: Item, targetIndex: number) {
   const items = itemsByDay.value.get(item.day_id) || []
   const neighbor = items[targetIndex]
   if (!neighbor) return false
-  return Boolean(item.start_time) === Boolean(neighbor.start_time)
+  return !isFixedFlight(item) && !isFixedFlight(neighbor)
 }
 
 function beginMoveItem(item: Item) {
+  if (isFixedFlight(item)) return
   deletingItemId.value = null
   editingItemId.value = null
   itemDayId.value = null
@@ -494,6 +500,7 @@ function beginMoveItem(item: Item) {
 }
 
 async function moveItem(item: Item) {
+  if (isFixedFlight(item)) return
   if (!selected.value || !moveTargetDayId.value || moveTargetDayId.value === item.day_id) {
     error.value = '请选择另一个日期'
     return
@@ -913,22 +920,24 @@ onMounted(loadTrips)
                 <div><strong>{{ item.title }}</strong><small>{{ [item.place_name, item.address, item.notes].filter(Boolean).join(' · ') }}</small></div>
                 <MapPin v-if="item.lat != null && item.lng != null" :size="13" />
                 <div class="item-actions">
-                  <button
-                    type="button"
-                    class="quiet-button sort-button"
-                    :disabled="actionBusy || itemIndex === 0 || !canSwapTimedGroup(item, itemIndex - 1)"
-                    :aria-label="`上移 ${item.title}`"
-                    @click="reorderItem(item, itemIndex - 1)"
-                  >上移</button>
-                  <button
-                    type="button"
-                    class="quiet-button sort-button"
-                    :disabled="actionBusy || itemIndex === (itemsByDay.get(day.day_id)?.length || 1) - 1 || !canSwapTimedGroup(item, itemIndex + 1)"
-                    :aria-label="`下移 ${item.title}`"
-                    @click="reorderItem(item, itemIndex + 1)"
-                  >下移</button>
+                  <template v-if="!isFixedFlight(item)">
+                    <button
+                      type="button"
+                      class="quiet-button sort-button"
+                      :disabled="actionBusy || itemIndex === 0 || !canReorderItem(item, itemIndex - 1)"
+                      :aria-label="`上移 ${item.title}`"
+                      @click="reorderItem(item, itemIndex - 1)"
+                    >上移</button>
+                    <button
+                      type="button"
+                      class="quiet-button sort-button"
+                      :disabled="actionBusy || itemIndex === (itemsByDay.get(day.day_id)?.length || 1) - 1 || !canReorderItem(item, itemIndex + 1)"
+                      :aria-label="`下移 ${item.title}`"
+                      @click="reorderItem(item, itemIndex + 1)"
+                    >下移</button>
+                  </template>
                   <button type="button" class="quiet-button" :disabled="actionBusy" @click="beginEditItem(item)">编辑</button>
-                  <button type="button" class="quiet-button" :disabled="actionBusy || selected.days.length < 2" @click="beginMoveItem(item)">移动</button>
+                  <button v-if="!isFixedFlight(item)" type="button" class="quiet-button" :disabled="actionBusy || selected.days.length < 2" @click="beginMoveItem(item)">移动</button>
                   <template v-if="deletingItemId !== item.item_id">
                     <button type="button" class="quiet-button danger" :disabled="actionBusy" @click="deletingItemId = item.item_id">删除</button>
                   </template>

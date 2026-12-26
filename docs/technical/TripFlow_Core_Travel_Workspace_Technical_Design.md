@@ -146,11 +146,13 @@ Trip 1 ───── N ItineraryDay 1 ───── N ItineraryItem
 
 #### 4.4.1 当日 canonical 时间轴
 
-- 有有效 `start_time` 的项目排在无有效时间项目之前；有时间的项目按当日开始时刻升序。
-- 无时间项目排在所有定时项目之后。开始时间相同、或同为无时间时，以调用前已有的 `sort_order, item_id` 相对顺序稳定决胜；批量导入以 artifact 数组顺序作为原相对顺序。
+- 保留当前有序序列的 T（有效 `start_time`）/U（无有效时间）槽位模式；把定时项目按开始时刻稳定升序后依次填入 T 槽，把无时间项目按原相对顺序填入 U 槽。无时间项目因而可以位于任意位置，手动穿插的 `T,U,T` 在刷新和 GET 后保持。
+- 新建/保存/导入没有既有穿插模式的默认序列是“定时项目在前、无时间项目在后”；默认追加的酒店仍在末尾。显式创建、跨日移动和旧客户端 `PATCH sort_order` 的拟插入位置可建立新槽位模式：无时间项可插入任意位置，定时项只能在 T 槽内按时间落位。
+- 编辑开始时间导致 T/U 状态变化时，同一规范化算法以编辑后序列为基础重建槽位：其他无时间项不因定时排序被重排，新无时间的项目留在原槽，新定时的项目进入 T 槽按时间排序。删除仅移除目标槽后重排 T 槽；空日/新日按输入顺序建立模式。开始时间相同或同为无时间时稳定保留调用前相对顺序；批量导入以 artifact 数组顺序为原相对顺序。
 - 排序只检查 `start_time`。`end_time < start_time` 的跨午夜项目仍在 23:00 等开始时刻就位；结束时间不把项目移到次日。`end_time` 的既有模 24 小时语义保持不变，跨时区/国际航班不按此时钟做时区换算。
 - `sort_order` 由 canonical 顺序生成并连续为 `0..n-1`。GET/详情对尚未回填的旧数据可返回按时间轴重新编号的只读视图，但不修改数据库；只有显式回填或发生一次真实写入时才持久化新顺序。
-- 所有 Store 写路径在同一事务内锁住相关日期并重新规范化。旧客户端 `PATCH sort_order` 仍被接受：对无时间项目可调整它们在尾部的相对顺序，对定时项目不会覆盖时间顺序。`move.position` 同理只影响无时间项目的相对位置；定时项目跨日/同日都按目标日时间轴落位。创建、删除和保存 artifact 都遵守同一规则。
+- 所有 Store 写路径在同一事务内锁住相关日期并重新规范化。旧客户端 `PATCH sort_order` 仍被接受：无时间项目可通过它插入任意合法槽位（包括酒店越过定时项目），定时项目仍不能在 T 槽内越过更早项目。`move.position` 同样可为无时间项建立目标槽位，定时项目按目标日 T 槽时间落位。创建、删除、保存 artifact、只读视图和审计脚本使用同一个槽位算法，不能把合法酒店穿插误判为乱序或拉回末尾。
+- `notes` 含 `confirmed:flight`（大小写不敏感）的项目是固定航班。固定航班禁止相邻上移/下移、被其它项目越过、`reorder` 和任何 `move`（含跨日）；前后端使用同一标记判断。固定航班仍允许普通编辑和删除；编辑时间后它作为定时项目仍参与 T 槽时间排序。普通市内交通没有该标记，不享受固定保护。
 
 ### 4.5 travel_documents
 
@@ -224,10 +226,10 @@ API 使用 JSON，统一资源根路径 `/api/trips`。所有列表和详情响�
 - `PATCH /api/trips/{trip_id}/days/{day_id}`：更新日期、顺序或备注。
 - `DELETE /api/trips/{trip_id}/days/{day_id}`：删除日期及其项目，需 API 明确此级联行为。
 - `POST /api/trips/{trip_id}/days/{day_id}/items`：创建行程项。
-- `PATCH /api/trips/{trip_id}/items/{item_id}`：更新字段；改开始时间、清除时间或增加时间后，在事务内按 canonical 时间轴重排该日。旧 `sort_order` 字段只为兼容保留，不能把定时项目排到更早项目之前，也不能把无时间项目排到定时项目之前。
+- `PATCH /api/trips/{trip_id}/items/{item_id}`：更新字段；改开始时间、清除时间或增加时间后，在事务内按 T/U 槽位 canonical 规则重排该日。旧 `sort_order` 字段只为兼容保留：无时间项目可借此插入任意合法槽位，定时项目仍不能在 T 槽内越过更早项目；固定航班携带旧 `sort_order` 返回 400，普通标题/时间编辑仍允许。
 - `DELETE /api/trips/{trip_id}/items/{item_id}`：删除项目。
-- `POST /api/trips/{trip_id}/items/{item_id}/move`：时间字段不变；源日和目标日分别压实。定时项目按目标日 `start_time` 排位，不沿用请求的任意 `position`；无时间项目可用 `position` 调整尾部相对顺序。
-- `POST /api/trips/{trip_id}/items/{item_id}/reorder`：与当前日相邻项目交换，请求为 `{"direction":"up|down","neighbor_item_id":"...","expected_version":N,"neighbor_expected_version":M}`。两项都有有效 `start_time` 时交换条目位置和开始时间槽；各项目保留自己的 `duration_min`，已有 `end_time` 按其开始时间的位移作当日 24 小时取模平移，实际开始时刻序列保持 canonical 升序。两项都无时间时仅交换尾部相对顺序。一项定时、一项无时间时返回 400 `validation_failed`，前端禁用对应按钮。边界、非相邻、跨日项目被拒绝，任一版本过期返回 409，时间与顺序在单事务中更新或一起回滚；响应按新 `sort_order` 排列。该动作仍不拒绝与第三项重叠。
+- `POST /api/trips/{trip_id}/items/{item_id}/move`：时间字段不变；源日和目标日分别按槽位模式规范化。定时项目按目标日 T 槽 `start_time` 排位，不沿用任意 `position` 越过 T 槽时间顺序；无时间项目可用 `position` 插入任意目标槽。固定航班返回 400 `validation_failed` 且日期、时间、顺序、版本不变。
+- `POST /api/trips/{trip_id}/items/{item_id}/reorder`：与当前日相邻项目交换，请求为 `{"direction":"up|down","neighbor_item_id":"...","expected_version":N,"neighbor_expected_version":M}`。两项都有有效 `start_time` 时交换条目位置和开始时间槽；各项目保留自己的 `duration_min`，已有 `end_time` 按其开始时间的位移作当日 24 小时取模平移，实际 T 槽开始时刻序列保持升序。两个无时间项只交换 U 槽身份；一项定时、一项无时间（例如酒店）同样允许，只交换 T/U 槽位，不修改双方任何时间字段。当前项或相邻项为固定航班时返回 400 `validation_failed`；前端固定行隐藏上移/下移/移动，邻项按钮禁用。边界、非相邻、跨日项目被拒绝，任一版本过期返回 409，时间与顺序在单事务中更新或一起回滚；响应按新 `sort_order` 排列。该动作仍不拒绝与第三项重叠。
 
 移动操作使用单一事务：验证归属、锁住来源和目标日、更新 `day_id`/`trip_id`、重排两日，提交后返回最新版本。创建、编辑、移动、删除与重排是全部 item 写入口；维护脚本只能调整 `sort_order`，不得越过这些规则写时间或内容。
 

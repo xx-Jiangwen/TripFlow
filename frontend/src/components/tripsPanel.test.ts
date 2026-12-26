@@ -665,7 +665,7 @@ describe('trips CRUD', () => {
     )).toBe(false)
   })
 
-  it('disables adjacent reorder across timed and untimed groups', async () => {
+  it('allows an untimed hotel to move across a timed item without changing time', async () => {
     const now = '2026-12-17T08:00:00'
     const trip = {
       trip_id: 'trip-untimed', title: '灵活安排', destinations: ['北京'],
@@ -673,9 +673,15 @@ describe('trips CRUD', () => {
       origin: 'saved', status: 'active', lifecycle_state: 'planning',
       version: 1, created_at: now, updated_at: now,
     }
-    const makeItem = (id: string, title: string, sortOrder: number, startTime: string | null) => ({
+    const makeItem = (
+      id: string,
+      title: string,
+      sortOrder: number,
+      startTime: string | null,
+      itemType = 'poi',
+    ) => ({
       item_id: id, trip_id: 'trip-untimed', day_id: 'day-1', title,
-      item_type: 'poi', start_time: startTime, end_time: null, duration_min: null,
+      item_type: itemType, start_time: startTime, end_time: null, duration_min: null,
       place_name: null, address: null, lat: null, lng: null, notes: null,
       sort_order: sortOrder, version: 1, created_at: now, updated_at: now,
     })
@@ -688,7 +694,7 @@ describe('trips CRUD', () => {
       }],
       items: [
         makeItem('timed', '定时项目', 0, '10:00:00'),
-        makeItem('free', '灵活安排', 1, null),
+        makeItem('free', '酒店入住', 1, null, 'stay'),
       ],
       document_count: 0,
     }
@@ -700,7 +706,26 @@ describe('trips CRUD', () => {
       if (method === 'GET' && path === '/api/trips') return reply([trip])
       if (method === 'GET' && path === '/api/trips/trip-untimed') return reply(detail)
       if (method === 'GET' && path === '/api/trips/trip-untimed/documents') return reply([])
-      void body
+      if (method === 'POST' && /\/items\/[^/]+\/reorder$/.test(path)) {
+        const pathParts = path.split('/')
+        const itemId = pathParts[pathParts.length - 2]
+        const item = detail.items.find((entry) => entry.item_id === itemId)!
+        const neighbor = detail.items.find((entry) => entry.item_id === body.neighbor_item_id)!
+        expect(body.expected_version).toBe(item.version)
+        expect(body.neighbor_expected_version).toBe(neighbor.version)
+        const currentIndex = detail.items.findIndex((entry) => entry.item_id === item.item_id)
+        const neighborIndex = detail.items.findIndex((entry) => entry.item_id === neighbor.item_id)
+        expect(Math.abs(currentIndex - neighborIndex)).toBe(1)
+        expect(body.direction).toBe(currentIndex > neighborIndex ? 'up' : 'down')
+        const targetOrder = item.sort_order
+        item.sort_order = neighbor.sort_order
+        neighbor.sort_order = targetOrder
+        item.version += 1
+        detail.items.reverse()
+        return reply({
+          items: [item, neighbor].sort((left, right) => left.sort_order - right.sort_order),
+        })
+      }
       throw new Error(`unexpected ${method} ${path}`)
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -711,13 +736,107 @@ describe('trips CRUD', () => {
     await flush()
     const rows = () => Array.from(root.querySelectorAll<HTMLElement>('.day-card li'))
     expect(rows().map((entry) => entry.querySelector('strong')?.textContent?.trim()))
-      .toEqual(['定时项目', '灵活安排'])
+      .toEqual(['定时项目', '酒店入住'])
     expect(rows().map((entry) => entry.querySelector('time')?.textContent?.trim()))
       .toEqual(['10:00', '—'])
-    expect(rows()[0].querySelector<HTMLButtonElement>('[aria-label="下移 定时项目"]')!.disabled).toBe(true)
-    expect(rows()[1].querySelector<HTMLButtonElement>('[aria-label="上移 灵活安排"]')!.disabled).toBe(true)
-    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/reorder'))).toBe(false)
-    expect(detail.items.find((entry) => entry.item_id === 'free')?.start_time).toBeNull()
-    expect(detail.items.find((entry) => entry.item_id === 'timed')?.start_time).toBe('10:00:00')
+    expect(rows()[0].querySelector<HTMLButtonElement>('[aria-label="下移 定时项目"]')!.disabled).toBe(false)
+    expect(rows()[1].querySelector<HTMLButtonElement>('[aria-label="上移 酒店入住"]')!.disabled).toBe(false)
+
+    rows()[1].querySelector<HTMLButtonElement>('[aria-label="上移 酒店入住"]')!.click()
+    await flush()
+    expect(rows().map((entry) => entry.querySelector('strong')?.textContent?.trim()))
+      .toEqual(['酒店入住', '定时项目'])
+    expect(rows().map((entry) => entry.querySelector('time')?.textContent?.trim()))
+      .toEqual(['—', '10:00'])
+    expect(fetchMock.mock.calls.some(
+      ([url, init]) => String(url).endsWith('/reorder') && init?.method === 'POST',
+    )).toBe(true)
+    expect(detail.items.find((entry) => entry.item_id === 'free')).toMatchObject({
+      sort_order: 0, start_time: null, end_time: null, duration_min: null, version: 2,
+    })
+    expect(detail.items.find((entry) => entry.item_id === 'timed')).toMatchObject({
+      sort_order: 1, start_time: '10:00:00', end_time: null, duration_min: null, version: 1,
+    })
+
+    rows()[0].querySelector<HTMLButtonElement>('[aria-label="下移 酒店入住"]')!.click()
+    await flush()
+    expect(rows().map((entry) => entry.querySelector('strong')?.textContent?.trim()))
+      .toEqual(['定时项目', '酒店入住'])
+    expect(detail.items.find((entry) => entry.item_id === 'free')).toMatchObject({
+      sort_order: 1, start_time: null, version: 3,
+    })
+  })
+
+  it('hides order and move actions for fixed flights and blocks crossing them', async () => {
+    const now = '2026-12-17T08:00:00'
+    const trip = {
+      trip_id: 'trip-fixed', title: '固定航班', destinations: ['北京'],
+      start_date: '2026-12-20', end_date: '2026-12-21', notes: null,
+      origin: 'saved', status: 'active', lifecycle_state: 'planning',
+      version: 1, created_at: now, updated_at: now,
+    }
+    const makeItem = (
+      id: string,
+      title: string,
+      sortOrder: number,
+      startTime: string | null,
+      itemType: string,
+      notes: string | null = null,
+    ) => ({
+      item_id: id, trip_id: 'trip-fixed', day_id: 'day-1', title,
+      item_type: itemType, start_time: startTime, end_time: null, duration_min: null,
+      place_name: null, address: null, lat: null, lng: null, notes,
+      sort_order: sortOrder, version: 1, created_at: now, updated_at: now,
+    })
+    const detail = {
+      ...trip,
+      days: [
+        {
+          day_id: 'day-1', trip_id: 'trip-fixed', day_index: 1,
+          day_date: '2026-12-20', notes: null, version: 1,
+          created_at: now, updated_at: now,
+        },
+        {
+          day_id: 'day-2', trip_id: 'trip-fixed', day_index: 2,
+          day_date: '2026-12-21', notes: null, version: 1,
+          created_at: now, updated_at: now,
+        },
+      ],
+      items: [
+        makeItem('early', '早项', 0, '08:00:00', 'poi'),
+        makeItem('flight', '东航 MU6644', 1, '11:50:00', 'transport', 'confirmed:flight'),
+        makeItem('hotel', '酒店入住', 2, null, 'stay'),
+      ],
+      document_count: 0,
+    }
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://test')
+      const method = (init?.method || 'GET').toUpperCase()
+      if (method === 'GET' && url.pathname === '/api/trips') return reply([trip])
+      if (method === 'GET' && url.pathname === '/api/trips/trip-fixed') return reply(detail)
+      if (method === 'GET' && url.pathname === '/api/trips/trip-fixed/documents') return reply([])
+      throw new Error(`unexpected ${method} ${url.pathname}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const root = mount(TripsPanel, {})
+    await flush()
+    root.querySelector<HTMLButtonElement>('.trip-card')!.click()
+    await flush()
+    const row = (title: string) => Array.from(root.querySelectorAll<HTMLElement>('.day-card li'))
+      .find((entry) => entry.textContent?.includes(title))!
+
+    const fixed = row('东航 MU6644')
+    expect(fixed.querySelector('[aria-label="上移 东航 MU6644"]')).toBeNull()
+    expect(fixed.querySelector('[aria-label="下移 东航 MU6644"]')).toBeNull()
+    expect(Array.from(fixed.querySelectorAll('button')).some((entry) => entry.textContent?.trim() === '移动')).toBe(false)
+    expect(Array.from(fixed.querySelectorAll('button')).map((entry) => entry.textContent?.trim()))
+      .toEqual(expect.arrayContaining(['编辑', '删除']))
+
+    expect(row('早项').querySelector<HTMLButtonElement>('[aria-label="下移 早项"]')!.disabled).toBe(true)
+    expect(row('酒店入住').querySelector<HTMLButtonElement>('[aria-label="上移 酒店入住"]')!.disabled).toBe(true)
+    expect(fetchMock.mock.calls.some(
+      ([url, init]) => String(url).endsWith('/reorder') || init?.method === 'POST',
+    )).toBe(false)
   })
 })

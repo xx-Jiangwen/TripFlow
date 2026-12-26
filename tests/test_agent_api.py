@@ -998,6 +998,61 @@ def test_trip_item_reorder_endpoint_swaps_time_anchors_atomically(db_client):
     assert boundary.json()["error"]["code"] == "validation_failed"
 
 
+def test_fixed_flight_reorder_and_move_endpoints_reject_without_mutation(db_client):
+    headers = {**HEADERS, "X-User-Id": "trip-fixed-flight-owner"}
+    trip = db_client.post(
+        "/api/trips", json={"title": "固定航班"}, headers=headers,
+    ).json()
+    day_one = db_client.post(
+        f"/api/trips/{trip['trip_id']}/days", json={}, headers=headers,
+    ).json()
+    day_two = db_client.post(
+        f"/api/trips/{trip['trip_id']}/days", json={}, headers=headers,
+    ).json()
+    flight = db_client.post(
+        f"/api/trips/{trip['trip_id']}/days/{day_one['day_id']}/items",
+        json={
+            "title": "东航 MU6644", "item_type": "transport",
+            "start_time": "11:50", "notes": "confirmed:flight",
+        },
+        headers=headers,
+    ).json()
+    late = db_client.post(
+        f"/api/trips/{trip['trip_id']}/days/{day_one['day_id']}/items",
+        json={"title": "晚项", "item_type": "poi", "start_time": "15:00"},
+        headers=headers,
+    ).json()
+    before = db_client.get(
+        f"/api/trips/{trip['trip_id']}", headers=headers,
+    ).json()["items"]
+
+    reorder = db_client.post(
+        f"/api/trips/{trip['trip_id']}/items/{late['item_id']}/reorder",
+        json={
+            "direction": "up", "neighbor_item_id": flight["item_id"],
+            "expected_version": late["version"],
+            "neighbor_expected_version": flight["version"],
+        },
+        headers=headers,
+    )
+    assert reorder.status_code == 400
+    assert reorder.json()["error"]["code"] == "validation_failed"
+    assert "固定航班" in reorder.json()["error"]["message"]
+
+    moved = db_client.post(
+        f"/api/trips/{trip['trip_id']}/items/{flight['item_id']}/move",
+        json={"target_day_id": day_two["day_id"]}, headers=headers,
+    )
+    assert moved.status_code == 400
+    assert moved.json()["error"]["code"] == "validation_failed"
+    assert "固定航班" in moved.json()["error"]["message"]
+
+    after = db_client.get(
+        f"/api/trips/{trip['trip_id']}", headers=headers,
+    ).json()["items"]
+    assert after == before
+
+
 @pytest.mark.asyncio
 async def test_delegate_child_step_without_artifact_survives_reload(db_client):
     registry = await PluginRegistry().load()

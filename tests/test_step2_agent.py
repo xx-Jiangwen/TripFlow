@@ -912,6 +912,10 @@ async def test_save_itinerary_persists_canonical_order_and_transport_arrival(api
                             "time": "11:50", "end_time": "14:30",
                             "duration_min": 160, "source": "confirmed:flight",
                         },
+                        {
+                            "type": "stay", "name": "北京酒店",
+                            "source": "confirmed:hotel",
+                        },
                     ],
                 }],
             },
@@ -938,7 +942,7 @@ async def test_save_itinerary_persists_canonical_order_and_transport_arrival(api
     assert [
         (
             row["title"],
-            str(row["start_time"]),
+            str(row["start_time"]) if row["start_time"] is not None else None,
             str(row["end_time"]) if row["end_time"] is not None else None,
             row["sort_order"],
         )
@@ -946,6 +950,7 @@ async def test_save_itinerary_persists_canonical_order_and_transport_arrival(api
     ] == [
         ("东航 MU6644 成都→北京", "11:50:00", "14:30:00", 0),
         ("晚间散步", "17:30:00", None, 1),
+        ("北京酒店", None, None, 2),
     ]
 
 
