@@ -471,6 +471,20 @@ async function reorderItem(item: Item, targetIndex: number) {
   })
 }
 
+function itemTimeLabel(item: Item) {
+  const start = item.start_time?.slice(0, 5) || ''
+  const end = item.end_time?.slice(0, 5) || ''
+  if (start && end && start !== end) return `${start}–${end}`
+  return start || '—'
+}
+
+function canSwapTimedGroup(item: Item, targetIndex: number) {
+  const items = itemsByDay.value.get(item.day_id) || []
+  const neighbor = items[targetIndex]
+  if (!neighbor) return false
+  return Boolean(item.start_time) === Boolean(neighbor.start_time)
+}
+
 function beginMoveItem(item: Item) {
   deletingItemId.value = null
   editingItemId.value = null
@@ -895,21 +909,21 @@ onMounted(loadTrips)
           <li v-for="(item, itemIndex) in itemsByDay.get(day.day_id)" :key="item.item_id">
             <template v-if="editingItemId !== item.item_id">
               <div class="item-row">
-                <time>{{ item.start_time?.slice(0, 5) || '—' }}</time>
+                <time>{{ itemTimeLabel(item) }}</time>
                 <div><strong>{{ item.title }}</strong><small>{{ [item.place_name, item.address, item.notes].filter(Boolean).join(' · ') }}</small></div>
                 <MapPin v-if="item.lat != null && item.lng != null" :size="13" />
                 <div class="item-actions">
                   <button
                     type="button"
                     class="quiet-button sort-button"
-                    :disabled="actionBusy || itemIndex === 0"
+                    :disabled="actionBusy || itemIndex === 0 || !canSwapTimedGroup(item, itemIndex - 1)"
                     :aria-label="`上移 ${item.title}`"
                     @click="reorderItem(item, itemIndex - 1)"
                   >上移</button>
                   <button
                     type="button"
                     class="quiet-button sort-button"
-                    :disabled="actionBusy || itemIndex === (itemsByDay.get(day.day_id)?.length || 1) - 1"
+                    :disabled="actionBusy || itemIndex === (itemsByDay.get(day.day_id)?.length || 1) - 1 || !canSwapTimedGroup(item, itemIndex + 1)"
                     :aria-label="`下移 ${item.title}`"
                     @click="reorderItem(item, itemIndex + 1)"
                   >下移</button>

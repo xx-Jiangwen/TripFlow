@@ -326,7 +326,7 @@ async def test_reorder_adjacent_swaps_time_anchors_and_preserves_item_durations(
     assert [by_title[name]["version"] for name in ("地铁", "博物馆")] == [3, 3]
 
 
-async def test_reorder_with_one_untimed_item_only_changes_order(svc, user_id):  # noqa: F811
+async def test_reorder_rejects_mixing_timed_and_untimed_items(svc, user_id):  # noqa: F811
     t, d, _ = await _trip_with_day(svc, user_id)
     untimed = await _timed_item(
         svc, user_id, t["trip_id"], d["day_id"], "灵活安排", start=None,
@@ -336,24 +336,25 @@ async def test_reorder_with_one_untimed_item_only_changes_order(svc, user_id):  
         start=time(10, 0), end=time(10, 30), duration_min=30,
     )
 
-    result = await svc.reorder_item(
-        t["trip_id"], user_id, timed["item_id"],
-        schemas.ItemReorder(
-            direction="up",
-            neighbor_item_id=untimed["item_id"],
-            expected_version=timed["version"],
-            neighbor_expected_version=untimed["version"],
-        ),
-    )
-    assert [row["title"] for row in result["items"]] == ["定时项目", "灵活安排"]
+    with pytest.raises(ValidationFailed):
+        await svc.reorder_item(
+            t["trip_id"], user_id, untimed["item_id"],
+            schemas.ItemReorder(
+                direction="up",
+                neighbor_item_id=timed["item_id"],
+                expected_version=untimed["version"],
+                neighbor_expected_version=timed["version"],
+            ),
+        )
     detail = await svc.get_trip_detail(t["trip_id"], user_id)
     by_title = {row["title"]: row for row in detail["items"]}
     assert by_title["灵活安排"]["start_time"] is None
     assert by_title["定时项目"]["start_time"] == "10:00"
     assert by_title["定时项目"]["end_time"] == "10:30"
     assert by_title["定时项目"]["duration_min"] == 30
-    assert by_title["定时项目"]["version"] == 2, "被移动项仍应提升版本"
-    assert by_title["灵活安排"]["version"] == 1, "邻居时间未变，不应误升版本"
+    assert by_title["定时项目"]["version"] == 1, "拒绝时不得部分提升版本"
+    assert by_title["灵活安排"]["version"] == 1
+    assert [row["title"] for row in detail["items"]] == ["定时项目", "灵活安排"]
 
 
 async def test_reorder_with_two_untimed_items_only_changes_order(svc, user_id):  # noqa: F811
@@ -386,16 +387,17 @@ async def test_reorder_adjacent_transport_preserves_cross_midnight_span(
         item_type="meal",
     )
 
+    # Canonical creation already puts 08:00 before 23:00.
     result = await svc.reorder_item(
-        t["trip_id"], user_id, morning["item_id"],
+        t["trip_id"], user_id, overnight["item_id"],
         schemas.ItemReorder(
             direction="up",
-            neighbor_item_id=overnight["item_id"],
-            expected_version=morning["version"],
-            neighbor_expected_version=overnight["version"],
+            neighbor_item_id=morning["item_id"],
+            expected_version=overnight["version"],
+            neighbor_expected_version=morning["version"],
         ),
     )
-    assert [row["title"] for row in result["items"]] == ["早餐", "夜间列车"]
+    assert [row["title"] for row in result["items"]] == ["夜间列车", "早餐"]
     by_title = {row["title"]: row for row in result["items"]}
     assert (
         by_title["夜间列车"]["start_time"],
@@ -527,8 +529,8 @@ async def test_reorder_other_users_trip_is_not_found(svc, user_id):  # noqa: F81
         )
 
 
-async def test_patch_sort_order_remains_pure_order_regression(svc, user_id):  # noqa: F811
-    """显式 PATCH 仍只改顺序；方案 A 仅属于新增 reorder 动作。"""
+async def test_patch_sort_order_cannot_make_timed_items_non_chronological(svc, user_id):  # noqa: F811
+    """旧客户端仍可传 sort_order，但 timed 项仍按 canonical 时间轴落位。"""
     t, d, _ = await _trip_with_day(svc, user_id)
     a = await _timed_item(
         svc, user_id, t["trip_id"], d["day_id"], "A",
@@ -547,8 +549,8 @@ async def test_patch_sort_order_remains_pure_order_regression(svc, user_id):  # 
         (row["title"], row["start_time"], row["end_time"], row["duration_min"], row["version"])
         for row in detail["items"]
     ] == [
-        ("B", "10:00", "11:30", 90, 2),
         ("A", "08:00", "08:30", 30, 1),
+        ("B", "10:00", "11:30", 90, 2),
     ]
 
 
@@ -564,6 +566,167 @@ async def test_sort_order_out_of_range_is_clamped_not_crashed(svc, user_id):  # 
     got = await svc.get_trip_detail(t["trip_id"], user_id)
     assert sorted(i["sort_order"] for i in got["items"]) == [0, 1]
     assert out["sort_order"] == 1, "应夹到当日最后一个位置"
+
+
+async def test_created_items_are_persisted_in_canonical_time_order(svc, user_id):  # noqa: F811
+    t = await svc.create_trip(user_id, schemas.TripCreate(title="canonical"))
+    d = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    late = await _timed_item(
+        svc, user_id, t["trip_id"], d["day_id"], "晚",
+        start=time(10, 0), duration_min=30,
+    )
+    early = await _timed_item(
+        svc, user_id, t["trip_id"], d["day_id"], "早",
+        start=time(8, 0), duration_min=30,
+    )
+    flexible = await _timed_item(
+        svc, user_id, t["trip_id"], d["day_id"], "灵活", start=None,
+    )
+
+    assert early["sort_order"] == 0
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    assert [(row["title"], row["sort_order"]) for row in detail["items"]] == [
+        ("早", 0), ("晚", 1), ("灵活", 2),
+    ]
+    assert late["item_id"] != early["item_id"]
+    assert flexible["item_id"] not in {late["item_id"], early["item_id"]}
+
+
+async def test_equal_start_times_keep_stable_relative_order(svc, user_id):  # noqa: F811
+    t = await svc.create_trip(user_id, schemas.TripCreate(title="ties"))
+    d = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    first_nine = await _timed_item(
+        svc, user_id, t["trip_id"], d["day_id"], "九点一", start=time(9, 0),
+    )
+    eight = await _timed_item(
+        svc, user_id, t["trip_id"], d["day_id"], "八点", start=time(8, 0),
+    )
+    second_nine = await _timed_item(
+        svc, user_id, t["trip_id"], d["day_id"], "九点二", start=time(9, 0),
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    assert [row["title"] for row in detail["items"]] == ["八点", "九点一", "九点二"]
+
+    # Moving the 08:00 item onto the same clock time retains its pre-edit
+    # position among the equal-time group.
+    await svc.update_item(
+        t["trip_id"], user_id, eight["item_id"],
+        schemas.ItemPatch(start_time=time(9, 0), expected_version=eight["version"]),
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    assert [row["title"] for row in detail["items"]] == ["八点", "九点一", "九点二"]
+    assert first_nine["item_id"] != second_nine["item_id"]
+
+
+async def test_patch_start_time_moves_item_across_timed_and_untimed_groups(svc, user_id):  # noqa: F811
+    t = await svc.create_trip(user_id, schemas.TripCreate(title="edit time"))
+    d = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    eight = await _timed_item(
+        svc, user_id, t["trip_id"], d["day_id"], "八点",
+        start=time(8, 0), duration_min=30,
+    )
+    ten = await _timed_item(
+        svc, user_id, t["trip_id"], d["day_id"], "十点",
+        start=time(10, 0), duration_min=30,
+    )
+    flexible = await _timed_item(
+        svc, user_id, t["trip_id"], d["day_id"], "灵活", start=None,
+    )
+
+    await svc.update_item(
+        t["trip_id"], user_id, ten["item_id"],
+        schemas.ItemPatch(start_time=time(7, 0), expected_version=ten["version"]),
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    assert [row["title"] for row in detail["items"]] == ["十点", "八点", "灵活"]
+
+    await svc.update_item(
+        t["trip_id"], user_id, ten["item_id"],
+        schemas.ItemPatch(start_time=None, end_time=None, duration_min=None,
+                          expected_version=ten["version"] + 1),
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    assert [(row["title"], row["start_time"]) for row in detail["items"]] == [
+        ("八点", "08:00"), ("十点", None), ("灵活", None),
+    ]
+
+    await svc.update_item(
+        t["trip_id"], user_id, flexible["item_id"],
+        schemas.ItemPatch(start_time=time(9, 0), expected_version=flexible["version"]),
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    assert [row["title"] for row in detail["items"]] == ["八点", "灵活", "十点"]
+    assert [row["sort_order"] for row in detail["items"]] == [0, 1, 2]
+    assert eight["title"] == "八点"
+
+
+async def test_existing_unsorted_rows_get_canonical_read_view_without_write(svc, user_id):  # noqa: F811
+    t = await svc.create_trip(user_id, schemas.TripCreate(title="legacy dirty"))
+    d = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    late = await _timed_item(
+        svc, user_id, t["trip_id"], d["day_id"], "旧晚项",
+        start=time(11, 50), duration_min=60,
+    )
+    early = await _timed_item(
+        svc, user_id, t["trip_id"], d["day_id"], "旧早项",
+        start=time(7, 30), duration_min=30,
+    )
+    async with svc.store.pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE itinerary_items SET sort_order=sort_order+100000 "
+                "WHERE day_id=%s",
+                (d["day_id"],),
+            )
+            await cur.execute(
+                "UPDATE itinerary_items SET sort_order=%s WHERE item_id=%s",
+                (0, late["item_id"]),
+            )
+            await cur.execute(
+                "UPDATE itinerary_items SET sort_order=%s WHERE item_id=%s",
+                (1, early["item_id"]),
+            )
+        await conn.commit()
+
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    assert [(row["title"], row["sort_order"]) for row in detail["items"]] == [
+        ("旧早项", 0), ("旧晚项", 1),
+    ]
+    async with svc.store.pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT item_id, sort_order FROM itinerary_items "
+                "WHERE day_id=%s ORDER BY sort_order",
+                (d["day_id"],),
+            )
+            raw = await cur.fetchall()
+        await conn.commit()
+    assert [(row["item_id"], row["sort_order"]) for row in raw] == [
+        (late["item_id"], 0), (early["item_id"], 1),
+    ], "GET 只能给 canonical 视图，不能暗中回填"
+
+
+async def test_old_patch_sort_order_reorders_only_untimed_items(svc, user_id):  # noqa: F811
+    t = await svc.create_trip(user_id, schemas.TripCreate(title="untimed sort"))
+    d = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    timed = await _timed_item(
+        svc, user_id, t["trip_id"], d["day_id"], "定时",
+        start=time(9, 0), duration_min=30,
+    )
+    first = await _timed_item(
+        svc, user_id, t["trip_id"], d["day_id"], "自由一", start=None,
+    )
+    second = await _timed_item(
+        svc, user_id, t["trip_id"], d["day_id"], "自由二", start=None,
+    )
+    await svc.update_item(
+        t["trip_id"], user_id, second["item_id"],
+        schemas.ItemPatch(sort_order=0, expected_version=second["version"]),
+    )
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    assert [row["title"] for row in detail["items"]] == ["定时", "自由二", "自由一"]
+    assert timed["sort_order"] == 0
+    assert first["item_id"] != second["item_id"]
 
 
 async def test_delete_item_closes_gap(svc, user_id):  # noqa: F811
@@ -604,6 +767,36 @@ async def test_move_item_across_days(svc, user_id):  # noqa: F811
         )
     assert [r["title"] for r in by_day[d1["day_id"]]] == ["B"], "源日未补位"
     assert [r["title"] for r in by_day[d2["day_id"]]] == ["A", "C"], "目标日顺序错"
+
+
+async def test_move_timed_item_inserts_by_clock_not_requested_position(svc, user_id):  # noqa: F811
+    t = await svc.create_trip(user_id, schemas.TripCreate(title="move canonical"))
+    d1 = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    d2 = await svc.create_day(t["trip_id"], user_id, schemas.DayCreate())
+    early = await _timed_item(
+        svc, user_id, t["trip_id"], d1["day_id"], "早", start=time(8, 0),
+    )
+    await _timed_item(
+        svc, user_id, t["trip_id"], d1["day_id"], "午", start=time(12, 0),
+    )
+    await _timed_item(
+        svc, user_id, t["trip_id"], d2["day_id"], "九点", start=time(9, 0),
+    )
+    await _timed_item(
+        svc, user_id, t["trip_id"], d2["day_id"], "十点", start=time(10, 0),
+    )
+
+    moved = await svc.move_item(
+        t["trip_id"], user_id, early["item_id"],
+        schemas.ItemMove(target_day_id=d2["day_id"], position=99),
+    )
+    assert moved["sort_order"] == 0
+    detail = await svc.get_trip_detail(t["trip_id"], user_id)
+    day_two = [row for row in detail["items"] if row["day_id"] == d2["day_id"]]
+    assert [(row["title"], row["sort_order"]) for row in day_two] == [
+        ("早", 0), ("九点", 1), ("十点", 2),
+    ]
+    assert [row["title"] for row in detail["items"] if row["day_id"] == d1["day_id"]] == ["午"]
 
 
 async def test_move_to_unknown_day_is_not_found(svc, user_id):  # noqa: F811

@@ -612,14 +612,14 @@ describe('trips CRUD', () => {
       .map((element) => element.textContent?.trim())
 
     expect(titles()).toEqual(['地铁', '博物馆'])
-    expect(rowTimes()).toEqual(['08:00', '10:00'])
+    expect(rowTimes()).toEqual(['08:00–08:30', '10:00–11:30'])
     expect(row('地铁').querySelector<HTMLButtonElement>('[aria-label="上移 地铁"]')!.disabled).toBe(true)
     expect(row('博物馆').querySelector<HTMLButtonElement>('[aria-label="下移 博物馆"]')!.disabled).toBe(true)
 
     row('博物馆').querySelector<HTMLButtonElement>('[aria-label="上移 博物馆"]')!.click()
     await flush()
     expect(titles()).toEqual(['博物馆', '地铁'])
-    expect(rowTimes()).toEqual(['08:00', '10:00'])
+    expect(rowTimes()).toEqual(['08:00–09:30', '10:00–10:30'])
     expect(detailReads).toBeGreaterThanOrEqual(2)
     let reorderCall = fetchMock.mock.calls.find(
       ([url, init]) => String(url).endsWith('/items/b/reorder') && init?.method === 'POST',
@@ -640,7 +640,7 @@ describe('trips CRUD', () => {
     row('博物馆').querySelector<HTMLButtonElement>('[aria-label="下移 博物馆"]')!.click()
     await flush()
     expect(titles()).toEqual(['地铁', '博物馆'])
-    expect(rowTimes()).toEqual(['08:00', '10:00'])
+    expect(rowTimes()).toEqual(['08:00–08:30', '10:00–11:30'])
     const downCalls = fetchMock.mock.calls.filter(
       ([url, init]) => String(url).endsWith('/items/b/reorder') && init?.method === 'POST',
     )
@@ -665,7 +665,7 @@ describe('trips CRUD', () => {
     )).toBe(false)
   })
 
-  it('reorders an untimed item without inventing or clearing times', async () => {
+  it('disables adjacent reorder across timed and untimed groups', async () => {
     const now = '2026-12-17T08:00:00'
     const trip = {
       trip_id: 'trip-untimed', title: '灵活安排', destinations: ['北京'],
@@ -687,8 +687,8 @@ describe('trips CRUD', () => {
         created_at: now, updated_at: now,
       }],
       items: [
-        makeItem('free', '灵活安排', 0, null),
-        makeItem('timed', '定时项目', 1, '10:00:00'),
+        makeItem('timed', '定时项目', 0, '10:00:00'),
+        makeItem('free', '灵活安排', 1, null),
       ],
       document_count: 0,
     }
@@ -700,21 +700,7 @@ describe('trips CRUD', () => {
       if (method === 'GET' && path === '/api/trips') return reply([trip])
       if (method === 'GET' && path === '/api/trips/trip-untimed') return reply(detail)
       if (method === 'GET' && path === '/api/trips/trip-untimed/documents') return reply([])
-      if (method === 'POST' && path === '/api/trips/trip-untimed/items/timed/reorder') {
-        const timed = detail.items.find((entry) => entry.item_id === 'timed')!
-        const free = detail.items.find((entry) => entry.item_id === 'free')!
-        expect(body).toEqual({
-          direction: 'up',
-          neighbor_item_id: 'free',
-          expected_version: 1,
-          neighbor_expected_version: 1,
-        })
-        timed.sort_order = 0
-        free.sort_order = 1
-        timed.version += 1
-        detail.items.reverse()
-        return reply({ items: [timed, free] })
-      }
+      void body
       throw new Error(`unexpected ${method} ${path}`)
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -725,13 +711,12 @@ describe('trips CRUD', () => {
     await flush()
     const rows = () => Array.from(root.querySelectorAll<HTMLElement>('.day-card li'))
     expect(rows().map((entry) => entry.querySelector('strong')?.textContent?.trim()))
-      .toEqual(['灵活安排', '定时项目'])
-    button(rows()[1], '上移')!.click()
-    await flush()
-    expect(rows().map((entry) => entry.querySelector('strong')?.textContent?.trim()))
       .toEqual(['定时项目', '灵活安排'])
     expect(rows().map((entry) => entry.querySelector('time')?.textContent?.trim()))
       .toEqual(['10:00', '—'])
+    expect(rows()[0].querySelector<HTMLButtonElement>('[aria-label="下移 定时项目"]')!.disabled).toBe(true)
+    expect(rows()[1].querySelector<HTMLButtonElement>('[aria-label="上移 灵活安排"]')!.disabled).toBe(true)
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/reorder'))).toBe(false)
     expect(detail.items.find((entry) => entry.item_id === 'free')?.start_time).toBeNull()
     expect(detail.items.find((entry) => entry.item_id === 'timed')?.start_time).toBe('10:00:00')
   })

@@ -43,6 +43,11 @@ from datetime import time, timedelta
 from typing import Any, Iterable
 
 from src.errors import Conflict, ValidationFailed
+from src.trips.ordering import (
+    canonical_rows,
+    renumber_canonical,
+    time_seconds,
+)
 
 logger = logging.getLogger("tripflow")
 
@@ -137,22 +142,8 @@ def _time_text(value: Any) -> str | None:
 
 
 def _time_seconds(value: Any) -> int | None:
-    """把数据库 TIME 值归一化成当天秒数；空值和非法值都按“无有效时间”处理。"""
-    if value is None:
-        return None
-    if isinstance(value, timedelta):
-        total = int(value.total_seconds())
-    elif isinstance(value, time):
-        total = value.hour * 3_600 + value.minute * 60 + value.second
-    elif isinstance(value, str):
-        try:
-            parsed = time.fromisoformat(value)
-        except ValueError:
-            return None
-        total = parsed.hour * 3_600 + parsed.minute * 60 + parsed.second
-    else:
-        return None
-    return total if 0 <= total < 86_400 else None
+    """Backward-compatible local alias for the shared clock normalizer."""
+    return time_seconds(value)
 
 
 def _seconds_text(value: int) -> str:
@@ -508,16 +499,28 @@ class TripStore:
         if day_id:
             rows = await self._fetchall(
                 "SELECT * FROM itinerary_items WHERE trip_id=%s AND day_id=%s "
-                "ORDER BY sort_order ASC",
+                "ORDER BY sort_order ASC, item_id ASC",
                 (trip_id, day_id),
             )
         else:
             rows = await self._fetchall(
                 "SELECT * FROM itinerary_items WHERE trip_id=%s "
-                "ORDER BY day_id ASC, sort_order ASC",
+                "ORDER BY day_id ASC, sort_order ASC, item_id ASC",
                 (trip_id,),
             )
-        return [_item_row(row) for row in rows]
+        by_day: dict[str, list[dict]] = {}
+        for row in rows:
+            mapped = _item_row(row)
+            if mapped is not None:
+                by_day.setdefault(mapped["day_id"], []).append(mapped)
+        # Legacy rows may still be physically out of chronological order until
+        # an operator runs the audited backfill. Reads expose the canonical view
+        # without changing the database; canonical-aware writes persist it.
+        return [
+            row
+            for day_rows in by_day.values()
+            for row in renumber_canonical(day_rows)
+        ]
 
     async def get_item(self, item_id: str, trip_id: str) -> dict | None:
         return _item_row(await self._fetchone(
@@ -530,10 +533,29 @@ class TripStore:
         """按当前 sort_order 取有序的 item_id 列表。"""
         await cur.execute(
             "SELECT item_id FROM itinerary_items WHERE day_id=%s "
-            "ORDER BY sort_order ASC",
+            "ORDER BY sort_order ASC, item_id ASC",
             (day_id,),
         )
         return [r["item_id"] for r in await cur.fetchall()]
+
+    @staticmethod
+    async def _lock_day_rows(cur, day_id: str, trip_id: str) -> list[dict]:
+        """Lock one day and return its current persisted order."""
+        await cur.execute(
+            "SELECT * FROM itinerary_items "
+            "WHERE day_id=%s AND trip_id=%s "
+            "ORDER BY sort_order ASC, item_id ASC FOR UPDATE",
+            (day_id, trip_id),
+        )
+        return [dict(row) for row in await cur.fetchall()]
+
+    @staticmethod
+    async def _canonicalize_locked_day(cur, day_id: str,
+                                       rows: list[dict]) -> None:
+        """Persist the canonical order of a day already locked by this txn."""
+        await TripStore.renormalize_day_sort(
+            cur, day_id, [row["item_id"] for row in canonical_rows(rows)],
+        )
 
     @staticmethod
     async def renormalize_day_sort(cur, day_id: str,
@@ -569,7 +591,11 @@ class TripStore:
 
     async def create_item(self, *, item_id: str, trip_id: str, day_id: str,
                           data: dict) -> dict | None:
-        """在指定日内创建项目。``sort_order`` 不传则追加到当日末尾。"""
+        """Create an item and persist its canonical timeline position.
+
+        ``sort_order`` may still express the intended relative position of an
+        untimed item. Timed items are always placed by ``start_time``.
+        """
         committed = False
         async with self.pool.acquire() as conn:
             try:
@@ -583,7 +609,8 @@ class TripStore:
                         (day_id, trip_id),
                     ) is None:
                         return None
-                    ids = await self._item_ids(cur, day_id)
+                    rows = await self._lock_day_rows(cur, day_id, trip_id)
+                    ids = [row["item_id"] for row in rows]
                     pos = data.get("sort_order")
                     if pos is None:
                         pos = len(ids)
@@ -608,8 +635,17 @@ class TripStore:
                         f"VALUES ({', '.join(['%s'] * len(cols))})",
                         tuple(vals),
                     )
-                    ids.insert(pos, item_id)
-                    await self.renormalize_day_sort(cur, day_id, ids)
+                    inserted = {
+                        "item_id": item_id,
+                        "start_time": data.get("start_time"),
+                        "sort_order": _SHIFT,
+                    }
+                    intended = list(rows)
+                    intended.insert(pos, inserted)
+                    await self.renormalize_day_sort(
+                        cur, day_id,
+                        [row["item_id"] for row in canonical_rows(intended)],
+                    )
                 await conn.commit()
                 committed = True
             finally:
@@ -619,22 +655,36 @@ class TripStore:
 
     async def update_item(self, *, item_id: str, trip_id: str, fields: dict,
                           expected_version: int | None) -> dict | None:
-        """更新项目字段。``sort_order`` 变化时按"重排"处理，不是直接改数字。"""
+        """Update fields and persist the day's canonical timeline order.
+
+        ``sort_order`` remains accepted for older clients. It can reorder
+        untimed items, but it cannot move a timed item across clock order.
+        """
         new_sort = fields.pop("sort_order", None)
         committed = False
         async with self.pool.acquire() as conn:
             try:
                 async with conn.cursor() as cur:
-                    row = await self._fetch_on(
+                    located = await self._fetch_on(
                         cur,
-                        "SELECT day_id, sort_order, version FROM itinerary_items "
+                        "SELECT day_id FROM itinerary_items "
                         "WHERE item_id=%s AND trip_id=%s",
                         (item_id, trip_id),
+                    )
+                    if located is None:
+                        return None
+                    rows = await self._lock_day_rows(
+                        cur, located["day_id"], trip_id,
+                    )
+                    row = next(
+                        (entry for entry in rows if entry["item_id"] == item_id),
+                        None,
                     )
                     if row is None:
                         return None
                     if expected_version is not None and row["version"] != expected_version:
                         return None
+                    old_sort = row["sort_order"]
 
                     if fields:
                         sets, args = [], []
@@ -654,19 +704,24 @@ class TripStore:
                             (item_id, trip_id),
                         )
 
-                    if new_sort is not None and new_sort != row["sort_order"]:
-                        ids = await self._item_ids(cur, row["day_id"])
-                        if item_id in ids:
-                            cur_pos = ids.index(item_id)
-                            # 位置超出当日项数时夹到末尾：客户端"拖到最后"常按
-                            # 过期列表算出偏大的位置，那属于正常竞争，不该 500。
-                            want = min(new_sort, len(ids) - 1)
-                            if want != cur_pos:
-                                ids.remove(item_id)
-                                ids.insert(want, item_id)
-                                await self.renormalize_day_sort(
-                                    cur, row["day_id"], ids
-                                )
+                    updated = dict(row)
+                    updated.update(fields)
+                    updated["version"] = int(row["version"]) + 1
+                    ordered_rows = list(rows)
+                    current_pos = next(
+                        index for index, entry in enumerate(ordered_rows)
+                        if entry["item_id"] == item_id
+                    )
+                    ordered_rows[current_pos] = updated
+                    if new_sort is not None and new_sort != old_sort:
+                        ordered_rows.pop(current_pos)
+                        # Out-of-range positions from stale clients clamp to the
+                        # end, matching the old drag-to-end compatibility rule.
+                        want = min(new_sort, len(ordered_rows))
+                        ordered_rows.insert(want, updated)
+                    await self._canonicalize_locked_day(
+                        cur, located["day_id"], ordered_rows,
+                    )
                 await conn.commit()
                 committed = True
             finally:
@@ -681,9 +736,10 @@ class TripStore:
     ) -> list[dict] | None:
         """同一日内与相邻项目交换位置，并按其时间锚点执行方案 A。
 
-        两项都有有效开始时间时，只交换开始时间；每个项目保留自身
-        ``duration_min``，已有 ``end_time`` 按该项目开始时间的位移作当日取模
-        平移，因此区间跨度不变。任一项无开始时间则只交换顺序。
+        两项都有有效开始时间时，交换条目位置与开始时间槽；每个项目保留
+        自身 ``duration_min``，已有 ``end_time`` 按该项目开始时间的位移作
+        当日取模平移，因此区间跨度不变。两项都无时间时只交换顺序；一项
+        有、一项无时间时拒绝，以免把无时间项移到定时项之前。
 
         当天全部项目按固定顺序加 ``FOR UPDATE``，让并发重排串行化；两项版本
         在同一锁内校验，因此 409 前不会留下时间或顺序的部分更新。
@@ -701,13 +757,9 @@ class TripStore:
                     if located is None:
                         return None
 
-                    await cur.execute(
-                        "SELECT * FROM itinerary_items "
-                        "WHERE day_id=%s AND trip_id=%s "
-                        "ORDER BY sort_order ASC, item_id ASC FOR UPDATE",
-                        (located["day_id"], trip_id),
+                    rows = await self._lock_day_rows(
+                        cur, located["day_id"], trip_id,
                     )
-                    rows = [dict(row) for row in await cur.fetchall()]
                     ids = [row["item_id"] for row in rows]
                     if item_id not in ids:
                         # 初次定位到锁定之间，项目可能已被删除或移到其他日。
@@ -739,6 +791,16 @@ class TripStore:
 
                     current_start = _time_seconds(current.get("start_time"))
                     neighbor_start = _time_seconds(neighbor.get("start_time"))
+                    if (current_start is None) != (neighbor_start is None):
+                        raise ValidationFailed(
+                            "定时项目与无时间项目不能直接交换，请先调整开始时间",
+                            details={"timed_group": "无时间项目须排在所有定时项目之后"},
+                        )
+                    ordered_rows = list(rows)
+                    ordered_rows[current_pos], ordered_rows[target_pos] = (
+                        ordered_rows[target_pos],
+                        ordered_rows[current_pos],
+                    )
                     current_time_changed = False
                     if current_start is not None and neighbor_start is not None:
                         # 两个开始时间互换；end 用各自 start 的模 24 小时位移平移。
@@ -774,6 +836,14 @@ class TripStore:
                                 continue
                             if row["item_id"] == item_id:
                                 current_time_changed = True
+                            position = next(
+                                index for index, entry in enumerate(ordered_rows)
+                                if entry["item_id"] == row["item_id"]
+                            )
+                            updated = dict(ordered_rows[position])
+                            updated.update(fields)
+                            updated["version"] = int(row["version"]) + 1
+                            ordered_rows[position] = updated
                             sets = [f"{column}=%s" for column in fields]
                             args = [*fields.values(), row["item_id"], trip_id]
                             await cur.execute(
@@ -790,13 +860,15 @@ class TripStore:
                             "WHERE item_id=%s AND trip_id=%s",
                             (item_id, trip_id),
                         )
-                    ordered_ids = list(ids)
-                    ordered_ids[current_pos], ordered_ids[target_pos] = (
-                        ordered_ids[target_pos],
-                        ordered_ids[current_pos],
-                    )
-                    await self.renormalize_day_sort(
-                        cur, located["day_id"], ordered_ids
+                        position = next(
+                            index for index, entry in enumerate(ordered_rows)
+                            if entry["item_id"] == item_id
+                        )
+                        updated = dict(ordered_rows[position])
+                        updated["version"] = int(current["version"]) + 1
+                        ordered_rows[position] = updated
+                    await self._canonicalize_locked_day(
+                        cur, located["day_id"], ordered_rows,
                     )
                 await conn.commit()
                 committed = True
@@ -820,11 +892,20 @@ class TripStore:
         async with self.pool.acquire() as conn:
             try:
                 async with conn.cursor() as cur:
-                    row = await self._fetch_on(
+                    located = await self._fetch_on(
                         cur,
-                        "SELECT day_id, version FROM itinerary_items "
+                        "SELECT day_id FROM itinerary_items "
                         "WHERE item_id=%s AND trip_id=%s",
                         (item_id, trip_id),
+                    )
+                    if located is None:
+                        return False
+                    rows = await self._lock_day_rows(
+                        cur, located["day_id"], trip_id,
+                    )
+                    row = next(
+                        (entry for entry in rows if entry["item_id"] == item_id),
+                        None,
                     )
                     if row is None:
                         return False
@@ -834,10 +915,12 @@ class TripStore:
                         "DELETE FROM itinerary_items WHERE item_id=%s AND trip_id=%s",
                         (item_id, trip_id),
                     )
-                    # 删除后补位：当日 sort_order 保持 0..n-1 连续，否则
-                    # 后续插入的"追加到末尾"会算出偏大的位置。
-                    ids = await self._item_ids(cur, row["day_id"])
-                    await self.renormalize_day_sort(cur, row["day_id"], ids)
+                    remaining = [
+                        entry for entry in rows if entry["item_id"] != item_id
+                    ]
+                    await self._canonicalize_locked_day(
+                        cur, located["day_id"], remaining,
+                    )
                 await conn.commit()
                 committed = True
             finally:
@@ -847,11 +930,10 @@ class TripStore:
 
     async def move_item(self, *, item_id: str, trip_id: str, target_day_id: str,
                         position: int | None) -> dict | None:
-        """把项目移动到另一天（或同一天的另一位置）。单一事务。
+        """Move an item and persist canonical order on source/target days.
 
-        技术稿 §5.2 要求"验证归属、调整来源和目标 sort_order、更新
-        day_id/trip_id，提交后返回最新版本"。失败必须不留半完成状态——
-        所以全程在一个事务内，任何一步异常都整体回滚。
+        ``position`` can still choose relative order among untimed items, but
+        a timed item is always inserted at its clock position in the target day.
         """
         committed = False
         async with self.pool.acquire() as conn:
@@ -874,20 +956,39 @@ class TripStore:
                         return None
 
                     src_day = item["day_id"]
+                    locked: dict[str, list[dict]] = {}
+                    for day_id in sorted({src_day, target_day_id}):
+                        locked[day_id] = await self._lock_day_rows(
+                            cur, day_id, trip_id,
+                        )
+                    source_rows = locked[src_day]
+                    moved_row = next(
+                        (entry for entry in source_rows if entry["item_id"] == item_id),
+                        None,
+                    )
+                    if moved_row is None:
+                        return None
+                    updated = dict(moved_row)
+                    updated["version"] = int(moved_row["version"]) + 1
 
                     if target_day_id == src_day:
-                        ids = await self._item_ids(cur, src_day)
-                        cur_pos = ids.index(item_id)
-                        want = (len(ids) - 1 if position is None
-                                else min(position, len(ids) - 1))
-                        if want != cur_pos:
-                            ids.remove(item_id)
-                            ids.insert(want, item_id)
-                            await self.renormalize_day_sort(cur, src_day, ids)
                         await cur.execute(
                             "UPDATE itinerary_items SET version=version+1 "
                             "WHERE item_id=%s AND trip_id=%s",
                             (item_id, trip_id),
+                        )
+                        intended = list(source_rows)
+                        current_pos = next(
+                            index for index, entry in enumerate(intended)
+                            if entry["item_id"] == item_id
+                        )
+                        intended[current_pos] = updated
+                        intended.pop(current_pos)
+                        want = (len(intended) if position is None
+                                else min(position, len(intended)))
+                        intended.insert(want, updated)
+                        await self._canonicalize_locked_day(
+                            cur, src_day, intended,
                         )
                     else:
                         # 跨日：先落到目标日的高位区。直接带着来源日的
@@ -897,15 +998,21 @@ class TripStore:
                             "version=version+1 WHERE item_id=%s AND trip_id=%s",
                             (target_day_id, _SHIFT, item_id, trip_id),
                         )
-                        tgt = await self._item_ids(cur, target_day_id)
-                        tgt.remove(item_id)
-                        want = (len(tgt) if position is None
-                                else min(position, len(tgt)))
-                        tgt.insert(want, item_id)
-                        await self.renormalize_day_sort(cur, target_day_id, tgt)
-                        # 来源日补位
-                        src = await self._item_ids(cur, src_day)
-                        await self.renormalize_day_sort(cur, src_day, src)
+                        updated["day_id"] = target_day_id
+                        intended_target = list(locked[target_day_id])
+                        want = (len(intended_target) if position is None
+                                else min(position, len(intended_target)))
+                        intended_target.insert(want, updated)
+                        await self._canonicalize_locked_day(
+                            cur, target_day_id, intended_target,
+                        )
+                        remaining_source = [
+                            entry for entry in source_rows
+                            if entry["item_id"] != item_id
+                        ]
+                        await self._canonicalize_locked_day(
+                            cur, src_day, remaining_source,
+                        )
                 await conn.commit()
                 committed = True
             finally:
