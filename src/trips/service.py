@@ -76,6 +76,37 @@ class TripService:
         logger.info("[trips] 创建旅行 %s（用户 %s）", row["trip_id"], user_id)
         return row
 
+    async def import_itinerary(
+        self,
+        user_id: str,
+        trip_payload: schemas.TripCreate,
+        days: list[tuple[schemas.DayCreate, list[schemas.ItemCreate]]],
+    ) -> dict:
+        """Persist a complete validated artifact in one transaction."""
+        await self._ensure_user(user_id)
+        trip_id = _new_id()
+        day_records = []
+        for day_payload, item_payloads in days:
+            day_records.append({
+                "day_id": _new_id(),
+                "data": day_payload.model_dump(),
+                "items": [{
+                    "item_id": _new_id(),
+                    "data": item_payload.model_dump(),
+                } for item_payload in item_payloads],
+            })
+        await self.store.create_itinerary_bundle(
+            trip_id=trip_id,
+            user_id=user_id,
+            trip_data=trip_payload.model_dump(),
+            days=day_records,
+        )
+        logger.info(
+            "[trips] 原子导入保存行程 %s（用户 %s，%s 天）",
+            trip_id, user_id, len(day_records),
+        )
+        return {"trip_id": trip_id, "title": trip_payload.title}
+
     async def _ensure_user(self, user_id: str) -> None:
         """保证 users 行存在。
 

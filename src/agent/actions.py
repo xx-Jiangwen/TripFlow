@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import date, time, timedelta
 from typing import Any
 
@@ -26,9 +27,53 @@ def _time(value: Any) -> time | None:
     if not value:
         return None
     try:
-        return time.fromisoformat(str(value))
+        parsed = time.fromisoformat(str(value))
     except ValueError:
         return None
+    return parsed if parsed.tzinfo is None else None
+
+
+def _artifact_item_payload(item: dict[str, Any]) -> dict[str, Any]:
+    """Sanitize one artifact item without discarding its user-visible content."""
+    raw_name = item.get("name") or item.get("title") or "行程项目"
+    name = str(raw_name).strip()[:200] or "行程项目"
+    item_type = item.get("type") if item.get("type") in schemas.ITEM_TYPES else "note"
+    start_time = _time(item.get("time"))
+    end_time = _time(item.get("end_time"))
+    if start_time is not None and end_time == start_time:
+        # Equal SQL TIME values cannot represent a range and would fail the
+        # ItemCreate invariant. Keep the start/display time, drop only the
+        # contradictory end bound.
+        end_time = None
+    duration = item.get("duration_min")
+    if (
+        not isinstance(duration, int)
+        or isinstance(duration, bool)
+        or not 0 <= duration <= 65_535
+    ):
+        duration = None
+    lat, lng = item.get("lat"), item.get("lng")
+    valid_coords = (
+        isinstance(lat, (int, float))
+        and not isinstance(lat, bool)
+        and isinstance(lng, (int, float))
+        and not isinstance(lng, bool)
+        and math.isfinite(float(lat))
+        and math.isfinite(float(lng))
+        and -90 <= float(lat) <= 90
+        and -180 <= float(lng) <= 180
+    )
+    return {
+        "title": name,
+        "item_type": item_type,
+        "start_time": start_time,
+        "end_time": end_time,
+        "duration_min": duration,
+        "place_name": name,
+        "lat": float(lat) if valid_coords else None,
+        "lng": float(lng) if valid_coords else None,
+        "notes": str(item.get("source") or "")[:500] or None,
+    }
 
 
 def _json_value(value: Any) -> Any:
@@ -151,42 +196,32 @@ async def save_itinerary_artifact(*, pool: Any, user_id: str, conversation_id: s
     if end is None and start is not None:
         end = start + timedelta(days=max(0, len(days) - 1))
     service = TripService(TripStore(pool))
-    trip = await service.create_trip(
-        user_id,
-        schemas.TripCreate(
-            title=title, destinations=destinations,
-            start_date=start, end_date=end,
-        ),
+    trip_payload = schemas.TripCreate(
+        title=title, destinations=destinations,
+        start_date=start, end_date=end,
     )
+    planned_days: list[tuple[schemas.DayCreate, list[schemas.ItemCreate]]] = []
     for day_position, day in enumerate(days):
         if not isinstance(day, dict):
             continue
         day_date = _date(day.get("date"))
         if day_date is None and start is not None:
             day_date = start + timedelta(days=day_position)
-        created_day = await service.create_day(
-            trip["trip_id"], user_id,
-            schemas.DayCreate(day_date=day_date, day_index=day_position + 1,
-                              notes=str(day.get("theme") or "")[:200] or None),
+        day_payload = schemas.DayCreate(
+            day_date=day_date,
+            day_index=day_position + 1,
+            notes=str(day.get("theme") or "")[:200] or None,
         )
         items = day.get("items") if isinstance(day.get("items"), list) else []
+        prepared_items: list[schemas.ItemCreate] = []
         for item in items:
             if not isinstance(item, dict):
                 continue
-            item_type = item.get("type") if item.get("type") in schemas.ITEM_TYPES else "note"
-            title_value = str(item.get("name") or item.get("title") or "行程项目").strip()[:200]
-            await service.create_item(
-                trip["trip_id"], user_id, created_day["day_id"],
-                schemas.ItemCreate(
-                    title=title_value or "行程项目",
-                    item_type=item_type,
-                    start_time=_time(item.get("time")),
-                    end_time=_time(item.get("end_time")),
-                    duration_min=item.get("duration_min") if isinstance(item.get("duration_min"), int) else None,
-                    place_name=str(item.get("name") or "")[:200] or None,
-                    lat=item.get("lat") if isinstance(item.get("lat"), (int, float)) else None,
-                    lng=item.get("lng") if isinstance(item.get("lng"), (int, float)) else None,
-                    notes=str(item.get("source") or "")[:500] or None,
-                ),
+            prepared_items.append(
+                schemas.ItemCreate(**_artifact_item_payload(item))
             )
-    return {"trip_id": trip["trip_id"], "title": title}
+        planned_days.append((day_payload, prepared_items))
+
+    # All schema validation above is completed before the first database
+    # insert. Service/Store then commits the trip, days and items atomically.
+    return await service.import_itinerary(user_id, trip_payload, planned_days)

@@ -1478,6 +1478,191 @@ def test_compose_unknown_arrival_conservatively_clears_timed_local_activities():
     assert final.days[0].theme == "抵达日：弹性散步"
 
 
+def test_compose_arrival_only_uses_arrival_as_start_without_equal_end():
+    draft = Itinerary(
+        title="抵达日",
+        days=[DayPlan(
+            day_index=1, city="北京", date="2027-12-21", theme="上午与下午",
+            items=[
+                PlanItem(
+                    type="poi", name="上午景点", time="09:00",
+                    duration_min=60, source="search:osm",
+                ),
+                PlanItem(
+                    type="poi", name="下午景点", time="15:00",
+                    duration_min=60, source="search:osm",
+                ),
+            ],
+        )],
+    )
+    final, _, flights = compose_final_itinerary(
+        draft,
+        selected_hotels=[],
+        flights=[{
+            "origin": "成都", "dest": "北京", "date": "2027-12-21",
+            "status": "ok", "mode": "flight", "carrier": "待定航班",
+            "dep_time": "", "arr_time": "14:30",
+            "dep_place": "双流T2", "arr_place": "首都T3",
+        }],
+    )
+
+    flight = next(item for item in final.days[0].items if item.type == "transport")
+    assert (flight.time, flight.end_time) == ("14:30", None)
+    assert flight.name == "待定航班 成都 出发待定 → 北京 14:30"
+    assert flight.description == (
+        "2027-12-21 出发待定（双流T2） → 14:30 首都T3"
+    )
+    assert flights[0]["depart"] == ""
+    assert flights[0]["arrive"] == "14:30"
+    assert [item.name for item in final.days[0].items] == ["待定航班 成都 出发待定 → 北京 14:30", "下午景点"]
+
+
+def test_compose_return_flight_does_not_reuse_earlier_origin_city_day():
+    draft = Itinerary(
+        title="成都→北京",
+        days=[
+            DayPlan(
+                day_index=1, city="成都", date="2027-12-21", theme="成都慢游",
+                items=[PlanItem(
+                    type="poi", name="宽窄巷子", time="09:00",
+                    duration_min=60, source="search:osm",
+                )],
+            ),
+            DayPlan(
+                day_index=2, city="北京", date="2027-12-22",
+                theme="中轴线：天安门—故宫",
+                items=[
+                    PlanItem(
+                        type="poi", name="天安门", time="09:00",
+                        duration_min=60, source="search:osm",
+                    ),
+                    PlanItem(
+                        type="poi", name="故宫", time="15:00",
+                        duration_min=120, source="search:osm",
+                    ),
+                ],
+            ),
+            DayPlan(
+                day_index=3, city="北京", date="2027-12-23", theme="北京慢游",
+                items=[PlanItem(
+                    type="poi", name="公园", time="10:00",
+                    duration_min=60, source="search:osm",
+                )],
+            ),
+        ],
+    )
+    final, _, _ = compose_final_itinerary(
+        draft,
+        selected_hotels=[],
+        flights=[
+            {
+                "origin": "成都", "dest": "北京", "date": "2027-12-22",
+                "status": "ok", "mode": "flight", "carrier": "去程航班",
+                "dep_time": "08:00", "arr_time": "11:00",
+            },
+            {
+                "origin": "北京", "dest": "成都", "date": "2027-12-23",
+                "status": "ok", "mode": "flight", "carrier": "返程航班",
+                "dep_time": "18:00", "arr_time": "21:00",
+            },
+        ],
+    )
+
+    assert [(item.name, item.time) for item in final.days[0].items] == [
+        ("宽窄巷子", "09:00"),
+    ]
+    assert final.days[0].theme == "成都慢游"
+    assert [(item.name, item.time) for item in final.days[1].items] == [
+        ("去程航班 成都 08:00 → 北京 11:00", "08:00"),
+        ("故宫", "15:00"),
+    ]
+    assert final.days[1].theme == "抵达日：故宫"
+    assert [(item.name, item.time) for item in final.days[2].items] == [
+        ("天安门", "09:00"),
+        ("公园", "10:00"),
+        ("返程航班 北京 18:00 → 成都 21:00", "18:00"),
+    ]
+    assert final.days[2].theme == "北京慢游 · 补排：天安门"
+
+
+def test_compose_overnight_flight_trims_next_calendar_arrival_day():
+    draft = Itinerary(
+        title="北京→上海",
+        days=[
+            DayPlan(
+                day_index=1, city="北京", date="2027-12-21", theme="北京夜晚",
+                items=[PlanItem(
+                    type="poi", name="夜游", time="20:00",
+                    duration_min=60, source="search:osm",
+                )],
+            ),
+            DayPlan(
+                day_index=2, city="上海", date="2027-12-22", theme="上海上午",
+                items=[
+                    PlanItem(
+                        type="poi", name="过早活动", time="00:30",
+                        duration_min=15, source="search:osm",
+                    ),
+                    PlanItem(
+                        type="poi", name="外滩", time="08:00",
+                        duration_min=60, source="search:osm",
+                    ),
+                ],
+            ),
+        ],
+    )
+    final, _, _ = compose_final_itinerary(
+        draft,
+        selected_hotels=[],
+        flights=[{
+            "origin": "北京", "dest": "上海", "date": "2027-12-21",
+            "status": "ok", "mode": "flight", "carrier": "红眼航班",
+            "dep_time": "23:00", "arr_time": "01:00",
+        }],
+    )
+
+    assert [item.name for item in final.days[0].items] == ["夜游"]
+    assert final.days[0].theme == "北京夜晚"
+    assert [(item.name, item.time, item.end_time) for item in final.days[1].items] == [
+        ("外滩", "08:00", None),
+        ("红眼航班 北京 23:00 → 上海 01:00", "23:00", "01:00"),
+    ]
+    assert final.days[1].theme == "抵达日：外滩"
+
+
+def test_compose_without_date_still_matches_destination_city_only():
+    draft = Itinerary(
+        title="广州",
+        days=[DayPlan(
+            day_index=1, city="广州", theme="广州游览",
+            items=[
+                PlanItem(
+                    type="poi", name="广州塔", time="09:00",
+                    duration_min=60, source="search:osm",
+                ),
+                PlanItem(
+                    type="poi", name="珠江夜游", time="18:00",
+                    duration_min=60, source="search:osm",
+                ),
+            ],
+        )],
+    )
+    final, _, _ = compose_final_itinerary(
+        draft,
+        selected_hotels=[],
+        flights=[{
+            "origin": "成都", "dest": "广州", "date": "",
+            "status": "ok", "mode": "flight", "carrier": "航班",
+            "dep_time": "08:00", "arr_time": "10:30",
+        }],
+    )
+
+    assert [item.name for item in final.days[0].items] == [
+        "航班 成都 08:00 → 广州 10:30", "珠江夜游",
+    ]
+    assert final.days[0].theme == "抵达日：珠江夜游"
+
+
 def test_compose_departure_day_flight_keeps_local_activities():
     draft = Itinerary(
         title="返程日",

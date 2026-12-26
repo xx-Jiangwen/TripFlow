@@ -270,6 +270,27 @@ def _transport_clocks(raw: Mapping[str, Any]) -> tuple[str, str, int | None]:
     return depart_text, arrive_text, arrival_absolute
 
 
+def _flight_schedule_text(
+    dep_time: str,
+    dep_place: str,
+    arr_time: str,
+    arr_place: str,
+) -> str:
+    if dep_time:
+        departure = f"{dep_time} {dep_place}".strip()
+    elif dep_place:
+        departure = f"出发待定（{dep_place}）"
+    else:
+        departure = "出发待定"
+    if arr_time:
+        arrival = f"{arr_time} {arr_place}".strip()
+    elif arr_place:
+        arrival = f"到达待定（{arr_place}）"
+    else:
+        arrival = "到达待定"
+    return f"{departure} → {arrival}"
+
+
 def _item_interval_minutes(item: PlanItem) -> tuple[int, int] | None:
     start = _clock_minutes(item.time)
     if start is None:
@@ -369,25 +390,66 @@ def compose_final_itinerary(
     final = Itinerary.model_validate(final.model_dump())
     days = final.days
 
-    def day_for(date_value: str, city_value: str) -> Any | None:
-        lowered = _normalize_city(city_value)
-        if date_value:
-            for day in days:
-                if (
-                    str(day.date or "") == date_value
-                    and lowered
-                    and _normalize_city(day.city) == lowered
-                ):
-                    return day
-        if lowered:
-            for day in days:
-                if _normalize_city(day.city) == lowered:
-                    return day
-        if date_value:
-            for day in days:
-                if str(day.date or "") == date_value:
-                    return day
+    def day_on(date_value: str, city_value: str | None = None) -> Any | None:
+        lowered = _normalize_city(city_value or "")
+        for day in days:
+            if date_value and str(day.date or "") != date_value:
+                continue
+            if lowered and _normalize_city(day.city) != lowered:
+                continue
+            return day
         return None
+
+    def day_for_flight(
+        date_value: str,
+        origin: str,
+        dest: str,
+        arrival_minutes: int | None,
+    ) -> tuple[Any | None, bool]:
+        """Return (day, is_actual_arrival_day).
+
+        City-only fallback is legal only for an itinerary without flight
+        dates. For dated flights it would attach a return leg to an earlier
+        visit to the origin city and corrupt that day.
+        """
+        parsed_date = _parse_date(date_value)
+        crosses_midnight = (
+            arrival_minutes is not None and arrival_minutes >= 1_440
+        )
+        arrival_date = (
+            (parsed_date + timedelta(days=1)).isoformat()
+            if parsed_date is not None and crosses_midnight
+            else date_value
+        )
+        if not date_value:
+            return day_on("", dest), True
+        if crosses_midnight:
+            # The transport item lives on the calendar arrival day, while its
+            # start/end clocks keep the real departure/arrival semantics.
+            arrival_day = day_on(arrival_date, dest)
+            if arrival_day is not None:
+                return arrival_day, True
+            departure_day = day_on(date_value, origin)
+            if departure_day is not None:
+                return departure_day, False
+            fallback = day_on(arrival_date) or day_on(date_value)
+            return (fallback or (days[0] if days else None)), False
+        arrival_day = day_on(date_value, dest)
+        if arrival_day is not None:
+            return arrival_day, True
+        departure_day = day_on(date_value, origin)
+        if departure_day is not None:
+            return departure_day, False
+        return (day_on(date_value) or (days[0] if days else None)), False
+
+    def day_for_undated(dest: str, origin: str) -> tuple[Any | None, bool]:
+        destination_day = day_on("", dest)
+        if destination_day is not None:
+            return destination_day, True
+        origin_day = day_on("", origin)
+        if origin_day is not None:
+            return origin_day, False
+        return (days[0] if days else None), False
 
     final_flights: list[dict[str, Any]] = []
     flight_cost = 0.0
@@ -424,13 +486,16 @@ def compose_final_itinerary(
             "toCity": dest,
         }
         final_flights.append(row)
-        day = day_for(date_value, dest) or day_for(date_value, origin) or (days[0] if days else None)
+        if date_value:
+            day, is_arrival_day = day_for_flight(
+                date_value, origin, dest, arrival_minutes,
+            )
+        else:
+            day, is_arrival_day = day_for_undated(dest, origin)
         if day is not None:
-            schedule = (
-                f"{dep_time} {dep_place}".strip()
-                + " → "
-                + f"{arr_time} {arr_place}".strip()
-            ).strip(" →")
+            schedule = _flight_schedule_text(
+                dep_time, dep_place, arr_time, arr_place,
+            )
             description = f"{date_value} {schedule}".strip()
             if isinstance(price, (int, float)) and not isinstance(price, bool):
                 description = f"{description}，¥{price:g}".strip("，")
@@ -449,7 +514,7 @@ def compose_final_itinerary(
                 time=dep_time or arr_time or None,
                 end_time=(
                     arr_time
-                    if arrival_minutes is not None and arr_time != dep_time
+                    if dep_time and arr_time and arr_time != dep_time
                     else None
                 ),
                 duration_min=duration,
@@ -457,17 +522,17 @@ def compose_final_itinerary(
                 source="confirmed:flight",
                 description=description or None,
             )
-            is_origin_day = (
-                bool(day.city)
-                and _normalize_city(day.city) == _normalize_city(origin)
-            )
             day.items.append(item)
-            if not is_origin_day:
+            if is_arrival_day:
                 # Do not leave same-day local activities earlier than a flight's
                 # arrival. An unknown arrival is treated conservatively: timed
                 # local activities are moved/dropped, while flexible untimed
                 # items remain after the transport.
-                cutover = arrival_minutes
+                cutover = (
+                    arrival_minutes - 1_440
+                    if arrival_minutes is not None and arrival_minutes >= 1_440
+                    else arrival_minutes
+                )
                 displaced: list[PlanItem] = []
                 retained: list[PlanItem] = []
                 for existing in day.items:

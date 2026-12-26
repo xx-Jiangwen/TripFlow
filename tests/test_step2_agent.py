@@ -21,10 +21,12 @@ from src.agent.actions import save_itinerary_artifact
 from src.agent.loop import AgentConfig, AgentRunner
 from src.agent.provenance import constraints_fingerprint
 from src.agent.router import AgentChatRequest, get_agent_runner
+from src.agent.route_itinerary import compose_final_itinerary
 from src.agent.store import MySQLConversationStore
 from src.agent.transcript import TurnRecorder
 from src.api import app
 from src.llm import LLMResponse, ToolCall
+from src.models import DayPlan, Itinerary, PlanItem
 from src.plugin_host.auth import AuthStore
 from src.plugin_host.cache import clear_plugin_state, get_tool_result_cache
 from src.plugin_host.outcome import Artifact, ToolStatus, failure
@@ -32,6 +34,8 @@ from src.plugin_host.registry import PluginRegistry
 from src.plugin_host.runtime import PluginHost, close_remote_sessions
 from src.progress import init_progress, set_step_active
 from src.trips.router import get_principal
+from src.trips.service import TripService
+from src.trips.store import TripStore
 from tests.agent_fakes import MCP_JSON, PLUGIN_JSON, ScriptedLLM, call, parse_sse, write_plugin
 
 HEADERS = {"X-Requested-With": "XMLHttpRequest"}
@@ -943,6 +947,222 @@ async def test_save_itinerary_persists_canonical_order_and_transport_arrival(api
         ("东航 MU6644 成都→北京", "11:50:00", "14:30:00", 0),
         ("晚间散步", "17:30:00", None, 1),
     ]
+
+
+@pytest.mark.asyncio
+async def test_save_itinerary_cleans_equal_clock_range_without_losing_item(api_db):
+    pool = api_db
+    store = MySQLConversationStore(pool)
+    user = "save-equal-flight-clock"
+    seed = await store.begin_turn(user, None, "保存到达时间未知出发时间的航班")
+    await store.create_topic(
+        user, seed.conversation_id, turn_index=seed.turn_index,
+        title="北京旅行", destination="北京", start_date="2027-12-21",
+    )
+    artifact = Artifact(
+        id="a_equal_clock", renderer="itinerary", title="北京旅行",
+        data={"itinerary": {
+            "title": "北京旅行",
+            "days": [{
+                "day_index": 1, "theme": "抵达日",
+                "items": [{
+                    "type": "transport",
+                    "name": "待定航班 成都 出发待定 → 北京 14:30",
+                    "time": "14:30", "end_time": "14:30",
+                    "source": "confirmed:flight",
+                }, {
+                    "type": "poi",
+                    "name": "格式异常但仍保留",
+                    "time": "25:99",
+                    "end_time": "14:30+08:00",
+                    "duration_min": -1,
+                    "lat": 39.9,
+                    "source": "llm:推理",
+                }],
+            }],
+        }},
+        provenance={"plugin": "trip_planner", "tool": "plan"},
+    )
+    await store.save_artifact(
+        user, seed.conversation_id, seed.turn_index, "seed", artifact,
+    )
+
+    saved = await save_itinerary_artifact(
+        pool=pool, user_id=user, conversation_id=seed.conversation_id,
+        args={"artifact_id": artifact.id},
+    )
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT title, start_time, end_time, duration_min, lat, lng, "
+                "sort_order FROM itinerary_items WHERE trip_id=%s ORDER BY sort_order",
+                (saved["trip_id"],),
+            )
+            rows = await cur.fetchall()
+        await conn.commit()
+    row = rows[0]
+    assert row["title"] == "待定航班 成都 出发待定 → 北京 14:30"
+    assert str(row["start_time"]) == "14:30:00"
+    assert row["end_time"] is None
+    damaged = rows[1]
+    assert damaged["title"] == "格式异常但仍保留"
+    assert damaged["start_time"] is None
+    assert damaged["end_time"] is None
+    assert damaged["duration_min"] is None
+    assert damaged["lat"] is None
+    assert damaged["lng"] is None
+
+
+@pytest.mark.asyncio
+async def test_compose_arrival_only_output_saves_successfully(api_db):
+    pool = api_db
+    store = MySQLConversationStore(pool)
+    user = "save-compose-arrival-only"
+    seed = await store.begin_turn(user, None, "保存出发时间待定的航班")
+    await store.create_topic(
+        user, seed.conversation_id, turn_index=seed.turn_index,
+        title="北京旅行", destination="北京", start_date="2027-12-21",
+    )
+    final, _, _ = compose_final_itinerary(
+        Itinerary(
+            title="北京旅行",
+            days=[DayPlan(
+                day_index=1, city="北京", date="2027-12-21", theme="抵达日",
+                items=[PlanItem(
+                    type="poi", name="下午活动", time="15:00",
+                    duration_min=60, source="search:osm",
+                )],
+            )],
+        ),
+        selected_hotels=[],
+        flights=[{
+            "origin": "成都", "dest": "北京", "date": "2027-12-21",
+            "status": "ok", "mode": "flight", "carrier": "待定航班",
+            "dep_time": "", "arr_time": "14:30",
+        }],
+    )
+    artifact = Artifact(
+        id="a_compose_arrival_only", renderer="itinerary", title="北京旅行",
+        data=final.model_dump(),
+        provenance={"plugin": "trip_planner", "tool": "final_itinerary"},
+    )
+    await store.save_artifact(
+        user, seed.conversation_id, seed.turn_index, "seed", artifact,
+    )
+    saved = await save_itinerary_artifact(
+        pool=pool, user_id=user, conversation_id=seed.conversation_id,
+        args={"artifact_id": artifact.id},
+    )
+    detail = await TripService(TripStore(pool)).get_trip_detail(
+        saved["trip_id"], user,
+    )
+    flight = next(item for item in detail["items"] if item["item_type"] == "transport")
+    assert flight["start_time"] == "14:30"
+    assert flight["end_time"] is None
+    assert [item["title"] for item in detail["items"]] == [
+        "待定航班 成都 出发待定 → 北京 14:30", "下午活动",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_save_itinerary_failure_rolls_back_whole_trip_and_retry_is_clean(
+    api_db, monkeypatch,
+):
+    pool = api_db
+    store = MySQLConversationStore(pool)
+    user = "save-atomic-rollback"
+    seed = await store.begin_turn(user, None, "保存两天的最终行程")
+    await store.create_topic(
+        user, seed.conversation_id, turn_index=seed.turn_index,
+        title="两日行程", destination="北京", start_date="2027-12-21",
+    )
+    artifact = Artifact(
+        id="a_atomic", renderer="itinerary", title="两日行程",
+        data={"itinerary": {
+            "title": "两日行程",
+            "days": [
+                {
+                    "day_index": 1, "date": "2027-12-21", "theme": "第一天",
+                    "items": [
+                        {"type": "poi", "name": "早项", "time": "08:00"},
+                        {"type": "poi", "name": "晚项", "time": "10:00"},
+                    ],
+                },
+                {
+                    "day_index": 2, "date": "2027-12-22", "theme": "第二天",
+                    "items": [{"type": "poi", "name": "次日"}],
+                },
+            ],
+        }},
+        provenance={"plugin": "trip_planner", "tool": "plan"},
+    )
+    await store.save_artifact(
+        user, seed.conversation_id, seed.turn_index, "seed", artifact,
+    )
+
+    original_insert = TripStore._insert_bundle_item
+    calls = 0
+
+    async def fail_on_second_item(
+        cur, trip_id: str, day_id: str, item: dict, position: int,
+    ) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("simulated item failure")
+        await original_insert(cur, trip_id, day_id, item, position)
+
+    async def counts() -> tuple[int, int, int]:
+        async with pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT "
+                    "(SELECT COUNT(*) FROM trips WHERE user_id=%s) AS trips, "
+                    "(SELECT COUNT(*) FROM itinerary_days d JOIN trips t "
+                    " ON t.trip_id=d.trip_id WHERE t.user_id=%s) AS days, "
+                    "(SELECT COUNT(*) FROM itinerary_items i JOIN trips t "
+                    " ON t.trip_id=i.trip_id WHERE t.user_id=%s) AS items",
+                    (user, user, user),
+                )
+                row = await cur.fetchone()
+            await conn.commit()
+        return int(row["trips"]), int(row["days"]), int(row["items"])
+
+    # create_topic created the draft/source trip before this save; it is the
+    # baseline and must not gain any day/item on failure.
+    baseline = await counts()
+    assert baseline == (1, 0, 0)
+
+    monkeypatch.setattr(
+        TripStore, "_insert_bundle_item", staticmethod(fail_on_second_item),
+    )
+    with pytest.raises(RuntimeError, match="simulated item failure"):
+        await save_itinerary_artifact(
+            pool=pool, user_id=user, conversation_id=seed.conversation_id,
+            args={"artifact_id": artifact.id},
+        )
+
+    assert await counts() == baseline, "中途失败不得残留新 trip/day/item"
+
+    monkeypatch.setattr(
+        TripStore, "_insert_bundle_item", staticmethod(original_insert),
+    )
+    saved = await save_itinerary_artifact(
+        pool=pool, user_id=user, conversation_id=seed.conversation_id,
+        args={"artifact_id": artifact.id},
+    )
+    assert await counts() == (2, 2, 3), "重试只应新增一份完整行程"
+    detail = await TripService(TripStore(pool)).get_trip_detail(
+        saved["trip_id"], user,
+    )
+    by_day = {
+        day["day_id"]: [
+            item["title"] for item in detail["items"]
+            if item["day_id"] == day["day_id"]
+        ]
+        for day in sorted(detail["days"], key=lambda day: day["day_index"])
+    }
+    assert list(by_day.values()) == [["早项", "晚项"], ["次日"]]
 
 
 @pytest.mark.asyncio

@@ -217,6 +217,107 @@ class TripStore:
             finally:
                 await _rollback_quietly(conn)
 
+    async def create_itinerary_bundle(
+        self,
+        *,
+        trip_id: str,
+        user_id: str,
+        trip_data: dict[str, Any],
+        days: list[dict[str, Any]],
+    ) -> bool:
+        """Insert one saved itinerary atomically.
+
+        Artifact saving used to call create_trip/day/item separately. A bad
+        item halfway through then left an observable partial trip. This method
+        keeps every parent and child in one transaction and writes canonical
+        ``sort_order`` values directly.
+        """
+        committed = False
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "INSERT INTO trips (trip_id, user_id, title, destinations, "
+                        "start_date, end_date, notes, origin, version) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,'saved',1)",
+                        (
+                            trip_id,
+                            user_id,
+                            trip_data["title"],
+                            json.dumps(
+                                trip_data.get("destinations") or [],
+                                ensure_ascii=False,
+                            ),
+                            trip_data.get("start_date"),
+                            trip_data.get("end_date"),
+                            trip_data.get("notes"),
+                        ),
+                    )
+                    for day in days:
+                        day_data = day["data"]
+                        day_id = day["day_id"]
+                        await cur.execute(
+                            "INSERT INTO itinerary_days "
+                            "(day_id, trip_id, day_date, day_index, notes, version) "
+                            "VALUES (%s,%s,%s,%s,%s,1)",
+                            (
+                                day_id,
+                                trip_id,
+                                day_data.get("day_date"),
+                                day_data["day_index"],
+                                day_data.get("notes"),
+                            ),
+                        )
+                        by_id = {
+                            item["item_id"]: item for item in day["items"]
+                        }
+                        ordered = canonical_rows([
+                            {
+                                "item_id": item["item_id"],
+                                "start_time": item["data"].get("start_time"),
+                            }
+                            for item in day["items"]
+                        ])
+                        for position, ordered_row in enumerate(ordered):
+                            item = by_id[ordered_row["item_id"]]
+                            await self._insert_bundle_item(
+                                cur, trip_id, day_id, item, position,
+                            )
+                await conn.commit()
+                committed = True
+            finally:
+                if not committed:
+                    await _rollback_quietly(conn)
+        return True
+
+    @staticmethod
+    async def _insert_bundle_item(
+        cur, trip_id: str, day_id: str, item: dict[str, Any], position: int,
+    ) -> None:
+        data = item["data"]
+        await cur.execute(
+            "INSERT INTO itinerary_items "
+            "(item_id, trip_id, day_id, item_type, title, start_time, end_time, "
+            "duration_min, place_name, address, lat, lng, notes, sort_order) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (
+                item["item_id"],
+                trip_id,
+                day_id,
+                data.get("item_type") or "note",
+                data["title"],
+                data.get("start_time"),
+                data.get("end_time"),
+                data.get("duration_min"),
+                data.get("place_name"),
+                data.get("address"),
+                data.get("lat"),
+                data.get("lng"),
+                data.get("notes"),
+                position,
+            ),
+        )
+
     # ------------------------------------------------------------------
     # Trip
     # ------------------------------------------------------------------
