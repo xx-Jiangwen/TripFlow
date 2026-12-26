@@ -83,7 +83,7 @@ describe('conversation question dock', () => {
     expect(dock?.querySelector('button[aria-label="出发日期"]')).toBeTruthy()
     expect(dock?.querySelector('button[aria-label="返程日期"]')).toBeTruthy()
     expect(target.querySelector('.messages-inner .decision-card')).toBeNull()
-    expect(dock?.querySelector('.question-disclaimer')?.textContent).toBe(
+    expect(dock?.querySelector('.decision-disclaimer')?.textContent).toBe(
       '内容由 AI 生成，请核实重要信息',
     )
     expect(

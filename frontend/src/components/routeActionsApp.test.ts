@@ -271,10 +271,16 @@ describe('route card actions in App', () => {
       session_id: 'c-route',
       save_itinerary: { artifact_id: 'itinerary-save-card' },
     }])
-    expect(target.textContent).toContain('保存到我的行程')
-    expect(target.textContent).toContain('确认保存行程')
-    expect(target.textContent).toContain('确认保存')
-    expect(target.textContent).toContain('行程卡片：itinerary-save-card')
+    const confirmDock = target.querySelector('.confirm-dock')
+    expect(confirmDock?.textContent).toContain('确认保存行程')
+    expect(confirmDock?.textContent).toContain('确认保存')
+    expect(confirmDock?.textContent).toContain('保存行程到旅行工作区')
+    expect(confirmDock?.textContent).not.toContain('行程卡片：')
+    expect(confirmDock?.textContent).not.toContain('itinerary-save-card')
+    expect(target.querySelector('.messages .decision-card')).toBeNull()
+    expect(
+      target.querySelector<HTMLElement>('.conversation-view .composer-shell')?.style.display,
+    ).toBe('none')
     expect(panelSave.disabled).toBe(true)
     expect(inlineSave.disabled).toBe(true)
   })
@@ -302,7 +308,7 @@ describe('route card actions in App', () => {
     }])
   })
 
-  it('clears a stale confirm on a normal message and allows saving again', async () => {
+  it('hides the composer for a pending save, preserves its draft, and allows saving again after cancel', async () => {
     const chatBodies: Array<Record<string, unknown>> = []
     let saveCount = 0
     const fetchMock = baseFetch(
@@ -330,20 +336,17 @@ describe('route card actions in App', () => {
             { event: 'done', data: { reason: 'confirm' } },
           ])
         }
-        return sseResponse([
-          { event: 'session', data: { session_id: 'c-route', turn_index: 4 } },
-          { event: 'text_delta', data: { agent: 'main', delta: '先看北京方案。' } },
-          { event: 'done', data: { reason: 'completed' } },
-        ])
+        if ('confirm' in body) {
+          return sseResponse([
+            { event: 'session', data: { session_id: 'c-route', turn_index: 3 } },
+            { event: 'text_delta', data: { agent: 'host', delta: '已取消保存。' } },
+            { event: 'done', data: { reason: 'completed' } },
+          ])
+        }
+        throw new Error('unexpected chat action')
       },
     )
     const target = await mountApp(fetchMock)
-
-    target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-save')!.click()
-    await flush()
-    expect(target.querySelector('.decision-card')).toBeTruthy()
-    expect(target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-save')!.disabled)
-      .toBe(true)
 
     const textarea = target.querySelector<HTMLTextAreaElement>(
       'textarea[aria-label="给 TripFlow 发消息"]',
@@ -351,15 +354,30 @@ describe('route card actions in App', () => {
     textarea.value = '先看北京方案'
     textarea.dispatchEvent(new Event('input', { bubbles: true }))
     await flush()
-    target.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click()
+
+    target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-save')!.click()
+    await flush()
+    expect(target.querySelector('.confirm-dock .decision-card')).toBeTruthy()
+    expect(target.querySelector('.messages .decision-card')).toBeNull()
+    expect(
+      target.querySelector<HTMLElement>('.conversation-view .composer-shell')?.style.display,
+    ).toBe('none')
+    expect(target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-save')!.disabled)
+      .toBe(true)
+
+    target.querySelector<HTMLButtonElement>('.confirm-dock .decision-skip')!.click()
     await flush()
 
     expect(chatBodies[1]).toEqual({
       session_id: 'c-route',
-      message: '先看北京方案',
+      confirm: { call_id: 'save-confirm-1', approve: false },
     })
-    expect(target.querySelector('.decision-card')).toBeNull()
-    expect(target.textContent).toContain('先看北京方案。')
+    expect(target.querySelector('.confirm-dock')).toBeNull()
+    expect(
+      target.querySelector<HTMLElement>('.conversation-view .composer-shell')?.style.display,
+    ).not.toBe('none')
+    expect(textarea.value).toBe('先看北京方案')
+    expect(target.textContent).toContain('已取消保存。')
     const recoveredSave = target.querySelector<HTMLButtonElement>(
       '.trip-detail-panel .panel-save',
     )!
@@ -371,7 +389,8 @@ describe('route card actions in App', () => {
       session_id: 'c-route',
       save_itinerary: { artifact_id: 'itinerary-save-card' },
     })
-    expect(target.querySelectorAll('.decision-card')).toHaveLength(1)
+    expect(target.querySelectorAll('.confirm-dock .decision-card')).toHaveLength(1)
+    expect(target.querySelector('.messages .decision-card')).toBeNull()
     expect(target.querySelector<HTMLButtonElement>('.trip-detail-panel .panel-save')!.disabled)
       .toBe(true)
   })

@@ -2,6 +2,7 @@
 
 import { createApp, nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import ConfirmDock from './chat/ConfirmDock.vue'
 import MessageList from './chat/MessageList.vue'
 import QuestionDock from './chat/QuestionDock.vue'
 import decisionCardSource from './chat/DecisionCard.vue?raw'
@@ -10,6 +11,7 @@ import { emptyChatState, type ChatItem } from '../types/chat'
 const mounted: Array<ReturnType<typeof createApp>> = []
 
 type NeedInput = Extract<ChatItem, { kind: 'need_input' }>
+type ConfirmRequest = Extract<ChatItem, { kind: 'confirm' }>
 
 function question(overrides: Partial<NeedInput> = {}): NeedInput {
   return {
@@ -48,6 +50,21 @@ function mountMessageList(feed: ChatItem[], listeners: Record<string, unknown> =
   const app = createApp(MessageList as never, {
     state: { ...emptyChatState(), feed },
     locked: {},
+    ...listeners,
+  })
+  app.mount(target)
+  mounted.push(app)
+  return target
+}
+
+function mountConfirm(
+  confirm: ConfirmRequest,
+  listeners: Record<string, (...args: never[]) => unknown> = {},
+) {
+  const target = document.createElement('div')
+  document.body.appendChild(target)
+  const app = createApp(ConfirmDock as never, {
+    confirm,
     ...listeners,
   })
   app.mount(target)
@@ -460,7 +477,9 @@ describe('DecisionCard inside MessageList', () => {
     const onDismiss = vi.fn()
     const root = mountQuestion(question(), { onAnswer, onDismiss })
 
-    root.querySelector<HTMLButtonElement>('.decision-skip')!.click()
+    const skip = root.querySelector<HTMLButtonElement>('.decision-skip')!
+    expect(skip.textContent?.trim()).toBe('跳过')
+    skip.click()
     await nextTick()
 
     expect(onDismiss).toHaveBeenCalledTimes(1)
@@ -476,8 +495,7 @@ describe('MessageList decision cards', () => {
     expect(root.textContent).not.toContain('这次去成都，想先定哪种玩法？')
   })
 
-  it('keeps confirmation in the message flow with two options and no recommendation', async () => {
-    const onConfirm = vi.fn()
+  it('does not render a confirmation card in the message flow', () => {
     const root = mountMessageList([{
       id: 'confirm-1',
       kind: 'confirm',
@@ -485,24 +503,80 @@ describe('MessageList decision cards', () => {
       tool: 'write',
       args: { city: '东京' },
       callId: 'call-1',
-    }], { onConfirm })
+    }])
 
+    expect(root.querySelector('.decision-card')).toBeNull()
+    expect(root.textContent).not.toContain('需要你确认')
+  })
+})
+
+describe('ConfirmDock', () => {
+  it('renders a generic confirmation in the dock and emits approval once', async () => {
+    const onConfirm = vi.fn()
+    const root = mountConfirm({
+      id: 'confirm-1',
+      kind: 'confirm',
+      plugin: 'demo',
+      tool: 'write',
+      args: { city: '东京' },
+      callId: 'call-1',
+    }, { onConfirm })
+
+    expect(root.querySelector('.decision-dock.confirm-dock > .docked-confirm-card')).toBeTruthy()
+    expect(root.querySelector('.decision-question')?.textContent).toContain('需要你确认')
     const options = root.querySelectorAll<HTMLButtonElement>('[role="radio"]')
-    expect(options).toHaveLength(2)
+    expect(Array.from(options).map((option) => option.textContent?.trim())).toEqual([
+      '1取消',
+      '2确认执行',
+    ])
     expect(root.querySelector('.answer-row')).toBeNull()
     expect(root.querySelector('.recommended')).toBeNull()
     expect(root.querySelector('button[aria-label="收起"]')).toBeTruthy()
-    expect(root.querySelector('.decision-skip')?.textContent).toContain('跳过')
-    expect(root.querySelector('.decision-detail')?.textContent)
-      .toContain('执行 demo · write')
+    expect(root.querySelector('.decision-skip')?.textContent?.trim()).toBe('取消')
+    expect(root.querySelector('.decision-detail')?.textContent).toContain('执行 demo · write')
     expect(root.querySelector('.decision-detail')?.textContent).toContain('"city": "东京"')
 
     options[1].click()
     await nextTick()
     root.querySelector<HTMLButtonElement>('.decision-submit')!.click()
+    root.querySelector<HTMLButtonElement>('.decision-submit')!.click()
     await nextTick()
 
     expect(onConfirm).toHaveBeenCalledTimes(1)
     expect(onConfirm).toHaveBeenCalledWith(true)
+  })
+
+  it('uses save copy without exposing the artifact id and maps cancel or close to rejection', async () => {
+    const confirm = {
+      id: 'confirm-save',
+      kind: 'confirm' as const,
+      plugin: 'trip-workspace',
+      tool: 'save_itinerary',
+      args: { artifact_id: 'internal-artifact-id' },
+      callId: 'save-1',
+    }
+    const onCancel = vi.fn()
+    const cancelRoot = mountConfirm(confirm, { onConfirm: onCancel })
+
+    expect(cancelRoot.querySelector('.decision-question')?.textContent).toContain('确认保存行程')
+    expect(cancelRoot.querySelectorAll('[role="radio"]')[1]?.textContent).toContain('确认保存')
+    const detail = cancelRoot.querySelector('.decision-detail')?.textContent || ''
+    expect(detail).toContain('保存行程到旅行工作区')
+    expect(detail).toContain('确认后才会写入“我的行程”')
+    expect(detail).not.toContain('行程卡片：')
+    expect(detail).not.toContain('internal-artifact-id')
+    expect(cancelRoot.textContent).not.toContain('internal-artifact-id')
+
+    cancelRoot.querySelector<HTMLButtonElement>('.decision-skip')!.click()
+    await nextTick()
+    expect(onCancel).toHaveBeenCalledTimes(1)
+    expect(onCancel).toHaveBeenCalledWith(false)
+
+    const onClose = vi.fn()
+    const closeRoot = mountConfirm(confirm, { onConfirm: onClose })
+    closeRoot.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!.click()
+    await nextTick()
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(onClose).toHaveBeenCalledWith(false)
   })
 })

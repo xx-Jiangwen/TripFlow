@@ -3,9 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { PlugZap, RotateCcw } from '@lucide/vue'
 import type { Artifact, ChatItem, ChatState } from '../../types/chat'
 import { buildMessageDisplayItems } from '../../utils/messageDisplay'
-import type { DecisionOption } from '../../utils/questionOptions'
 import AssistantMessage from './AssistantMessage.vue'
-import DecisionCard from './DecisionCard.vue'
 import ItinerarySummaryBar from './ItinerarySummaryBar.vue'
 import ToolSteps from './ToolSteps.vue'
 import UserBubble from './UserBubble.vue'
@@ -24,7 +22,6 @@ const props = withDefaults(defineProps<{
   actionsDisabled: false,
 })
 const emit = defineEmits<{
-  confirm: [approve: boolean]
   auth: [plugin: string]
   lock: [{ artifact_id: string; item_index: number }]
   party: [{ artifact_id: string; travelers: number; room_type: string }]
@@ -103,36 +100,6 @@ function onScrollerKeydown(event: KeyboardEvent) {
   if (scrollKeys.has(event.key)) releaseScrollPin()
 }
 
-const confirmOptions: DecisionOption[] = [
-  { value: 'deny', label: '取消' },
-  { value: 'approve', label: '确认执行' },
-]
-
-function confirmDetail(item: Extract<ChatItem, { kind: 'confirm' }>): string {
-  if (item.plugin === 'trip-workspace' && item.tool === 'save_itinerary') {
-    const artifactId = typeof item.args.artifact_id === 'string'
-      ? item.args.artifact_id
-      : ''
-    return [
-      '保存行程到旅行工作区',
-      '确认后才会写入“我的行程”，之后可在行程页继续编辑。',
-      artifactId ? `行程卡片：${artifactId}` : '',
-    ].filter(Boolean).join('\n')
-  }
-  const args = JSON.stringify(item.args, null, 2) || '{}'
-  return `执行 ${item.plugin} · ${item.tool}\n${args}`
-}
-
-function confirmOptionsFor(item: Extract<ChatItem, { kind: 'confirm' }>): DecisionOption[] {
-  if (item.plugin === 'trip-workspace' && item.tool === 'save_itinerary') {
-    return [
-      { value: 'deny', label: '取消' },
-      { value: 'approve', label: '确认保存' },
-    ]
-  }
-  return confirmOptions
-}
-
 onMounted(async () => {
   await nextTick()
   if (scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight
@@ -209,19 +176,6 @@ onUnmounted(() => resizeObserver?.disconnect())
           <div v-else-if="display.item.kind === 'notice'" class="notice-line" :class="display.item.tone">
             {{ display.item.text }}
           </div>
-          <DecisionCard
-            v-else-if="display.item.kind === 'confirm'"
-            class="decision-card"
-            :question="display.item.plugin === 'trip-workspace' && display.item.tool === 'save_itinerary'
-              ? '确认保存行程'
-              : '需要你确认'"
-            :detail="confirmDetail(display.item)"
-            :options="confirmOptionsFor(display.item)"
-            :recommended-index="-1"
-            :free-text="false"
-            @answer="emit('confirm', $event === 'approve')"
-            @dismiss="emit('confirm', false)"
-          />
           <section v-else-if="display.item.kind === 'auth'" class="interaction-card auth-card">
             <header><PlugZap :size="15" /> 需要连接 {{ display.item.displayName }}</header>
             <p>连接后才能继续查询。授权信息会加密保存。</p>
@@ -263,7 +217,6 @@ onUnmounted(() => resizeObserver?.disconnect())
 .notice-line.success { color: var(--app-brand-deep); }
 .interaction-card { margin: 2px 0 20px 34px; padding: 12px; border: 1px solid var(--app-border); border-radius: var(--app-radius-xl); background: var(--app-bg-card); }
 .interaction-card p { margin: 0; line-height: 1.6; }
-.decision-card { margin: 2px 0 20px 34px; }
 .auth-card > button { min-height: 30px; padding: 0 11px; border: 1px solid var(--app-border); border-radius: var(--app-radius-lg); background: var(--app-bg-card); font-size: 12px; }
 .auth-card > button:hover { background: var(--app-bg-hover); }
 .auth-card header { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; font-weight: 600; }
@@ -281,6 +234,6 @@ onUnmounted(() => resizeObserver?.disconnect())
 }
 @media (max-width: 480px) {
   .messages-inner { width: calc(100% - 20px); padding: 0 2px; }
-  .interaction-card, .decision-card, .notice-line, .intent-line { margin-left: 30px; }
+  .interaction-card, .notice-line, .intent-line { margin-left: 30px; }
 }
 </style>

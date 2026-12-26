@@ -23,6 +23,7 @@ const props = withDefaults(defineProps<{
   placeholder?: string
   detail?: string
   submitLabel?: string
+  skipLabel?: string
   showSources?: boolean
 }>(), {
   inputType: 'text',
@@ -32,6 +33,7 @@ const props = withDefaults(defineProps<{
   freeText: true,
   placeholder: '',
   submitLabel: '提交',
+  skipLabel: '跳过',
   showSources: false,
 })
 
@@ -332,7 +334,7 @@ function onKeydown(event: KeyboardEvent) {
           class="decision-skip"
           @click="emit('dismiss')"
         >
-          跳过
+          {{ skipLabel }}
         </button>
         <button
           type="submit"

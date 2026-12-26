@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ApiError, apiFetch, apiRequest } from './api/client'
 import { parseSSEData, readSSE } from './api/sse'
+import ConfirmDock from './components/chat/ConfirmDock.vue'
 import MessageList from './components/chat/MessageList.vue'
 import PausedTaskCard from './components/chat/PausedTaskCard.vue'
 import PartyConfirmModal from './components/chat/PartyConfirmModal.vue'
@@ -198,9 +199,12 @@ const optionSourceVisible = computed(() => (
   && hiddenOptionSourceQuestionId.value !== optionSourceQuestion.value?.id
 ))
 const sourceOptionIndex = ref<number | null>(0)
-const pendingConfirmPresent = computed(() => (
-  chatState.value.feed.some((item) => item.kind === 'confirm')
+const pendingConfirm = computed(() => (
+  [...chatState.value.feed].reverse().find(
+    (item): item is Extract<ChatItem, { kind: 'confirm' }> => item.kind === 'confirm',
+  ) || null
 ))
+const pendingConfirmPresent = computed(() => Boolean(pendingConfirm.value))
 const artifactActionsBusy = computed(() => (
   chatState.value.busy || pendingConfirmPresent.value
 ))
@@ -1264,7 +1268,6 @@ onUnmounted(() => {
             :user-email="user?.email || ''"
             :question="pendingQuestion"
             :actions-disabled="rollingBack"
-            @confirm="answerConfirm"
             @auth="openPlugins"
             @lock="lockArtifact"
             @party="editRouteParty"
@@ -1299,6 +1302,12 @@ onUnmounted(() => {
             @select-option="sourceOptionIndex = $event"
             @show-sources="showOptionSources"
           />
+          <ConfirmDock
+            v-if="pendingConfirm && !pendingQuestion"
+            :key="pendingConfirm.id"
+            :confirm="pendingConfirm"
+            @confirm="answerConfirm"
+          />
           <PartyConfirmModal
             v-if="partyQuestion"
             :key="partyQuestion.id"
@@ -1316,7 +1325,7 @@ onUnmounted(() => {
             <button type="button" @click="openPlugins('trip-workspace')">去开启旅行工作区</button>
           </div>
           <Composer
-            v-show="!pendingQuestion"
+            v-show="!pendingQuestion && !pendingConfirmPresent"
             v-model="draft"
             :busy="chatState.busy"
             :plugins="plugins"
