@@ -190,7 +190,7 @@ TRIPFLOW_XHS_DIR="$PWD/data/xhs_travel_dataset" \
 
 2026-12-26 在 MySQL / Redis / ES 可用、挂载完整攻略快照的隔离环境中，使用非敏感
 占位 `ARK_API_KEY=test-key`、`DASHSCOPE_API_KEY=test-key` 运行，当前基线为后端
-**1693 passed / 4 skipped / 0 failed**；前端 **47 个测试文件、313 passed**，
+**1701 passed / 4 skipped / 0 failed**；前端 **47 个测试文件、313 passed**，
 `npm run build` 通过。4 个跳过分别是：Kimi 模型不匹配、未配置
 `ANTHROPIC_API_KEY`、天翼出行 live 测试，以及默认跳过的 LLM live 测试；后两者
 分别需要 `TIANYI_TRAVEL_LIVE=1`、`TRIPFLOW_LLM_LIVE=1` 和各自有效 Key 显式开启。
@@ -205,10 +205,13 @@ TRIPFLOW_XHS_DIR="$PWD/data/xhs_travel_dataset" \
 ```bash
 .venv/bin/python scripts/audit_trip_order.py > /tmp/trip-order-audit.json
 .venv/bin/python scripts/audit_trip_order.py --apply --backup /tmp/trip-order-backup.json
+.venv/bin/python scripts/audit_trip_order.py --restore /tmp/trip-order-backup.json
 ```
 
 `--apply` 只调整乱序日期的 `sort_order`，不修改时间、标题或到达日内容；到达时间
-未知或疑似早于交通到达的活动只留在审计报告中供人工处理。
+未知或疑似早于交通到达的活动只留在审计报告中供人工处理。备份以 `0600` 权限独占
+创建，目标路径已存在会拒绝覆盖；`--restore` 先校验 item 集合仍与备份一致，再在单
+事务中避开唯一键写回原始顺序，集合已变化时拒绝用旧备份覆盖。
 
 真实 token 基准（会消耗模型额度，禁止放进 CI）：`.venv/bin/python scripts/bench_turns.py --base-url http://127.0.0.1:8010 --cleanup`
 离线提示词预算对照（不调用模型）：`.venv/bin/python scripts/prompt_budget_report.py`

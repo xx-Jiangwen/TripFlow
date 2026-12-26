@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import json
+import stat
 from datetime import date, time
 
 import pytest
 
-from scripts.audit_trip_order import apply_audit, build_audit
+from scripts.audit_trip_order import (
+    apply_audit,
+    build_audit,
+    restore_order_backup,
+)
 from src.trips import schemas
 from src.trips.service import TripService
 from src.trips.store import TripStore
@@ -13,8 +18,9 @@ from src.trips.store import TripStore
 
 @pytest.mark.asyncio
 async def test_order_audit_dry_run_apply_backup_and_idempotence(
-    trip_pool, tmp_path,
+    trip_pool, tmp_path, monkeypatch,
 ):
+    monkeypatch.chdir(tmp_path)
     service = TripService(TripStore(trip_pool))
     user = "audit-order-user"
     trip = await service.create_trip(
@@ -66,6 +72,7 @@ async def test_order_audit_dry_run_apply_backup_and_idempotence(
         "days_scanned": 1,
         "out_of_order_days": 1,
         "arrival_conflicts": 1,
+        "possible_departure_days": 0,
     }
     mismatch = before["out_of_order_days"][0]
     assert [row["title"] for row in mismatch["current"]] == [
@@ -75,6 +82,7 @@ async def test_order_audit_dry_run_apply_backup_and_idempotence(
         "天安门广场", "东航 MU6644 成都→北京",
     ]
     assert before["arrival_conflicts"][0]["arrival_time"] is None
+    assert before["arrival_conflicts"][0]["arrival_source"] == "unknown"
     assert before["arrival_conflicts"][0]["early_items"][0]["title"] == "天安门广场"
 
     async with trip_pool.acquire() as conn:
@@ -91,9 +99,17 @@ async def test_order_audit_dry_run_apply_backup_and_idempotence(
     ], "dry-run 必须完全只读"
 
     backup = tmp_path / "order-backup.json"
-    applied = await apply_audit(trip_pool, before, backup_path=backup)
+    backup.write_text("do-not-overwrite", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="拒绝覆盖"):
+        await apply_audit(trip_pool, before, backup_path=backup)
+    assert backup.read_text(encoding="utf-8") == "do-not-overwrite"
+    backup.unlink()
+
+    relative_backup = backup.relative_to(tmp_path)
+    applied = await apply_audit(trip_pool, before, backup_path=relative_backup)
     assert (applied["applied_days"], applied["applied_items"]) == (1, 2)
-    assert applied["backup_path"] == str(backup)
+    assert applied["backup_path"] == "order-backup.json"
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
     snapshot = json.loads(backup.read_text(encoding="utf-8"))
     original = snapshot["days"][0]["rows"]
     assert [(row["item_id"], row["sort_order"]) for row in original] == [
@@ -126,3 +142,84 @@ async def test_order_audit_dry_run_apply_backup_and_idempotence(
     assert rows[0]["title"] == "天安门广场"
     assert rows[1]["notes"] == "confirmed:flight"
     assert str(rows[1]["start_time"]) == "11:50:00"
+
+    # Restore the private backup by relative path; replay is idempotent.
+    restored = await restore_order_backup(trip_pool, relative_backup)
+    assert (restored["restored_days"], restored["restored_items"]) == (1, 2)
+    async with trip_pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT item_id, sort_order FROM itinerary_items "
+                "WHERE day_id=%s ORDER BY sort_order",
+                (day["day_id"],),
+            )
+            restored_rows = await cur.fetchall()
+        await conn.commit()
+    assert [(row["item_id"], row["sort_order"]) for row in restored_rows] == [
+        (flight["item_id"], 0), (morning["item_id"], 1),
+    ]
+    replayed = await restore_order_backup(trip_pool, relative_backup)
+    assert replayed["restored_days"] == 0
+
+
+@pytest.mark.asyncio
+async def test_audit_distinguishes_departure_day_and_inferred_arrival(trip_pool):
+    service = TripService(TripStore(trip_pool))
+    user = "audit-conflict-labels"
+    trip = await service.create_trip(
+        user,
+        schemas.TripCreate(title="北京旅行", destinations=["北京"]),
+    )
+    day = await service.create_day(
+        trip["trip_id"], user, schemas.DayCreate(day_date=date(2027, 12, 23)),
+    )
+    await service.create_item(
+        trip["trip_id"], user, day["day_id"],
+        schemas.ItemCreate(
+            title="上午散步", item_type="poi", start_time=time(8, 0),
+        ),
+    )
+    await service.create_item(
+        trip["trip_id"], user, day["day_id"],
+        schemas.ItemCreate(
+            title="返程航班 北京 18:00 → 成都 21:00",
+            item_type="transport", start_time=time(18, 0),
+            end_time=time(21, 0), notes="confirmed:flight",
+        ),
+    )
+    departure_report = await build_audit(trip_pool, trip_id=trip["trip_id"])
+    assert departure_report["summary"]["arrival_conflicts"] == 0
+    assert departure_report["summary"]["possible_departure_days"] == 1
+    possible = departure_report["possible_departure_days"][0]
+    assert possible["reason"].startswith("可能为出发日")
+    assert possible["arrival_source"] == "end_time"
+
+    inbound_trip = await service.create_trip(
+        user,
+        schemas.TripCreate(title="去北京", destinations=["北京"]),
+    )
+    inbound_day = await service.create_day(
+        inbound_trip["trip_id"], user,
+        schemas.DayCreate(day_date=date(2027, 12, 21)),
+    )
+    await service.create_item(
+        inbound_trip["trip_id"], user, inbound_day["day_id"],
+        schemas.ItemCreate(
+            title="去程航班 成都 12:00 → 北京 到达待定",
+            item_type="transport", start_time=time(12, 0),
+            duration_min=60, notes="confirmed:flight",
+        ),
+    )
+    await service.create_item(
+        inbound_trip["trip_id"], user, inbound_day["day_id"],
+        schemas.ItemCreate(
+            title="过早活动", item_type="poi", start_time=time(12, 30),
+        ),
+    )
+    inferred_report = await build_audit(
+        trip_pool, trip_id=inbound_trip["trip_id"],
+    )
+    conflict = inferred_report["arrival_conflicts"][0]
+    assert conflict["arrival_source"] == "inferred_from_duration"
+    assert conflict["arrival_time"] == "13:00"
+    assert "推算" in conflict["reason"]
