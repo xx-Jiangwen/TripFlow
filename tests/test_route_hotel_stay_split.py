@@ -575,7 +575,7 @@ def test_prepare_hotel_select_nights_supports_middle_window_and_both_sides():
     assert [stay["stayKey"] for stay in prepared["affected_stays"]] == prepared["affected_keys"]
 
 
-def test_prepare_hotel_select_nights_full_window_is_a_local_selection_without_requery():
+def test_prepare_hotel_select_nights_full_window_preserves_all_candidates():
     stays = _five_night_stays()
     stays[0]["hotels"] = [
         {"name": "整段酒店", "price_cny_per_night": 600},
@@ -592,12 +592,10 @@ def test_prepare_hotel_select_nights_full_window_is_a_local_selection_without_re
     selected = prepared["stays"][0]
     assert selected["stayKey"] == stays[0]["stayKey"]
     assert selected["nights"] == 5
-    assert selected["hotels"] == [{
-        "name": "另一家",
-        "price_cny_per_night": 700,
-        "total_cny": 3500,
-    }]
-    assert selected["selectedHotelIndex"] == 0
+    assert selected["hotels"] == stays[0]["hotels"]
+    assert len(selected["hotels"]) == 2
+    assert selected["selectedHotelIndex"] == 1
+    assert selected["total_cny"] == stays[0]["total_cny"]
     assert prepared["preserved_keys"] == [selected["stayKey"]]
 
 
@@ -815,6 +813,12 @@ async def test_hotel_select_nights_full_stay_updates_without_querying(
                 "price_cny_per_night": 450,
                 "link": "https://example.test/full",
             },
+            {
+                "name": "整段备选酒店",
+                "area": "天河区",
+                "price_cny_per_night": 520,
+                "link": "https://example.test/full-alt",
+            },
         ]
         hotel["data"]["hotels"] = [
             row for stay in hotel["data"]["stays"] for row in stay["hotels"]
@@ -824,7 +828,7 @@ async def test_hotel_select_nights_full_stay_updates_without_querying(
             "hotel_select_nights": {
                 "artifact_id": "hotel-1",
                 "stay_key": "广州|2026-12-23|2026-12-28",
-                "hotel_index": 0,
+                "hotel_index": 1,
                 "nights": 5,
                 "start_night": 0,
             },
@@ -837,10 +841,18 @@ async def test_hotel_select_nights_full_stay_updates_without_querying(
         guangzhou, shanghai = updated["data"]["stays"]
         assert guangzhou["stayKey"] == "广州|2026-12-23|2026-12-28"
         assert guangzhou["nights"] == 5
-        assert guangzhou["selectedHotelIndex"] == 0
-        assert guangzhou["hotels"][0]["name"] == "整段保留酒店"
-        assert guangzhou["hotels"][0]["total_cny"] == 2250
+        assert guangzhou["selectedHotelIndex"] == 1
+        assert [hotel["name"] for hotel in guangzhou["hotels"]] == [
+            "整段保留酒店",
+            "整段备选酒店",
+        ]
+        assert guangzhou["hotels"][0]["price_cny_per_night"] == 450
+        assert guangzhou["hotels"][1]["price_cny_per_night"] == 520
+        assert updated["data"]["hotels"][:2] == guangzhou["hotels"]
         assert shanghai == _five_night_stays()[1]
+        stored = next(item for item in h.store.artifacts if item["id"] == "hotel-1")
+        assert stored["data"]["stays"][0]["hotels"] == guangzhou["hotels"]
+        assert stored["data"]["stays"][0]["selectedHotelIndex"] == 1
         assert any(
             "已选择该酒店并保留整段住宿" in note
             for note in updated["data"]["notes"]

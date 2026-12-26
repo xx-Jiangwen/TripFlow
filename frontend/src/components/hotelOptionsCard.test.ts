@@ -364,13 +364,9 @@ describe('HotelOptionsCard', () => {
     modal.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
     await nextTick()
     expect(root.querySelector('.option-row.selected')).toBeTruthy()
-    expect(onHotelSelectNights).toHaveBeenCalledWith({
-      artifact_id: 'hotel-options-1',
-      stay_key: '广州|2026-12-23|2026-12-26',
-      hotel_index: 0,
-      nights: 3,
-      start_night: 0,
-    })
+    expect(onHotelSelectNights).not.toHaveBeenCalled()
+    expect(root.querySelectorAll('.stay-group')[0].querySelectorAll('.option-row'))
+      .toHaveLength(2)
   })
 
   it('shows merge only between contiguous same-city stays and emits hotel-merge', async () => {

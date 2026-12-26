@@ -582,6 +582,31 @@ def _prepare_hotel_select_nights(
         or hotel_index >= len(target["raw"].get("hotels") or [])
     ):
         raise HotelSelectNightsInvalid("所选酒店不存在")
+    if start_night == 0 and nights == target["nights"]:
+        # Compatibility for old clients that still send a full-window action:
+        # keep the complete candidate set and only record which one is selected.
+        selected_full = copy.deepcopy(target["raw"])
+        selected_full["selectedHotelIndex"] = hotel_index
+        stays = [
+            copy.deepcopy(record["raw"]) for record in records
+        ]
+        stays[target_index] = selected_full
+        return {
+            "kind": "select_nights",
+            "city": target["city"],
+            "stays": stays,
+            "affected_stays": [],
+            "affected_keys": [],
+            "preserved_keys": [target["key"]],
+            "selected_key": target["key"],
+            "needs_query": False,
+            "source_keys": [target["key"]],
+            "fallback_anchors": _stay_fallback_anchors(
+                records,
+                city=target["city"],
+                primary_keys=[target["key"]],
+            ),
+        }
     window_start = target["checkin_date"] + timedelta(days=start_night)
     window_end = window_start + timedelta(days=nights)
     has_left = window_start > target["checkin_date"]

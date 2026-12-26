@@ -721,26 +721,20 @@ describe('route card actions in App', () => {
     expect(panel.querySelector('.split-editor')).toBeNull()
   })
 
-  it('sends a full-stay time selection as hotel_select_nights instead of a local no-op', async () => {
+  it('keeps a full-stay selection local without a turn and preserves candidates', async () => {
     const chatBodies: Array<Record<string, unknown>> = []
     const original = hotelArtifact()
-    const stay = {
-      ...original.data.stays[0],
-      selectedHotelIndex: 0,
-      hotels: [original.data.stays[0].hotels[0]],
-    }
-    const updated = hotelArtifact([stay])
-    const fetchMock = baseFetch(chatBodies, conversationDetail({}, original), () => sseResponse([
-      { event: 'session', data: { session_id: 'c-route', turn_index: 2 } },
-      { event: 'artifact', data: updated },
-      {
-        event: 'text_delta',
-        data: { agent: 'host', delta: '已选择该酒店并保留整段住宿，无需重新推荐。' },
-      },
-      { event: 'done', data: { reason: 'completed' } },
-    ]))
+    const fetchMock = baseFetch(
+      chatBodies,
+      conversationDetail({}, original),
+      () => sseResponse([{ event: 'done', data: { reason: 'completed' } }]),
+    )
     const target = await mountApp(fetchMock)
-    target.querySelector<HTMLButtonElement>('aside.artifact-panel .select-hotel')!.click()
+    const candidates = (): NodeListOf<HTMLButtonElement> => (
+      target.querySelectorAll<HTMLButtonElement>('aside.artifact-panel .select-hotel')
+    )
+    expect(candidates()).toHaveLength(2)
+    candidates()[0].click()
     await nextTick()
     expect(document.querySelector<HTMLInputElement>('#hotel-nights-checkin')?.value)
       .toBe('2026-12-23')
@@ -749,18 +743,66 @@ describe('route card actions in App', () => {
     document.querySelector<HTMLButtonElement>('.hotel-nights-confirm')!.click()
     await flush()
 
-    expect(chatBodies).toEqual([{
-      session_id: 'c-route',
-      hotel_select_nights: {
-        artifact_id: 'hotel-options-card',
-        stay_key: '广州|2026-12-23|2026-12-27',
-        hotel_index: 0,
-        nights: 4,
-        start_night: 0,
-      },
+    expect(chatBodies).toEqual([])
+    expect(document.querySelector('.hotel-nights-modal')).toBeNull()
+    expect(candidates()).toHaveLength(2)
+    expect(candidates()[0].getAttribute('aria-pressed')).toBe('true')
+    expect(target.querySelector('.options-progress')?.textContent).toContain('已选 1 / 1 段')
+    expect(target.querySelector('.messages')?.textContent).not.toContain('选择酒店并住 4 晚')
+  })
+
+  it('reopens the time modal for an already selected multi-night hotel', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const selected = hotelArtifact()
+    ;(selected.data.stays[0] as Record<string, unknown>).selectedHotelIndex = 1
+    const fetchMock = baseFetch(
+      chatBodies,
+      conversationDetail({}, selected),
+      () => sseResponse([{ event: 'done', data: { reason: 'completed' } }]),
+    )
+    const target = await mountApp(fetchMock)
+    const candidates = target.querySelectorAll<HTMLButtonElement>(
+      'aside.artifact-panel .select-hotel',
+    )
+    expect(candidates[1].getAttribute('aria-pressed')).toBe('true')
+
+    candidates[1].click()
+    await nextTick()
+    const modal = document.querySelector<HTMLElement>('.hotel-nights-modal')
+    expect(modal).toBeTruthy()
+    expect(modal?.querySelector('h3')?.textContent).toBe('越秀酒店')
+    expect(modal?.querySelector<HTMLInputElement>('#hotel-nights-checkin')?.value)
+      .toBe('2026-12-23')
+    expect(modal?.querySelector<HTMLInputElement>('#hotel-nights-checkout')?.value)
+      .toBe('2026-12-27')
+    expect(chatBodies).toEqual([])
+  })
+
+  it('keeps a one-night hotel click purely local without opening the time modal', async () => {
+    const chatBodies: Array<Record<string, unknown>> = []
+    const base = hotelArtifact().data.stays[0]
+    const oneNight = hotelArtifact([{
+      ...base,
+      checkout: '2026-12-24',
+      nights: 1,
+      stayKey: '广州|2026-12-23|2026-12-24',
     }])
-    expect(target.textContent).toContain('选择酒店并住 4 晚')
-    expect(target.querySelector('.option-row.selected')?.textContent).toContain('珠江酒店')
+    const fetchMock = baseFetch(
+      chatBodies,
+      conversationDetail({}, oneNight),
+      () => sseResponse([{ event: 'done', data: { reason: 'completed' } }]),
+    )
+    const target = await mountApp(fetchMock)
+    const hotel = target.querySelector<HTMLButtonElement>(
+      'aside.artifact-panel .select-hotel',
+    )!
+    hotel.click()
+    await nextTick()
+
+    expect(document.querySelector('.hotel-nights-modal')).toBeNull()
+    expect(hotel.getAttribute('aria-pressed')).toBe('true')
+    expect(target.querySelector('.options-progress')?.textContent).toContain('已选 1 / 1 段')
+    expect(chatBodies).toEqual([])
   })
 
   it('sends hotel_merge from a contiguous same-city segment and refreshes the same panel card', async () => {
@@ -1497,7 +1539,9 @@ describe('route card actions in App', () => {
     const target = await mountApp(fetchMock)
     expect(target.querySelector('aside.trip-detail-panel')).toBeTruthy()
     expect(target.querySelector('.trip-detail-panel .panel-save')).toBeNull()
-    expect(target.querySelector('.messages .inline-artifact .save-itinerary')).toBeNull()
+    const draftSummary = target.querySelector('.messages .itinerary-summary-bar')
+    expect(draftSummary).toBeTruthy()
+    expect(draftSummary?.querySelector('.itinerary-summary-save')).toBeNull()
     expect(target.querySelector('.confirm-attraction')?.textContent?.trim())
       .toBe('确认景点，去选酒店')
     target.querySelector<HTMLButtonElement>('.confirm-attraction')!.click()

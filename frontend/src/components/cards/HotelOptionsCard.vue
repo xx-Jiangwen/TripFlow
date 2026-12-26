@@ -255,7 +255,6 @@ const modalHotel = computed(() => {
 
 function selectHotel(stay: StayOption, index: number) {
   if (locked.value) return
-  if (selected[stay.stayKey] === index) return
   if ((stay.nights || 1) <= 1) {
     selected[stay.stayKey] = index
     return
@@ -286,13 +285,15 @@ function confirmHotelNights(selection: { start_night: number; nights: number }) 
     || startNight < 0
     || startNight + nights > totalNights
   ) return
-  const extraSegments = Number(startNight > 0) + Number(startNight + nights < totalNights)
-  if (extraSegments > 4 - cityStayCount(stay.city) || (extraSegments > 0 && !canSplit(stay))) return
   if (startNight === 0 && nights === totalNights) {
     selected[stay.stayKey] = hotelIndex
-  } else {
-    pendingAction.value = { kind: 'select_nights', stayKey: stay.stayKey }
+    modalStayKey.value = null
+    modalHotelIndex.value = null
+    return
   }
+  const extraSegments = Number(startNight > 0) + Number(startNight + nights < totalNights)
+  if (extraSegments > 4 - cityStayCount(stay.city) || (extraSegments > 0 && !canSplit(stay))) return
+  pendingAction.value = { kind: 'select_nights', stayKey: stay.stayKey }
   modalStayKey.value = null
   modalHotelIndex.value = null
   emit('hotel-select-nights', {
