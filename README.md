@@ -190,7 +190,7 @@ TRIPFLOW_XHS_DIR="$PWD/data/xhs_travel_dataset" \
 
 2026-12-26 在 MySQL / Redis / ES 可用、挂载完整攻略快照的隔离环境中，使用非敏感
 占位 `ARK_API_KEY=test-key`、`DASHSCOPE_API_KEY=test-key` 运行，当前基线为后端
-**1681 passed / 4 skipped / 0 failed**；前端 **47 个测试文件、312 passed**，
+**1693 passed / 4 skipped / 0 failed**；前端 **47 个测试文件、313 passed**，
 `npm run build` 通过。4 个跳过分别是：Kimi 模型不匹配、未配置
 `ANTHROPIC_API_KEY`、天翼出行 live 测试，以及默认跳过的 LLM live 测试；后两者
 分别需要 `TIANYI_TRAVEL_LIVE=1`、`TRIPFLOW_LLM_LIVE=1` 和各自有效 Key 显式开启。
@@ -199,6 +199,16 @@ TRIPFLOW_XHS_DIR="$PWD/data/xhs_travel_dataset" \
 攻略快照是验收环境的一部分：上面的测试命令默认使用
 `$PWD/data/xhs_travel_dataset/posts.csv`。未挂载时目的地与攻略数据相关用例会跳过
 或因缺少资料而降级，先按「快速开始」链接快照可以复现当前口径。
+
+存量行程的时间轴顺序默认只读审计；确认并准备独立备份路径后，才显式回填：
+
+```bash
+.venv/bin/python scripts/audit_trip_order.py > /tmp/trip-order-audit.json
+.venv/bin/python scripts/audit_trip_order.py --apply --backup /tmp/trip-order-backup.json
+```
+
+`--apply` 只调整乱序日期的 `sort_order`，不修改时间、标题或到达日内容；到达时间
+未知或疑似早于交通到达的活动只留在审计报告中供人工处理。
 
 真实 token 基准（会消耗模型额度，禁止放进 CI）：`.venv/bin/python scripts/bench_turns.py --base-url http://127.0.0.1:8010 --cleanup`
 离线提示词预算对照（不调用模型）：`.venv/bin/python scripts/prompt_budget_report.py`

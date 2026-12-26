@@ -142,7 +142,15 @@ Trip 1 ───── N ItineraryDay 1 ───── N ItineraryItem
 | `created_at` / `updated_at` | `DATETIME(3)` | 创建/更新时间 |
 | `version` | `INT` | 乐观并发版本 |
 
-约束：`day_id` 指向的日期必须属于同一 `trip_id`；同一天的 `sort_order` 唯一。移动日期时在事务中重排来源日和目标日。`start_time`、`end_time`、`duration_min` 与 `sort_order` 是独立列；只有显式的“相邻重排”动作才会交换时间锚点（见 §5.2），通用 PATCH 排序不会隐式修改时间。
+约束：`day_id` 指向的日期必须属于同一 `trip_id`；同一天的 `sort_order` 唯一且连续。`start_time`、`end_time`、`duration_min` 是与 `sort_order` 分开的物理列；只有显式的“相邻重排”动作会交换开始时间槽（见 §5.2），修改名称、位置或移动日期不会隐式改写时间。逻辑顺序则必须遵守下面的时间轴不变量。
+
+#### 4.4.1 当日 canonical 时间轴
+
+- 有有效 `start_time` 的项目排在无有效时间项目之前；有时间的项目按当日开始时刻升序。
+- 无时间项目排在所有定时项目之后。开始时间相同、或同为无时间时，以调用前已有的 `sort_order, item_id` 相对顺序稳定决胜；批量导入以 artifact 数组顺序作为原相对顺序。
+- 排序只检查 `start_time`。`end_time < start_time` 的跨午夜项目仍在 23:00 等开始时刻就位；结束时间不把项目移到次日。`end_time` 的既有模 24 小时语义保持不变，跨时区/国际航班不按此时钟做时区换算。
+- `sort_order` 由 canonical 顺序生成并连续为 `0..n-1`。GET/详情对尚未回填的旧数据可返回按时间轴重新编号的只读视图，但不修改数据库；只有显式回填或发生一次真实写入时才持久化新顺序。
+- 所有 Store 写路径在同一事务内锁住相关日期并重新规范化。旧客户端 `PATCH sort_order` 仍被接受：对无时间项目可调整它们在尾部的相对顺序，对定时项目不会覆盖时间顺序。`move.position` 同理只影响无时间项目的相对位置；定时项目跨日/同日都按目标日时间轴落位。创建、删除和保存 artifact 都遵守同一规则。
 
 ### 4.5 travel_documents
 
@@ -216,12 +224,20 @@ API 使用 JSON，统一资源根路径 `/api/trips`。所有列表和详情响�
 - `PATCH /api/trips/{trip_id}/days/{day_id}`：更新日期、顺序或备注。
 - `DELETE /api/trips/{trip_id}/days/{day_id}`：删除日期及其项目，需 API 明确此级联行为。
 - `POST /api/trips/{trip_id}/days/{day_id}/items`：创建行程项。
-- `PATCH /api/trips/{trip_id}/items/{item_id}`：更新字段或排序。
+- `PATCH /api/trips/{trip_id}/items/{item_id}`：更新字段；改开始时间、清除时间或增加时间后，在事务内按 canonical 时间轴重排该日。旧 `sort_order` 字段只为兼容保留，不能把定时项目排到更早项目之前，也不能把无时间项目排到定时项目之前。
 - `DELETE /api/trips/{trip_id}/items/{item_id}`：删除项目。
-- `POST /api/trips/{trip_id}/items/{item_id}/move`：将项目移动到目标日期/位置。
-- `POST /api/trips/{trip_id}/items/{item_id}/reorder`：只与当前日相邻项目交换位置，请求为 `{"direction":"up|down","neighbor_item_id":"...","expected_version":N,"neighbor_expected_version":M}`。两项都有有效 `start_time` 时交换开始时间；各项目保留自己的 `duration_min`，已有 `end_time` 按其开始时间的同一位移作当日 24 小时取模平移。任一项没有有效开始时间时只交换顺序。边界、非相邻、跨日项目被拒绝，任一版本过期返回 409，时间与顺序在同一事务中更新或一起回滚；响应 `{"items":[Item, Item]}` 按新的 `sort_order` 排列。该动作不拒绝与第三项重叠或非升序。`move` 与通用 PATCH 保持原语义：换日/位置或显式排序本身不改时间。
+- `POST /api/trips/{trip_id}/items/{item_id}/move`：时间字段不变；源日和目标日分别压实。定时项目按目标日 `start_time` 排位，不沿用请求的任意 `position`；无时间项目可用 `position` 调整尾部相对顺序。
+- `POST /api/trips/{trip_id}/items/{item_id}/reorder`：与当前日相邻项目交换，请求为 `{"direction":"up|down","neighbor_item_id":"...","expected_version":N,"neighbor_expected_version":M}`。两项都有有效 `start_time` 时交换条目位置和开始时间槽；各项目保留自己的 `duration_min`，已有 `end_time` 按其开始时间的位移作当日 24 小时取模平移，实际开始时刻序列保持 canonical 升序。两项都无时间时仅交换尾部相对顺序。一项定时、一项无时间时返回 400 `validation_failed`，前端禁用对应按钮。边界、非相邻、跨日项目被拒绝，任一版本过期返回 409，时间与顺序在单事务中更新或一起回滚；响应按新 `sort_order` 排列。该动作仍不拒绝与第三项重叠。
 
-移动操作使用单一事务：验证归属、调整来源和目标 `sort_order`、更新 `day_id`/`trip_id`，提交后返回最新版本。
+移动操作使用单一事务：验证归属、锁住来源和目标日、更新 `day_id`/`trip_id`、重排两日，提交后返回最新版本。创建、编辑、移动、删除与重排是全部 item 写入口；维护脚本只能调整 `sort_order`，不得越过这些规则写时间或内容。
+
+#### 5.2.1 跨城交通与到达日
+
+最终合成时，跨城交通的 `time`/`start_time` 表示出发，`end_time` 表示到达；显示标题包含“出发城市 时钟 → 目的地城市 时钟”。到达时间优先取 route 返回的 `arr_time`，缺失时可由出发时间和 `duration_min` 推算；仍未知时写“到达待定”。目的地到达日的定时景点/餐食/市内活动若早于到达时刻，依次尝试放到后续同日城市且无时段重叠的日期；没有容量则移除，并重写来源日主题，避免仍宣称已不存在的景点。到达时间未知时保守移除/后移该日所有定时活动，只保留可灵活安排的未定时项目和酒店/已确认交通；出发日（交通出发城市等于当日城市）不裁剪当地活动。跨午夜按到达绝对值保守处理，跨时区和国际航班暂不换算时区。
+
+#### 5.2.2 存量顺序审计与回填
+
+`scripts/audit_trip_order.py` 默认只读：扫描未归档行程的数据库原始 `sort_order`，输出乱序 trip/day 的当前/目标摘要，并列出可能早于 `confirmed:flight` 到达时间的同日定时活动（旧数据缺到达栏或判断不确定时均标为人工复核）。只有显式 `--apply --backup <path>` 才在逐日行锁事务中重新计算，先把锁住的原始行写入 JSON 备份，再只更新 `sort_order`；不改标题、时间、备注、日期或到达日内容，无差异时重复执行零写入且不生成空备份。操作顺序固定为“dry-run 预览 → owner 确认并选择备份路径 → apply → 再次 dry-run → 用真实行程人工抽查”，不得对生产数据直接运行未审阅的 apply。
 
 ### 5.3 旅行资料
 

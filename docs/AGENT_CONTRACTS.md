@@ -810,6 +810,8 @@ trace 写入不会创建用户。
 2. **按景点选酒店**：前端确认按钮发 `attraction_confirm`（`{session_id, attraction_confirm:{artifact_id}}`）。若同行人数与房型尚未确认，宿主以 `need_input`（`input_type="party"`, `field="route_party"`）暂停并记住待继续的景点卡；不会先调用酒店查询工具。用户在弹窗确认后直接继续同一张卡的酒店阶段，按草案的住宿日期与景点锚点查询酒店，产出 `hotel-list` artifact「选择酒店」。其 `provenance` 带 `stage="hotel_options"`、`itinerary_artifact_id` 与 `route_artifact_id`；`data.stays[]` 每条带 `stayKey`（`城市|入住|退房`）。初始每城一个住宿段，每段优先用 `anchor` 作 `check_hotel` 关键词、无结果回退纯城市查询；鉴权/额度错误短路剩余段。酒店查询失败不使草案失败，`notes` 如实说明。
 3. **最终行程**：前端在酒店选择卡片中为每个有候选的住宿段各选 1 家，发 `hotel_choice`（`{session_id, hotel_choice:{artifact_id, selections:[{stay_key, hotel_index}]}}`）。宿主按 `stayKey` 分组校验重复/越界与“每个有候选的住宿段都必须选 1 家”，重复选择返回「同一个住宿段只能选择一家酒店」；所选酒店按段进入 `selected_hotels`（带 `stayKey/anchor/checkin/checkout/nights`）。预取 `delegate_final_itinerary`，把已确认航班（来自路线 artifact 对应 `order`）、景点草案与各段所选酒店合成最终 `itinerary` artifact：`provenance.stage="final"`，标题追加「· 最终版」，`data.hotels` 为各段已确认酒店（扁平行，带 `city/checkin/checkout/nights/stayKey/anchor`），`data.flights` 为已确认航段；每段在对应入住日期追加 `type="stay"`（`source="confirmed:hotel"`）项，酒店费用按各段 `price_cny_per_night * nights` 累加。同城多段即使选择同一家酒店也分别保留、互不覆盖。
 
+最终合成的跨城交通把 `time` 作为出发时钟、`end_time` 作为到达时钟，标题写明“出发城市 时间 → 目的地城市 时间”；到达优先取 route 的 `arr_time`，缺失时可由出发时间与 `duration_min` 推算，仍未知则标“到达待定”。目的地到达日早于到达的定时活动（包括市内交通）优先无重叠地补排到后续同日城市日期，否则移除并重写该日主题；到达未知时定时活动一律采取保守移除/后移，只保留未定时项。返程/出发日不按到达裁剪当地活动。交通、酒店注入完后最终按普通项目 canonical 时间轴排序，再交给保存流程；旧数据的时区换算和跨日 lodging 不在该规则内。
+
 **同城多晚拆分 / 合并（`hotel_options` 原位更新）**：
 
 - `data.stays[]` 允许同一城市拆成最多 4 个首尾相接的住宿段；`prev.checkout == next.checkin`，每段至少 1 晚，总晚数不变，`stayKey` 始终为 `城市|入住|退房`。每段各自携带 `hotels/status/anchor/price/message`，`data.hotels` 按 `stays` 顺序扁平展开。
