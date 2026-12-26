@@ -257,6 +257,14 @@ async def move_item(trip_id: str, item_id: str, payload: schemas.ItemMove,
     return await svc.move_item(trip_id, user_id, item_id, payload)
 
 
+@router.post("/{trip_id}/items/{item_id}/reorder",
+             response_model=schemas.ItemReorderOut)
+async def reorder_item(trip_id: str, item_id: str, payload: schemas.ItemReorder,
+                       user_id: Annotated[str, Depends(get_principal)],
+                       svc: Annotated[TripService, Depends(get_service)]):
+    return await svc.reorder_item(trip_id, user_id, item_id, payload)
+
+
 # ---------------------------------------------------------------------------
 # TravelDocument
 # ---------------------------------------------------------------------------

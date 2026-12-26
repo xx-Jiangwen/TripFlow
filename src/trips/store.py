@@ -42,7 +42,7 @@ import logging
 from datetime import time, timedelta
 from typing import Any, Iterable
 
-from src.errors import Conflict
+from src.errors import Conflict, ValidationFailed
 
 logger = logging.getLogger("tripflow")
 
@@ -134,6 +134,31 @@ def _time_text(value: Any) -> str | None:
         return str(value)
     suffix = f":{seconds:02d}" if seconds else ""
     return f"{hours:02d}:{minutes:02d}{suffix}"
+
+
+def _time_seconds(value: Any) -> int | None:
+    """把数据库 TIME 值归一化成当天秒数；空值和非法值都按“无有效时间”处理。"""
+    if value is None:
+        return None
+    if isinstance(value, timedelta):
+        total = int(value.total_seconds())
+    elif isinstance(value, time):
+        total = value.hour * 3_600 + value.minute * 60 + value.second
+    elif isinstance(value, str):
+        try:
+            parsed = time.fromisoformat(value)
+        except ValueError:
+            return None
+        total = parsed.hour * 3_600 + parsed.minute * 60 + parsed.second
+    else:
+        return None
+    return total if 0 <= total < 86_400 else None
+
+
+def _seconds_text(value: int) -> str:
+    hours, remainder = divmod(value, 3_600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
 def _item_row(row: dict | None) -> dict | None:
@@ -648,6 +673,146 @@ class TripStore:
                 if not committed:
                     await _rollback_quietly(conn)
         return await self.get_item(item_id, trip_id)
+
+    async def reorder_adjacent(
+        self, *, item_id: str, trip_id: str, direction: str,
+        neighbor_item_id: str, expected_version: int,
+        neighbor_expected_version: int,
+    ) -> list[dict] | None:
+        """同一日内与相邻项目交换位置，并按其时间锚点执行方案 A。
+
+        两项都有有效开始时间时，只交换开始时间；每个项目保留自身
+        ``duration_min``，已有 ``end_time`` 按该项目开始时间的位移作当日取模
+        平移，因此区间跨度不变。任一项无开始时间则只交换顺序。
+
+        当天全部项目按固定顺序加 ``FOR UPDATE``，让并发重排串行化；两项版本
+        在同一锁内校验，因此 409 前不会留下时间或顺序的部分更新。
+        """
+        committed = False
+        async with self.pool.acquire() as conn:
+            try:
+                async with conn.cursor() as cur:
+                    located = await self._fetch_on(
+                        cur,
+                        "SELECT day_id FROM itinerary_items "
+                        "WHERE item_id=%s AND trip_id=%s",
+                        (item_id, trip_id),
+                    )
+                    if located is None:
+                        return None
+
+                    await cur.execute(
+                        "SELECT * FROM itinerary_items "
+                        "WHERE day_id=%s AND trip_id=%s "
+                        "ORDER BY sort_order ASC, item_id ASC FOR UPDATE",
+                        (located["day_id"], trip_id),
+                    )
+                    rows = [dict(row) for row in await cur.fetchall()]
+                    ids = [row["item_id"] for row in rows]
+                    if item_id not in ids:
+                        # 初次定位到锁定之间，项目可能已被删除或移到其他日。
+                        return None
+
+                    current_pos = ids.index(item_id)
+                    target_pos = current_pos - 1 if direction == "up" else current_pos + 1
+                    if target_pos < 0 or target_pos >= len(rows):
+                        edge = "前" if direction == "up" else "后"
+                        raise ValidationFailed(
+                            f"当前项目已经是当天第{edge}一项，无法继续移动"
+                        )
+
+                    current = rows[current_pos]
+                    neighbor = rows[target_pos]
+                    if neighbor["item_id"] != neighbor_item_id:
+                        raise Conflict(
+                            "相邻项目已变化，请刷新后重试",
+                            details={
+                                "expected_neighbor_item_id": neighbor_item_id,
+                                "actual_neighbor_item_id": neighbor["item_id"],
+                            },
+                        )
+                    if (
+                        current["version"] != expected_version
+                        or neighbor["version"] != neighbor_expected_version
+                    ):
+                        raise Conflict("该项目或相邻项目已被更新，请刷新后重试")
+
+                    current_start = _time_seconds(current.get("start_time"))
+                    neighbor_start = _time_seconds(neighbor.get("start_time"))
+                    current_time_changed = False
+                    if current_start is not None and neighbor_start is not None:
+                        # 两个开始时间互换；end 用各自 start 的模 24 小时位移平移。
+                        current_delta = (neighbor_start - current_start) % 86_400
+                        neighbor_delta = (current_start - neighbor_start) % 86_400
+                        current_fields: dict[str, Any] = {
+                            "start_time": _seconds_text(neighbor_start),
+                        }
+                        neighbor_fields: dict[str, Any] = {
+                            "start_time": _seconds_text(current_start),
+                        }
+                        current_end = _time_seconds(current.get("end_time"))
+                        neighbor_end = _time_seconds(neighbor.get("end_time"))
+                        if current_end is not None:
+                            current_fields["end_time"] = _seconds_text(
+                                (current_end + current_delta) % 86_400
+                            )
+                        if neighbor_end is not None:
+                            neighbor_fields["end_time"] = _seconds_text(
+                                (neighbor_end + neighbor_delta) % 86_400
+                            )
+
+                        for row, fields in (
+                            (current, current_fields),
+                            (neighbor, neighbor_fields),
+                        ):
+                            changed = any(
+                                _time_seconds(fields[column])
+                                != _time_seconds(row.get(column))
+                                for column in fields
+                            )
+                            if not changed:
+                                continue
+                            if row["item_id"] == item_id:
+                                current_time_changed = True
+                            sets = [f"{column}=%s" for column in fields]
+                            args = [*fields.values(), row["item_id"], trip_id]
+                            await cur.execute(
+                                f"UPDATE itinerary_items SET {', '.join(sets)}, "
+                                "version=version+1 WHERE item_id=%s AND trip_id=%s",
+                                tuple(args),
+                            )
+
+                    # 被移动项始终因本次动作提升版本。邻居只有在时间实际变化时
+                    # 才在上面的字段更新中提升；纯顺序变化沿用 renormalize 约定。
+                    if not current_time_changed:
+                        await cur.execute(
+                            "UPDATE itinerary_items SET version=version+1 "
+                            "WHERE item_id=%s AND trip_id=%s",
+                            (item_id, trip_id),
+                        )
+                    ordered_ids = list(ids)
+                    ordered_ids[current_pos], ordered_ids[target_pos] = (
+                        ordered_ids[target_pos],
+                        ordered_ids[current_pos],
+                    )
+                    await self.renormalize_day_sort(
+                        cur, located["day_id"], ordered_ids
+                    )
+                await conn.commit()
+                committed = True
+            finally:
+                if not committed:
+                    await _rollback_quietly(conn)
+
+        updated = []
+        for updated_id in (neighbor_item_id, item_id):
+            row = await self.get_item(updated_id, trip_id)
+            if row is not None:
+                updated.append(row)
+        return sorted(
+            updated,
+            key=lambda row: (row["sort_order"], row["item_id"]),
+        )
 
     async def delete_item(self, *, item_id: str, trip_id: str,
                           expected_version: int | None) -> bool:

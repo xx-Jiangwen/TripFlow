@@ -263,6 +263,15 @@ class ItemMove(BaseModel):
     )
 
 
+class ItemReorder(BaseModel):
+    """同日相邻上移/下移；显式携带相邻项版本以保护两项时间交换。"""
+
+    direction: Literal["up", "down"]
+    neighbor_item_id: str
+    expected_version: int = Field(ge=1)
+    neighbor_expected_version: int = Field(ge=1)
+
+
 class ItemOut(BaseModel):
     item_id: str
     trip_id: str
@@ -283,6 +292,12 @@ class ItemOut(BaseModel):
     version: int
     created_at: datetime
     updated_at: datetime
+
+
+class ItemReorderOut(BaseModel):
+    """重排后受影响的两项，按重排后的 sort_order 排列。"""
+
+    items: list[ItemOut]
 
 
 # ---------------------------------------------------------------------------

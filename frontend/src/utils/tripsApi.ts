@@ -44,6 +44,7 @@ export interface Item {
   item_type: ItemType | string
   start_time?: string | null
   end_time?: string | null
+  duration_min?: number | null
   place_name?: string | null
   address?: string | null
   lat?: number | null
@@ -86,6 +87,17 @@ export interface ItemPayload {
 }
 
 export type ItemPatchPayload = Partial<ItemPayload>
+
+export interface ItemReorderPayload {
+  direction: 'up' | 'down'
+  neighbor_item_id: string
+  expected_version: number
+  neighbor_expected_version: number
+}
+
+export interface ItemReorderResult {
+  items: Item[]
+}
 
 export interface Document {
   document_id: string
@@ -206,6 +218,15 @@ export const tripsApi = {
         target_day_id: targetDayId,
         ...(position == null ? {} : { position }),
       }),
+    ),
+  reorderItem: (
+    tripId: string,
+    itemId: string,
+    payload: ItemReorderPayload,
+  ): Promise<ItemReorderResult> =>
+    apiRequest(
+      `${tripPath(tripId)}/items/${encodeURIComponent(itemId)}/reorder`,
+      json('POST', payload),
     ),
   listDocuments: (
     tripId: string,

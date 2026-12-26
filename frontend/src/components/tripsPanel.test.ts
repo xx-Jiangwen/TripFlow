@@ -486,17 +486,26 @@ describe('trips CRUD', () => {
     expect(root.textContent).not.toContain('DAY 3')
   })
 
-  it('reorders items within a day with optimistic versions and shows boundary and conflict states', async () => {
+  it('reorders timed items through the atomic endpoint and keeps each duration', async () => {
     const now = '2026-12-17T08:00:00'
     const trip = {
-      trip_id: 'trip-sort', title: '东京慢游', destinations: ['东京'],
+      trip_id: 'trip-sort', title: '老城慢游', destinations: ['北京'],
       start_date: '2026-12-20', end_date: '2026-12-20', notes: null,
       origin: 'saved', status: 'active', lifecycle_state: 'planning',
       version: 1, created_at: now, updated_at: now,
     }
-    const makeItem = (id: string, title: string, sortOrder: number) => ({
+    const makeItem = (
+      id: string,
+      title: string,
+      sortOrder: number,
+      startTime: string | null,
+      endTime: string | null,
+      durationMin: number | null,
+      itemType = 'poi',
+    ) => ({
       item_id: id, trip_id: 'trip-sort', day_id: 'day-1', title,
-      item_type: 'poi', start_time: null, end_time: null, duration_min: null,
+      item_type: itemType, start_time: startTime, end_time: endTime,
+      duration_min: durationMin,
       place_name: null, address: null, lat: null, lng: null, notes: null,
       sort_order: sortOrder, version: 1, created_at: now, updated_at: now,
     })
@@ -515,12 +524,19 @@ describe('trips CRUD', () => {
         },
       ],
       items: [
-        makeItem('a', '浅草寺', 0),
-        makeItem('b', '上野公园', 1),
-        makeItem('c', '秋叶原', 2),
+        makeItem('a', '地铁', 0, '08:00:00', '08:30:00', 30, 'transport'),
+        makeItem('b', '博物馆', 1, '10:00:00', '11:30:00', 90),
       ],
       document_count: 0,
     }
+    const seconds = (value: string | null) => {
+      if (!value) return null
+      const [hours, minutes] = value.slice(0, 5).split(':').map(Number)
+      return hours * 3600 + minutes * 60
+    }
+    const clock = (value: number) => (
+      `${String(Math.floor(value / 3600)).padStart(2, '0')}:${String(Math.floor((value % 3600) / 60)).padStart(2, '0')}:00`
+    )
     let conflict = false
     let detailReads = 0
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -534,25 +550,49 @@ describe('trips CRUD', () => {
         return reply(detail)
       }
       if (method === 'GET' && path === '/api/trips/trip-sort/documents') return reply([])
-      if (method === 'PATCH' && path.startsWith('/api/trips/trip-sort/items/')) {
+      if (method === 'POST' && /\/items\/[^/]+\/reorder$/.test(path)) {
         if (conflict) {
           return reply({
             error: { code: 'conflict', message: '版本已过期', details: {} },
           }, 409)
         }
-        const item = detail.items.find((entry) => path.endsWith(`/${entry.item_id}`))!
+        const pathParts = path.split('/')
+        const itemId = pathParts[pathParts.length - 2]
+        const item = detail.items.find((entry) => entry.item_id === itemId)!
+        const neighbor = detail.items.find((entry) => entry.item_id === body.neighbor_item_id)!
         expect(body.expected_version).toBe(item.version)
+        expect(body.neighbor_expected_version).toBe(neighbor.version)
         const dayItems = detail.items
           .filter((entry) => entry.day_id === item.day_id)
           .sort((left, right) => left.sort_order - right.sort_order)
-        const target = body.sort_order as number
-        dayItems.splice(dayItems.indexOf(item), 1)
-        dayItems.splice(target, 0, item)
-        dayItems.forEach((entry, index) => { entry.sort_order = index })
+        const currentIndex = dayItems.indexOf(item)
+        const neighborIndex = dayItems.indexOf(neighbor)
+        expect(Math.abs(currentIndex - neighborIndex)).toBe(1)
+        expect(body.direction).toBe(currentIndex > neighborIndex ? 'up' : 'down')
+        const currentStart = seconds(item.start_time)
+        const neighborStart = seconds(neighbor.start_time)
+        let timesChanged = false
+        if (currentStart !== null && neighborStart !== null) {
+          const currentEnd = seconds(item.end_time)
+          const neighborEnd = seconds(neighbor.end_time)
+          const currentDelta = (neighborStart - currentStart + 86400) % 86400
+          const neighborDelta = (currentStart - neighborStart + 86400) % 86400
+          item.start_time = clock(neighborStart)
+          neighbor.start_time = clock(currentStart)
+          if (currentEnd !== null) item.end_time = clock((currentEnd + currentDelta) % 86400)
+          if (neighborEnd !== null) neighbor.end_time = clock((neighborEnd + neighborDelta) % 86400)
+          timesChanged = true
+        }
         item.version += 1
+        if (timesChanged) neighbor.version += 1
+        const targetOrder = item.sort_order
+        item.sort_order = neighbor.sort_order
+        neighbor.sort_order = targetOrder
         // The persisted response order must not be trusted over sort_order.
         detail.items.reverse()
-        return reply(item)
+        return reply({
+          items: [item, neighbor].sort((left, right) => left.sort_order - right.sort_order),
+        })
       }
       throw new Error(`unexpected ${method} ${path}`)
     })
@@ -568,40 +608,131 @@ describe('trips CRUD', () => {
       .find((element) => element.textContent?.includes(title))!
     const titles = () => Array.from(dayOne().querySelectorAll<HTMLElement>('li strong'))
       .map((element) => element.textContent?.trim())
+    const rowTimes = () => Array.from(dayOne().querySelectorAll<HTMLElement>('li time'))
+      .map((element) => element.textContent?.trim())
 
-    expect(titles()).toEqual(['浅草寺', '上野公园', '秋叶原'])
-    expect(row('浅草寺').querySelector<HTMLButtonElement>('[aria-label="上移 浅草寺"]')!.disabled).toBe(true)
-    expect(row('秋叶原').querySelector<HTMLButtonElement>('[aria-label="下移 秋叶原"]')!.disabled).toBe(true)
+    expect(titles()).toEqual(['地铁', '博物馆'])
+    expect(rowTimes()).toEqual(['08:00', '10:00'])
+    expect(row('地铁').querySelector<HTMLButtonElement>('[aria-label="上移 地铁"]')!.disabled).toBe(true)
+    expect(row('博物馆').querySelector<HTMLButtonElement>('[aria-label="下移 博物馆"]')!.disabled).toBe(true)
 
-    row('浅草寺').querySelector<HTMLButtonElement>('[aria-label="下移 浅草寺"]')!.click()
+    row('博物馆').querySelector<HTMLButtonElement>('[aria-label="上移 博物馆"]')!.click()
     await flush()
-    expect(titles()).toEqual(['上野公园', '浅草寺', '秋叶原'])
+    expect(titles()).toEqual(['博物馆', '地铁'])
+    expect(rowTimes()).toEqual(['08:00', '10:00'])
     expect(detailReads).toBeGreaterThanOrEqual(2)
-    let patchCall = fetchMock.mock.calls.find(
-      ([url, init]) => String(url).endsWith('/items/a') && init?.method === 'PATCH',
+    let reorderCall = fetchMock.mock.calls.find(
+      ([url, init]) => String(url).endsWith('/items/b/reorder') && init?.method === 'POST',
     )
-    expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({
-      sort_order: 1,
+    expect(JSON.parse(String(reorderCall?.[1]?.body))).toEqual({
+      direction: 'up',
+      neighbor_item_id: 'a',
       expected_version: 1,
+      neighbor_expected_version: 1,
+    })
+    expect(detail.items.find((entry) => entry.item_id === 'b')).toMatchObject({
+      start_time: '08:00:00', end_time: '09:30:00', duration_min: 90, version: 2,
+    })
+    expect(detail.items.find((entry) => entry.item_id === 'a')).toMatchObject({
+      start_time: '10:00:00', end_time: '10:30:00', duration_min: 30, version: 2,
     })
 
-    row('上野公园').querySelector<HTMLButtonElement>('[aria-label="下移 上野公园"]')!.click()
+    row('博物馆').querySelector<HTMLButtonElement>('[aria-label="下移 博物馆"]')!.click()
     await flush()
-    expect(titles()).toEqual(['浅草寺', '上野公园', '秋叶原'])
-    patchCall = fetchMock.mock.calls.find(
-      ([url, init]) => String(url).endsWith('/items/b') && init?.method === 'PATCH',
+    expect(titles()).toEqual(['地铁', '博物馆'])
+    expect(rowTimes()).toEqual(['08:00', '10:00'])
+    const downCalls = fetchMock.mock.calls.filter(
+      ([url, init]) => String(url).endsWith('/items/b/reorder') && init?.method === 'POST',
     )
-    expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({
-      sort_order: 1,
-      expected_version: 1,
+    expect(JSON.parse(String(downCalls[downCalls.length - 1]?.[1]?.body))).toEqual({
+      direction: 'down',
+      neighbor_item_id: 'a',
+      expected_version: 2,
+      neighbor_expected_version: 2,
     })
+    expect(detail.items.find((entry) => entry.item_id === 'b')?.duration_min).toBe(90)
+    expect(detail.items.find((entry) => entry.item_id === 'a')?.duration_min).toBe(30)
 
     conflict = true
     const readsBeforeConflict = detailReads
-    row('浅草寺').querySelector<HTMLButtonElement>('[aria-label="下移 浅草寺"]')!.click()
+    row('地铁').querySelector<HTMLButtonElement>('[aria-label="下移 地铁"]')!.click()
     await flush()
     expect(root.textContent).toContain('数据已被更新（版本冲突），请刷新后重试')
-    expect(titles()).toEqual(['浅草寺', '上野公园', '秋叶原'])
+    expect(titles()).toEqual(['地铁', '博物馆'])
     expect(detailReads).toBe(readsBeforeConflict)
+    expect(fetchMock.mock.calls.some(
+      ([url, init]) => String(url).includes('/items/') && init?.method === 'PATCH',
+    )).toBe(false)
+  })
+
+  it('reorders an untimed item without inventing or clearing times', async () => {
+    const now = '2026-12-17T08:00:00'
+    const trip = {
+      trip_id: 'trip-untimed', title: '灵活安排', destinations: ['北京'],
+      start_date: '2026-12-20', end_date: '2026-12-20', notes: null,
+      origin: 'saved', status: 'active', lifecycle_state: 'planning',
+      version: 1, created_at: now, updated_at: now,
+    }
+    const makeItem = (id: string, title: string, sortOrder: number, startTime: string | null) => ({
+      item_id: id, trip_id: 'trip-untimed', day_id: 'day-1', title,
+      item_type: 'poi', start_time: startTime, end_time: null, duration_min: null,
+      place_name: null, address: null, lat: null, lng: null, notes: null,
+      sort_order: sortOrder, version: 1, created_at: now, updated_at: now,
+    })
+    const detail = {
+      ...trip,
+      days: [{
+        day_id: 'day-1', trip_id: 'trip-untimed', day_index: 1,
+        day_date: '2026-12-20', notes: null, version: 1,
+        created_at: now, updated_at: now,
+      }],
+      items: [
+        makeItem('free', '灵活安排', 0, null),
+        makeItem('timed', '定时项目', 1, '10:00:00'),
+      ],
+      document_count: 0,
+    }
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://test')
+      const method = (init?.method || 'GET').toUpperCase()
+      const path = url.pathname
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      if (method === 'GET' && path === '/api/trips') return reply([trip])
+      if (method === 'GET' && path === '/api/trips/trip-untimed') return reply(detail)
+      if (method === 'GET' && path === '/api/trips/trip-untimed/documents') return reply([])
+      if (method === 'POST' && path === '/api/trips/trip-untimed/items/timed/reorder') {
+        const timed = detail.items.find((entry) => entry.item_id === 'timed')!
+        const free = detail.items.find((entry) => entry.item_id === 'free')!
+        expect(body).toEqual({
+          direction: 'up',
+          neighbor_item_id: 'free',
+          expected_version: 1,
+          neighbor_expected_version: 1,
+        })
+        timed.sort_order = 0
+        free.sort_order = 1
+        timed.version += 1
+        detail.items.reverse()
+        return reply({ items: [timed, free] })
+      }
+      throw new Error(`unexpected ${method} ${path}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const root = mount(TripsPanel, {})
+    await flush()
+    root.querySelector<HTMLButtonElement>('.trip-card')!.click()
+    await flush()
+    const rows = () => Array.from(root.querySelectorAll<HTMLElement>('.day-card li'))
+    expect(rows().map((entry) => entry.querySelector('strong')?.textContent?.trim()))
+      .toEqual(['灵活安排', '定时项目'])
+    button(rows()[1], '上移')!.click()
+    await flush()
+    expect(rows().map((entry) => entry.querySelector('strong')?.textContent?.trim()))
+      .toEqual(['定时项目', '灵活安排'])
+    expect(rows().map((entry) => entry.querySelector('time')?.textContent?.trim()))
+      .toEqual(['10:00', '—'])
+    expect(detail.items.find((entry) => entry.item_id === 'free')?.start_time).toBeNull()
+    expect(detail.items.find((entry) => entry.item_id === 'timed')?.start_time).toBe('10:00:00')
   })
 })

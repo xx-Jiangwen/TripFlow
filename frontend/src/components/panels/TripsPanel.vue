@@ -27,7 +27,6 @@ import {
   tripsApi,
   type Day,
   type Item,
-  type ItemPatchPayload,
   type ItemPayload,
   type ItemType,
   type Trip,
@@ -458,10 +457,15 @@ async function reorderItem(item: Item, targetIndex: number) {
     || targetIndex >= items.length
     || targetIndex === currentIndex
   ) return
+  const neighbor = items[targetIndex]
   const tripId = selected.value.trip_id
   await runAction('调整项目顺序失败', async () => {
-    const payload: ItemPatchPayload = { sort_order: targetIndex }
-    await tripsApi.updateItem(tripId, item.item_id, payload, item.version)
+    await tripsApi.reorderItem(tripId, item.item_id, {
+      direction: targetIndex < currentIndex ? 'up' : 'down',
+      neighbor_item_id: neighbor.item_id,
+      expected_version: item.version,
+      neighbor_expected_version: neighbor.version,
+    })
     await refreshSelected(tripId)
     selectedMapStop.value = null
   })

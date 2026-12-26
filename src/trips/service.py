@@ -275,6 +275,25 @@ class TripService:
                                     "target_day_id": payload.target_day_id})
         return row
 
+    async def reorder_item(self, trip_id: str, user_id: str, item_id: str,
+                           payload: schemas.ItemReorder) -> dict:
+        """同日相邻重排；归属校验后由 Store 在单事务里交换顺序与时间锚点。"""
+        await self.get_trip(trip_id, user_id)
+        rows = await self.store.reorder_adjacent(
+            item_id=item_id,
+            trip_id=trip_id,
+            direction=payload.direction,
+            neighbor_item_id=payload.neighbor_item_id,
+            expected_version=payload.expected_version,
+            neighbor_expected_version=payload.neighbor_expected_version,
+        )
+        if rows is None:
+            raise NotFound(
+                "项目不存在或已移动到其他日期",
+                details={"item_id": item_id},
+            )
+        return {"items": rows}
+
     # ------------------------------------------------------------------
     # TravelDocument
     # ------------------------------------------------------------------

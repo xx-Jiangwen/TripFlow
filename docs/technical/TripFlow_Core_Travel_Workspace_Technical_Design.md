@@ -142,7 +142,7 @@ Trip 1 ───── N ItineraryDay 1 ───── N ItineraryItem
 | `created_at` / `updated_at` | `DATETIME(3)` | 创建/更新时间 |
 | `version` | `INT` | 乐观并发版本 |
 
-约束：`day_id` 指向的日期必须属于同一 `trip_id`；同一天的 `sort_order` 唯一。移动日期时在事务中重排来源日和目标日。
+约束：`day_id` 指向的日期必须属于同一 `trip_id`；同一天的 `sort_order` 唯一。移动日期时在事务中重排来源日和目标日。`start_time`、`end_time`、`duration_min` 与 `sort_order` 是独立列；只有显式的“相邻重排”动作才会交换时间锚点（见 §5.2），通用 PATCH 排序不会隐式修改时间。
 
 ### 4.5 travel_documents
 
@@ -219,6 +219,7 @@ API 使用 JSON，统一资源根路径 `/api/trips`。所有列表和详情响�
 - `PATCH /api/trips/{trip_id}/items/{item_id}`：更新字段或排序。
 - `DELETE /api/trips/{trip_id}/items/{item_id}`：删除项目。
 - `POST /api/trips/{trip_id}/items/{item_id}/move`：将项目移动到目标日期/位置。
+- `POST /api/trips/{trip_id}/items/{item_id}/reorder`：只与当前日相邻项目交换位置，请求为 `{"direction":"up|down","neighbor_item_id":"...","expected_version":N,"neighbor_expected_version":M}`。两项都有有效 `start_time` 时交换开始时间；各项目保留自己的 `duration_min`，已有 `end_time` 按其开始时间的同一位移作当日 24 小时取模平移。任一项没有有效开始时间时只交换顺序。边界、非相邻、跨日项目被拒绝，任一版本过期返回 409，时间与顺序在同一事务中更新或一起回滚；响应 `{"items":[Item, Item]}` 按新的 `sort_order` 排列。该动作不拒绝与第三项重叠或非升序。`move` 与通用 PATCH 保持原语义：换日/位置或显式排序本身不改时间。
 
 移动操作使用单一事务：验证归属、调整来源和目标 `sort_order`、更新 `day_id`/`trip_id`，提交后返回最新版本。
 

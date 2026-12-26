@@ -910,6 +910,94 @@ def test_trip_times_round_trip_through_api(db_client):
     assert detail.json()["items"][0]["end_time"] == "10:45:30"
 
 
+def test_trip_item_reorder_endpoint_swaps_time_anchors_atomically(db_client):
+    """相邻重排走显式 POST；通用 PATCH 的排序语义不受影响。"""
+    headers = {**HEADERS, "X-User-Id": "trip-reorder-owner"}
+    trip = db_client.post("/api/trips", json={"title": "时间槽"}, headers=headers)
+    assert trip.status_code == 201, trip.text
+    trip_id = trip.json()["trip_id"]
+    day = db_client.post(f"/api/trips/{trip_id}/days", json={}, headers=headers)
+    assert day.status_code == 201, day.text
+    day_id = day.json()["day_id"]
+
+    def add_item(body):
+        response = db_client.post(
+            f"/api/trips/{trip_id}/days/{day_id}/items",
+            json=body, headers=headers,
+        )
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    early = add_item({
+        "title": "地铁", "item_type": "transport",
+        "start_time": "08:00", "end_time": "08:30", "duration_min": 30,
+    })
+    late = add_item({
+        "title": "博物馆", "item_type": "poi",
+        "start_time": "10:00", "end_time": "11:30", "duration_min": 90,
+    })
+    payload = {
+        "direction": "up",
+        "neighbor_item_id": early["item_id"],
+        "expected_version": late["version"],
+        "neighbor_expected_version": early["version"],
+    }
+    response = db_client.post(
+        f"/api/trips/{trip_id}/items/{late['item_id']}/reorder",
+        json=payload, headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    rows = response.json()["items"]
+    assert [(row["title"], row["sort_order"]) for row in rows] \
+        == [("博物馆", 0), ("地铁", 1)]
+    by_title = {row["title"]: row for row in rows}
+    assert (
+        by_title["博物馆"]["start_time"],
+        by_title["博物馆"]["end_time"],
+        by_title["博物馆"]["duration_min"],
+        by_title["博物馆"]["version"],
+    ) == ("08:00", "09:30", 90, 2)
+    assert (
+        by_title["地铁"]["start_time"],
+        by_title["地铁"]["end_time"],
+        by_title["地铁"]["duration_min"],
+        by_title["地铁"]["version"],
+    ) == ("10:00", "10:30", 30, 2)
+
+    # 邻居版本过期时整次动作 409，GET 仍返回上一次的 canonical 数据。
+    stale = db_client.post(
+        f"/api/trips/{trip_id}/items/{by_title['地铁']['item_id']}/reorder",
+        json={
+            "direction": "up",
+            "neighbor_item_id": by_title["博物馆"]["item_id"],
+            "expected_version": by_title["地铁"]["version"],
+            "neighbor_expected_version": 1,
+        },
+        headers=headers,
+    )
+    assert stale.status_code == 409, stale.text
+    detail = db_client.get(f"/api/trips/{trip_id}", headers=headers)
+    assert detail.status_code == 200, detail.text
+    assert [(row["title"], row["start_time"], row["version"])
+            for row in detail.json()["items"]] == [
+        ("博物馆", "08:00", 2),
+        ("地铁", "10:00", 2),
+    ]
+
+    boundary = db_client.post(
+        f"/api/trips/{trip_id}/items/{by_title['博物馆']['item_id']}/reorder",
+        json={
+            "direction": "up",
+            "neighbor_item_id": by_title["地铁"]["item_id"],
+            "expected_version": 2,
+            "neighbor_expected_version": 2,
+        },
+        headers=headers,
+    )
+    assert boundary.status_code == 400, boundary.text
+    assert boundary.json()["error"]["code"] == "validation_failed"
+
+
 @pytest.mark.asyncio
 async def test_delegate_child_step_without_artifact_survives_reload(db_client):
     registry = await PluginRegistry().load()
