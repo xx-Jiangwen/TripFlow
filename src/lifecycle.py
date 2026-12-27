@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal, Mapping
+from zoneinfo import ZoneInfo
 
 TripState = Literal["planning", "ongoing", "ended"]
+_PRODUCT_TIMEZONE = ZoneInfo("Asia/Shanghai")
 
 
 @dataclass(frozen=True)
@@ -16,10 +18,17 @@ class TripLifecycle:
     reason: str
 
 
-def _as_date(value: Any) -> date | None:
+def _as_date(value: Any, *, database_timestamp: bool = False) -> date | None:
     if value is None:
         return None
     if isinstance(value, datetime):
+        if database_timestamp and value.tzinfo is None:
+            # MySQL DATETIME values are stored in UTC by this deployment.  A
+            # user-facing lifecycle date must still be the calendar date in the
+            # product timezone, including around the local midnight boundary.
+            value = value.replace(tzinfo=timezone.utc).astimezone(
+                _PRODUCT_TIMEZONE,
+            )
         return value.date()
     if isinstance(value, date):
         return value
@@ -41,11 +50,11 @@ def trip_lifecycle(trip: Mapping[str, Any], today: date, *,
     Rule order matches the plan: archived, explicitly ended, passed end date,
     passed start-date window, inactive for 180 days, then ongoing/planning.
     """
-    archived_at = _as_date(trip.get("archived_at"))
+    archived_at = _as_date(trip.get("archived_at"), database_timestamp=True)
     if archived_at is not None:
         return TripLifecycle("ended", archived_at, "trip_deleted")
 
-    updated_at = _as_date(trip.get("updated_at"))
+    updated_at = _as_date(trip.get("updated_at"), database_timestamp=True)
     if str(trip.get("status") or "").strip().lower() == "ended":
         return TripLifecycle("ended", updated_at or today, "user_marked")
 

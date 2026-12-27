@@ -300,7 +300,9 @@ async def test_read_path_excludes_expired_active_and_proposed_without_writing(
         "expiry-reader", category="home", value={"description": "上海"},
         source="user_explicit", status="active",
     )).expires_at is None
-    past = utcnow() - timedelta(seconds=5)
+    # Do not couple a past-value fixture to a five-second clock skew between
+    # the application host and MySQL's UTC clock.
+    past = datetime(2000, 1, 1)
     await _sql(
         trip_pool, "UPDATE memory_items SET expires_at=%s WHERE id IN (%s,%s)",
         (past, active.id, proposed.id),

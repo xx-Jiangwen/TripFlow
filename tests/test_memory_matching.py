@@ -36,6 +36,53 @@ from tests.agent_fakes import ScriptedLLM, parse_sse
 HEADERS = {"X-Requested-With": "XMLHttpRequest"}
 
 
+def _candidate(
+    category: str,
+    value: Any,
+    quote: str,
+    *,
+    explicit: bool = True,
+    confidence: float = 0.95,
+    correction: bool = False,
+) -> dict[str, Any]:
+    return {
+        "category": category,
+        "value": value,
+        "evidence": {"quote": quote, "source": "user"},
+        "explicit": explicit,
+        "confidence": confidence,
+        "correction": correction,
+    }
+
+
+async def _write_candidate(
+    store: MemoryStore,
+    user: str,
+    text: str,
+    category: str,
+    value: Any,
+    *,
+    quote: str | None = None,
+    trip_id: str | None = None,
+    conversation_id: str | None = None,
+    turn_index: int | None = None,
+    explicit: bool = True,
+    confidence: float = 0.95,
+    correction: bool = False,
+):
+    return await store.apply_semantic_preferences(
+        user,
+        [_candidate(
+            category, value, quote or text, explicit=explicit,
+            confidence=confidence, correction=correction,
+        )],
+        user_text=text,
+        conversation_id=conversation_id,
+        turn_index=turn_index,
+        trip_id=trip_id,
+    )
+
+
 class FakeSimilaritySearch:
     """Injects write-time similarities without any embedding call or ES."""
 
@@ -639,9 +686,15 @@ def test_decision_table_row8_unknown_old_key_is_different_never_silently_merged(
 @pytest.mark.asyncio
 async def test_store_row2_appends_quote_and_keeps_at_most_five(trip_pool):
     store = MemoryStore(trip_pool)
-    first = (await store.apply_explicit_detailed("evidence-owner", "我不吃海鲜")).applied[0]
+    first = (await _write_candidate(
+        store, "evidence-owner", "我不吃海鲜", "diet",
+        {"restriction": "海鲜"},
+    )).applied[0]
     for _ in range(6):
-        outcome = await store.apply_explicit_detailed("evidence-owner", "我不吃海鲜")
+        outcome = await _write_candidate(
+            store, "evidence-owner", "我不吃海鲜", "diet",
+            {"restriction": "海鲜"},
+        )
         assert outcome.applied[0].id == first.id
         assert outcome.questions == []
     active = await store.list_items("evidence-owner", status="active")
@@ -655,31 +708,39 @@ async def test_trip_scoped_write_without_trip_id_does_not_compare_with_other_tri
     trip_pool,
 ):
     store = MemoryStore(trip_pool)
-    trip_a_child = (await store.apply_explicit_detailed(
-        "cross-trip-owner", "这次带孩子",
+    trip_a_pace = (await _write_candidate(
+        store, "cross-trip-owner", "这次不想太累", "pace",
+        {"preference": "慢"}, quote="不想太累",
         conversation_id="c1", turn_index=1, trip_id="trip-A",
     )).applied[0]
-    assert trip_a_child.trip_id == "trip-A"
+    assert trip_a_pace.trip_id == "trip-A"
 
-    outcome = await store.apply_explicit_detailed(
-        "cross-trip-owner", "这次带孩子",
+    outcome = await _write_candidate(
+        store, "cross-trip-owner", "这次不想太累", "pace",
+        {"preference": "慢"}, quote="不想太累",
         conversation_id="c2", turn_index=2, trip_id=None,
     )
     assert outcome.questions == []
     assert len(outcome.applied) == 1
     created = outcome.applied[0]
-    assert created.id != trip_a_child.id
+    assert created.id != trip_a_pace.id
     assert created.trip_id is None
-    assert created.category == "companion"
+    assert created.category == "pace"
     active = await store.list_items("cross-trip-owner", status="active")
-    assert {item.id for item in active} == {trip_a_child.id, created.id}
+    assert {item.id for item in active} == {trip_a_pace.id, created.id}
 
 
 @pytest.mark.asyncio
 async def test_negated_or_qualified_answer_does_not_resolve_memory_choice(trip_pool):
     store = MemoryStore(trip_pool)
-    old = (await store.apply_explicit("answer-safety-owner", "我住在上海"))[0]
-    outcome = await store.apply_explicit_detailed("answer-safety-owner", "我住在杭州")
+    old = (await _write_candidate(
+        store, "answer-safety-owner", "我住在上海", "home",
+        {"description": "上海"},
+    )).applied[0]
+    outcome = await _write_candidate(
+        store, "answer-safety-owner", "我住在杭州", "home",
+        {"description": "杭州"},
+    )
     question = outcome.questions[0].pending_payload()
     for message in ("不要改成新的", "把酒店改成新的", "先别改成新的，两条都留"):
         result = await store.resolve_memory_choice(
@@ -694,8 +755,14 @@ async def test_negated_or_qualified_answer_does_not_resolve_memory_choice(trip_p
 @pytest.mark.asyncio
 async def test_store_creates_new_item_before_asking_conflict(trip_pool):
     store = MemoryStore(trip_pool)
-    old = (await store.apply_explicit("conflict-owner", "我住在上海"))[0]
-    outcome = await store.apply_explicit_detailed("conflict-owner", "我住在杭州")
+    old = (await _write_candidate(
+        store, "conflict-owner", "我住在上海", "home",
+        {"description": "上海"},
+    )).applied[0]
+    outcome = await _write_candidate(
+        store, "conflict-owner", "我住在杭州", "home",
+        {"description": "杭州"},
+    )
     assert len(outcome.questions) == 1
     question = outcome.questions[0]
     assert question.kind == "conflict"
@@ -712,26 +779,33 @@ async def test_store_creates_new_item_before_asking_conflict(trip_pool):
 @pytest.mark.asyncio
 async def test_store_row6_uses_injected_similarity_and_threshold(trip_pool):
     base = MemoryStore(trip_pool)
-    old = (await base.apply_explicit("similar-owner", "我喜欢参观博物馆"))[0]
+    old = (await _write_candidate(
+        base, "similar-owner", "我喜欢参观博物馆", "interest",
+        {"description": "参观博物馆"},
+    )).applied[0]
     fake = FakeSimilaritySearch({"interest": [(old.id, 0.95)]})
     store = MemoryStore(trip_pool, search=fake)
-    outcome = await store.apply_explicit_detailed(
-        "similar-owner", "我喜欢逛博物馆",
+    outcome = await _write_candidate(
+        store, "similar-owner", "我喜欢逛博物馆", "interest",
+        {"description": "逛博物馆"},
     )
     assert fake.calls and fake.calls[0]["text"] == "兴趣 喜欢 逛博物馆"
     assert outcome.questions and outcome.questions[0].kind == "same"
     assert outcome.questions[0].question == (
-        "你之前记的是『参观博物馆』，这次说的是『逛博物馆』。是同一个意思吗？"
+        "你之前记的是『喜欢 参观博物馆』，这次说的是『喜欢 逛博物馆』。"
+        "是同一个意思吗？"
     )
     assert outcome.questions[0].options == ("同一个意思", "两条都留")
     # Below the configured 0.90 threshold the same pair is compatible instead.
-    low_old = (await base.apply_explicit(
-        "similar-owner-low", "我喜欢参观博物馆",
-    ))[0]
+    low_old = (await _write_candidate(
+        base, "similar-owner-low", "我喜欢参观博物馆", "interest",
+        {"description": "参观博物馆"},
+    )).applied[0]
     low_fake = FakeSimilaritySearch({"interest": [(low_old.id, 0.70)]})
     low_store = MemoryStore(trip_pool, search=low_fake)
-    low_outcome = await low_store.apply_explicit_detailed(
-        "similar-owner-low", "我喜欢逛博物馆",
+    low_outcome = await _write_candidate(
+        low_store, "similar-owner-low", "我喜欢逛博物馆", "interest",
+        {"description": "逛博物馆"},
     )
     assert low_outcome.questions == []
     assert low_outcome.trace[0]["relation"] == "compatible"
@@ -740,10 +814,17 @@ async def test_store_row6_uses_injected_similarity_and_threshold(trip_pool):
 @pytest.mark.asyncio
 async def test_correction_archives_only_matching_opposite_polarity_item(trip_pool):
     store = MemoryStore(trip_pool)
-    seafood = (await store.apply_explicit("correction-owner", "我不吃海鲜"))[0]
-    beef = (await store.apply_explicit("correction-owner", "我不吃牛肉"))[0]
-    outcome = await store.apply_explicit_detailed(
-        "correction-owner", "我其实能吃牛肉了",
+    seafood = (await _write_candidate(
+        store, "correction-owner", "我不吃海鲜", "diet",
+        {"restriction": "海鲜"},
+    )).applied[0]
+    beef = (await _write_candidate(
+        store, "correction-owner", "我不吃牛肉", "diet",
+        {"restriction": "牛肉"},
+    )).applied[0]
+    outcome = await _write_candidate(
+        store, "correction-owner", "我其实能吃牛肉了", "diet",
+        {"accepts": "牛肉"}, correction=True,
     )
     assert outcome.archived == [beef.id]
     assert outcome.questions == []
@@ -757,8 +838,14 @@ async def test_correction_archives_only_matching_opposite_polarity_item(trip_poo
 @pytest.mark.asyncio
 async def test_without_cue_archives_nothing_and_asks_conflict(trip_pool):
     store = MemoryStore(trip_pool)
-    beef = (await store.apply_explicit("no-cue-owner", "我不吃牛肉"))[0]
-    outcome = await store.apply_explicit_detailed("no-cue-owner", "我能吃牛肉")
+    beef = (await _write_candidate(
+        store, "no-cue-owner", "我不吃牛肉", "diet",
+        {"restriction": "牛肉"},
+    )).applied[0]
+    outcome = await _write_candidate(
+        store, "no-cue-owner", "我能吃牛肉", "diet",
+        {"accepts": "牛肉"},
+    )
     assert outcome.archived == []
     assert (await store.get("no-cue-owner", beef.id)).status == "active"
     assert outcome.questions and outcome.questions[0].kind == "conflict"
@@ -767,9 +854,13 @@ async def test_without_cue_archives_nothing_and_asks_conflict(trip_pool):
 @pytest.mark.asyncio
 async def test_correction_without_matching_target_creates_and_archives_nothing(trip_pool):
     store = MemoryStore(trip_pool)
-    seafood = (await store.apply_explicit("no-target-owner", "我不吃海鲜"))[0]
-    outcome = await store.apply_explicit_detailed(
-        "no-target-owner", "我其实能吃牛肉了",
+    seafood = (await _write_candidate(
+        store, "no-target-owner", "我不吃海鲜", "diet",
+        {"restriction": "海鲜"},
+    )).applied[0]
+    outcome = await _write_candidate(
+        store, "no-target-owner", "我其实能吃牛肉了", "diet",
+        {"accepts": "牛肉"}, correction=True,
     )
     assert outcome.archived == []
     assert outcome.questions == []
@@ -778,17 +869,19 @@ async def test_correction_without_matching_target_creates_and_archives_nothing(t
 
 
 @pytest.mark.asyncio
-async def test_correction_cue_without_derived_target_archives_nothing(trip_pool):
+async def test_empty_semantic_plan_never_revives_regex_or_fuzzy_writing(trip_pool):
     store = MemoryStore(trip_pool)
-    seafood = (await store.apply_explicit("unresolved-owner", "我不吃海鲜"))[0]
-    outcome = await store.apply_explicit_detailed(
-        "unresolved-owner", "我其实想换个方式了",
+    seafood = (await _write_candidate(
+        store, "no-candidate-owner", "我不吃海鲜", "diet",
+        {"restriction": "海鲜"},
+    )).applied[0]
+    outcome = await store.apply_semantic_preferences(
+        "no-candidate-owner", [],
+        user_text="我其实想换个方式了，我喜欢博物馆",
     )
-    assert outcome.unresolved_correction is True
     assert outcome.archived == [] and outcome.applied == []
-    assert outcome.trace[0]["relation"] == "conflict"
-    assert outcome.trace[0]["action"] == "no_archive"
-    assert (await store.get("unresolved-owner", seafood.id)).status == "active"
+    assert outcome.trace == []
+    assert (await store.get("no-candidate-owner", seafood.id)).status == "active"
 
 
 @pytest.mark.asyncio
@@ -846,12 +939,15 @@ async def _install_runner(main_script: list[Any], resolver_script: list[Any]):
     return runner, resolver, main, extractor
 
 
-def _intent(message: str) -> str:
+def _intent(
+    message: str, candidates: list[dict[str, Any]] | None = None,
+) -> str:
     return json.dumps({
         "intent": "continue", "topic_target": "current", "topic_id": None,
         "rewritten": message, "patches": [], "clarification": None,
         "confidence": 0.95, "evidence": [], "guide_queries": [], "related": [],
         "needs_history": False,
+        "preference_candidates": candidates or [],
     }, ensure_ascii=False)
 
 
@@ -880,7 +976,14 @@ async def test_ask_conflict_question_does_not_pause_and_replace_answer_uses_no_m
 ):
     runner, resolver, main, _ = await _install_runner(
         ["好的，记下了。", "好的，收到你的新说法。"],
-        [_intent("我住在上海"), _intent("我住在杭州")],
+        [
+            _intent("我住在上海", [
+                _candidate("home", {"description": "上海"}, "我住在上海"),
+            ]),
+            _intent("我住在杭州", [
+                _candidate("home", {"description": "杭州"}, "我住在杭州"),
+            ]),
+        ],
     )
     first = await _post("我住在上海", "ask-replace-owner")
     cid = _event(first, "session")[0]["session_id"]
@@ -927,17 +1030,28 @@ async def test_ask_same_question_merge_archives_new_and_appends_quote_without_mo
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_PARSE", "false")
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_RELATION", "false")
     base = MemoryStore(api_pool)
-    old = (await base.apply_explicit("ask-merge-owner", "我喜欢参观博物馆"))[0]
+    old = (await _write_candidate(
+        base, "ask-merge-owner", "我喜欢参观博物馆", "interest",
+        {"description": "参观博物馆"},
+    )).applied[0]
     fake = FakeSimilaritySearch({"interest": [(old.id, 0.95)]})
     app.state.search_index = fake
     runner, resolver, main, _ = await _install_runner(
         ["好的，这个兴趣记下了。"],
-        [_intent("我喜欢逛博物馆")],
+        [_intent("我喜欢逛博物馆", [
+            _candidate(
+                "interest", {"description": "逛博物馆"}, "我喜欢逛博物馆",
+                confidence=0.95,
+            ),
+        ])],
     )
     first = await _post("我喜欢逛博物馆", "ask-merge-owner")
     cid = _event(first, "session")[0]["session_id"]
     assert _event(first, "need_input") == [{
-        "question": "你之前记的是『参观博物馆』，这次说的是『逛博物馆』。是同一个意思吗？",
+        "question": (
+            "你之前记的是『喜欢 参观博物馆』，这次说的是『喜欢 逛博物馆』。"
+            "是同一个意思吗？"
+        ),
         "options": ["同一个意思", "两条都留"],
         "field": "memory",
         "input_type": "text",
@@ -961,12 +1075,22 @@ async def test_ask_same_question_merge_archives_new_and_appends_quote_without_mo
 async def test_ask_keep_both_answer_and_unrelated_reply_and_no_reply(api_pool):
     # 两条都留 keeps both, no model call.
     base = MemoryStore(api_pool)
-    shanghai = (await base.apply_explicit("keep-owner", "我住在上海"))[0]
+    shanghai = (await _write_candidate(
+        base, "keep-owner", "我住在上海", "home", {"description": "上海"},
+    )).applied[0]
     runner, resolver, main, _ = await _install_runner(
         ["好的。", "随便聊聊也可以。", "好的，记下了。", "好的，记下了。"],
         [
-            _intent("我住在杭州"), _intent("随便聊聊"),
-            _intent("我住在成都"), _intent("我住在杭州"),
+            _intent("我住在杭州", [
+                _candidate("home", {"description": "杭州"}, "我住在杭州"),
+            ]),
+            _intent("我住在成都", [
+                _candidate("home", {"description": "成都"}, "我住在成都"),
+            ]),
+            _intent("随便聊聊"),
+            _intent("我住在杭州", [
+                _candidate("home", {"description": "杭州"}, "我住在杭州"),
+            ]),
         ],
     )
     first = await _post("我住在杭州", "keep-owner")
@@ -999,7 +1123,10 @@ async def test_ask_keep_both_answer_and_unrelated_reply_and_no_reply(api_pool):
     assert {item.value["description"] for item in active} == {"上海", "杭州", "成都"}
     conversation = MySQLConversationStore(api_pool)
     # No reply: the most recent memory question stays pending and both rows stay.
-    await store.apply_explicit("no-reply-owner-2", "我住在上海")
+    await _write_candidate(
+        store, "no-reply-owner-2", "我住在上海", "home",
+        {"description": "上海"},
+    )
     no_reply = await _post("我住在杭州", "no-reply-owner-2")
     assert len(_event(no_reply, "need_input")) == 1
     active = await store.list_items("no-reply-owner-2", status="active")
@@ -1066,7 +1193,14 @@ async def test_memory_question_is_not_emitted_when_resolver_need_input_is_pendin
     api_pool,
 ):
     runner, resolver, main, _ = await _install_runner(
-        ["好的。"], [_intent("我住在上海"), _intent("我住在杭州")],
+        ["好的。"], [
+            _intent("我住在上海", [
+                _candidate("home", {"description": "上海"}, "我住在上海"),
+            ]),
+            _intent("我住在杭州", [
+                _candidate("home", {"description": "杭州"}, "我住在杭州"),
+            ]),
+        ],
     )
 
     async def run_with_need_input(messages, recorder, context=None, **kwargs):
@@ -1157,7 +1291,13 @@ async def test_pending_slots_do_not_clobber_each_other(trip_pool):
 async def test_undo_event_carries_one_id_per_applied_memory(api_pool):
     runner, resolver, main, _ = await _install_runner(
         ["好的，两个偏好都记下了。"],
-        [_intent("我不吃海鲜，这次不想太累")],
+        [_intent("我不吃海鲜，这次不想太累", [
+            _candidate("diet", {"restriction": "海鲜"}, "我不吃海鲜"),
+            _candidate(
+                "pace", {"preference": "慢"}, "这次不想太累",
+                confidence=0.95,
+            ),
+        ])],
     )
     events = await _post("我不吃海鲜，这次不想太累", "undo-owner")
     applied = _event(events, "memory_applied")
@@ -1167,7 +1307,7 @@ async def test_undo_event_carries_one_id_per_applied_memory(api_pool):
     assert {entry["category"] for entry in payload} == {"diet", "pace"}
     assert all(entry["id"] and "value" in entry for entry in payload)
     texts = {entry["category"]: entry["text"] for entry in payload}
-    assert texts == {"diet": "不吃海鲜", "pace": "慢"}
+    assert texts == {"diet": "不吃海鲜", "pace": "慢节奏"}
     for entry in payload:
         assert entry["text"] == human_value(entry["category"], entry["value"])
         assert human_value(entry["category"], entry["value"])
@@ -1196,7 +1336,9 @@ async def test_memory_applied_is_emitted_even_when_ack_note_was_not_appended(
 ):
     ack = "已记住：不吃海鲜。你可以在“我的偏好”中修改或删除。"
     runner, resolver, main, _ = await _install_runner(
-        [ack], [_intent("我不吃海鲜")],
+        [ack], [_intent("我不吃海鲜", [
+            _candidate("diet", {"restriction": "海鲜"}, "我不吃海鲜"),
+        ])],
     )
     events = await _post("我不吃海鲜", "ack-owner")
     applied = _event(events, "memory_applied")

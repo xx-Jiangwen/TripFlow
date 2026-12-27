@@ -56,7 +56,13 @@
 
 ## 记忆
 
-长期记忆由宿主代码写入：只有规则识别出的用户明确陈述能成为 `active`，模型只能提出 `proposed`，不会自动生效。`memory_items` 分全局（饮食、行动能力、常住地）和行程（同行、节奏、兴趣等）两种作用域。
+长期偏好由语义模型提出、宿主校验并写入。`SemanticTurnPlan.preference_candidates`
+是唯一对话入口：只允许饮食、行动能力、节奏、兴趣、常住地、备注六类；同行人数、
+成员、房间/房型、日期、预算等本次行程参数只进入 `TravelState`/`RouteDraft`。
+候选必须使用宿主定义的封闭结构并附本轮用户原话；用户明确且高置信的陈述可立即
+成为 `active`，模型推断或较低置信只进 `proposed`，确认前不作为硬约束。旧的规则
+偏好识别、每轮后台二次抽取和主 Agent `memory_propose` 工具均已退出写链。
+`memory_items` 中全局类别为饮食、行动能力、常住地，节奏、兴趣和备注可按行程作用域保存。
 
 写入时按规范值（canonical key）比较，不比较原句。同一件事分四类处理：
 
@@ -64,10 +70,12 @@
 |---|---|---|
 | `same` | 同一个事实的不同说法（规范值相同） | 不新建，把新原话追加到原记忆的证据（最多 5 条） |
 | `compatible` | 同一主题但可以同时成立（如不吃海鲜与不吃牛肉） | 直接新建，不追问 |
-| `conflict` | 同一规范值但正反相反，或常住地/同行/节奏等单值属性出现不同值 | 先新建（默认两条都留），再用卡片问「改成新的 / 两条都留」 |
+| `conflict` | 同一规范值但正反相反，或常住地/节奏等单值属性出现不同值 | 先新建（默认两条都留），再用卡片问「改成新的 / 两条都留」 |
 | `unrelated` | 不同主题 | 新建 |
 
-用户明确纠错（「其实…了」「不再…了」「记错了」「纠正一下」「改成/改为」）时，宿主只归档同类别、同规范值且极性相反的那条旧记忆，再新建；没有匹配目标时不会误删。多值类别（饮食、行动能力、兴趣）中，规范值不同但极性相同且向量相似度达到 `same` 阈值时，会问「同一个意思吗？」（选项：同一个意思 / 两条都留）；低于阈值按兼容处理。向量不可用时只走确定性规则，不因相似度合并。
+纠错由语义候选显式标记，宿主仅在原话与 confidence 门槛都通过时按上述决策归档旧项，
+再新建；没有匹配目标不会误删。多值类别中相似但不同的规范值可按阈值问「是同一个意思吗」，
+向量不可用时只走确定性 canonical 规则，不因相似度合并。
 
 记忆问题复用 `need_input` 卡片，但不暂停本轮回复；一次只保留一个问题，若 Turn Resolver 已在等用户回答，就不发记忆问题并保留两条，在追踪里记录 `skipped_resolver_pending`。回答是宿主处理，不调用模型：改成新的 → 归档旧条目；同一个意思 → 归档新条目并把新原话并入旧条目证据；两条都留、其他回复或不回复 → 两条都保留，问题只问一次。
 
@@ -81,11 +89,23 @@
 .venv/bin/python evals/run_memory_statement_evals.py            # 76 条语句规则覆盖（48 基础 + 28 对抗）
 ```
 
-### 模型辅助（Stage 2B）
+### 旧数据审计
 
-规则漏掉的显式陈述可以由模型解析：先经过确定性预过滤（第一人称/行程主语 + 个人事实线索），在规则没有产出时与 Turn Resolver **并发**调用快模型（JSON、temperature 0、purpose=`memory_parse`），不额外占用首字等待。模型只能给出 `{category, value, polarity, evidence}`；宿主强制校验类别白名单、规范值 schema、极性，并要求 `evidence` 是用户原话的逐字子串。**模型可以解析，但激活仍由规则门控在逐字用户引文上**；行动能力与宗教饮食等敏感类别尤其必须带原话引文，scope 永远由宿主按类别决定。无效输出或调用失败一律丢弃（后台抽取仍可提出 `proposed`）。
+偏好页主列表只显示规范化后的 `active` 长期偏好；`proposed` 独列为「待确认建议」，
+可确认、忽略或删除。旧规则/抽取遗留的 `companion`、机器值、重复建议和非法作用域
+不会进入主列表。审计先只读运行：
 
-写入时关系分类在窄带内运行：多值类别（饮食、行动能力、兴趣）、规范值不同、向量相似度 ≥ `near` 时，一次把新陈述与最多 3 条最近旧记忆交给快模型（purpose=`memory_relation`），逐条得到 `same | compatible | conflict` 与一句理由。映射与 2A 一致：`same` 问「同一个意思吗？」、`conflict` 问「改成新的 / 两条都留」、`compatible` 直接新建；任何结果都不静默合并或替换，失败/无效输出退回第 7 行（直接新建、不提问）。`memory.semantic.llm_parse` 与 `llm_relation` 控制两个开关（默认均为 `true`，环境变量 `TRIPFLOW_SEMANTIC_LLM_PARSE` / `TRIPFLOW_SEMANTIC_LLM_RELATION` 可覆盖），模型调用在轮次追踪中以 `memory_parse` / `memory_relation` purpose 记录 model、duration、status 与 token。
+```bash
+python scripts/audit_memory.py > memory-audit.json
+python scripts/audit_memory.py --apply --backup /secure/path/memory-backup.json
+python scripts/audit_memory.py --restore /secure/path/memory-backup.json
+```
+
+默认输出包含机器可读 `summary/issues` 和可读 `report`。`--apply` 必须显式给新备份
+路径，在锁定事务内先写 0600 备份，只归档明确噪声，保留有效的
+`user_explicit`/`user_confirmed` active 项；不确定值仅报告。真实库 apply 必须由
+owner 确认，测试只用 `tripflow_test`。旧 Stage 2B 配置和录制评测保留作历史兼容，
+不再触发运行时第二轮解析或关系模型。
 
 离线复现 2B 门控（默认读录制输出，`--live --record` 才调用模型）：
 
@@ -108,7 +128,7 @@
 ### 语义合并与忘记命令（切片 5–6）
 
 - **语义合并问题**：维护任务在过期/恢复/清理/精确合并之后，对多值类别（饮食、行动能力、兴趣）的活跃记忆用相似度找规范值不同的候选对（全局跨行程、trip 仅同 `trip_id`；每用户每次最多 `memory.semantic.merge_pairs_per_run` 对，默认 5，环境变量 `TRIPFLOW_SEMANTIC_MERGE_PAIRS_PER_RUN` 可覆盖；未知 key 不参与）。`--dry-run` 只打印候选对，不调用分类模型也不写问题；真实运行在 `llm_relation` 开启且配置了 LLM 时调用现有关系分类器，`same` / `conflict` 写入 `memory_merge_questions`（迁移 `012_memory_merge_questions.sql`），`compatible` 或失败/无效输出不建问题。一次聊天最多问一个问题：有 open 或超过 30 天的 asked 问题时在下一轮通过 `need_input` 卡片询问，标记 asked；下一轮不是回答则关闭卡片且 30 天内不再问。回答由宿主处理、无模型调用：「同一个意思」归档新条目并把它合并进旧条目；「保留旧的 / 保留新的」归档另一条；「两条都留」关闭问题且不删除。任一条目不再活跃时问题标 stale。
-- **忘记命令**：聊天规则只把精确类别词 `饮食 / 忌口 / 过敏`、`行动能力 / 腿脚`、`常住地 / 住址`、`同行 / 同伴`、`节奏 / 快慢`、`兴趣 / 爱好` 当作类别；只有在分句含有对应的遗忘或停止记录动词，且这些词直接跟在动词（可带一个「的」）之后，或直接跟在 `我的 / 关于 / 有关` 之后时才命中，`所有 / 全部` 也只在上述位置生效。命中遗忘动词（`忘掉 / 忘记 / 删掉 / 删除 / 清除 / 清空`）时为 `forget`，命中停止记录动词（`别再记 / 不要再记 / 以后别记 …`）时为 `never`；普通句子「帮我删掉不喜欢的景点」不会产生请求，疑问句与第三方请求也忽略。命中后先归档该类别所有 active/proposed 记忆（`evidence.forgotten.reason=user_requested`），`never` 还写入 `memory_suppressions`（迁移 `013_memory_suppressions.sql`），阻断规则写入、模型解析兜底和 `propose`；同轮该类别陈述也不写入。遗忘/停止记录只执行后台归档与抑制，不在助手回复末尾追加提示文本。「可以记我的饮食了 / 恢复记录我的饮食」或偏好页「不再记录」区的「恢复记录」（`DELETE /api/memory/suppressions/{category}`）解除限制。切片 5–6 的测试全部使用 fake 模型/索引，维护 dry-run 不调用任何模型，不修改 `config/models.yaml`。
+- **忘记命令**：宿主保留对明确 forget/never 语句的分类处理（精确类别词、第一人称与非疑问约束），命中后归档该类别所有 active/proposed 记忆并写 `evidence.forgotten.reason=user_requested`，`never` 同时写 `memory_suppressions`。抑制在同轮阻断统一语义偏好写入；`propose` 兼容入口也检查同一表。遗忘只做归档与抑制，不向助手回复追加提示；偏好页「恢复记录」解除抑制。这里保留的是用户要求的宿主动作，不用于识别新的长期偏好。
 
 ## 快速开始
 
@@ -240,7 +260,7 @@ TRIPFLOW_XHS_DIR="$PWD/data/xhs_travel_dataset" \
 ```
 src/agent/         主 Agent、子 Agent、Turn Resolver、话题、轮次追踪
 src/plugin_host/   插件清单、注册、运行时、鉴权、用户插件、SSRF
-src/memory/        记忆抽取、规则、检索、存储
+src/memory/        偏好 typed schema、检索、存储；旧规则/抽取仅为兼容面
 src/trips/         行程工作区
 src/auth/          登录与会话
 src/agent/planner/, src/providers/, src/validation/   宿主轻量行程规划、景点检索与确定性校验

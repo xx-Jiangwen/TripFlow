@@ -42,26 +42,6 @@ HISTORY_SEARCH_SCHEMA = {
     },
 }
 
-MEMORY_PROPOSE_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "memory_propose",
-        "description": "提出一条值得记住的用户偏好；只会成为待确认建议，不能直接生效",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "category": {
-                    "type": "string",
-                    "description": "diet/mobility/pace/interest/visited/companion/home/note",
-                },
-                "value": {"description": "结构化记忆值"},
-                "evidence": {"type": "string", "description": "用户原话中的连续片段"},
-            },
-            "required": ["category", "value", "evidence"],
-        },
-    },
-}
-
 LOAD_SKILL_SCHEMA = {
     "type": "function",
     "function": {
@@ -197,36 +177,4 @@ async def history_search(
     return ToolOutcome(
         ToolStatus.OK, text,
         extra={"summary": "已检索历史原文"},
-    )
-
-
-async def memory_propose(
-    category: str,
-    value: Any,
-    evidence: str,
-    *,
-    user_id: str | None,
-    user_text: str,
-    conversation_id: str | None,
-    turn_index: int | None,
-    trip_id: str | None,
-    service: Any,
-) -> ToolOutcome:
-    if not user_id or service is None:
-        return failure(ToolStatus.ERROR, "记忆服务不可用", code="memory_unavailable")
-    item = await service.propose(
-        user_id, category=category, value=value, evidence=evidence,
-        user_text=user_text, conversation_id=conversation_id,
-        turn_index=turn_index, trip_id=trip_id,
-    )
-    if item is None:
-        return failure(
-            ToolStatus.DENIED,
-            "这条敏感信息缺少用户的明确原话，未记录。",
-            code="sensitive_without_evidence",
-        )
-    return ToolOutcome(
-        ToolStatus.OK,
-        "已提出一条待确认记忆；它不会作为硬约束使用。",
-        extra={"summary": "已提出待确认记忆"},
     )

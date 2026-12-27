@@ -310,19 +310,22 @@ plan → validate ─┬─ passed ───────────────
 `/api/agent/chat` 的长期记忆注入混为一谈。当前新链路会在稳定前缀注入 active
 `memory_items`，并禁止第三方插件参数携带这些值。
 
-长期记忆写入契约（Stage 2A/2B）：
+长期记忆写入契约（W2；取代 Stage 2A/2B 的对话提取）：
 
-- 只有宿主规则能把一条记忆写成 `active`；模型 `memory_propose` 只能写 `proposed`。Stage 2B 中快模型可对规则漏掉的显式陈述做解析兜底，但必须通过宿主 schema 校验、且 `evidence` 是用户原话的逐字连续子串；激活仍规则门控在这段逐字引文上，敏感类别（行动能力、宗教饮食）无引文即丢弃，scope 由 `default_scope(category)` 决定。
+- 对话偏好只有一条写链：`SemanticTurnPlan.preference_candidates` → 宿主 `PreferenceCandidate` schema/evidence 校验 → `MemoryStore.apply_semantic_preferences` 的 canonical 去重与 `decide_write`。`src/memory/rules.py` 的旧正则、后台 `extract_after_reply` 和主 Agent `memory_propose` 工具均不再是对话写入口。
+- 长期类别严格限定为 `diet`（饮食）、`mobility`（行动能力）、`pace`（节奏）、`interest`（兴趣）、`home`（常住地）、`note`（备注）。人数、同行/成员、房间数、房型、日期、预算和 trip scope 只属于 `TravelState`/`RouteDraft`；`companion` 以及旧 `visited/date/trip_date` 不允许新写入。
+- 候选值使用封闭结构并由 `src/memory/preferences.py` 规范化：饮食只接受 `restriction`/`accepts`/`religious`，行动能力与节奏是枚举，兴趣是受限主题或去重列表，常住地只接受地名，备注只接受 `{"text": ...}`。未知类别、任意字符串、多余字段和旧对象一律拒绝；存储面向用户的中文由宿主 `human_value` 生成，不直接展示 JSON key。
+- 每个候选必须有 `source=user` 且为本轮用户原话逐字片段（只忽略空白差异）的 evidence。用户明确陈述、候选 `explicit=true` 且 `confidence>=0.8` 才可创建 `active`；模型推断或较低置信只创建 `proposed`，绝不激活或覆盖已确认项。schema/解析失败、边界拒绝、解析器澄清或版本冲突的整轮不写候选。
+- 新路径在一个事务内按用户加锁；同轮和跨轮按 `(category, canonical key, scope)` 去重。同 key 的明确陈述追加证据（已有 proposed 则原地确认），推断重复不新增。active 冲突继续走 `decide_write` 并保留确认保护；只有用户明确且 `correction=true` 的目标才按纠正规则归档旧项后新建，不原地覆盖历史行。
 - 写入按 `canonical_key(category, value)` 比较；旧整句行尽量从原值推导 key，推导不出视为 unknown，按不同值处理，不静默合并。
 - 决策表：规范值相同 → `same`（追加证据）；同一规范值极性相反且无纠错提示 → `conflict`；明确纠错且找到相反极性目标 → 仅归档目标后新建；单值类别不同值 → `conflict`；多值类别同极性、不同值且相似度 ≥ `memory.semantic.same` → 问「同一个意思吗？」；其余 → `compatible` 新建。新条目总在提问前创建。
-- Stage 2B 关系分类带：多值类别、规范值不同、相似度 ≥ `memory.semantic.near`（任意极性），一次最多列 3 条最近旧记忆；模型逐条给出 `same|compatible|conflict`+一句理由。`same` → 同一个意思问题，`conflict` → 改成新的问题，`compatible` → 静默新建；失败/无效输出退回 row 7（新建、不提问）。任何情况都不静默合并或替换。
-- 解析兜底先经过确定性预过滤（第一人称/行程主语 + 个人事实线索且规则无产出），与 Turn Resolver 并发；JSON、temperature 0。模型调用以 purpose `memory_parse` / `memory_relation` 写入轮次追踪的 LLM span（model、duration、status、tokens）。开关是 `memory.semantic.llm_parse` 与 `llm_relation`（默认 true，环境变量 `TRIPFLOW_SEMANTIC_LLM_PARSE` / `TRIPFLOW_SEMANTIC_LLM_RELATION` 可覆盖）；关闭时回到 2A 行为。
+- 以上决策表由宿主持久化层执行，不再由第二遍快模型补做自然语言识别。`llm_parse`、后台抽取和 `memory_relation` 的旧配置/评测兼容面不参与对话写链；semantic resolver 已是每轮唯一的自然语言解析调用。
 - 过期规则（slice 1）：`memory_items.expires_at` 由 `src/expiry.py` 计算；active global 不过期，trip 记忆随 `trip_lifecycle`（归档 0 天、其他结束原因 +30 天；无 trip_id +180 天），proposed +14 天。读 `status=active|proposed` 时过滤 `expires_at <= NOW()` 但不回写；维护任务负责写入 `status=archived` 与 `evidence.forgotten={reason,at,trip_id}`；编辑 active 行的 scope/trip_id/status 会重算 expires_at（改到 global 清除过期）。
 - 恢复/彻底删除（slice 2）：`PATCH /api/memory/{id}` `{status:"active"}` 恢复并清除 `forgotten`；`DELETE /api/memory/{id}/purge` 与 `DELETE /api/memory/archived/purge` 在同一事务删除 MySQL 行并写 outbox `op=delete`；归档超过 90 天由维护清理；`reconcile_memory_index` 删除 ES 中 MySQL 已不存在的 memory 文档。`POST /api/trips/{id}/end` 标记结束，`POST /api/trips/{id}/activate` 恢复 active 并刷新该行程记忆过期；`user_marked` 归档可随状态恢复还原，`trip_deleted` 永不还原。
 - 压缩与合并（slice 3–4）：`render_memory_context` 对 >5 条同类别活跃记忆输出规范值摘要，预算按渲染文本估算；维护任务合并 `(category, canonical_key)` 相同的活跃重复项（保留 explicit 且最早，其他归档 `merged_into`，引用最多 5 条），并在 60 天未更新后只留最后 2 条引用；key 为 unknown 永不合并。
 - 维护开关：`TRIPFLOW_MAINTENANCE` 默认开，`0`/`off` 关闭（测试与临时后端强制关闭）；维护 CLI 与进程内 24h 循环不调用模型。
 - 语义合并（slice 5）：维护任务按 `memory.semantic.merge_pairs_per_run`（默认 5）查找多值类别中同类别/同作用域桶、不同规范 key、相似度 ≥ `near` 的候选对；`--dry-run` 只输出候选对、不调用模型不写问题。真实运行用现有关系分类器，`same`/`conflict` 写 `memory_merge_questions`（`open`→`asked`→`resolved|dismissed|stale`），`compatible`/失败/无效输出不建问题；已存在行永不新建重复问题。每轮最多一个记忆问题，open 或超过 30 天的 asked 通过 `need_input` 询问；回答为宿主动作无模型调用，条目失效标 stale。
-- 忘记与抑制（slice 6）：`forget_requests` 识别 forget/never 命令，归档对应类别 active/proposed 记忆并写 `evidence.forgotten={reason:"user_requested",...}`；never 写 `memory_suppressions` 并在 `apply_explicit_detailed`、`propose`、解析兜底三条写路径阻断；同轮被请求类别的显式/解析陈述不写；遗忘/停止记录只做后台归档与抑制，不在助手回复末尾追加提示文本。`unsuppress_categories` 与 `DELETE /api/memory/suppressions/{category}` 解除抑制；偏好页列出被抑制类别。
+- 忘记与抑制（slice 6）：宿主保留 `forget_requests` 的 forget/never 命令处理，归档对应类别 active/proposed 记忆并写 `evidence.forgotten`；never 写 `memory_suppressions`，统一语义写入同轮阻断被抑制/被请求类别。遗忘只做后台归档与抑制；`DELETE /api/memory/suppressions/{category}` 可恢复记录。
 - 记忆问题复用 `pending_need_input`（`kind: "memory"`），不暂停本轮，且不与 Turn Resolver 问题互相覆盖。回答由宿主处理、无模型调用；「改成新的」归档旧条目，「同一个意思」归档新条目并把新原话追加到旧条目证据（最多 5 条），其余保留两条。
 - 记忆召回/写入的向量文本来自规范短语 `canonical_phrase(category, value)`（如 `饮食 不吃 海鲜`、`节奏 慢`）；向量不可用时退回确定性规则。
 
@@ -583,8 +586,10 @@ TurnIntent {
 `preference_candidates`。意图枚举为 `answer`、`update_state`、`change_state`、
 `new_trip`、`switch_topic`、`cancel`、`chitchat`、`route_retry`、`continue`。
 每个 `StatePatch` 含 `target/field/operation/value/evidence/explicit`，目标仅
-允许宿主定义的 `travel_state`、`route_draft`、`trip` 等范围；`preference` 在
-W1 只记录候选，不写长期偏好。
+允许宿主定义的 `travel_state`、`route_draft`、`trip` 等范围。W2 起
+`preference_candidates` 必须带封闭 typed value 与用户本轮原话 evidence，并由
+统一写入服务处理；本次行程参数禁止进入候选。`preference` 不再作为通用 StatePatch
+目标绕过记忆写链。
 
 边界校验复用 `src/destinations.py` 的城市表，并统一检查日期窗口与时序、1–30 天、
 城市角色/顺序、每日分配总和、人数/房间/房型/预算、证据、锁、会话归属和字段
@@ -654,10 +659,13 @@ ToolOutcome {
 
 仅外部插件/数据源的 `TIMEOUT`、`ERROR` 才会在回复中缺少对应失败说明时追加
 「（系统提示：<来源>查询超时 / 调用失败，本次回复未包含这些来源的结果。）」。
-`load_skill`、`artifact_get`、`history_search`、`memory_propose` 等宿主内部工具及
+`load_skill`、`artifact_get`、`history_search` 等宿主内部工具及
 `delegate_*` 失败仍作为 tool message 回传给模型，但不进入上述来源失败提示，因此回复里
 不会出现内部工具名。`artifact_get` 的模型侧内容不变，工具步骤 UI 将成功摘要显示为
 「读取卡片：<卡片标题>（<数量/摘要>）」。
+
+`memory_propose` 已从主 Agent 工具 schema、工具列表和执行处理中移除。模型不能
+通过工具任意写长期记忆；唯一对话入口是语义计划里的 typed preference candidate。
 
 ### 7.4 SSE 事件列表
 

@@ -768,12 +768,15 @@ async def _install_runner(*, main_script: list[Any], resolver_script: list[Any],
     return runner, resolver, main
 
 
-def _intent(message: str) -> str:
+def _intent(
+    message: str, preference_candidates: list[dict[str, Any]] | None = None,
+) -> str:
     return json.dumps({
         "intent": "continue", "topic_target": "current", "topic_id": None,
         "rewritten": message, "patches": [], "clarification": None,
         "confidence": 0.95, "evidence": [], "guide_queries": [], "related": [],
         "needs_history": False,
+        "preference_candidates": preference_candidates or [],
     }, ensure_ascii=False)
 
 
@@ -839,9 +842,23 @@ async def test_forget_chat_note_same_turn_block_and_unsuppress_over_api(api_pool
     runner, resolver, main = await _install_runner(
         main_script=["好的。", "好的。", "好的。"],
         resolver_script=[
-            _intent("别再记我的饮食，我不吃牛肉"),
+            _intent("别再记我的饮食，我不吃牛肉", [{
+                "category": "diet",
+                "value": {"restriction": "牛肉"},
+                "evidence": {"quote": "我不吃牛肉", "source": "user"},
+                "confidence": 0.95,
+                "explicit": True,
+                "correction": False,
+            }]),
             _intent("可以记我的饮食了"),
-            _intent("我不吃牛肉"),
+            _intent("我不吃牛肉", [{
+                "category": "diet",
+                "value": {"restriction": "牛肉"},
+                "evidence": {"quote": "我不吃牛肉", "source": "user"},
+                "confidence": 0.95,
+                "explicit": True,
+                "correction": False,
+            }]),
         ],
     )
     events = await _post("别再记我的饮食，我不吃牛肉", user_id)

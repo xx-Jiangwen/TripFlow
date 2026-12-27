@@ -31,6 +31,11 @@ from src.expiry import (
     utcnow,
 )
 from src.memory.models import MemoryCandidate, MemoryItem
+from src.memory.preferences import (
+    CanonicalPreference,
+    PreferenceCandidate,
+    canonicalize_preference,
+)
 from src.memory.rules import (
     MULTI_VALUED_CATEGORIES,
     canonical_key,
@@ -529,8 +534,17 @@ class MemoryStore:
                       conversation_id: str | None = None,
                       turn_index: int | None = None,
                       trip_id: str | None = None) -> MemoryItem | None:
-        """Model/tool proposal. This path can never create an active item."""
-        category = normalize_category(category)
+        """Strict typed proposal retained for non-dialogue callers only.
+
+        The main agent no longer has a proposal tool.  This compatibility
+        method can only create an inferred ``proposed`` row after the same
+        closed-shape validation as the semantic write service.
+        """
+        try:
+            preference = canonicalize_preference(category, value)[0]
+        except (TypeError, ValueError):
+            return None
+        category, value = preference.category, preference.value
         if category in await self.suppressed_categories(user_id):
             return None
         if is_sensitive(category, value) and not evidence_quotes_user(evidence, user_text):
@@ -854,6 +868,445 @@ class MemoryStore:
                         new_item=new_item,
                         new_quote=statement.evidence,
                     ))
+        return outcome
+
+    async def apply_semantic_preferences(
+        self,
+        user_id: str,
+        candidates: list[Any],
+        *,
+        user_text: str,
+        conversation_id: str | None = None,
+        turn_index: int | None = None,
+        trip_id: str | None = None,
+        blocked_categories: set[str] | None = None,
+        llm: Any = None,
+    ) -> ExplicitWriteOutcome:
+        """Persist validated ``SemanticTurnPlan.preference_candidates``.
+
+        This is the only conversational preference write path.  It contains no
+        natural-language matching: evidence and scope are checked here, strict
+        canonical values come from :mod:`src.memory.preferences`, and all
+        candidates in one turn commit in one transaction.
+        """
+        outcome = ExplicitWriteOutcome()
+        expanded: list[tuple[CanonicalPreference, PreferenceCandidate, bool]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for raw in candidates:
+            try:
+                candidate = (
+                    raw if isinstance(raw, PreferenceCandidate)
+                    else PreferenceCandidate.model_validate(raw)
+                )
+                values = canonicalize_preference(candidate.category, candidate.value)
+            except (TypeError, ValueError):
+                outcome.trace.append({
+                    "relation": "invalid", "action": "skip_write",
+                    "reason": "typed_preference_validation_failed",
+                    "status": "SKIPPED",
+                })
+                continue
+            quote = candidate.evidence.quote
+            if candidate.evidence.source != "user" or not evidence_quotes_user(
+                quote, user_text,
+            ):
+                outcome.trace.append({
+                    "category": candidate.category,
+                    "relation": "ungrounded", "action": "skip_write",
+                    "reason": "evidence_not_from_user_message",
+                    "status": "SKIPPED",
+                })
+                continue
+            explicit = bool(candidate.explicit and candidate.confidence >= 0.8)
+            for preference in values:
+                # An inferred duplicate is never promoted and an explicit
+                # duplicate is never inserted twice.
+                marker = (preference.category, preference.key, preference.scope)
+                if marker in seen:
+                    outcome.trace.append({
+                        "category": preference.category,
+                        "relation": "duplicate", "action": "skip_write",
+                        "reason": "same_turn_canonical_duplicate", "status": "SKIPPED",
+                    })
+                    continue
+                seen.add(marker)
+                expanded.append((preference, candidate, explicit))
+
+        if not expanded:
+            return outcome
+
+        select_sql = (
+            "SELECT id, user_id, scope, trip_id, category, value, source, status, "
+            "evidence, updated_at, expires_at, version FROM memory_items "
+            "WHERE user_id=%s AND status IN ('active','proposed') FOR UPDATE"
+        )
+        async with self._tx() as cur:
+            await cur.execute(
+                "INSERT IGNORE INTO users (user_id) VALUES (%s)", (user_id,),
+            )
+            await cur.execute(
+                "SELECT user_id FROM users WHERE user_id=%s FOR UPDATE", (user_id,),
+            )
+            await cur.execute(
+                "SELECT category FROM memory_suppressions WHERE user_id=%s",
+                (user_id,),
+            )
+            suppressed = {str(row["category"]) for row in await cur.fetchall()}
+            await cur.execute(select_sql, (user_id,))
+            stored_rows = [dict(row) for row in await cur.fetchall()]
+            for row in stored_rows:
+                row["value"] = _json(row.get("value"))
+                row["evidence"] = _json(row.get("evidence")) or {}
+
+            blocked = {str(category) for category in (blocked_categories or set())}
+            thresholds = semantic_config(self.semantic)
+            for preference, candidate, explicit in expanded:
+                category, scope = preference.category, preference.scope
+                if category in suppressed or category in blocked:
+                    skipped = (
+                        outcome.suppressed_categories
+                        if category in suppressed else outcome.blocked_categories
+                    )
+                    if category not in skipped:
+                        skipped.append(category)
+                    outcome.trace.append({
+                        "category": category,
+                        "relation": "suppressed" if category in suppressed else "blocked",
+                        "action": "skip_write",
+                        "reason": (
+                            "category_suppressed"
+                            if category in suppressed else "same_turn_forget"
+                        ),
+                        "status": "SKIPPED",
+                    })
+                    continue
+
+                effective_trip = trip_id if scope == "trip" else None
+                in_scope = [
+                    row for row in stored_rows
+                    if row["category"] == category and row["scope"] == scope
+                    and (
+                        scope == "global"
+                        or (effective_trip is None and row.get("trip_id") is None)
+                        or str(row.get("trip_id")) == str(effective_trip)
+                    )
+                ]
+
+                def key_of(row: dict[str, Any]) -> str | None:
+                    legacy_key = canonical_key(category, row["value"])
+                    if legacy_key is not None:
+                        return legacy_key
+                    try:
+                        return canonicalize_preference(category, row["value"])[0].key
+                    except (TypeError, ValueError):
+                        return None
+
+                same = [row for row in in_scope if key_of(row) == preference.key]
+                active_same = [row for row in same if row["status"] == "active"]
+                proposed_same = [row for row in same if row["status"] == "proposed"]
+                quote = candidate.evidence.quote
+                if active_same:
+                    existing = active_same[0]
+                    if explicit:
+                        evidence = _merged_evidence(
+                            existing["evidence"], quote,
+                            conversation_id=conversation_id, turn_index=turn_index,
+                        )
+                        await cur.execute(
+                            "UPDATE memory_items SET evidence=%s, "
+                            "version=version+1, updated_at=CURRENT_TIMESTAMP(3) "
+                            "WHERE id=%s AND user_id=%s",
+                            (_dumps(evidence), existing["id"], user_id),
+                        )
+                        existing["evidence"] = evidence
+                        outcome.applied.append(self._item(existing))
+                        outcome.trace.append({
+                            "category": category, "relation": "same",
+                            "action": "append", "reason": "canonical_duplicate",
+                            "status": "OK",
+                        })
+                    else:
+                        outcome.trace.append({
+                            "category": category, "relation": "duplicate",
+                            "action": "none", "reason": "inferred_already_active",
+                            "status": "SKIPPED",
+                        })
+                    continue
+
+                pending_existing = proposed_same[0] if proposed_same else None
+                if pending_existing is not None and not explicit:
+                    outcome.trace.append({
+                        "category": category, "relation": "duplicate",
+                        "action": "none", "reason": "proposed_already_exists",
+                        "status": "SKIPPED",
+                    })
+                    continue
+
+                active = [row for row in in_scope if row["status"] == "active"]
+                similar = (
+                    await self.find_similar(
+                        user_id,
+                        category,
+                        canonical_phrase(category, preference.value) or preference.human_value,
+                        k=3,
+                        scope=scope,
+                        trip_id=effective_trip,
+                    )
+                    if active else None
+                )
+                similarities = {
+                    item.id: similarity for item, similarity in (similar or [])
+                }
+                existing_memories = [
+                    ExistingMemory.from_item(
+                        self._item(row),
+                        similarities.get(str(row["id"])),
+                    )
+                    for row in active
+                ]
+                plan = decide_write(
+                    existing_memories,
+                    category=category,
+                    value=preference.value,
+                    correction=bool(explicit and candidate.correction),
+                    same_threshold=thresholds["same"],
+                ) if active else WritePlan("create", create=True, reason="no_existing")
+
+                classifier = "semantic_typed"
+                band_candidates = [
+                    item for item in existing_memories
+                    if item.similarity is not None
+                    and item.similarity >= float(thresholds["near"])
+                    and item.key != preference.key
+                ]
+                if (
+                    explicit
+                    and bool(thresholds.get("llm_relation"))
+                    and llm is not None
+                    and category in MULTI_VALUED_CATEGORIES
+                    and not candidate.correction
+                    and plan.relation in {"same?", "compatible"}
+                    and band_candidates
+                ):
+                    ranked = sorted(
+                        band_candidates,
+                        key=lambda item: (
+                            item.similarity
+                            if item.similarity is not None else -1.0,
+                            item.updated_at or "",
+                        ),
+                        reverse=True,
+                    )[:3]
+                    new_payload = {
+                        "category": category,
+                        "value": preference.human_value,
+                        "canonical": (
+                            canonical_phrase(category, preference.value)
+                            or preference.human_value
+                        ),
+                        "polarity": value_polarity(category, preference.value),
+                        "quote": quote,
+                    }
+                    existing_payload = [
+                        {
+                            "id": item.id,
+                            "category": item.category,
+                            "value": human_value(item.category, item.value),
+                            "canonical": (
+                                canonical_phrase(item.category, item.value) or ""
+                            ),
+                            "polarity": item.polarity,
+                            "quote": item.quote,
+                        }
+                        for item in ranked
+                    ]
+                    relation_map = await classify_relations_with_llm(
+                        llm, new_payload, existing_payload,
+                    )
+                    classifier = "llm_relation"
+                    plan = WritePlan(
+                        "compatible",
+                        create=True,
+                        reason="row7_llm_relation_fallback",
+                    )
+                    if relation_map is not None:
+                        chosen = next(
+                            (
+                                (item, relation_map.get(item.id))
+                                for item in ranked
+                                if relation_map.get(item.id) in {"same", "conflict"}
+                            ),
+                            None,
+                        )
+                        if chosen is None:
+                            plan.reason = "row7_llm_relation_compatible"
+                        else:
+                            chosen_item, relation = chosen
+                            plan = WritePlan(
+                                (
+                                    "same?"
+                                    if relation == "same" else "conflict"
+                                ),
+                                create=True,
+                                question_kind=(
+                                    "same" if relation == "same" else "conflict"
+                                ),
+                                question_against=chosen_item.id,
+                                reason=(
+                                    "row6_llm_relation_same"
+                                    if relation == "same"
+                                    else "row6_llm_relation_conflict"
+                                ),
+                            )
+
+                # Inferred or low-confidence output is never allowed to replace
+                # or reinterpret a confirmed preference.  It only adds a
+                # pending suggestion (and identical suggestions are deduped).
+                if not explicit:
+                    plan = WritePlan(
+                        "propose", create=True,
+                        reason="model_inferred_or_low_confidence",
+                    )
+
+                for archive_id in plan.archive_ids:
+                    await cur.execute(
+                        "SELECT * FROM memory_items WHERE id=%s AND user_id=%s FOR UPDATE",
+                        (archive_id, user_id),
+                    )
+                    target = await cur.fetchone()
+                    if target is None:
+                        continue
+                    target_dict = dict(target)
+                    evidence = _json(target_dict.get("evidence")) or {}
+                    if isinstance(evidence, dict):
+                        evidence["forgotten"] = {
+                            "reason": "corrected",
+                            "at": utcnow().isoformat(sep=" ", timespec="seconds"),
+                        }
+                    await cur.execute(
+                        "UPDATE memory_items SET status='archived', evidence=%s, "
+                        "version=version+1, updated_at=CURRENT_TIMESTAMP(3) "
+                        "WHERE id=%s AND user_id=%s",
+                        (_dumps(evidence), archive_id, user_id),
+                    )
+                    await self.enqueue(
+                        cur, "memory_items", str(archive_id), "upsert",
+                        {
+                            "category": category,
+                            "status": "archived",
+                            "reason": "semantic_correction",
+                        },
+                    )
+                    for row in stored_rows:
+                        if row["id"] == archive_id:
+                            row["status"] = "archived"
+                            row["evidence"] = evidence
+                    outcome.archived.append(str(archive_id))
+
+                status = "active" if explicit else "proposed"
+                source = "user_explicit" if explicit else "inferred"
+                evidence = _merged_evidence(
+                    {}, quote,
+                    conversation_id=conversation_id, turn_index=turn_index,
+                )
+                evidence["source"] = "user"
+                if pending_existing is not None:
+                    memory_id = str(pending_existing["id"])
+                    pending_evidence = _merged_evidence(
+                        pending_existing["evidence"], quote,
+                        conversation_id=conversation_id, turn_index=turn_index,
+                    )
+                    pending_evidence["source"] = "user"
+                    await cur.execute(
+                        "UPDATE memory_items SET status='active', source='user_explicit', "
+                        "evidence=%s, expires_at=NULL, version=version+1, "
+                        "updated_at=CURRENT_TIMESTAMP(3) WHERE id=%s AND user_id=%s",
+                        (_dumps(pending_evidence), memory_id, user_id),
+                    )
+                    await self.enqueue(
+                        cur, "memory_items", memory_id, "upsert",
+                        {
+                            "category": category, "status": "active",
+                            "source": "user_explicit",
+                        },
+                    )
+                    pending_existing.update({
+                        "status": "active", "source": "user_explicit",
+                        "value": preference.value,
+                        "evidence": pending_evidence, "expires_at": None,
+                    })
+                    created = self._item(pending_existing)
+                    created_row = pending_existing
+                else:
+                    memory_id = str(uuid.uuid4())
+                    expires_at = (
+                        utcnow() + timedelta(days=14)
+                        if status == "proposed" else None
+                    )
+                    await cur.execute(
+                        "INSERT INTO memory_items "
+                        "(id, user_id, scope, trip_id, category, value, source, status, "
+                        "evidence, expires_at, version) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,1)",
+                        (
+                            memory_id, user_id, scope, effective_trip, category,
+                            _dumps(preference.value), source, status,
+                            _dumps(evidence), expires_at,
+                        ),
+                    )
+                    await self.enqueue(
+                        cur, "memory_items", memory_id, "upsert",
+                        {
+                            "category": category, "status": status,
+                            "source": source,
+                        },
+                    )
+                    await cur.execute(
+                        "SELECT id, user_id, scope, trip_id, category, value, source, "
+                        "status, evidence, updated_at, expires_at, version "
+                        "FROM memory_items WHERE id=%s AND user_id=%s",
+                        (memory_id, user_id),
+                    )
+                    created_row = dict(await cur.fetchone())
+                    created = self._item(created_row)
+                    created_row["value"] = preference.value
+                    created_row["evidence"] = evidence
+                    stored_rows.append(created_row)
+                if explicit:
+                    outcome.applied.append(created)
+                if (
+                    explicit and plan.question_kind is not None
+                    and plan.question_against is not None
+                ):
+                    old_row = next(
+                        (row for row in active if row["id"] == plan.question_against),
+                        None,
+                    )
+                    if old_row is not None:
+                        outcome.questions.append(build_question(
+                            plan.question_kind,
+                            existing_item=self._item(old_row),
+                            new_item=created,
+                            new_quote=quote,
+                        ))
+                outcome.trace.append({
+                    "category": category,
+                    "relation": plan.relation,
+                    "action": (
+                        "confirm_proposed" if pending_existing is not None
+                        and explicit and plan.question_kind is None
+                        else "create" if explicit else "propose"
+                    ),
+                    "question": plan.question_kind or "",
+                    "reason": (
+                        "explicit_user_statement"
+                        if pending_existing is not None
+                        and explicit and plan.question_kind is None
+                        else plan.reason
+                    ),
+                    "classifier": classifier,
+                    "status": "OK",
+                })
         return outcome
 
     async def apply_explicit(self, user_id: str, text: str, *,

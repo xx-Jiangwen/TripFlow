@@ -27,10 +27,7 @@ from . import events as ev
 from .intent import TurnIntent
 from .loop import AgentConfig, AgentRunner, build_system_prompt
 from src.memory.context import render_memory_context
-from src.memory.extraction import schedule_memory_extraction
-from src.memory.rules import forget_requests, human_value, parse_trigger_clauses
-from src.memory.semantic import semantic_config
-from src.memory.semantic_llm import parse_memories_with_llm
+from src.memory.rules import forget_requests, human_value
 from src.memory.store import ExplicitWriteOutcome, ForgetOutcome
 from .provenance import constraints_fingerprint
 from .resolver import ResolverConfig, TurnResolution, TurnResolver
@@ -1116,38 +1113,6 @@ class TurnRuntime:
         store, principal = self.store, self.principal
         message = self.message
         self.forget_preview = forget_requests(message)
-        try:
-            suppressed_now = await self.memory_store.suppressed_categories(principal)
-        except Exception:  # noqa: BLE001
-            suppressed_now = set()
-        preview_categories = {
-            category
-            for request in self.forget_preview
-            for category in request.categories
-        }
-        excluded_parse_categories = set(suppressed_now) | preview_categories
-        parse_clauses: list[Any] = []
-        parse_llm = None
-        parse_task: asyncio.Task | None = None
-
-        async def parse_fallback() -> list[Any]:
-            with use_trace(self.trace):
-                return await parse_memories_with_llm(
-                    parse_llm, message, clauses=parse_clauses,
-                    excluded_categories=excluded_parse_categories,
-                )
-
-        try:
-            semantic_cfg = semantic_config(
-                getattr(self.memory_store, "semantic", None),
-            )
-            parse_llm = getattr(self.runner, "memory_llm", None)
-            if semantic_cfg.get("llm_parse") and parse_llm is not None:
-                parse_clauses = parse_trigger_clauses(message)
-        except Exception as exc:  # noqa: BLE001 - parse setup never blocks a turn
-            logger.warning(
-                "[memory] parse task setup failed: %s", type(exc).__name__,
-            )
 
         resolver_error: BaseException | None = None
         try:
@@ -1177,16 +1142,9 @@ class TurnRuntime:
                 resolver_task = asyncio.create_task(resolve())
                 TURN_REGISTRY.attach(self.active, resolver_task)
                 try:
-                    await asyncio.sleep(0)
-                    if not resolver_task.done() and parse_clauses:
-                        parse_task = asyncio.create_task(parse_fallback())
                     self.resolution = await resolver_task
                 except asyncio.CancelledError as exc:
                     resolver_error = exc
-                    if parse_task is not None:
-                        if not parse_task.done():
-                            parse_task.cancel()
-                        await asyncio.gather(parse_task, return_exceptions=True)
                     reason = self.active.reason
                     await self.finalize_resume_task(self.canceled_task_status(reason))
                     TURN_REGISTRY.close(self.active)
@@ -1217,32 +1175,6 @@ class TurnRuntime:
         except BaseException as exc:
             resolver_error = exc
             raise
-        finally:
-            if (
-                parse_task is None
-                and resolver_error is None
-                and parse_clauses
-                and self.resolution is not None
-                and not self.resolution.paused
-            ):
-                parse_task = asyncio.create_task(parse_fallback())
-            if parse_task is not None:
-                if (
-                    resolver_error is not None
-                    or (self.resolution is not None and self.resolution.paused)
-                ):
-                    if not parse_task.done():
-                        parse_task.cancel()
-                    await asyncio.gather(parse_task, return_exceptions=True)
-                else:
-                    try:
-                        self.parsed_statements = await parse_task
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(
-                            "[memory] parse fallback failed: %s",
-                            type(exc).__name__,
-                        )
-                        self.parsed_statements = []
         if self.active.reason is not None:
             await self.finalize_resume_task(
                 self.canceled_task_status(self.active.reason),
@@ -1535,18 +1467,37 @@ class TurnRuntime:
                 self.forget_outcome = ForgetOutcome()
             try:
                 with use_trace(self.trace):
-                    self.memory_outcome = await memory_store.apply_explicit_detailed(
-                        principal, message,
-                        conversation_id=self.cid, turn_index=self.tix,
-                        trip_id=self.trip_id,
-                        allow_questions=True,
-                        blocked_categories=set(self.forget_outcome.categories),
-                        parsed_statements=self.parsed_statements,
-                        llm=getattr(self.runner, "memory_llm", None),
+                    plan = (
+                        self.resolution.semantic_plan
+                        if self.resolution is not None else None
                     )
+                    trace_rejections = (
+                        (self.resolution.semantic_trace or {}).get("rejected")
+                        if self.resolution is not None else None
+                    )
+                    candidates = (
+                        plan.get("preference_candidates")
+                        if isinstance(plan, dict) and not trace_rejections else []
+                    ) or []
+                    if candidates:
+                        self.memory_outcome = (
+                            await memory_store.apply_semantic_preferences(
+                                principal,
+                                list(candidates),
+                                user_text=message,
+                                conversation_id=self.cid,
+                                turn_index=self.tix,
+                                trip_id=self.trip_id,
+                                blocked_categories=set(
+                                    self.forget_outcome.categories,
+                                ),
+                                llm=getattr(self.runner, "memory_llm", None),
+                            )
+                        )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "[memory] explicit write failed: %s", type(exc).__name__,
+                    "[memory] semantic preference write failed: %s",
+                    type(exc).__name__,
                 )
         for note in self.memory_outcome.trace:
             self.trace.record_memory(
@@ -1565,6 +1516,7 @@ class TurnRuntime:
         category_labels = {
             "diet": "饮食", "mobility": "行动能力", "home": "常住地",
             "companion": "同行", "pace": "节奏", "interest": "兴趣",
+            "note": "备注",
         }
         skipped = list(dict.fromkeys([
             *self.memory_outcome.suppressed_categories,
@@ -1852,7 +1804,6 @@ class TurnRuntime:
         recorder = TurnRecorder()
         persisted = False
         persist_attempted = False
-        extraction_scheduled = False
         trace_saved = False
 
         async def persist() -> None:
@@ -2133,22 +2084,6 @@ class TurnRuntime:
                         if self.paused_task is not None:
                             done_data["paused_task"] = task_payload(self.paused_task)
                         yield ev.sse(event, done_data)
-                        if (
-                            not extraction_scheduled
-                            and not self.explicit_memories
-                            and not self.forget_outcome.categories
-                            and not self.memory_outcome.suppressed_categories
-                        ):
-                            extraction_scheduled = True
-                            with use_model_purpose("memory_extract"):
-                                schedule_memory_extraction(
-                                    self.memory_store,
-                                    getattr(self.runner, "memory_llm", None),
-                                    user_id=self.principal, user_text=self.message,
-                                    assistant_text=recorder.full_text,
-                                    conversation_id=self.cid, turn_index=self.tix,
-                                    trip_id=self.trip_id,
-                                )
                         return
                     yield ev.sse(event, data)
         except TurnFenced:

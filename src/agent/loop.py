@@ -55,10 +55,8 @@ from .builtin_tools import (
     ARTIFACT_GET_SCHEMA,
     HISTORY_SEARCH_SCHEMA,
     LOAD_SKILL_SCHEMA,
-    MEMORY_PROPOSE_SCHEMA,
     artifact_get,
     history_search,
-    memory_propose,
 )
 from .guide_images import enrich_itinerary_guides
 from .route_itinerary import is_multi_city_request
@@ -95,7 +93,6 @@ _SENTINEL = object()
 _INTERNAL_TOOL_NAMES = frozenset({
     "artifact_get",
     "history_search",
-    "memory_propose",
     "load_skill",
 })
 
@@ -1014,7 +1011,6 @@ class AgentRunner:
         return [
             *direct,
             HISTORY_SEARCH_SCHEMA,
-            MEMORY_PROPOSE_SCHEMA,
             *(await self.available_delegates(user_id)),
         ]
 
@@ -1671,27 +1667,6 @@ class AgentRunner:
                 user_id=context.get("user_id"),
                 topic_id=topic_id if isinstance(topic_id, str) else None,
                 searcher=self.history_searcher,
-            )
-            return outcome, args, False, []
-        if call["name"] == "memory_propose":
-            required = ("category", "value", "evidence")
-            if not isinstance(args, dict) or any(key not in args for key in required):
-                return (
-                    failure(
-                        ToolStatus.ERROR,
-                        "参数不合法：category、value、evidence 均为必填",
-                        code="bad_arguments",
-                    ),
-                    args, False, [],
-                )
-            outcome = await memory_propose(
-                str(args["category"]), args["value"], str(args["evidence"]),
-                user_id=context.get("user_id"),
-                user_text=str(context.get("user_text") or ""),
-                conversation_id=context.get("conversation_id"),
-                turn_index=context.get("turn_index"),
-                trip_id=context.get("trip_id") or context.get("current_trip_id"),
-                service=self.memory_service,
             )
             return outcome, args, False, []
         if call["name"] == "load_skill":

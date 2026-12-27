@@ -135,42 +135,95 @@ async def test_write_tiers_scope_sensitive_proposal_and_correction(trip_pool):
         title="东京", destination="东京",
     )
 
-    diet = await store.apply_explicit(
-        "memory-owner", "我不吃海鲜",
+    diet = await store.apply_semantic_preferences(
+        "memory-owner",
+        [{
+            "category": "diet",
+            "value": {"restriction": "海鲜"},
+            "evidence": {"quote": "我不吃海鲜", "source": "user"},
+            "confidence": 0.95,
+            "explicit": True,
+            "correction": False,
+        }],
+        user_text="我不吃海鲜",
         conversation_id=turn.conversation_id, turn_index=turn.turn_index,
         trip_id=topic["trip_id"],
     )
-    pace = await store.apply_explicit(
-        "memory-owner", "这次不想太累",
+    pace = await store.apply_semantic_preferences(
+        "memory-owner",
+        [{
+            "category": "pace",
+            "value": {"preference": "慢"},
+            "evidence": {"quote": "这次不想太累", "source": "user"},
+            "confidence": 0.95,
+            "explicit": True,
+            "correction": False,
+        }],
+        user_text="这次不想太累",
         conversation_id=turn.conversation_id, turn_index=turn.turn_index,
         trip_id=topic["trip_id"],
     )
-    inferred = await store.propose(
-        "memory-owner", category="interest", value={"name": "寺庙"},
-        evidence="总选寺庙", user_text="帮我安排东京",
+    await store.apply_semantic_preferences(
+        "memory-owner",
+        [{
+            "category": "interest",
+            "value": {"description": "寺庙"},
+            "evidence": {"quote": "总选寺庙", "source": "user"},
+            "confidence": 0.7,
+            "explicit": False,
+            "correction": False,
+        }],
+        user_text="帮我安排东京，总选寺庙",
         conversation_id=turn.conversation_id, turn_index=turn.turn_index,
         trip_id=topic["trip_id"],
     )
-    rejected_sensitive = await store.propose(
-        "memory-owner", category="mobility", value={"wheelchair": True},
-        evidence="可能需要轮椅", user_text="帮我安排东京",
+    inferred = next(
+        (item for item in await store.list_items("memory-owner", status="proposed")
+         if item.category == "interest"),
+        None,
+    )
+    rejected_sensitive = await store.apply_semantic_preferences(
+        "memory-owner",
+        [{
+            "category": "mobility",
+            "value": {"wheelchair": True},
+            "evidence": {"quote": "可能需要轮椅", "source": "user"},
+            "confidence": 0.95,
+            "explicit": True,
+            "correction": False,
+        }],
+        user_text="可能需要轮椅",
         conversation_id=turn.conversation_id, turn_index=turn.turn_index,
         trip_id=topic["trip_id"],
     )
-    accepted_sensitive = await store.propose(
-        "memory-owner", category="mobility", value={"limitation": "走不了太久"},
-        evidence="我走不了太久", user_text="我走不了太久",
+    accepted_sensitive = await store.apply_semantic_preferences(
+        "memory-owner",
+        [{
+            "category": "mobility",
+            "value": {"limitation": "走不了太久"},
+            "evidence": {"quote": "我走不了太久", "source": "user"},
+            "confidence": 0.9,
+            "explicit": False,
+            "correction": False,
+        }],
+        user_text="我走不了太久",
         conversation_id=turn.conversation_id, turn_index=turn.turn_index,
         trip_id=topic["trip_id"],
     )
 
-    assert diet[0].scope == "global"
-    assert diet[0].status == "active" and diet[0].source == "user_explicit"
-    assert pace[0].scope == "trip" and pace[0].trip_id == topic["trip_id"]
+    assert diet.applied[0].scope == "global"
+    assert diet.applied[0].status == "active"
+    assert diet.applied[0].source == "user_explicit"
+    assert pace.applied[0].scope == "trip"
+    assert pace.applied[0].trip_id == topic["trip_id"]
     assert inferred is not None and inferred.status == "proposed"
-    assert rejected_sensitive is None
-    assert accepted_sensitive is not None
-    assert accepted_sensitive.status == "proposed"
+    assert rejected_sensitive.applied == []
+    assert rejected_sensitive.trace[0]["reason"] == "typed_preference_validation_failed"
+    proposed = await store.list_items("memory-owner", status="proposed")
+    accepted = next(item for item in proposed if item.category == "mobility")
+    assert accepted.value == {"limitation": "走太久"}
+    assert accepted.source == "inferred"
+    assert accepted_sensitive.applied == []
     assert default_scope("unknown-date") == "trip"
 
     active = await store.active_for_context(
@@ -178,17 +231,28 @@ async def test_write_tiers_scope_sensitive_proposal_and_correction(trip_pool):
         query="东京行程", search=None,
     )
     active_ids = {item.id for item in active}
-    assert diet[0].id in active_ids and pace[0].id in active_ids
-    assert inferred.id not in active_ids and accepted_sensitive.id not in active_ids
+    assert diet.applied[0].id in active_ids and pace.applied[0].id in active_ids
+    assert inferred.id not in active_ids and accepted.id not in active_ids
 
-    corrected = await store.apply_explicit(
-        "memory-owner", "我其实能吃海鲜了",
+    corrected = await store.apply_semantic_preferences(
+        "memory-owner",
+        [{
+            "category": "diet",
+            "value": {"accepts": "海鲜"},
+            "evidence": {"quote": "我其实能吃海鲜了", "source": "user"},
+            "confidence": 0.95,
+            "explicit": True,
+            "correction": True,
+        }],
+        user_text="我其实能吃海鲜了",
         conversation_id=turn.conversation_id, turn_index=turn.turn_index + 1,
         trip_id=topic["trip_id"],
     )
-    old = await store.get("memory-owner", diet[0].id)
+    old = await store.get("memory-owner", diet.applied[0].id)
     assert old.status == "archived"
-    assert any(item.value.get("accepts") == "海鲜" for item in corrected)
+    assert any(
+        item.value.get("accepts") == "海鲜" for item in corrected.applied
+    )
 
 
 @pytest.mark.asyncio
@@ -200,6 +264,14 @@ async def test_api_explicit_memory_is_active_injected_and_acknowledged(api_pool)
         "patches": [], "clarification": None, "confidence": 0.95,
         "evidence": [], "guide_queries": [], "related": [],
         "needs_history": False,
+        "preference_candidates": [{
+            "category": "diet",
+            "value": {"restriction": "海鲜"},
+            "evidence": {"quote": "我不吃海鲜", "source": "user"},
+            "confidence": 0.95,
+            "explicit": True,
+            "correction": False,
+        }],
     }, ensure_ascii=False)])
     main = ScriptedLLM(["好的，会避开你过敏的食物。"])
     extractor = ScriptedLLM([])
@@ -244,10 +316,10 @@ async def test_async_extraction_only_proposes_and_failure_is_non_throw(trip_pool
         assistant_text="我注意到你总选寺庙，会作为排序参考。",
         conversation_id="conversation", turn_index=2, trip_id="trip",
     )
-    assert result.error is None
-    assert len(result.proposals) == 1
-    assert result.proposals[0].status == "proposed"
-    assert result.proposals[0].source == "inferred"
+    assert result.error == "disabled"
+    assert result.proposals == []
+    assert model.calls == []
+    assert await store.list_items("extract-owner", status="proposed") == []
 
     failed = await extract_after_reply(
         store, ScriptedLLM([RuntimeError("fast model down")]),
@@ -255,7 +327,8 @@ async def test_async_extraction_only_proposes_and_failure_is_non_throw(trip_pool
         assistant_text="好的", conversation_id="conversation",
         turn_index=3, trip_id="trip",
     )
-    assert failed.error == "RuntimeError"
+    assert failed.error == "disabled"
+    assert failed.proposals == []
 
 
 @pytest.mark.asyncio
@@ -270,8 +343,10 @@ async def test_host_tools_are_main_only_and_never_plugin_entries():
         item["function"]["name"] if isinstance(item, dict) else item.name
         for item in await runner._tools_for("research")
     }
-    assert {"history_search", "memory_propose"} <= main_tools
-    assert not {"history_search", "memory_propose"} & child_tools
+    assert "history_search" in main_tools
+    assert "history_search" not in child_tools
+    assert "memory_propose" not in main_tools
+    assert "memory_propose" not in child_tools
     assert "history_search" not in registry.entries
     assert "memory_propose" not in registry.entries
 

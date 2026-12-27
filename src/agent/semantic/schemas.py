@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from src.memory.preferences import PreferenceCandidate
+
 SemanticIntent = Literal[
     "answer",
     "update_state",
@@ -85,17 +87,6 @@ class Clarification(BaseModel):
     @classmethod
     def _clean_options(cls, values: list[str]) -> list[str]:
         return list(dict.fromkeys(value.strip() for value in values if value.strip()))
-
-
-class PreferenceCandidate(BaseModel):
-    """W2 integration placeholder; W1 records it but never writes memory."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    category: str = Field(min_length=1, max_length=80)
-    value: str = Field(min_length=1, max_length=500)
-    evidence: Evidence
-    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
 class SemanticTurnPlan(BaseModel):

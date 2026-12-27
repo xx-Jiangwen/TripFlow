@@ -1,7 +1,7 @@
 # ADR-002：模型语义提案、宿主边界与确定性状态机
 
 - 日期：2026-12-27
-- 状态：已采纳，W1 实施
+- 状态：已采纳，W1/W2 实施
 - 关联：ADR-001、`docs/AGENT_CONTRACTS.md` §7.1、§7.10–§7.14
 
 ## 背景
@@ -63,13 +63,12 @@ v1.0 的对话入口同时维护三套自然语言解释：Resolver 的槽位/�
 - 路线 / 酒店 / 景点现有字段与 artifact 契约、route retry、酒店拆分/合并/选择；
 - 未确认机酒不得写成已预订，planner 校验、定向修订、deadline 和安全降级；
 - route compare 只比较交通参考价；选定路线继续走景点分配→酒店→最终行程三阶段；
-- `memory_propose`、W1 现有 memory 读写与 extraction 链保持原行为；
 - 多工具挂载先做 mount/启用/用户授权硬过滤，再按 top_k 与 pinned 选择；
   router/vector 异常时只做「核心+pinned+lexical top_k」有界降级并记录 trace；
   AgentRunner 执行层只接受本轮 active tool 集合内的工具名；
 - 前端请求、SSE 事件、structured actions 与数据库列保持向后兼容。
 
-`preference_candidates` 只是 W2 的输入占位；W1 不写偏好、不清旧偏好数据。
+W1 保留既有 memory 读写与 extraction 链，`preference_candidates` 只是输入占位。
 原 `guide_intent.py` 的关键词规则已删除，攻略查询只由语义计划的 `guide_queries`
 提供。保存行程时为旧 artifact 标题做的城市字面匹配只是可信展示数据的格式回退，不识别
 用户意图、不写状态。
@@ -115,3 +114,29 @@ route planner 和 party 续跑切到新入口；旧结构化动作不经过迁�
 发布整体回滚到 v1.0；数据无需 downgrade，旧读路径忽略可选 `rooms`，新增状态仍
 符合既有 reconcile/expiry 逻辑。W2 再单独切换 preference candidates 和旧偏好
 清理，不与 W1 混在同一写链。
+
+## W2：偏好候选与长期记忆决策
+
+W2 将 `preference_candidates` 接入 `MemoryStore.apply_semantic_preferences`。
+模型只做语义理解和提案；类别、值形状、规范化、scope、用户归属与 evidence 由宿主
+决定。长期白名单仅 `diet/mobility/pace/interest/home/note`。同行人数/成员、房间/
+房型、日期、预算等本次行程参数不能写入长期记忆。`src/memory/preferences.py`
+以封闭结构拒绝任意字符串、未知 key 和混合对象；旧 `companion` 等类别只会出现在
+审计报告中。
+
+只有模型标为明确、候选置信度至少 0.8 且 evidence 完整命中本轮用户原话的陈述可以
+直接创建 active；其余有据候选最多创建 proposed。解析失败、边界拒绝、澄清或状态
+版本冲突不产生偏好写入。一个事务内按用户加锁，对同轮/跨轮 canonical key +
+category + scope 去重；active 冲突沿用 `decide_write` 的确认保护，明确纠正只归档
+目标旧行，不能原地覆盖已确认事实。敏感类别仍要求原话引文，抑制/遗忘先于写入。
+
+对话写链不再调用 `rules.explicit_memories`、`extract_after_reply` 或
+`memory_propose`，唯一自然语言解析是 semantic resolver。`memory_propose` 从主
+Agent schema、工具列表和处理中移除；后台二次抽取为无操作兼容面，消除重复与无证据
+噪声。旧 helper 仅保留给隔离兼容测试或 canonical 复用，不是写入来源。
+
+旧真实数据不在发布流程中自动清理。`scripts/audit_memory.py` 默认只读 dry-run，
+报告行程参数、未规范化/非法值、重复 proposed 与异常 scope；`--apply` 要求新备份
+路径，并在同一锁定事务内先写 0600 备份，只归档确定噪声。有效 explicit/confirmed
+active 与不确定项不改写；`--restore` 仅在行仍带本次清理标记时恢复原字段。真实库
+清理保留给 owner 明确确认，测试仅用 `tripflow_test`。

@@ -308,7 +308,7 @@ def is_sensitive(category: str, value: Any) -> bool:
 def evidence_quotes_user(evidence: str, user_text: str) -> bool:
     quote = re.sub(r"\s+", "", (evidence or "").strip())
     source = re.sub(r"\s+", "", user_text or "")
-    return bool(quote) and quote[:80] in source
+    return bool(quote) and quote in source
 
 
 def split_clauses(text: str) -> list[str]:
@@ -770,28 +770,10 @@ def explicit_memories(text: str) -> list[ExplicitMemory]:
 
 
 def human_value(category: str, value: Any) -> str:
-    if isinstance(value, str):
-        return value
-    if isinstance(value, dict):
-        if normalize_category(category) == "diet":
-            if value.get("religious"):
-                return f"不吃{value['religious']}"
-            if value.get("restriction"):
-                return f"不吃{value['restriction']}"
-            if value.get("accepts"):
-                return f"吃{value['accepts']}"
-        if normalize_category(category) == "interest" and (
-            value.get("polarity") == "negative"
-        ):
-            description = value.get("description")
-            if description:
-                return f"不喜欢 {description}"
-        for key in (
-            "restriction", "religious", "limitation", "preference",
-            "description", "accepts", "style", "date",
-        ):
-            if value.get(key):
-                return str(value[key])
-        return canonical_value(value)
-    return value_text(value)
+    # One defensive presentation rule for both new typed values and legacy
+    # rows.  It never exposes machine JSON or trip parameters to a question,
+    # acknowledgement, SSE event or prompt.
+    from src.memory.preferences import human_value as typed_human_value
+
+    return typed_human_value(category, value)
 

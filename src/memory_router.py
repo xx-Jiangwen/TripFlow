@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
 from src.auth.deps import get_principal, require_csrf
 from src.memory.store import MemoryStore
+from src.memory.preferences import canonicalize_preference, editor_value
 from src.errors import ServiceUnavailable
 
 router = APIRouter(prefix="/api/memory", tags=["memory"])
@@ -46,8 +47,19 @@ class ConfirmCandidates(BaseModel):
 async def list_memory(
     user_id: Annotated[str, Depends(get_principal)],
     store: Annotated[MemoryStore, Depends(get_memory_store)],
+    status: Annotated[
+        Literal["active", "proposed", "archived", "all"], Query()
+    ] = "active",
 ):
-    return {"items": [item.model_dump(mode="json") for item in await store.list_items(user_id)]}
+    """Preference lists are separated by status; active is the safe default."""
+    return {
+        "items": [
+            item.model_dump(mode="json")
+            for item in await store.list_items(
+                user_id, status=None if status == "all" else status,
+            )
+        ],
+    }
 
 
 @router.patch("/{memory_id}", dependencies=[Depends(require_csrf)])
@@ -57,16 +69,28 @@ async def patch_memory(
     user_id: Annotated[str, Depends(get_principal)],
     store: Annotated[MemoryStore, Depends(get_memory_store)],
 ):
+    current = await store.get(user_id, memory_id)
     if payload.expected_version is not None:
-        current = await store.get(user_id, memory_id)
         if current.version != payload.expected_version:
             from src.errors import Conflict
 
             raise Conflict("记忆已被修改，请刷新后重试")
-    item = await store.update(
-        user_id, memory_id,
-        payload.model_dump(exclude={"expected_version"}, exclude_none=True),
-    )
+    changes = payload.model_dump(exclude={"expected_version"}, exclude_none=True)
+    category = str(changes.get("category") or current.category)
+    if "value" in changes or "category" in changes:
+        try:
+            candidate_value = (
+                editor_value(category, changes["value"])
+                if "value" in changes else current.value
+            )
+            changes["value"] = canonicalize_preference(
+                category, candidate_value,
+            )[0].value
+        except (TypeError, ValueError) as exc:
+            from src.errors import Conflict
+
+            raise Conflict(str(exc) or "偏好值不符合该类别格式") from exc
+    item = await store.update(user_id, memory_id, changes)
     return item.model_dump(mode="json")
 
 
