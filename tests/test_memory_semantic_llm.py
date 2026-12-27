@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -112,6 +111,25 @@ def _relation_response(memory_id: str, relation: str) -> dict[str, Any]:
     return {"relations": [{
         "id": memory_id, "relation": relation, "reason": "按语义和极性判断。",
     }]}
+
+
+def _candidate(
+    category: str,
+    value: Any,
+    quote: str,
+    *,
+    explicit: bool = True,
+    confidence: float = 0.95,
+    correction: bool = False,
+) -> dict[str, Any]:
+    return {
+        "category": category,
+        "value": value,
+        "evidence": {"quote": quote, "source": "user"},
+        "explicit": explicit,
+        "confidence": confidence,
+        "correction": correction,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +391,11 @@ async def test_relation_mapping_asks_or_creates_without_silent_merge_or_replace(
 ):
     user = f"relation-map-{relation}"
     base = MemoryStore(trip_pool)
-    old = (await base.apply_explicit(user, "我喜欢参观博物馆"))[0]
+    old = (await base.apply_semantic_preferences(
+        user,
+        [_candidate("interest", {"description": "参观博物馆"}, "我喜欢参观博物馆")],
+        user_text="我喜欢参观博物馆",
+    )).applied[0]
     fake = MemoryPurposeLLM([
         _relation_response(old.id, relation),
     ])
@@ -381,8 +403,11 @@ async def test_relation_mapping_asks_or_creates_without_silent_merge_or_replace(
         trip_pool, search=FakeSearch({user: [(old.id, 0.70)]}),
         semantic=_semantic_relation(),
     )
-    outcome = await store.apply_explicit_detailed(
-        user, "我喜欢逛博物馆", llm=fake,
+    outcome = await store.apply_semantic_preferences(
+        user,
+        [_candidate("interest", {"description": "逛博物馆"}, "我喜欢逛博物馆")],
+        user_text="我喜欢逛博物馆",
+        llm=fake,
     )
     assert len(fake.calls) == 1
     call = fake.calls[0]
@@ -390,13 +415,13 @@ async def test_relation_mapping_asks_or_creates_without_silent_merge_or_replace(
     assert call["kwargs"]["response_format"] == {"type": "json_object"}
     new_payload = call["payload"]["new_statement"]
     assert new_payload["category"] == "interest"
-    assert new_payload["value"] == "逛博物馆"
+    assert new_payload["value"] == "喜欢 逛博物馆"
     assert new_payload["polarity"] == "positive"
     assert new_payload["canonical"] == "兴趣 喜欢 逛博物馆"
     assert new_payload["quote"] == "我喜欢逛博物馆"
     existing_payload = call["payload"]["existing"][0]
     assert existing_payload["id"] == old.id
-    assert existing_payload["value"] == "参观博物馆"
+    assert existing_payload["value"] == "喜欢 参观博物馆"
     assert existing_payload["polarity"] == "positive"
     assert existing_payload["quote"] == "我喜欢参观博物馆"
 
@@ -650,12 +675,15 @@ async def _install_runner(*, main_script, resolver_script, memory_llm):
     return runner, resolver, main
 
 
-def _intent(message: str) -> str:
+def _intent(
+    message: str, preference_candidates: list[dict[str, Any]] | None = None,
+) -> str:
     return json.dumps({
         "intent": "continue", "topic_target": "current", "topic_id": None,
         "rewritten": message, "patches": [], "clarification": None,
         "confidence": 0.95, "evidence": [], "guide_queries": [], "related": [],
         "needs_history": False,
+        "preference_candidates": preference_candidates or [],
     }, ensure_ascii=False)
 
 
@@ -679,42 +707,57 @@ def _event(events, name):
 
 
 @pytest.mark.asyncio
-async def test_runtime_parse_flag_on_writes_validated_memory_and_traces_purpose(
+async def test_runtime_semantic_candidates_write_validated_memory_and_trace_resolver_purpose(
     api_pool, monkeypatch,
 ):
+    # The retired background parse flag never triggers a memory model call:
+    # semantic candidates arrive in the resolver plan instead.
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_PARSE", "true")
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_RELATION", "false")
-    memory_llm = MemoryPurposeLLM([
-        _parse_response(_entry("diet", "海鲜", "negative", "海鲜我一概不碰")),
+    message = "海鲜我一概不碰，可能喜欢摄影"
+    memory_llm = MemoryPurposeLLM([])
+    registry = await PluginRegistry().load()
+    resolver = MemoryPurposeLLM([
+        _intent(message, [
+            _candidate("diet", {"restriction": "海鲜"}, "海鲜我一概不碰"),
+            _candidate(
+                "interest", {"description": "摄影"}, "可能喜欢摄影",
+                explicit=False, confidence=0.6,
+            ),
+        ]),
     ])
-    runner, resolver, main = await _install_runner(
-        main_script=["好的。"],
-        resolver_script=[_intent("海鲜我一概不碰")],
-        memory_llm=memory_llm,
+    runner = AgentRunner(
+        ScriptedLLM(["好的。"]), PluginHost(registry), AgentConfig(),
+        resolver_llm=resolver, memory_llm=memory_llm,
     )
-    events = await _post("海鲜我一概不碰", "parse-api-owner")
+    app.dependency_overrides[get_agent_runner] = lambda: runner
+    events = await _post(message, "semantic-api-owner")
     assert _event(events, "done") == [{"reason": "completed"}]
-    assert len(memory_llm.calls) == 1
-    assert memory_llm.calls[0]["purpose"] == "memory_parse"
-    assert memory_llm.calls[0]["kwargs"]["response_format"] == {"type": "json_object"}
+    assert len(resolver.calls) == 1
+    assert resolver.calls[0]["purpose"] == "resolver"
+    assert resolver.calls[0]["kwargs"]["response_format"] == {"type": "json_object"}
+    assert memory_llm.calls == []
     store = MemoryStore(api_pool)
-    active = await store.list_items("parse-api-owner", status="active")
-    assert len(active) == 1
-    assert active[0].category == "diet"
-    assert active[0].value == {"restriction": "海鲜"}
-    assert active[0].source == "user_explicit"
-    assert active[0].scope == "global"
+    active = await store.list_items("semantic-api-owner", status="active")
+    assert [(row.category, row.value, row.source, row.scope) for row in active] == [
+        ("diet", {"restriction": "海鲜"}, "user_explicit", "global"),
+    ]
     assert active[0].evidence["quote"] == "海鲜我一概不碰"
-    traces = await TurnTraceStore(api_pool).rows(user_id="parse-api-owner", days=1)
+    proposed = await store.list_items("semantic-api-owner", status="proposed")
+    assert [(row.category, row.value, row.source) for row in proposed] == [
+        ("interest", {"description": "摄影"}, "inferred"),
+    ]
+    traces = await TurnTraceStore(api_pool).rows(user_id="semantic-api-owner", days=1)
     spans = [span for row in traces for span in row["spans"]]
     assert any(
-        span.get("purpose") == "memory_parse"
+        span.get("purpose") == "resolver"
         and span.get("name") == "fake-memory-llm"
         and span.get("status") == "OK"
         and span.get("total_tokens") == 6
         and isinstance(span.get("duration_ms"), int)
         for span in spans
     )
+    assert all(span.get("purpose") != "memory_parse" for span in spans)
 
 
 @pytest.mark.asyncio
@@ -755,31 +798,20 @@ async def test_resolver_paused_cancels_parse_task_before_any_model_call(
 
 
 @pytest.mark.asyncio
-async def test_resolver_error_cancels_in_flight_parse_task(api_pool, monkeypatch):
+async def test_resolver_error_leaves_no_memory_and_never_calls_retired_parse(
+    api_pool, monkeypatch,
+):
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_PARSE", "true")
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_RELATION", "false")
-    started = asyncio.Event()
-    cancelled = asyncio.Event()
-
-    class BlockingParser:
-        async def chat_messages(self, messages, **kwargs):
-            started.set()
-            try:
-                await asyncio.sleep(30)
-            except asyncio.CancelledError:
-                cancelled.set()
-                raise
-            return LLMResponse(content='{"memories":[null]}')
-
+    memory_llm = MemoryPurposeLLM([])
     runner, resolver, main = await _install_runner(
         main_script=["不该被调用"],
         resolver_script=[],
-        memory_llm=BlockingParser(),
+        memory_llm=memory_llm,
     )
 
     async def raising_resolve(self, user_id, conversation_id, **kwargs):
         await asyncio.sleep(0)
-        await asyncio.wait_for(started.wait(), timeout=1.0)
         raise RuntimeError("resolver boom")
 
     monkeypatch.setattr("src.agent.turn_service.TurnResolver.resolve", raising_resolve)
@@ -792,8 +824,10 @@ async def test_resolver_error_cancels_in_flight_parse_task(api_pool, monkeypatch
             json={"message": "海鲜我一概不碰"},
         )
     assert response.status_code == 500
-    assert started.is_set()
-    assert cancelled.is_set()
+    assert memory_llm.calls == []
+    store = MemoryStore(api_pool)
+    assert await store.list_items("raise-parse-owner", status="active") == []
+    assert await store.list_items("raise-parse-owner", status="proposed") == []
 
 
 @pytest.mark.asyncio
@@ -818,47 +852,22 @@ async def test_parse_flag_off_equals_2a_behaviour_and_makes_no_model_call(
 
 
 @pytest.mark.asyncio
-async def test_parse_fallback_runs_concurrently_with_resolver(api_pool, monkeypatch):
+async def test_retired_parse_fallback_never_writes_or_calls_model(api_pool, monkeypatch):
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_PARSE", "true")
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_RELATION", "false")
-    resolver_started = asyncio.Event()
-    parse_started = asyncio.Event()
-    failures: list[str] = []
-
-    class CoordinatedResolver:
-        async def chat_messages(self, messages, **kwargs):
-            resolver_started.set()
-            try:
-                await asyncio.wait_for(parse_started.wait(), timeout=1.5)
-            except Exception:
-                failures.append("resolver_did_not_overlap_parse")
-            return LLMResponse(content=_intent("海鲜我一概不碰"))
-
-    class CoordinatedParser:
-        async def chat_messages(self, messages, **kwargs):
-            parse_started.set()
-            try:
-                await asyncio.wait_for(resolver_started.wait(), timeout=1.5)
-            except Exception:
-                failures.append("parse_did_not_overlap_resolver")
-            return LLMResponse(content=json.dumps(_parse_response(
-                _entry("diet", "海鲜", "negative", "海鲜我一概不碰"),
-            ), ensure_ascii=False))
-
-    registry = await PluginRegistry().load()
-    runner = AgentRunner(
-        ScriptedLLM(["好的。"]), PluginHost(registry), AgentConfig(),
-        resolver_llm=CoordinatedResolver(), memory_llm=CoordinatedParser(),
+    memory_llm = MemoryPurposeLLM([])
+    runner, resolver, main = await _install_runner(
+        main_script=["好的。"],
+        resolver_script=[_intent("海鲜我一概不碰")],
+        memory_llm=memory_llm,
     )
-    app.dependency_overrides[get_agent_runner] = lambda: runner
-    started = time.perf_counter()
     events = await _post("海鲜我一概不碰", "parse-race-owner")
-    elapsed = time.perf_counter() - started
     assert _event(events, "done") == [{"reason": "completed"}]
-    assert failures == []
-    assert elapsed < 1.2
-    active = await MemoryStore(api_pool).list_items("parse-race-owner", status="active")
-    assert len(active) == 1 and active[0].value == {"restriction": "海鲜"}
+    assert len(resolver.calls) == 1
+    assert memory_llm.calls == []
+    store = MemoryStore(api_pool)
+    assert await store.list_items("parse-race-owner", status="active") == []
+    assert await store.list_items("parse-race-owner", status="proposed") == []
 
 
 @pytest.mark.asyncio
@@ -868,18 +877,27 @@ async def test_runtime_relation_trace_records_purpose_and_question(
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_PARSE", "false")
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_RELATION", "true")
     base = MemoryStore(api_pool)
-    old = (await base.apply_explicit("relation-api-owner", "我喜欢参观博物馆"))[0]
+    old = (await base.apply_semantic_preferences(
+        "relation-api-owner",
+        [_candidate("interest", {"description": "参观博物馆"}, "我喜欢参观博物馆")],
+        user_text="我喜欢参观博物馆",
+    )).applied[0]
     app.state.search_index = FakeSearch({"relation-api-owner": [(old.id, 0.70)]})
     memory_llm = MemoryPurposeLLM([_relation_response(old.id, "conflict")])
     runner, resolver, main = await _install_runner(
         main_script=["好的，收到你的新说法。"],
-        resolver_script=[_intent("我喜欢逛博物馆")],
+        resolver_script=[_intent("我喜欢逛博物馆", [
+            _candidate("interest", {"description": "逛博物馆"}, "我喜欢逛博物馆"),
+        ])],
         memory_llm=memory_llm,
     )
     events = await _post("我喜欢逛博物馆", "relation-api-owner")
     assert _event(events, "done") == [{"reason": "completed"}]
     assert _event(events, "need_input") == [{
-        "question": "你之前记的是『参观博物馆』，这次说的是『逛博物馆』。要改成新的，还是两条都留？",
+        "question": (
+            "你之前记的是『喜欢 参观博物馆』，这次说的是『喜欢 逛博物馆』。"
+            "要改成新的，还是两条都留？"
+        ),
         "options": ["改成新的", "两条都留"],
         "field": "memory",
         "input_type": "text",
