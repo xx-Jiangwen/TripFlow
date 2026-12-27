@@ -101,6 +101,7 @@ class EvalResolverStore:
         ]
         self.current_id = payload.get("current_topic")
         self.pending: dict[str, Any] | None = None
+        self.route_draft: dict[str, Any] | None = None
         self.intents: list[dict[str, Any]] = []
         self._next_topic = 1
 
@@ -181,6 +182,34 @@ class EvalResolverStore:
         )
         topic["travel_state"] = state.model_dump(mode="json")
         return outcome.applied, outcome.rejected, topic["travel_state"]
+
+    async def apply_semantic_state(
+        self,
+        _user: str,
+        _conversation: str,
+        topic_id: str | None,
+        *,
+        expected_version: int,
+        travel_state: dict[str, Any],
+        route_draft: dict[str, Any] | None,
+        pending_need_input: dict[str, Any] | None,
+        title: str | None = None,
+        turn_index: int | None = None,
+    ) -> tuple[bool, int]:
+        """Apply a reduced semantic state with the production version contract."""
+        self.pending = pending_need_input
+        self.route_draft = route_draft
+        if topic_id is None:
+            return True, expected_version
+        topic = self._topic(topic_id)
+        current_version = int(topic.get("state_version") or 0)
+        if current_version != int(expected_version):
+            return False, current_version
+        topic["travel_state"] = travel_state
+        topic["state_version"] = current_version + 1
+        if title:
+            topic["title"] = title
+        return True, current_version + 1
 
     async def record_turn_intent(self, _user: str, _conversation: str, turn_index: int, *,
                                  topic_id: str | None, trip_id: str | None,

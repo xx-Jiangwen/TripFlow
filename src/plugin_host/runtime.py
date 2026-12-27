@@ -808,11 +808,19 @@ class PluginHost:
             manifest = self.registry.manifests.get(entry.plugin)
             if manifest is None:
                 continue
-            if (
-                not is_required_plugin(entry.plugin)
-                and not await self.auth_store.is_enabled(user_id, entry.plugin)
-            ):
-                continue
+            if not is_required_plugin(entry.plugin):
+                try:
+                    enabled = await self.auth_store.is_enabled(
+                        user_id, entry.plugin,
+                    )
+                except Exception as exc:  # noqa: BLE001 - authorization fails closed
+                    logger.warning(
+                        "[plugins] authorization check failed; hiding %s (%s)",
+                        entry.plugin, type(exc).__name__,
+                    )
+                    enabled = False
+                if not enabled:
+                    continue
             if entry not in out:
                 out.append(entry)
         return out

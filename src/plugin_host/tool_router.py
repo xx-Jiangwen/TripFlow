@@ -26,6 +26,7 @@ from src.embedding import (
     get_embedding_provider,
 )
 from src.search_config import ANALYZER, FALLBACK_ANALYZER, IK_ANALYZER
+from .requirements import is_required_plugin
 
 logger = logging.getLogger("tripflow")
 
@@ -611,11 +612,110 @@ class ElasticToolCatalog:
                 await close()
 
 
+async def filter_eligible_tools(
+    entries: Iterable[Any],
+    *,
+    mount: str,
+    user_id: str | None,
+    registry: Any = None,
+    auth_store: Any = None,
+) -> list[Any]:
+    """Hard-filter by mount, plugin enablement, and user authorization.
+
+    Runs before ranking/top_k so an unauthorized or unmounted tool can never
+    be selected, pinned, or synced into the vector catalog.
+    """
+    disabled = set(getattr(registry, "disabled", ()) or ())
+    manifests = getattr(registry, "manifests", {}) or {}
+    auth_cache: dict[str, bool] = {}
+    eligible: list[Any] = []
+    seen: set[str] = set()
+    for entry in entries:
+        name = str(getattr(entry, "name", "") or "")
+        if not name or name in seen:
+            continue
+        mounts = getattr(entry, "mounts", None)
+        if mounts is not None and mount not in tuple(mounts or ()):
+            continue
+        plugin = str(getattr(entry, "plugin", "") or "")
+        if plugin and plugin in disabled and not is_required_plugin(plugin):
+            continue
+        if registry is not None and manifests and plugin and plugin not in manifests:
+            continue
+        if auth_store is not None and plugin and not is_required_plugin(plugin):
+            if plugin not in auth_cache:
+                try:
+                    auth_cache[plugin] = bool(
+                        await auth_store.is_enabled(user_id, plugin)
+                    )
+                except Exception as exc:  # noqa: BLE001 - fail closed
+                    logger.warning(
+                        "[tool-router] authorization check failed; hiding %s (%s)",
+                        plugin, type(exc).__name__,
+                    )
+                    auth_cache[plugin] = False
+            if not auth_cache[plugin]:
+                continue
+        seen.add(name)
+        eligible.append(entry)
+    return eligible
+
+
 @dataclass(frozen=True)
 class ToolSelection:
     entries: list[Any]
     ranked: list[str]
     selected: list[str]
+    degraded: bool = False
+    reason: str = ""
+    mode: str = "full"
+
+
+def bounded_tool_selection(
+    entries: Iterable[Any],
+    *,
+    query: str,
+    pinned: Iterable[str] = (),
+    top_k: int = 8,
+    reason: str = "",
+) -> ToolSelection:
+    """Bounded fallback: required core tools + pinned + lexical top_k only."""
+    current = list(entries)
+    names = [str(getattr(entry, "name", "") or "") for entry in current]
+    documents = {
+        name: tool_text(entry) for name, entry in zip(names, current) if name
+    }
+    try:
+        lexical = [name for name, _ in bm25_rank(query, documents)]
+    except Exception:  # noqa: BLE001 - fallback must itself never fail open
+        lexical = list(names)
+    pinned_allowed = {str(name) for name in pinned if str(name) in set(names)}
+    core = {
+        name for name, entry in zip(names, current)
+        if is_required_plugin(str(getattr(entry, "plugin", "") or ""))
+    }
+    limit = max(1, int(top_k))
+    chosen = core | pinned_allowed
+    if str(query or "").strip():
+        chosen |= set(lexical[:limit])
+    elif len(chosen) < limit:
+        chosen |= set(names[:limit - len(chosen)])
+    if not chosen:
+        chosen = set(names[:limit])
+    selected_entries = [
+        entry for entry, name in zip(current, names) if name in chosen
+    ]
+    selected = [
+        str(getattr(entry, "name", "") or "") for entry in selected_entries
+    ]
+    return ToolSelection(
+        entries=selected_entries,
+        ranked=lexical,
+        selected=selected,
+        degraded=True,
+        reason=reason,
+        mode="bounded_fallback",
+    )
 
 
 class ToolRouter:
@@ -648,6 +748,23 @@ class ToolRouter:
     def _fallback(entries: list[Any]) -> ToolSelection:
         names = [str(getattr(entry, "name", "") or "") for entry in entries]
         return ToolSelection(entries=list(entries), ranked=names, selected=names)
+
+    async def _eligible_entries(
+        self,
+        entries: list[Any],
+        *,
+        mount: str,
+        user_id: str | None,
+        registry: Any,
+        auth_store: Any,
+    ) -> list[Any]:
+        return await filter_eligible_tools(
+            entries,
+            mount=mount,
+            user_id=user_id,
+            registry=registry,
+            auth_store=auth_store,
+        )
 
     @staticmethod
     def _scope(entry: Any, registry: Any, user_id: str | None) -> str:
@@ -710,8 +827,25 @@ class ToolRouter:
         query: str,
         pinned: Iterable[str] = (),
         registry: Any = None,
+        auth_store: Any = None,
     ) -> ToolSelection:
-        current = list(entries)
+        raw = list(entries)
+        try:
+            current = await self._eligible_entries(
+                raw,
+                mount=mount,
+                user_id=user_id,
+                registry=registry,
+                auth_store=auth_store,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed, never expose unfiltered tools
+            logger.warning(
+                "[tool-router] tool filtering failed; returning no tools (%s)",
+                type(exc).__name__,
+            )
+            return ToolSelection([], [], [], degraded=True, reason=type(exc).__name__)
+        if not current:
+            return ToolSelection([], [], [])
         try:
             names = [str(getattr(entry, "name", "") or "") for entry in current]
             if (
@@ -725,19 +859,16 @@ class ToolRouter:
                 name for name, _ in bm25_rank(query, documents)
             ]
             vector: list[str] = []
+            degraded = False
+            reason = ""
             if (
                 self.config.vector
                 and self.catalog is not None
                 and self.clock() >= self._cooldown_until
             ):
                 async def vector_rank() -> list[Any]:
-                    source_entries = (
-                        list(registry.entries.values())
-                        if registry is not None and hasattr(registry, "entries")
-                        else current
-                    )
                     grouped = self._catalog_documents(
-                        source_entries, user_id=user_id, registry=registry,
+                        current, user_id=user_id, registry=registry,
                     )
                     own_scope = f"user:{user_id or ''}"
                     if own_scope not in grouped:
@@ -761,6 +892,8 @@ class ToolRouter:
                 except (CatalogUnavailable, TimeoutError) as exc:
                     self._vector_warning(exc)
                     vector = []
+                    degraded = True
+                    reason = f"vector_unavailable:{type(exc).__name__}"
             rankings = [lexical]
             if vector:
                 rankings.append(vector)
@@ -777,9 +910,26 @@ class ToolRouter:
                 str(getattr(entry, "name", "") or "")
                 for entry in selected_entries
             ]
-            return ToolSelection(selected_entries, ranked, selected)
-        except Exception:  # noqa: BLE001 - availability must never depend on routing
-            return self._fallback(current)
+            return ToolSelection(
+                selected_entries,
+                ranked,
+                selected,
+                degraded=degraded,
+                reason=reason,
+                mode="hybrid" if vector else "lexical",
+            )
+        except Exception as exc:  # noqa: BLE001 - availability must never depend on routing
+            logger.warning(
+                "[tool-router] routing failed; using bounded fallback (%s)",
+                type(exc).__name__,
+            )
+            return bounded_tool_selection(
+                current,
+                query=str(query or ""),
+                pinned=pinned,
+                top_k=self.config.top_k,
+                reason=type(exc).__name__,
+            )
 
 
 _default_router: ToolRouter | None = None

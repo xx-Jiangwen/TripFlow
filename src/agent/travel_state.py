@@ -20,10 +20,6 @@ _RANGE = re.compile(
     rf"({_NUM})\s*(?:天|日游)?\s*$"
 )
 _SINGLE = re.compile(rf"^\s*({_NUM})\s*(?:天|日游)?\s*$")
-_INLINE_RANGE = re.compile(
-    rf"({_NUM})\s*(?:天|日游)?\s*(?:至|到|-|~|～)\s*({_NUM})\s*(?:天|日游)"
-)
-_INLINE_SINGLE = re.compile(rf"({_NUM})\s*(?:天|日游)")
 
 
 def parse_day_number(value: Any) -> int | None:
@@ -75,20 +71,6 @@ def parse_day_range(value: Any) -> tuple[int, int] | None:
     return None
 
 
-def parse_day_range_from_text(text: str) -> tuple[int, int] | None:
-    raw = text or ""
-    match = _INLINE_RANGE.search(raw)
-    if match:
-        left, right = parse_day_number(match.group(1)), parse_day_number(match.group(2))
-        if left is not None and right is not None:
-            return (min(left, right), max(left, right))
-    match = _INLINE_SINGLE.search(raw)
-    if match:
-        number = parse_day_number(match.group(1))
-        return (number, number) if number else None
-    return None
-
-
 def normalize_day_params(params: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     """Return params with validated days/days_min/days_max; flag an invalid days."""
     clean = dict(params)
@@ -124,6 +106,7 @@ class AgentTravelState(TravelState):
     order: FieldValue = Field(default_factory=FieldValue)
     days_per_city: FieldValue = Field(default_factory=FieldValue)
     travelers: FieldValue = Field(default_factory=FieldValue)
+    rooms: FieldValue = Field(default_factory=FieldValue)
     room_type: FieldValue = Field(default_factory=FieldValue)
     party_confirmed: FieldValue = Field(default_factory=FieldValue)
 

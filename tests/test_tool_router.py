@@ -11,9 +11,10 @@ from typing import Any
 
 import pytest
 
-from src.agent.loop import AgentConfig, AgentRunner
+from src.agent.loop import AgentConfig, AgentRunner, fit_prompt_to_budget
 from src.observability.trace import TurnTrace, use_trace
-from src.agent.transcript import TurnRecorder
+from src.agent.transcript import TurnRecorder, estimate_prompt_tokens
+from src.plugin_host.outcome import ToolOutcome, ToolStatus
 from src.plugin_host.registry import PluginRegistry, SkillEntry
 from src.plugin_host.runtime import PluginHost
 from src.plugin_host.tool_router import (
@@ -231,10 +232,11 @@ async def test_unavailable_catalog_uses_lexical_and_cools_down_with_one_warning(
 
 
 @pytest.mark.asyncio
-async def test_unexpected_catalog_error_returns_all_tools():
+async def test_unexpected_catalog_error_uses_bounded_fallback():
     entries = [
         _entry("flight", description="查询航班"),
         _entry("hotel", description="查询酒店"),
+        _entry("weather", description="查询天气"),
     ]
     router = ToolRouter(
         _config(top_k=1, vector=True),
@@ -245,9 +247,10 @@ async def test_unexpected_catalog_error_returns_all_tools():
         entries, mount="transport", user_id="u", query="航班",
     )
 
-    assert selected.entries == entries
-    assert selected.ranked == ["flight", "hotel"]
-    assert selected.selected == ["flight", "hotel"]
+    assert selected.selected == ["flight"]
+    assert selected.degraded is True
+    assert selected.reason == "RuntimeError"
+    assert selected.mode == "bounded_fallback"
 
 
 @pytest.mark.asyncio
@@ -958,3 +961,342 @@ async def test_tool_less_plugin_skill_is_preloaded_by_lexical_match():
     assert "PACKING_BODY_ONLY" not in system
     assert "- visa-guide（签证助手）：签证材料和办理说明" in system
     assert "- packing-guide（行李助手）：行李打包清单" in system
+
+
+class _MultiToolHost:
+    def __init__(
+        self,
+        entries: list[Any],
+        *,
+        auth_store: Any = None,
+        disabled: set[str] | None = None,
+    ):
+        self._entries = list(entries)
+        self.by_name = {entry.name: entry for entry in entries}
+        self.auth_store = auth_store
+        plugins = {entry.plugin for entry in entries}
+        self.registry = SimpleNamespace(
+            entries=self.by_name,
+            disabled=set(disabled or ()),
+            manifests={plugin: SimpleNamespace(builtin=True) for plugin in plugins},
+        )
+        self.calls: list[tuple[str, Any]] = []
+
+    async def tools_for_async(self, mount: str, user_id: str | None = None):
+        return list(self._entries)
+
+    async def skills_for_async(self, mount: str, user_id: str | None = None):
+        return []
+
+    def entry(self, name: str):
+        return self.by_name.get(name)
+
+    async def call(self, name: str, args: Any, **_kwargs: Any):
+        self.calls.append((name, args))
+        return ToolOutcome(ToolStatus.OK, "ok", extra={"summary": "ok"})
+
+
+class _FailingToolRouter:
+    def __init__(self, config: RoutingConfig):
+        self.config = config
+
+    async def select(self, *_args: Any, **_kwargs: Any):
+        raise RuntimeError("router exploded")
+
+
+@pytest.mark.asyncio
+async def test_router_hard_filters_mount_disabled_and_unauthorized_before_top_k():
+    good = [
+        _entry(f"tool_{index:02d}", plugin="good-plugin", description="航班查询")
+        for index in range(40)
+    ]
+    wrong_mount = [
+        _entry(
+            f"main_{index}", plugin="good-plugin", description="航班查询",
+            mounts=("main",),
+        )
+        for index in range(4)
+    ]
+    disabled = [
+        _entry(
+            f"disabled_{index}", plugin="disabled-plugin", description="航班查询",
+        )
+        for index in range(4)
+    ]
+    unauthorized = [
+        _entry(
+            f"unauthorized_{index}", plugin="unauth-plugin",
+            description="航班查询",
+        )
+        for index in range(4)
+    ]
+    core = _entry(
+        "trip_workspace__save_itinerary", plugin="trip-workspace",
+        description="保存行程",
+    )
+    entries = [*good, *wrong_mount, *disabled, *unauthorized, core]
+    registry = SimpleNamespace(
+        entries={entry.name: entry for entry in entries},
+        disabled={"disabled-plugin"},
+        manifests={
+            plugin: SimpleNamespace(builtin=True)
+            for plugin in (
+                "good-plugin", "disabled-plugin", "unauth-plugin",
+                "trip-workspace",
+            )
+        },
+    )
+
+    class Auth:
+        async def is_enabled(self, _user_id: str, plugin: str) -> bool:
+            return plugin in {"good-plugin", "trip-workspace"}
+
+    selected = await ToolRouter(_config(top_k=3), catalog=None).select(
+        entries,
+        mount="transport",
+        user_id="user",
+        query="航班查询",
+        pinned=("tool_00", "unauthorized_0", "disabled_0", "main_0"),
+        registry=registry,
+        auth_store=Auth(),
+    )
+
+    names = set(selected.selected)
+    assert "tool_00" in names
+    assert names <= {entry.name for entry in good}
+    assert not names & {
+        entry.name for entry in [*wrong_mount, *disabled, *unauthorized]
+    }
+    assert len(names) <= 3 + 1
+
+
+@pytest.mark.asyncio
+async def test_router_exception_falls_back_to_core_pinned_and_lexical_top_k(
+    monkeypatch,
+):
+    from src.plugin_host import tool_router as router_module
+
+    matching = [
+        _entry(f"flight_{index}", plugin="good-plugin", description="航班查询")
+        for index in range(3)
+    ]
+    others = [
+        _entry(f"hotel_{index}", plugin="good-plugin", description="酒店住宿")
+        for index in range(50)
+    ]
+    core = _entry(
+        "trip_workspace__save_itinerary", plugin="trip-workspace",
+        description="保存行程",
+    )
+    entries = [*matching, *others, core]
+
+    def explode(*_args: Any, **_kwargs: Any):
+        raise RuntimeError("rrf exploded")
+
+    monkeypatch.setattr(router_module, "rrf_fuse", explode)
+    selected = await ToolRouter(_config(top_k=2), catalog=None).select(
+        entries,
+        mount="transport",
+        user_id="u",
+        query="航班查询",
+        pinned=("hotel_49",),
+    )
+
+    assert selected.degraded is True
+    assert selected.reason == "RuntimeError"
+    assert selected.mode == "bounded_fallback"
+    names = set(selected.selected)
+    assert "trip_workspace__save_itinerary" in names
+    assert "hotel_49" in names
+    assert {"flight_0", "flight_1"} <= names
+    assert len(names) <= 2 + 1 + 1
+    assert len(names) < len(entries)
+
+
+@pytest.mark.asyncio
+async def test_runner_router_exception_exposes_bounded_set_and_records_trace():
+    entries = [
+        _entry(f"flight_{index}", plugin="good-plugin", description="航班查询")
+        for index in range(3)
+    ]
+    entries += [
+        _entry(f"hotel_{index}", plugin="good-plugin", description="酒店住宿")
+        for index in range(50)
+    ]
+    entries.append(_entry(
+        "trip_workspace__save_itinerary", plugin="trip-workspace",
+        description="保存行程",
+    ))
+    host = _MultiToolHost(entries)
+    router = _FailingToolRouter(_config(top_k=2, vector=False))
+    llm = ScriptedLLM(["完成"])
+    trace = TurnTrace("router-fallback-user", "message")
+    messages = [
+        {"role": "system", "content": "s"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "prev-1",
+                "type": "function",
+                "function": {"name": "hotel_49", "arguments": "{}"},
+            }],
+        },
+        {"role": "user", "content": "航班查询"},
+    ]
+    with use_trace(trace):
+        events = [
+            event async for event in AgentRunner(
+                llm,
+                host,
+                AgentConfig(),
+                mount="transport",
+                tool_router=router,
+            ).run(messages, TurnRecorder(), context={"user_id": "u"})
+        ]
+
+    assert events[-1] == ("done", {"reason": "completed"})
+    exposed = {
+        schema["function"]["name"] for schema in llm.calls[0]["tools"]
+    }
+    assert "trip_workspace__save_itinerary" in exposed
+    assert "hotel_49" in exposed
+    assert {"flight_0", "flight_1"} <= exposed
+    assert len(exposed) <= 4
+    assert len(exposed) < len(entries)
+    router_spans = [
+        span for span in trace.summarize()["spans"]
+        if span.get("kind") == "router"
+    ]
+    assert len(router_spans) == 1
+    assert router_spans[0]["status"] == "DEGRADED"
+    assert router_spans[0]["mode"] == "bounded_fallback"
+    assert router_spans[0]["reason"] == "RuntimeError"
+    assert router_spans[0]["candidates"] == len(entries)
+    assert router_spans[0]["selected"] <= 4
+    assert router_spans[0]["pinned"] == 1
+
+
+@pytest.mark.asyncio
+async def test_runner_rejects_tool_outside_active_top_k_set_even_when_mounted():
+    entries = [
+        _entry(f"tool_{index:02d}", plugin="good-plugin", description="酒店查询")
+        for index in range(55)
+    ]
+    host = _MultiToolHost(entries)
+    llm = ScriptedLLM([
+        call("tool_40", {"query": "酒店"}, "call-1"),
+        "完成",
+    ])
+    runner = AgentRunner(
+        llm,
+        host,
+        AgentConfig(max_steps=3),
+        mount="transport",
+        tool_router=ToolRouter(_config(top_k=2, vector=False), catalog=None),
+    )
+
+    events = [
+        event async for event in runner.run(
+            [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "酒店查询"},
+            ],
+            TurnRecorder(),
+            context={"user_id": "u"},
+        )
+    ]
+
+    assert events[-1] == ("done", {"reason": "completed"})
+    exposed = {
+        schema["function"]["name"] for schema in llm.calls[0]["tools"]
+    }
+    assert exposed == {"tool_00", "tool_01"}
+    tool_result = next(
+        data for event, data in events if event == "tool_result"
+    )
+    assert tool_result["status"] == "DENIED"
+    assert tool_result["error_code"] == "tool_not_active"
+    assert host.calls == []
+    tool_messages = [
+        message for message in llm.calls[1]["messages"]
+        if message.get("role") == "tool"
+    ]
+    assert tool_messages and "不在本轮可用工具集合中" in tool_messages[-1]["content"]
+
+
+def test_fit_prompt_to_budget_drops_optional_schemas_for_many_tools():
+    entries = [
+        _entry(
+            f"tool_{index:02d}",
+            plugin="good-plugin",
+            description="很长的工具说明文字" * 20,
+        )
+        for index in range(60)
+    ]
+    messages = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "查询"},
+    ]
+    full = fit_prompt_to_budget(
+        messages,
+        entries,
+        prompt_budget_tokens=100_000,
+        context_budget_tokens=4_000,
+        history_message_count=1,
+    )
+    full_tokens = estimate_prompt_tokens(messages, full.schemas)
+    budget = max(600, full_tokens // 2)
+    fit = fit_prompt_to_budget(
+        messages,
+        entries,
+        prompt_budget_tokens=budget,
+        context_budget_tokens=400,
+        history_message_count=1,
+    )
+
+    assert len(full.schemas) == 60
+    assert fit.dropped_tools
+    assert 0 < len(fit.schemas) < 60
+    kept = {
+        schema["function"]["name"] for schema in fit.schemas
+    }
+    assert kept.isdisjoint(fit.dropped_tools)
+    assert estimate_prompt_tokens(fit.messages, fit.schemas) <= budget
+
+
+@pytest.mark.asyncio
+async def test_runner_schema_budget_bounds_exposed_tools_for_many_tools():
+    entries = [
+        _entry(
+            f"tool_{index:02d}",
+            plugin="good-plugin",
+            description="很长的工具说明文字" * 30,
+        )
+        for index in range(60)
+    ]
+    host = _MultiToolHost(entries)
+    llm = ScriptedLLM(["完成"])
+    runner = AgentRunner(
+        llm,
+        host,
+        AgentConfig(prompt_budget_tokens=4_000, context_budget_tokens=400),
+        mount="transport",
+        tool_router=ToolRouter(_config(top_k=60, vector=False), catalog=None),
+    )
+
+    events = [
+        event async for event in runner.run(
+            [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "查询"},
+            ],
+            TurnRecorder(),
+            context={"user_id": "u"},
+        )
+    ]
+
+    assert events[-1] == ("done", {"reason": "completed"})
+    exposed = llm.calls[0].get("tools") or []
+    assert 0 < len(exposed) < 60
+    assert len(exposed) < len(entries)

@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import logging
+from datetime import date, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -76,18 +77,21 @@ class Planner:
 @pytest.mark.asyncio
 async def test_parallel_delegates_emit_nested_tools_and_planner_progress():
     registry = await PluginRegistry().load()
+    travel_date = (date.today() + timedelta(days=12)).isoformat()
     main_llm = ScriptedLLM([
         LLMResponse(tool_calls=[
             ToolCall(id="delegate-flight", name="delegate_transport",
-                     arguments=json.dumps({"task": "上海去东京机票",
-                                           "context": {"出发地": "上海", "目的地": "东京"}})),
+                         arguments=json.dumps({"task": f"{travel_date} 上海去东京机票",
+                                               "context": {"出发地": "上海", "目的地": "东京", "出发日期": travel_date}})),
             ToolCall(id="delegate-plan", name="delegate_trip_planner",
                      arguments=json.dumps({"request": "排 4 天", "constraints": {"dest": "东京", "days": 4}})),
         ]),
         "机票与行程都已准备好。",
     ])
     transport = ScriptedLLM([
-        call("flight_hotel_mock__search_flights", {"origin": "上海", "dest": "东京"}, "flight-call"),
+            call("flight_hotel_mock__search_flights", {
+                "origin": "上海", "dest": "东京", "date": travel_date,
+            }, "flight-call"),
         json.dumps({"status": "OK", "summary": "找到演示航班", "artifacts": [], "issues": []}),
     ])
     planner = Planner()
@@ -98,7 +102,7 @@ async def test_parallel_delegates_emit_nested_tools_and_planner_progress():
     )
     recorder = TurnRecorder()
     events = [item async for item in runner.run(
-        [{"role": "system", "content": "s"}, {"role": "user", "content": "下周六上海去东京，看机票再排 4 天"}],
+            [{"role": "system", "content": "s"}, {"role": "user", "content": f"{travel_date} 上海去东京，看机票再排 4 天"}],
         recorder, context={"user_id": "u1", "conversation_id": "c1"},
     )]
     names = [name for name, _ in events]
@@ -1853,11 +1857,12 @@ async def test_remote_401_is_needs_auth_and_not_retried(trip_pool, tianyi_server
     registry = await PluginRegistry([folder.parent]).load()
     monkeypatch.setenv("TRIPFLOW_SECRET_KEY", "unit-test-secret")
     auth = AuthStore(trip_pool)
-    args = {"ori_cityname": "北京", "des_cityname": "上海", "date": "2026-12-19"}
+    travel_date = (date.today() + timedelta(days=12)).isoformat()
+    args = {"ori_cityname": "北京", "des_cityname": "上海", "date": travel_date}
     missing_events = [item async for item in AgentRunner(
         ScriptedLLM([call("tianyi_travel__check_flight", args), "请先连接。"]),
         PluginHost(registry, auth_store=auth), AgentConfig(), mount="transport",
-    ).run([{"role": "user", "content": "北京酒店"}], TurnRecorder(),
+    ).run([{"role": "user", "content": f"从北京到上海 {travel_date} 查航班"}], TurnRecorder(),
           context={"user_id": "u401", "conversation_id": "c401"})]
     assert any(e == "auth_required" for e, _ in missing_events)
     assert requests == []
@@ -1870,7 +1875,7 @@ async def test_remote_401_is_needs_auth_and_not_retried(trip_pool, tianyi_server
     llm = ScriptedLLM([batch, "需要重新连接天翼出行。"])
     events = [item async for item in AgentRunner(
         llm, host, AgentConfig(), mount="transport",
-    ).run([{"role": "user", "content": "北京酒店"}], TurnRecorder(),
+    ).run([{"role": "user", "content": f"从北京到上海 {travel_date} 查航班"}], TurnRecorder(),
           context={"user_id": "u401", "conversation_id": "c401"})]
     results = [d for e, d in events if e == "tool_result"]
     assert [r["status"] for r in results] == ["NEEDS_AUTH"]

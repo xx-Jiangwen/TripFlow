@@ -7,7 +7,7 @@ import math
 from datetime import date, time, timedelta
 from typing import Any
 
-from src.agent.route_parsing import parse_route
+from src.destinations import SUPPORTED_CITIES
 from src.agent.store import MySQLConversationStore
 from src.trips import schemas
 from src.trips.service import TripService
@@ -131,15 +131,17 @@ def _travel_state_origin(value: Any) -> str | None:
 def _title_destinations(value: Any, origin: str | None) -> list[str]:
     if not isinstance(value, str) or not value.strip():
         return []
-    route = parse_route(value)
-    candidates = list(route.destinations) if route.destination else list(route.mentioned)
-    excluded = {city for city in (origin, route.origin) if city}
-    destinations = _unique_strings([
-        city for city in candidates if city not in excluded
+    # A saved title is trusted display data, not a new user turn. Match the
+    # shared whitelist literally and retain textual order without inferring
+    # route roles or parameters.
+    found = [
+        (value.find(city), city)
+        for city in SUPPORTED_CITIES
+        if city != origin and city in value
+    ]
+    return _unique_strings([
+        city for _, city in sorted(found, key=lambda item: (item[0], -len(item[1])))
     ])
-    if destinations:
-        return destinations
-    return _unique_strings([route.destination]) if route.destination else []
 
 
 async def save_itinerary_artifact(*, pool: Any, user_id: str, conversation_id: str,

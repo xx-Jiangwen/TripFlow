@@ -53,11 +53,13 @@ class Harness:
         return self
 
     def script_agents(self, *, main: list, transport: list | None = None,
-                      research: list | None = None, planner_factory=None) -> "Harness":
+                      research: list | None = None, resolver: list | None = None,
+                      planner_factory=None) -> "Harness":
         self.scripts.append({
             "main": main,
             "transport": transport,
             "research": research,
+            "resolver": resolver,
             "planner_factory": planner_factory,
         })
         return self
@@ -73,6 +75,10 @@ class Harness:
         }
         return AgentRunner(
             llm, PluginHost(self.registry), self.config,
+            resolver_llm=(
+                ScriptedLLM(spec["resolver"])
+                if spec.get("resolver") is not None else None
+            ),
             subagent_llms=children,
             planner_factory=spec.get("planner_factory"),
         )
@@ -111,10 +117,12 @@ async def test_flights_turn_emits_full_event_sequence_with_demo_artifact(harness
             "task": task,
             "context": {"出发地": "上海", "目的地": "东京", "出发日期": tomorrow},
         }), "东京有 3 个演示航班，最低 1200 元。"],
-        transport=[call("flight_hotel_mock__search_flights", {"dest": "东京"}, "flight-1"),
+        transport=[call("flight_hotel_mock__search_flights", {
+            "origin": "上海", "dest": "东京", "date": tomorrow,
+        }, "flight-1"),
                    json.dumps({"status": "OK", "summary": "找到 3 个演示航班", "artifacts": [], "issues": []})],
     )
-    resp = await harness.post({"message": "明天上海飞东京有什么航班"})
+    resp = await harness.post({"message": f"{tomorrow} 上海飞东京有什么航班"})
     assert resp.status_code == 200 and resp.headers["content-type"].startswith("text/event-stream")
     events = parse_sse(resp.text)
     names = [e for e, _ in events]
@@ -226,6 +234,7 @@ async def test_acceptance_parallel_transport_and_planner_delegation_sse(harness)
     from src.llm import LLMResponse, ToolCall
     from src.models import DayPlan, Itinerary
     from src.agent.planner import PlannerResult
+    travel_date = (date.today() + timedelta(days=7)).isoformat()
 
     class Planner:
         async def run(self, query, **kwargs):
@@ -237,17 +246,18 @@ async def test_acceptance_parallel_transport_and_planner_delegation_sse(harness)
     harness.script_agents(
         main=[LLMResponse(tool_calls=[
             ToolCall(id="delegate-transport", name="delegate_transport",
-                     arguments=json.dumps({"task": "上海去东京机票",
-                                           "context": {"出发地": "上海", "目的地": "东京"}})),
+                     arguments=json.dumps({"task": f"{travel_date} 上海去东京机票",
+                                           "context": {"出发地": "上海", "目的地": "东京",
+                                                       "出发日期": travel_date}})),
             ToolCall(id="delegate-planner", name="delegate_trip_planner",
                      arguments=json.dumps({"request": "排 4 天", "constraints": {"dest": "东京", "days": 4}})),
         ]), "机票和四日行程都已准备好。"],
         transport=[call("flight_hotel_mock__search_flights",
-                        {"origin": "上海", "dest": "东京"}, "transport-call"),
+                        {"origin": "上海", "dest": "东京", "date": travel_date}, "transport-call"),
                    json.dumps({"status": "OK", "summary": "找到演示航班", "artifacts": [], "issues": []})],
         planner_factory=lambda: Planner(),
     )
-    response = await harness.post({"message": "下周六上海去东京，帮我看机票再排 4 天行程"})
+    response = await harness.post({"message": f"{travel_date} 上海去东京，帮我看机票再排 4 天行程"})
     events = parse_sse(response.text)
     main_calls = [d for e, d in events if e == "tool_call" and d["parent_call_id"] is None]
     assert {d["tool"] for d in main_calls} == {"delegate_transport", "delegate_trip_planner"}
@@ -499,23 +509,29 @@ async def test_store_failure_mid_turn_is_error_not_done(harness):
             "task": "查询明天上海到东京的航班",
             "context": {"出发地": "上海", "目的地": "东京", "出发日期": tomorrow},
         }), "好"],
-        transport=[call("flight_hotel_mock__search_flights", {"dest": "东京"}, "f1"),
+        transport=[call("flight_hotel_mock__search_flights", {
+            "origin": "上海", "dest": "东京", "date": tomorrow,
+        }, "f1"),
                    json.dumps({"status": "OK", "summary": "找到航班", "artifacts": [], "issues": []})],
     )
-    names = [e for e, _ in parse_sse((await harness.post({"message": "明天上海飞东京航班"})).text)]
+    names = [e for e, _ in parse_sse((await harness.post({
+        "message": f"{tomorrow} 上海飞东京航班",
+    })).text)]
     assert names[-1] == "error" and "done" not in names and "artifact" not in names
 
 
 @pytest.mark.asyncio
 async def test_second_turn_context_is_assembled_from_stored_history(harness):
     tomorrow = (date.today() + timedelta(days=1)).isoformat()
-    first_message = "明天上海飞东京有什么航班"
+    first_message = f"{tomorrow} 上海飞东京有什么航班"
     harness.script_agents(
         main=[call("delegate_transport", {
             "task": "查询明天上海到东京的航班",
             "context": {"出发地": "上海", "目的地": "东京", "出发日期": tomorrow},
         }), "有 3 个航班。"],
-        transport=[call("flight_hotel_mock__search_flights", {"dest": "东京"}, "f1"),
+        transport=[call("flight_hotel_mock__search_flights", {
+            "origin": "上海", "dest": "东京", "date": tomorrow,
+        }, "f1"),
                    json.dumps({"status": "OK", "summary": "找到 3 个演示数据航班", "artifacts": [], "issues": []})],
     ).script(["大阪也有。"])
     sid = dict(parse_sse((await harness.post({"message": first_message})).text))["session"]["session_id"]
@@ -616,67 +632,6 @@ async def test_typed_need_input_round_trips_through_event_persist_and_detail(
     assert detail["pending_need_input"] == pending
 
 
-@pytest.mark.asyncio
-async def test_generic_answer_rejected_streams_explanation_and_keeps_pending(
-    trip_pool,
-):
-    from src.agent.store import MySQLConversationStore
-
-    store = MySQLConversationStore(trip_pool)
-    user = "generic-rejected-owner"
-    first = await store.begin_turn(user, None, "先帮我记一下")
-    cid = first.conversation_id
-    await store.finish_turn(
-        user, cid, first.turn_index,
-        [{"role": "assistant", "content": "请补充日期", "tool_calls": None}],
-    )
-    await store.set_pending_need_input(user, cid, {
-        "slot": "date_range",
-        "question": "哪段时间出发？",
-        "options": [],
-        "input_type": "date_range",
-    }, turn_index=first.turn_index)
-    resolver_context = await store.resolver_context(user, cid)
-    h = Harness(await PluginRegistry().load(), store=store, user=user)
-    h.install()
-    try:
-        response = await h.post({
-            "session_id": cid,
-            "message": "32号",
-            "answer_to": "date_range",
-        })
-        events = parse_sse(response.text)
-        names = [name for name, _ in events]
-        explanation = "".join(
-            str(data.get("delta") or "")
-            for name, data in events
-            if name == "text_delta" and data.get("agent") == "host"
-        )
-        need = dict(events)["need_input"]
-
-        assert names.index("text_delta") < names.index("need_input")
-        assert explanation == "「32号」不是有效日期，请重新输入。"
-        assert h.llms[0].calls == []
-        assert need == {
-            "question": "哪段时间出发？",
-            "options": [],
-            "field": "date_range",
-            "input_type": "date_range",
-            "min": resolver_context.conversation_date.isoformat(),
-            "max": (
-                resolver_context.conversation_date + timedelta(days=365)
-            ).isoformat(),
-        }
-        assert events[-1] == ("done", {"reason": "need_input"})
-        pending = await store.get_pending_need_input(user, cid)
-        assert pending["slot"] == "date_range"
-        assert pending["question"] == "哪段时间出发？"
-        assert pending["min"] == need["min"]
-        assert pending["max"] == need["max"]
-        conversation = await store.get_conversation(user, cid)
-        assert conversation["messages"][-1]["content"] == explanation
-    finally:
-        app.dependency_overrides.clear()
 
 
 @pytest.mark.asyncio
@@ -687,20 +642,20 @@ async def test_plugin_missing_args_is_persisted_and_next_message_resumes(harness
             "task": "查询明天上海到东京的航班",
             "context": {"出发地": "上海", "目的地": "东京", "出发日期": tomorrow},
         }, "delegate-missing")],
-        transport=[call("flight_hotel_mock__search_flights", {}, "flight-missing")],
+            transport=[call("flight_hotel_mock__search_flights", {}, "flight-missing")],
     ).script(["好的，我会补全信息。"])
 
     first = parse_sse((await harness.post({
-        "message": "明天上海飞东京有什么航班",
+        "message": f"{tomorrow} 上海飞东京有什么航班",
     })).text)
     assert any(event == "need_input" for event, _ in first)
     assert first[-1] == ("done", {"reason": "need_input"})
     sid = dict(first)["session"]["session_id"]
-    assert harness.store.pending_need_input[sid]["slot"] == "dest"
+    assert harness.store.pending_need_input[sid]["slot"] == "origin"
 
     second = parse_sse((await harness.post({
         "session_id": sid,
-        "message": "目的地是东京",
+        "message": "出发地是上海、目的地是东京",
     })).text)
 
     assert second[-1] == ("done", {"reason": "completed"})
@@ -801,7 +756,9 @@ async def test_db_turn_persistence_ownership_and_dev_db_untouched(db_client, tri
             "task": task,
             "context": {"出发地": "上海", "目的地": "东京", "出发日期": tomorrow},
         }), "有 3 个演示航班。"],
-         [call("flight_hotel_mock__search_flights", {"dest": "东京"}, "f1"),
+             [call("flight_hotel_mock__search_flights", {
+                 "origin": "上海", "dest": "东京", "date": tomorrow,
+             }, "f1"),
           json.dumps({"status": "OK", "summary": "找到航班", "artifacts": [], "issues": []})]),
         (["大阪也可以查。"], None),
     ]
@@ -811,11 +768,19 @@ async def test_db_turn_persistence_ownership_and_dev_db_untouched(db_client, tri
         main_script, child_script = scripts.pop(0) if scripts else ([], None)
         llms.append(ScriptedLLM(main_script))
         children = {"transport": ScriptedLLM(child_script)} if child_script is not None else {}
-        return AgentRunner(llms[-1], PluginHost(registry), AgentConfig(), subagent_llms=children)
+        resolver = ScriptedLLM([json.dumps({
+            "intent": "chitchat", "patches": [], "confidence": 0.9,
+        })])
+        return AgentRunner(
+            llms[-1], PluginHost(registry), AgentConfig(), subagent_llms=children,
+            resolver_llm=resolver,
+        )
 
     app.dependency_overrides[get_agent_runner] = runner
     a = {**HEADERS, "X-User-Id": "db-owner-a"}
-    r1 = db_client.post("/api/agent/chat", json={"message": "明天上海飞东京有什么航班"}, headers=a)
+    r1 = db_client.post("/api/agent/chat", json={
+        "message": f"{tomorrow} 上海飞东京有什么航班",
+    }, headers=a)
     assert r1.status_code == 200, r1.text
     ev1 = parse_sse(r1.text)
     assert [e for e, _ in ev1][:6] == ["session", "intent", "tool_call", "tool_call",
@@ -1071,9 +1036,13 @@ async def test_delegate_child_step_without_artifact_survives_reload(db_client):
     ])
 
     def runner():
+        resolver = ScriptedLLM([json.dumps({
+            "intent": "chitchat", "patches": [], "confidence": 0.9,
+        })])
         return AgentRunner(
             main, PluginHost(registry), AgentConfig(max_steps=3),
             subagent_llms={"research": child},
+            resolver_llm=resolver,
         )
 
     app.dependency_overrides[get_agent_runner] = runner

@@ -30,7 +30,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -42,7 +42,12 @@ from src.agent.planner.service import PlannerCheckpointMissing
 from src.plugin_host.outcome import ToolOutcome, ToolStatus, failure
 from src.plugin_host.registry import SkillEntry
 from src.plugin_host.runtime import new_artifact_id
-from src.plugin_host.tool_router import bm25_rank, get_default_tool_router
+from src.plugin_host.tool_router import (
+    bm25_rank,
+    bounded_tool_selection,
+    filter_eligible_tools,
+    get_default_tool_router,
+)
 from src.progress import cleanup_progress, get_progress
 
 from . import events as ev
@@ -55,7 +60,6 @@ from .builtin_tools import (
     history_search,
     memory_propose,
 )
-from .resolver import parse_date_value, parse_route
 from .guide_images import enrich_itinerary_guides
 from .route_itinerary import is_multi_city_request
 from .route.queries import (
@@ -66,9 +70,15 @@ from .route.queries import (
 )
 from .route.workflow import RouteDeps, RouteWorkflow
 from .route_tools import resolve_capabilities
+from .semantic.tools import (
+    ToolBoundary,
+    validate_active_tool,
+    validate_delegate_constraints,
+    validate_tool_call,
+)
 from .subagents import DELEGATE_SPECS, DelegateSpec, SubAgentReport, parse_report
 from .tianyi_artifact import compact_tianyi_content, tianyi_content_key
-from .travel_state import coerce_travel_state, parse_day_number
+from .travel_state import coerce_travel_state
 from src.observability.trace import get_current_trace, use_model_purpose
 from .transcript import (
     SKILLS_MARKER,
@@ -146,7 +156,7 @@ class AgentConfig:
     turn_deadline_s: float = 240.0
     context_budget_tokens: int = 6000
     prompt_budget_tokens: int = 12000
-    resolver_confidence_threshold: float = 0.5
+    resolver_confidence_threshold: float = 0.65
     resolver_timeout_s: float = 8.0
     resolver_model: str | None = None
     topic_summary_char_cap: int = 400
@@ -176,6 +186,19 @@ class PromptFit:
 def _schema_name(schema: dict[str, Any]) -> str:
     function = schema.get("function") if isinstance(schema, dict) else None
     return str((function or {}).get("name") or "")
+
+
+def _tool_entry_names(tool_entries: list[Any]) -> frozenset[str]:
+    names: set[str] = set()
+    for entry in tool_entries:
+        schema = (
+            entry.openai_schema()
+            if hasattr(entry, "openai_schema") else entry
+        )
+        name = _schema_name(schema)
+        if name:
+            names.add(name)
+    return frozenset(names)
 
 
 def _history_end(messages: list[dict[str, Any]], requested: int | None) -> int:
@@ -761,473 +784,12 @@ def _canonical(args: Any) -> str:
 
 
 
-_RANGE_UNIT = r"(?:天|晚|夜|人|个|岁|千|万|百|元|块|折|米|公里|km|点|分|小时|间)"
-_DATE_TOKEN_RE = re.compile(
-    r"(?<!\d)20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}(?!\d)"
-    r"|(?:(?:下下|下|这|本)?周|星期|礼拜)[一二三四五六日天]"
-    r"|大后天|后天|明天|今天"
-    r"|(?<!\d)(?:\d{1,2}\s*月\s*)?\d{1,2}\s*(?:日|号)"
-    r"(?!\s*(?:线|楼|房|口|站|层|站台|航站楼))"
-    r"|(?<!\d)\d{1,2}/\d{1,2}(?!\d|\s*" + _RANGE_UNIT + r")"
-    r"|(?<!\d)\d{1,2}-\d{1,2}(?!\d|\s*" + _RANGE_UNIT + r")"
-)
-_ORIGIN_KEYS = {
-    "出发地", "出发城市", "起点", "出发", "origin", "from", "departure",
-    "departure_city", "dep", "ori_cityname", "ori_city",
-}
-_DEST_KEYS = {
-    "目的地", "目的地城市", "到达地", "到达城市", "终点", "dest",
-    "destination", "to", "arrival", "des_cityname", "des_city",
-}
-_CITY_KEYS = _DEST_KEYS | {"城市", "城市名", "city", "cityname", "地点", "location"}
-_CHECKIN_KEYS = {
-    "checkin", "check_in", "check-in", "datein", "入住", "入住日期", "入住时间",
-}
-_CHECKOUT_KEYS = {
-    "checkout", "check_out", "check-out", "dateout", "退房", "退房日期", "离店日期",
-}
-_FLIGHT_INFO_RE = re.compile(
-    r"航班号|航班动态|延误|取消|起降|flight_no|flightno|flight_info|check_flight_info",
-    re.IGNORECASE,
-)
-_NOTE_KEY_RE = re.compile(
-    r"note|remark|reason|explain|today|question|original|说明|备注|原因|解释|今天|原文|用户",
-    re.IGNORECASE,
-)
-
-
-def extract_dates(text: str, reference: date) -> set[str]:
-    """Return every date expression in ``text`` as ISO strings."""
-    found: set[str] = set()
-    for match in _DATE_TOKEN_RE.finditer(text or ""):
-        parsed = parse_date_value(match.group(0), reference)
-        if parsed is not None:
-            found.add(parsed.isoformat())
-    return found
-
-
-def _first_string(value: Any) -> str | None:
-    if isinstance(value, str):
-        return value.strip() or None
-    if isinstance(value, dict):
-        for item in value.values():
-            found = _first_string(item)
-            if found:
-                return found
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            found = _first_string(item)
-            if found:
-                return found
-    return None
-
-
-def _context_lookup(value: Any, aliases: set[str]) -> str | None:
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if str(key).strip().lower() in aliases:
-                found = _first_string(item)
-                if found:
-                    return found
-        for item in value.values():
-            found = _context_lookup(item, aliases)
-            if found:
-                return found
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            found = _context_lookup(item, aliases)
-            if found:
-                return found
-    return None
-
-
-def _state_raw_value(state: Any, name: str) -> Any:
-    if state is None:
-        return None
-    if hasattr(state, "model_dump"):
-        try:
-            state = state.model_dump(mode="json")
-        except (TypeError, ValueError):
-            pass
-    if isinstance(state, dict):
-        raw = state.get(name)
-        if isinstance(raw, dict):
-            raw = raw.get("value")
-    else:
-        raw = getattr(state, name, None)
-    if hasattr(raw, "value"):
-        raw = raw.value
-    return raw
-
 
 def _state_fact(state: Any, name: str) -> str | None:
-    return _clean_state_value(_state_raw_value(state, name))
-
-
-def _clean_state_value(raw: Any) -> str | None:
-    if raw is None:
-        return None
-    text = str(raw).strip()
+    raw = state.get(name) if hasattr(state, "get") else getattr(state, name, None)
+    raw = raw.get("value") if isinstance(raw, dict) else getattr(raw, "value", raw)
+    text = str(raw).strip() if raw is not None else ""
     return text or None
-
-
-def _state_list(state: Any, name: str) -> list[str]:
-    raw = _state_raw_value(state, name)
-    if not isinstance(raw, (list, tuple)):
-        return []
-    return list(dict.fromkeys(
-        cleaned
-        for item in raw
-        if (cleaned := _clean_state_value(item))
-    ))
-
-
-def _transport_query_kinds(task: str, given_context: Any) -> set[str]:
-    blob = f"{task}\n{json.dumps(given_context or {}, ensure_ascii=False, default=str)}"
-    kinds: set[str] = set()
-    if (
-        re.search(r"航班|机票|飞机|飞往|航班号|flight|airfare", blob, re.IGNORECASE)
-        or re.search(r"[\u4e00-\u9fff]{2,}\s*飞\s*(?:往)?\s*[\u4e00-\u9fff]{2,}", blob)
-    ):
-        kinds.add("flight")
-    if re.search(r"火车|高铁|动车|列车|车票|卧铺|train", blob, re.IGNORECASE):
-        kinds.add("train")
-    if re.search(r"酒店|住宿|宾馆|民宿|旅馆|hotel|入住|退房", blob, re.IGNORECASE):
-        kinds.add("hotel")
-    if re.search(r"天气|气温|温度|下雨|降雨|weather", blob, re.IGNORECASE):
-        kinds.add("weather")
-    return kinds
-
-
-def _payload_dates(task: str, given_context: Any, reference: date) -> set[str]:
-    """Extract date parameters while ignoring explanatory context notes."""
-    found = extract_dates(task, reference)
-
-    def walk(value: Any) -> None:
-        if isinstance(value, dict):
-            for key, item in value.items():
-                if _NOTE_KEY_RE.search(str(key)):
-                    continue
-                walk(item)
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                walk(item)
-        elif isinstance(value, str):
-            found.update(extract_dates(value, reference))
-
-    walk(given_context)
-    return found
-
-
-def _context_dates_for_keys(
-    value: Any,
-    aliases: set[str],
-    reference: date,
-) -> set[str]:
-    found: set[str] = set()
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if str(key).strip().lower() in aliases:
-                found.update(extract_dates(str(item), reference))
-            found.update(_context_dates_for_keys(item, aliases, reference))
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            found.update(_context_dates_for_keys(item, aliases, reference))
-    return found
-
-
-def _state_day_count(state: Any) -> int | None:
-    raw_days = _state_raw_value(state, "days")
-    if raw_days is not None and not (
-        isinstance(raw_days, str) and not raw_days.strip()
-    ):
-        return parse_day_number(raw_days)
-    days_min = parse_day_number(_state_raw_value(state, "days_min"))
-    days_max = parse_day_number(_state_raw_value(state, "days_max"))
-    return days_min if days_min is not None and days_min == days_max else None
-
-
-def _state_iso_date(state: Any, name: str) -> date | None:
-    raw = _state_fact(state, name)
-    if not raw:
-        return None
-    try:
-        return date.fromisoformat(raw)
-    except ValueError:
-        return None
-
-
-def _inclusive_dates(start: date | None, end: date | None) -> set[str]:
-    if start is None or end is None or end < start:
-        return set()
-    if (end - start).days + 1 > 31:
-        return set()
-    return {
-        (start + timedelta(days=offset)).isoformat()
-        for offset in range((end - start).days + 1)
-    }
-
-
-def _derive_stay_dates(grounded_text: str, base_dates: set[str]) -> set[str]:
-    """Allow a hotel check-out derived from user-stated nights."""
-    if not base_dates:
-        return set()
-    bases: list[date] = []
-    for raw in base_dates:
-        try:
-            bases.append(date.fromisoformat(raw))
-        except ValueError:
-            continue
-    nights: list[int] = []
-    for match in re.finditer(r"(\d+|[一二两三四五六七八九十]+)\s*(?:晚|夜)", grounded_text):
-        count = parse_day_number(match.group(1))
-        if count:
-            nights.append(count)
-    derived: set[str] = set()
-    for base in bases:
-        for count in nights:
-            derived.add((base + timedelta(days=count)).isoformat())
-    return derived
-
-
-def transport_missing_input(
-    task: str,
-    given_context: Any,
-    *,
-    user_text: str,
-    state: Any,
-    reference: date,
-) -> dict[str, Any] | None:
-    """Host-side check that a transport delegation has user-provided parameters.
-
-    The model can otherwise fill an unstated departure date with today's date
-    or an unstated city with a default.  Missing information becomes a
-    NEED_INPUT question before any sub-agent query tool is reached.
-    """
-    date_min = reference.isoformat()
-    date_max = (reference + timedelta(days=365)).isoformat()
-
-    def date_question(
-        question: str,
-        field: str,
-        input_type: str = "date",
-    ) -> dict[str, Any]:
-        return {
-            "question": question,
-            "options": [],
-            "field": field,
-            "input_type": input_type,
-            "min": date_min,
-            "max": date_max,
-        }
-
-    kinds = _transport_query_kinds(task, given_context)
-    if not kinds:
-        return None
-
-    state_facts = {
-        name: _state_fact(state, name)
-        for name in ("origin", "dest", "start_date", "end_date")
-    }
-    state_destinations = set(_state_list(state, "destinations"))
-    texts = [user_text] if user_text else []
-    for name, value in state_facts.items():
-        if value:
-            texts.append(value)
-    grounded_text = "\n".join(texts)
-    grounded_dates: set[str] = set()
-    for text in texts:
-        grounded_dates.update(extract_dates(text, reference))
-    user_dates = extract_dates(user_text, reference) if user_text else set()
-    payload_dates = _payload_dates(task, given_context, reference)
-    state_start = _state_iso_date(state, "start_date")
-    state_end = _state_iso_date(state, "end_date")
-    if (
-        state_start is not None
-        and state_end is not None
-        and state_end < state_start
-    ):
-        state_end = None
-    state_days = _state_day_count(state)
-    derived_end = state_end
-    if derived_end is None and state_start is not None and state_days is not None:
-        derived_end = state_start + timedelta(days=state_days - 1)
-    derived_trip_dates = _inclusive_dates(state_start, derived_end)
-    known_trip_dates = grounded_dates | derived_trip_dates
-    if derived_end is not None:
-        known_trip_dates.add(derived_end.isoformat())
-
-    def grounded_city(value: str | None) -> bool:
-        if not value:
-            return False
-        candidate = value.strip()
-        if not candidate:
-            return False
-        variants = {candidate}
-        if candidate.endswith("市") and len(candidate) > 1:
-            variants.add(candidate[:-1])
-        if candidate in state_destinations:
-            return True
-        if candidate in {state_facts.get("origin"), state_facts.get("dest")}:
-            return True
-        return any(variant in grounded_text for variant in variants)
-
-    route = parse_route(task)
-
-    def city_from_context(aliases: set[str]) -> str | None:
-        return _context_lookup(given_context, aliases)
-
-    if "flight" in kinds or "train" in kinds:
-        if not ("flight" in kinds and len(kinds) == 1 and _FLIGHT_INFO_RE.search(task)):
-            origin = (
-                city_from_context(_ORIGIN_KEYS)
-                or route.origin
-                or state_facts.get("origin")
-            )
-            destination = (
-                city_from_context(_DEST_KEYS)
-                or route.destination
-                or state_facts.get("dest")
-            )
-            missing_origin = not grounded_city(origin)
-            missing_dest = not grounded_city(destination)
-            if missing_origin or missing_dest:
-                if missing_origin and missing_dest:
-                    question = "请问您从哪个城市出发、要去哪个城市？"
-                    field = "origin"
-                elif missing_origin:
-                    question = "请问您从哪个城市出发？"
-                    field = "origin"
-                else:
-                    question = "请问您要去哪个城市？"
-                    field = "dest"
-                return {"question": question, "options": [], "field": field}
-        if not known_trip_dates:
-            return date_question("请问您计划哪天出发？", "start_date")
-        if payload_dates and not payload_dates <= known_trip_dates:
-            try:
-                ordered_payload = sorted(
-                    date.fromisoformat(value) for value in payload_dates
-                )
-            except ValueError:
-                ordered_payload = []
-            if (
-                not ordered_payload
-                or ordered_payload[0].isoformat() not in known_trip_dates
-            ):
-                return date_question("请问您计划哪天出发？", "start_date")
-            return date_question("请问您哪天返程？", "end_date")
-
-    if "hotel" in kinds:
-        city = (
-            city_from_context(_CITY_KEYS)
-            or route.destination
-            or state_facts.get("dest")
-        )
-        if not grounded_city(city):
-            return {"question": "请问您想查哪个城市的酒店？", "options": [], "field": "city"}
-        explicit_stay_dates = _derive_stay_dates(grounded_text, grounded_dates)
-        stay_dates = grounded_dates | derived_trip_dates | explicit_stay_dates
-        ordered_payload: list[date] = []
-        try:
-            ordered_payload = sorted(
-                date.fromisoformat(value) for value in payload_dates
-            )
-        except ValueError:
-            pass
-        known_checkin = state_start
-        if known_checkin is None and ordered_payload:
-            candidate = ordered_payload[0].isoformat()
-            if candidate in grounded_dates:
-                known_checkin = ordered_payload[0]
-        if known_checkin is None and user_dates:
-            known_checkin = min(date.fromisoformat(value) for value in user_dates)
-
-        model_checkins = _context_dates_for_keys(
-            given_context, _CHECKIN_KEYS, reference,
-        )
-        model_checkouts = _context_dates_for_keys(
-            given_context, _CHECKOUT_KEYS, reference,
-        )
-        model_checkin = (
-            date.fromisoformat(min(model_checkins)) if model_checkins else None
-        )
-        model_checkout = (
-            date.fromisoformat(max(model_checkouts)) if model_checkouts else None
-        )
-        expected_explicit_checkouts = (
-            _derive_stay_dates(grounded_text, {known_checkin.isoformat()})
-            if explicit_stay_dates and known_checkin is not None else set()
-        )
-
-        payload_within_stay = all(
-            value.isoformat() in stay_dates for value in ordered_payload
-        )
-        payload_endpoints_valid = bool(
-            known_checkin is not None
-            and len(ordered_payload) >= 2
-            and ordered_payload[0] == known_checkin
-            and ordered_payload[-1] > ordered_payload[0]
-            and (
-                not expected_explicit_checkouts
-                or ordered_payload[-1].isoformat()
-                in expected_explicit_checkouts
-            )
-        )
-        endpoint_order_valid = (
-            (model_checkin is None or model_checkin == known_checkin)
-            and (
-                model_checkout is None
-                or known_checkin is None
-                or model_checkout > known_checkin
-            )
-            and (
-                model_checkin is None
-                or model_checkout is None
-                or model_checkout > model_checkin
-            )
-        )
-        model_endpoints_valid = bool(
-            known_checkin is not None
-            and model_checkin == known_checkin
-            and model_checkout is not None
-            and model_checkout > model_checkin
-            and model_checkin.isoformat() in stay_dates
-            and model_checkout.isoformat() in stay_dates
-            and (
-                not expected_explicit_checkouts
-                or model_checkout.isoformat() in expected_explicit_checkouts
-            )
-            and endpoint_order_valid
-        )
-        if not (
-            payload_within_stay
-            and endpoint_order_valid
-            and (payload_endpoints_valid or model_endpoints_valid)
-        ):
-            if known_checkin is not None:
-                return date_question(
-                    f"入住日期已记为 {known_checkin.isoformat()}，请问哪天退房？",
-                    "end_date",
-                )
-            return date_question(
-                "请问入住和退房分别是哪天？", "start_date", "date_range",
-            )
-
-    if "weather" in kinds:
-        city = city_from_context(_CITY_KEYS) or route.destination
-        if not city and route.mentioned:
-            city = route.mentioned[-1]
-        if not city:
-            city = state_facts.get("dest")
-        if not grounded_city(city):
-            return {"question": "请问您想查哪个城市的天气？", "options": [], "field": "city"}
-        if not known_trip_dates or (
-            payload_dates and not payload_dates <= known_trip_dates
-        ):
-            return date_question("请问您想查询哪天的天气？", "start_date")
-
-    return None
 
 
 class AgentRunner:
@@ -1542,38 +1104,39 @@ class AgentRunner:
             )
         task = args.get(spec.arg_name) or args.get("task") or args.get("request") or ""
         given_context = args.get(spec.context_name) or {}
-        guard_grounded_dates: set[str] = set()
+        grounded_text = "\n".join([
+            str(context.get("user_text") or ""),
+            *self._call_state.guard_texts,
+        ])
         if spec.target == "transport":
-            guard_user_text = "\n".join(self._call_state.guard_texts)
-            guard_user_text = "\n".join(
-                part for part in (
-                    guard_user_text,
-                    str(context.get("user_text") or ""),
-                ) if part
-            )
-            missing = transport_missing_input(
-                str(task),
+            context_issue = ToolBoundary().validate_transport_context(
                 given_context,
-                user_text=guard_user_text,
                 state=context.get("travel_state"),
-                reference=date.today(),
+                user_text=grounded_text,
+                today=date.today(),
             )
-            if missing is not None:
+            if context_issue is not None:
                 report = SubAgentReport(
                     status="NEED_INPUT",
-                    summary=str(missing["question"]),
-                    need_input=missing,
+                    summary=context_issue.message,
+                    need_input=context_issue.need_input(),
                 )
                 outcome = self._delegate_outcome(report)
                 outcome.duration_ms = _elapsed_ms(started)
                 return outcome, []
-            for part in (guard_user_text, str(context.get("user_text") or "")):
-                guard_grounded_dates.update(extract_dates(part, date.today()))
-            if guard_grounded_dates:
+            state = coerce_travel_state(context.get("travel_state"))
+            dates = {
+                value.isoformat()
+                for name in ("start_date", "end_date")
+                if state is not None
+                and (value := state.get(name)) is not None
+                and hasattr(value, "isoformat")
+            }
+            if dates:
                 system += (
-                    "\n用户在本对话中已提供以下日期："
-                    + "、".join(sorted(guard_grounded_dates))
-                    + "；查询必须使用这些日期，不得换成今天或其他日期。"
+                    "\n当前已确认日期："
+                    + "、".join(sorted(dates))
+                    + "；工具参数只能用这些日期或用户本轮明确给出且已由宿主校验的日期。"
                 )
         messages = [
             {"role": "system", "content": system},
@@ -1601,6 +1164,7 @@ class AgentRunner:
         stream = child.run(
             messages, recorder, context={
                 **context,
+                "user_text": grounded_text,
                 "routing_query": (
                     str(task)
                     + (
@@ -1956,13 +1520,65 @@ class AgentRunner:
                        plugin_locks: dict[str, asyncio.Lock], *, context: dict[str, Any],
                        parent_call_id: str | None = None,
                        deadline: float | None = None,
+                       active_tool_names: Any = None,
                        ) -> tuple[ToolOutcome, Any, bool, list[ev.AgentEvent]]:
         """Returns (outcome, parsed_args, reached_plugin, nested_events)."""
+        active_issue = validate_active_tool(
+            call["name"], active_tool_names,
+        )
+        if active_issue is not None:
+            return (
+                failure(
+                    ToolStatus.DENIED,
+                    active_issue.message,
+                    code=active_issue.code,
+                ),
+                None,
+                False,
+                [],
+            )
         try:
             args = json.loads(call["arguments"] or "{}")
         except (TypeError, ValueError):
             return (failure(ToolStatus.ERROR, "工具参数不是合法 JSON，请修正后再调用一次。",
                             code="bad_arguments"), None, False, [])
+        if isinstance(args, dict):
+            grounded_text = "\n".join([
+                str(context.get("user_text") or ""),
+                *self._call_state.guard_texts,
+            ])
+            boundary_issue = validate_tool_call(
+                call["name"],
+                args,
+                state=context.get("travel_state"),
+                user_text=grounded_text,
+                today=date.today(),
+            )
+            if boundary_issue is not None:
+                outcome = failure(
+                    ToolStatus.ERROR,
+                    boundary_issue.message,
+                    code=boundary_issue.code,
+                )
+                outcome.extra["need_input"] = boundary_issue.need_input()
+                return outcome, args, False, []
+            if context.get("semantic_plan"):
+                planner_issue = validate_delegate_constraints(
+                    call["name"],
+                    args,
+                    state=context.get("travel_state"),
+                    route_draft=context.get("route_draft"),
+                    user_text=grounded_text,
+                    today=date.today(),
+                )
+                if planner_issue is not None:
+                    outcome = failure(
+                        ToolStatus.ERROR,
+                        planner_issue.message,
+                        code=planner_issue.code,
+                    )
+                    outcome.extra["need_input"] = planner_issue.need_input()
+                    return outcome, args, False, []
         if call["name"] in blocked:
             prev = blocked[call["name"]]
             outcome = failure(
@@ -2328,13 +1944,17 @@ class AgentRunner:
             trace = trace if isinstance(trace, dict) else {}
             reply = str(trace.get("reply") or "没看懂这个回答，请按原问题再答一次。")
             need_input = trace.get("need_input")
+            recorder.assistant(reply)
+            if emit_text:
+                yield ev.TEXT_DELTA, {"agent": "host", "delta": reply}
             if isinstance(need_input, dict):
-                recorder.assistant(reply)
-                if emit_text:
-                    yield ev.TEXT_DELTA, {"agent": "host", "delta": reply}
                 yield ev.NEED_INPUT, ev.normalize_need_input(need_input)
                 if emit_done:
                     yield ev.DONE, {"reason": "need_input"}
+                return
+            if trace.get("host_reply"):
+                if emit_done:
+                    yield ev.DONE, {"reason": "cancelled"}
                 return
         if self.mount == "main" and agent_name == "main":
             retry_party = context.get("route_party_need_input")
@@ -2368,6 +1988,17 @@ class AgentRunner:
                 if fact:
                     guard_texts.append(fact)
             self._call_state.guard_texts = guard_texts
+        elif not self._call_state.guard_texts:
+            self._call_state.guard_texts = [
+                str(message.get("content") or "")
+                for message in messages
+                if message.get("role") == "user"
+                and isinstance(message.get("content"), str)
+                and not str(message.get("content")).startswith("自洽改写：")
+            ]
+            value = context.get("user_text")
+            if isinstance(value, str) and value.strip():
+                self._call_state.guard_texts.append(value)
         deadline = time.monotonic() + cfg.turn_deadline_s
         if self.tool_router is None:
             self.tool_router = get_default_tool_router()
@@ -2386,6 +2017,15 @@ class AgentRunner:
             entry for entry in tool_entries
             if not (hasattr(entry, "plugin") and hasattr(entry, "openai_schema"))
         ]
+        host_registry = getattr(self.host, "registry", None)
+        auth_store = getattr(self.host, "auth_store", None)
+        plugin_entries = await filter_eligible_tools(
+            plugin_entries,
+            mount=self.mount,
+            user_id=context.get("user_id"),
+            registry=host_registry,
+            auth_store=auth_store,
+        )
         registry_names = [
             str(getattr(entry, "name", "") or "")
             for entry in plugin_entries
@@ -2420,6 +2060,8 @@ class AgentRunner:
             )
             else "SKIPPED"
         )
+        router_mode = "full"
+        router_reason = ""
         try:
             selection = self.tool_router.select(
                 plugin_entries,
@@ -2427,7 +2069,8 @@ class AgentRunner:
                 user_id=context.get("user_id"),
                 query=query,
                 pinned=pinned,
-                registry=getattr(self.host, "registry", None),
+                registry=host_registry,
+                auth_store=auth_store,
             )
             if inspect.isawaitable(selection):
                 selection = await selection
@@ -2443,20 +2086,38 @@ class AgentRunner:
                     str(name) for name in ranked_value
                     if str(name) in allowed
                 ]
+            router_mode = str(getattr(selection, "mode", "") or "full")
+            if bool(getattr(selection, "degraded", False)):
+                router_status = "DEGRADED"
+                router_reason = str(getattr(selection, "reason", "") or "degraded")
         except Exception as exc:  # noqa: BLE001 - routing must never block a turn
             logger.warning(
-                "[agent] tool routing failed; exposing all tools (%s)",
+                "[agent] tool routing failed; bounded fallback (%s)",
                 type(exc).__name__,
             )
-            selected_plugin_entries = plugin_entries
-            ranked_tools = registry_names
-            router_status = "ERROR"
+            fallback = bounded_tool_selection(
+                plugin_entries,
+                query=query,
+                pinned=pinned,
+                top_k=configured_top_k,
+                reason=type(exc).__name__,
+            )
+            selected_plugin_entries = list(fallback.entries)
+            ranked_tools = list(fallback.ranked)
+            router_status = "DEGRADED"
+            router_mode = "bounded_fallback"
+            router_reason = type(exc).__name__
         trace = get_current_trace()
         if trace is not None:
             trace.record_router(
                 agent_name,
                 router_status,
                 _elapsed_ms(router_started),
+                mode=router_mode,
+                reason=router_reason or None,
+                candidates=len(plugin_entries),
+                selected=len(selected_plugin_entries),
+                pinned=len(pinned & set(registry_names)),
             )
         preloaded = (
             _preload_skill_names(
@@ -2485,6 +2146,7 @@ class AgentRunner:
                 entry.openai_schema() if hasattr(entry, "openai_schema") else entry
             ) not in fit.dropped_tools
         ]
+        active_tool_names = _tool_entry_names(active_tool_entries)
         schemas = fit.schemas or None
         current_message_start = fit.history_message_count
         blocked: dict[str, ToolOutcome] = {}
@@ -2507,6 +2169,7 @@ class AgentRunner:
             calls: list[Any],
             *,
             assistant_text: str = "",
+            extra_allowed: frozenset[str] = frozenset(),
         ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
             """Normalize, execute, record, and stream one batch of tool calls."""
             nonlocal immediate, pending_feedback, reason, guide_empty_answer, stop_after_batch
@@ -2580,6 +2243,10 @@ class AgentRunner:
                             self._execute(
                                 c, blocked, empty_cache, blocked_plugins, plugin_locks,
                                 context=context, parent_call_id=c["id"], deadline=deadline,
+                                active_tool_names=(
+                                    active_tool_names | extra_allowed
+                                    if active_tool_names is not None else None
+                                ),
                             ),
                             timeout=remaining,
                         )
@@ -2847,7 +2514,10 @@ class AgentRunner:
                 elif is_main_agent:
                     prefetch_call = await self.route._route_prefetch_call(context)
             if prefetch_call is not None:
-                async for item in run_tool_calls([prefetch_call]):
+                async for item in run_tool_calls(
+                    [prefetch_call],
+                    extra_allowed=frozenset({prefetch_call["name"]}),
+                ):
                     yield item
                 prefetched = True
             while immediate is None and not stop_after_batch:
@@ -2882,6 +2552,7 @@ class AgentRunner:
                                 if hasattr(entry, "openai_schema") else entry
                             ) not in refit.dropped_tools
                         ]
+                        active_tool_names = _tool_entry_names(active_tool_entries)
                         schemas = refit.schemas or None
                         current_message_start = refit.history_message_count
                     prefetched = False

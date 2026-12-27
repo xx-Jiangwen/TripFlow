@@ -529,8 +529,13 @@ class _QueuedResolverLLM:
             self.started.set()
             await asyncio.sleep(60)
         return LLMResponse(content=json.dumps({
-            "kind": "continue",
+            "intent": "continue",
+            "topic_target": "current",
             "rewritten": "改去西安",
+            "patches": [],
+            "clarification": None,
+            "evidence": [],
+            "guide_queries": [],
             "related": [],
             "needs_history": False,
             "confidence": 0.99,
@@ -695,6 +700,7 @@ async def test_cancelled_paused_stream_uses_shared_persistence(
     monkeypatch.setattr(agent_router, "_PUMP_QUEUE_SIZE", 1)
     store = MySQLConversationStore(trip_pool)
     runner = _Runner()
+    runner.resolver_llm = ScriptedLLM([])
     response = await _response(
         {"message": "杭州还是东京"}, store, runner, "paused-cancel-owner",
     )

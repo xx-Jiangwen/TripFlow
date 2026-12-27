@@ -652,8 +652,10 @@ async def _install_runner(*, main_script, resolver_script, memory_llm):
 
 def _intent(message: str) -> str:
     return json.dumps({
-        "kind": "continue", "topic_id": None, "rewritten": message,
-        "related": [], "needs_history": False, "confidence": 0.95,
+        "intent": "continue", "topic_target": "current", "topic_id": None,
+        "rewritten": message, "patches": [], "clarification": None,
+        "confidence": 0.95, "evidence": [], "guide_queries": [], "related": [],
+        "needs_history": False,
     }, ensure_ascii=False)
 
 

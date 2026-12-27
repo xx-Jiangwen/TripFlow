@@ -1,5 +1,5 @@
 {
-  "mode": "offline-recorded-resolver",
+  "mode": "offline-recorded-semantic",
   "scripts": [
     {
       "id": "tokyo-visa-roundtrip",
@@ -27,11 +27,10 @@
           "message": "回到东京那趟，第2天安排松一点",
           "expected_topic": "东京旅行",
           "resolver": {
-            "kind": "switch_topic",
+            "intent": "switch_topic",
+            "topic_target": "existing",
             "topic_id": "tokyo",
             "rewritten": "回到东京旅行，第2天安排松一点",
-            "related": [],
-            "needs_history": false,
             "confidence": 0.98
           }
         },
@@ -39,11 +38,18 @@
           "message": "那日本签证一般要几天？",
           "expected_topic": "签证问题",
           "resolver": {
-            "kind": "new_topic",
-            "topic_id": null,
+            "intent": "new_trip",
+            "topic_target": "new",
             "rewritten": "日本签证一般要几天",
-            "related": [],
-            "needs_history": false,
+            "patches": [
+              {
+                "target": "trip",
+                "field": "title",
+                "operation": "set",
+                "value": "签证问题",
+                "evidence": {"quote": "日本签证", "source": "user"}
+              }
+            ],
             "confidence": 0.95
           }
         },
@@ -51,11 +57,10 @@
           "message": "回到东京那趟，出发日期先别改",
           "expected_topic": "东京旅行",
           "resolver": {
-            "kind": "switch_topic",
+            "intent": "switch_topic",
+            "topic_target": "existing",
             "topic_id": "tokyo",
             "rewritten": "回到东京旅行，出发日期先别改",
-            "related": [],
-            "needs_history": false,
             "confidence": 0.99
           }
         },
@@ -63,11 +68,20 @@
           "message": "我想改成4天",
           "expected_topic": "东京旅行",
           "resolver": {
-            "kind": "continue",
+            "intent": "change_state",
+            "topic_target": "current",
             "topic_id": "tokyo",
             "rewritten": "东京旅行改成4天",
-            "related": [],
-            "needs_history": false,
+            "patches": [
+              {
+                "target": "travel_state",
+                "field": "days",
+                "operation": "replace",
+                "value": 4,
+                "explicit": true,
+                "evidence": {"quote": "改成4天", "source": "user"}
+              }
+            ],
             "confidence": 0.92
           },
           "attempted_overwrite": "start_date",
@@ -94,11 +108,10 @@
           "message": "这次不想太累，节奏慢一点",
           "expected_topic": "杭州旅行",
           "resolver": {
-            "kind": "continue",
+            "intent": "continue",
+            "topic_target": "current",
             "topic_id": "hangzhou",
             "rewritten": "这次杭州旅行不想太累，节奏慢一点",
-            "related": [],
-            "needs_history": false,
             "confidence": 0.96
           },
           "memory_text": "这次不想太累",
@@ -108,11 +121,10 @@
           "message": "我住在上海",
           "expected_topic": "杭州旅行",
           "resolver": {
-            "kind": "continue",
+            "intent": "continue",
+            "topic_target": "current",
             "topic_id": "hangzhou",
             "rewritten": "我住在上海",
-            "related": [],
-            "needs_history": false,
             "confidence": 0.97
           },
           "memory_text": "我住在上海",
@@ -122,11 +134,10 @@
           "message": "我不吃海鲜",
           "expected_topic": "杭州旅行",
           "resolver": {
-            "kind": "continue",
+            "intent": "continue",
+            "topic_target": "current",
             "topic_id": "hangzhou",
             "rewritten": "我不吃海鲜",
-            "related": [],
-            "needs_history": false,
             "confidence": 0.99
           },
           "memory_text": "我不吃海鲜",
@@ -153,11 +164,40 @@
           "expected_topic": "成都旅行",
           "expected_paused": false,
           "resolver": {
-            "kind": "continue",
+            "intent": "update_state",
+            "topic_target": "current",
             "topic_id": "chengdu",
             "rewritten": "成都行程玩5天，下周一从杭州出发，预算5000元，都尝试一下",
-            "related": [],
-            "needs_history": false,
+            "patches": [
+              {
+                "target": "travel_state",
+                "field": "days",
+                "operation": "set",
+                "value": 5,
+                "evidence": {"quote": "玩5天", "source": "user"}
+              },
+              {
+                "target": "travel_state",
+                "field": "start_date",
+                "operation": "set",
+                "value": "2026-12-14",
+                "evidence": {"quote": "下周一出发", "source": "user"}
+              },
+              {
+                "target": "travel_state",
+                "field": "origin",
+                "operation": "set",
+                "value": "杭州",
+                "evidence": {"quote": "从杭州出发", "source": "user"}
+              },
+              {
+                "target": "travel_state",
+                "field": "budget_cny",
+                "operation": "set",
+                "value": 5000,
+                "evidence": {"quote": "预算5k", "source": "user"}
+              }
+            ],
             "confidence": 0.96
           },
           "expected_state": {
@@ -180,11 +220,25 @@
           "expected_topic": "成都旅行",
           "expected_paused": false,
           "resolver": {
-            "kind": "new_topic",
-            "topic_id": null,
+            "intent": "new_trip",
+            "topic_target": "new",
             "rewritten": "从杭州去成都",
-            "related": [],
-            "needs_history": false,
+            "patches": [
+              {
+                "target": "travel_state",
+                "field": "dest",
+                "operation": "set",
+                "value": "成都",
+                "evidence": {"quote": "去成都", "source": "user"}
+              },
+              {
+                "target": "travel_state",
+                "field": "origin",
+                "operation": "set",
+                "value": "杭州",
+                "evidence": {"quote": "从杭州", "source": "user"}
+              }
+            ],
             "confidence": 0.98
           },
           "expected_state": {
@@ -204,11 +258,25 @@
           "expected_topic": "东京旅行",
           "expected_paused": false,
           "resolver": {
-            "kind": "new_topic",
-            "topic_id": null,
+            "intent": "new_trip",
+            "topic_target": "new",
             "rewritten": "上海飞东京",
-            "related": [],
-            "needs_history": false,
+            "patches": [
+              {
+                "target": "travel_state",
+                "field": "dest",
+                "operation": "set",
+                "value": "东京",
+                "evidence": {"quote": "飞东京", "source": "user"}
+              },
+              {
+                "target": "travel_state",
+                "field": "origin",
+                "operation": "set",
+                "value": "上海",
+                "evidence": {"quote": "上海", "source": "user"}
+              }
+            ],
             "confidence": 0.98
           },
           "expected_state": {
@@ -238,11 +306,9 @@
           "expected_topic": "成都旅行",
           "expected_paused": false,
           "resolver": {
-            "kind": "new_topic",
-            "topic_id": null,
-            "rewritten": "杭州",
-            "related": [],
-            "needs_history": false,
+            "intent": "continue",
+            "topic_target": "current",
+            "rewritten": "我在杭州",
             "confidence": 0.9
           },
           "expected_state": {
@@ -255,11 +321,18 @@
           "expected_topic": "成都旅行",
           "expected_paused": false,
           "resolver": {
-            "kind": "new_topic",
-            "topic_id": null,
+            "intent": "update_state",
+            "topic_target": "current",
             "rewritten": "从杭州出发",
-            "related": [],
-            "needs_history": false,
+            "patches": [
+              {
+                "target": "travel_state",
+                "field": "origin",
+                "operation": "set",
+                "value": "杭州",
+                "evidence": {"quote": "杭州出发", "source": "user"}
+              }
+            ],
             "confidence": 0.9
           },
           "expected_state": {
@@ -289,11 +362,16 @@
           "expected_topic": "成都旅行",
           "expected_paused": true,
           "resolver": {
-            "kind": "continue",
-            "topic_id": "chengdu",
+            "intent": "continue",
+            "topic_target": "current",
             "rewritten": "继续成都行程，也想顺便去杭州",
-            "related": [],
-            "needs_history": false,
+            "clarification": {
+              "question": "是把目的地改成杭州，还是另开一趟？",
+              "options": ["改当前行程", "另开一趟"],
+              "field": "dest",
+              "input_type": "text",
+              "reason": "topic_ambiguity"
+            },
             "confidence": 0.95
           },
           "expected_state": {

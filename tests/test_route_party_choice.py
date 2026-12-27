@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 import pytest
 
-from src.agent.loop import AgentRunner
 from src.agent.turn_service import TurnRuntime
 from src.agent.route import actions as route_actions
 from src.agent.route_itinerary import compose_final_itinerary
@@ -18,8 +17,6 @@ from src.agent.route.workflow import RouteWorkflow
 from src.agent.route_plan import (
     RouteDraft,
     build_candidates,
-    draft_end_date,
-    parse_answer,
     reprice_route_artifact,
 )
 from src.api import app
@@ -238,79 +235,10 @@ def test_room_type_defaults_and_validation():
     assert candidate.rooms == 2
 
 
-def test_real_session_9_to_10_day_merge_updates_end_date():
-    draft = RouteDraft.model_validate({
-        "origin": "成都",
-        "destinations": ["北京", "上海", "广州"],
-        "days_total": 9,
-        "start_date": "2026-12-23",
-        "end_date": "2026-12-31",
-        "preferences": "经典景点",
-        "days_per_city": [3, 2, 5],
-        "return_to_origin": True,
-        "pending": "days_mismatch",
-    })
-    assert draft.end_date == date(2026, 12, 31)
-    answer = parse_answer(draft, "按 10 天｜把总天数改成 10 天", TODAY)
-    assert answer == {"days_total": 10}
-    merged, _ = RouteWorkflow._merge_route_answer(draft, answer)
-    assert merged.days_total == 10
-    assert merged.end_date == date(2027, 1, 1)
-    payload = merged.model_dump(mode="json")
-    assert payload["end_date"] == "2027-01-01"
-    # Planner request payload uses the same single formula.
-    assert draft_end_date(merged.start_date, merged.days_total, merged.return_to_origin).isoformat() == "2027-01-01"
 
 
-@pytest.mark.asyncio
-async def test_real_session_merged_draft_artifact_request_end_date_matches_draft():
-    from src.agent.loop import AgentConfig
-    from src.agent.subagents import DELEGATE_SPECS
-    from tests.agent_fakes import ScriptedLLM
-    from tests.test_route_delegate import RouteHost
-
-    draft = RouteDraft.model_validate({
-        "origin": "成都",
-        "destinations": ["北京", "上海", "广州"],
-        "days_total": 9,
-        "start_date": "2026-12-23",
-        "end_date": "2026-12-31",
-        "preferences": "经典景点",
-        "days_per_city": [3, 2, 5],
-        "return_to_origin": True,
-        "travelers": 1,
-        "room_type": "大床房",
-        "party_confirmed": True,
-        "pending": "days_mismatch",
-    })
-    answer = parse_answer(draft, "按 10 天｜把总天数改成 10 天", TODAY)
-    merged, _ = RouteWorkflow._merge_route_answer(draft, answer)
-    assert merged.end_date == date(2027, 1, 1)
-    runner = AgentRunner(ScriptedLLM([]), RouteHost(), AgentConfig())
-    outcome, _ = await runner.route._run_route_planner(
-        DELEGATE_SPECS["route_planner"],
-        {"request": "比较路线", "constraints": merged.model_dump(mode="json")},
-        {"user_id": "u1", "conversation_id": "c1", "today": TODAY},
-        "route-parent",
-    )
-    assert outcome.artifact is not None
-    request = outcome.artifact.data["request"]
-    assert request["start_date"] == "2026-12-23"
-    assert request["days_total"] == 10
-    assert request["end_date"] == "2027-01-01"
 
 
-def test_date_range_answer_is_preserved_after_normalization():
-    draft = RouteDraft.model_validate({
-        "origin": "成都",
-        "destinations": ["北京", "上海"],
-        "pending": "date_range",
-    })
-    answer = parse_answer(draft, "2026-12-23 到 2027-01-01", TODAY)
-    merged, _ = RouteWorkflow._merge_route_answer(draft, answer)
-    assert merged.start_date == date(2026, 12, 23)
-    assert merged.end_date == date(2027, 1, 1)
-    assert merged.days_total == 10
 
 
 def test_reprice_updates_party_and_rooms_without_mutating_input():
@@ -887,7 +815,7 @@ async def test_route_choice_planner_failure_is_reported_to_main_agent_without_fa
 
 
 @pytest.mark.asyncio
-async def test_hotel_stage_party_retry_keeps_the_same_pending_attraction():
+async def test_unconfirmed_hotel_party_answer_does_not_bypass_semantic_gate():
     store = MemoryStore()
     seed_conversation(store)
     _seed_staged_artifacts(store)
@@ -917,11 +845,9 @@ async def test_hotel_stage_party_retry_keeps_the_same_pending_attraction():
     await runtime._resume_hotel_party_pending()
 
     assert runtime.hotel_pending_resume_call is None
-    assert runtime.route_party_resume_need_input["field"] == "route_party"
-    assert runtime.route_party_resume_need_input["input_type"] == "party"
-    assert runtime.route_party_resume_need_input["question"] == "没认出人数和房型，请重新选择"
-    assert store.route_drafts["s-route"]["pending"] == "party"
-    assert store.route_drafts["s-route"]["pending_attraction_artifact_id"] == "attr-1"
+    assert runtime.route_party_resume_need_input is None
+    assert runtime.route_draft["pending"] == "party"
+    assert runtime.route_draft["pending_attraction_artifact_id"] == "attr-1"
 
 
 def _seed_staged_artifacts(store: MemoryStore, *, user: str = "owner-a", cid: str = "s-route") -> None:
@@ -1148,7 +1074,45 @@ async def test_staged_flow_confirm_attraction_options_and_final_itinerary(route_
         )
 
         # 3) Answer the modal -> continue the same draft and rerun no route query.
-        h.script_agents(main=["已按景点推荐酒店，请选择。"])
+        h.script_agents(
+            main=["已按景点推荐酒店，请选择。"],
+            resolver=[json.dumps({
+                "intent": "update_state",
+                "topic_target": "current",
+                "rewritten": "同行 2 人，1 间双床房",
+                "patches": [
+                    {
+                        "target": "route_draft",
+                        "field": "travelers",
+                        "operation": "set",
+                        "value": 2,
+                        "evidence": {"quote": "2 人", "source": "user"},
+                    },
+                    {
+                        "target": "route_draft",
+                        "field": "rooms",
+                        "operation": "set",
+                        "value": 1,
+                        "evidence": {"quote": "1 间", "source": "user"},
+                    },
+                    {
+                        "target": "route_draft",
+                        "field": "room_type",
+                        "operation": "set",
+                        "value": "双床房",
+                        "evidence": {"quote": "双床房", "source": "user"},
+                    },
+                    {
+                        "target": "route_draft",
+                        "field": "party_confirmed",
+                        "operation": "set",
+                        "value": True,
+                        "evidence": {"quote": "同行 2 人", "source": "user"},
+                    },
+                ],
+                "confidence": 0.98,
+            }, ensure_ascii=False)],
+        )
         resp = await h.post({
             "session_id": "s-route",
             "message": "同行 2 人 · 1 间双床房",
@@ -1156,7 +1120,11 @@ async def test_staged_flow_confirm_attraction_options_and_final_itinerary(route_
         })
         assert resp.status_code == 200
         events = parse_sse(resp.text)
-        hotel = next(d for e, d in events if e == "artifact" and d["renderer"] == "hotel-list")
+        hotel = next((
+            d for e, d in events
+            if e == "artifact" and d["renderer"] == "hotel-list"
+        ), None)
+        assert hotel is not None, json.dumps(events, ensure_ascii=False)
         assert hotel["data"] and hotel["provenance"]["stage"] == "hotel_options"
         assert hotel["provenance"]["itinerary_artifact_id"] == draft["id"]
         assert hotel["provenance"]["route_artifact_id"] == "card-route"

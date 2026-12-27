@@ -14,7 +14,7 @@ IntentKind = Literal[
     "new_topic",
     "chitchat",
 ]
-IntentSource = Literal["rule", "model", "fallback"]
+IntentSource = Literal["rule", "model", "host", "fallback"]
 
 
 class RelatedTopic(BaseModel):
@@ -64,19 +64,3 @@ class TurnIntent(BaseModel):
             "ambiguity": self.ambiguity.model_dump() if self.ambiguity else None,
             "guide_queries": [query.model_dump() for query in self.guide_queries],
         }
-
-
-class ResolverModelOutput(BaseModel):
-    """The deliberately small model-facing schema; source/confidence are host-owned."""
-
-    kind: IntentKind
-    topic_id: str | None = None
-    rewritten: str = ""
-    related: list[RelatedTopic] | list[str] = Field(default_factory=list)
-    needs_history: bool = False
-    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
-
-    @field_validator("rewritten")
-    @classmethod
-    def _strip_rewrite(cls, value: str) -> str:
-        return value.strip()

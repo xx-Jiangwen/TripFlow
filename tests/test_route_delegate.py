@@ -1127,7 +1127,7 @@ async def test_route_prefetch_does_not_trigger_without_an_origin(text):
 
 
 @pytest.mark.asyncio
-async def test_route_prefetch_serializes_parsed_dates_as_iso_strings():
+async def test_route_prefetch_serializes_reduced_dates_as_iso_strings():
     host = RouteHost()
     runner = AgentRunner(ScriptedLLM([]), host, AgentConfig())
 
@@ -1135,7 +1135,15 @@ async def test_route_prefetch_serializes_parsed_dates_as_iso_strings():
         "user_id": "u1",
         "conversation_id": "c1",
         "today": date(2027, 9, 30),
-        "user_text": "成都出发，想去北京 上海 广州，12月21号出发，12月30号回来",
+        "user_text": "按已确认的路线规划",
+        "semantic_route_resume": True,
+        "route_draft": {
+            "origin": "成都",
+            "destinations": ["北京", "上海", "广州"],
+            "days_total": 10,
+            "start_date": date(2027, 12, 21),
+            "end_date": date(2027, 12, 30),
+        },
     })
 
     assert call is not None
@@ -1155,18 +1163,25 @@ async def test_main_run_injects_route_delegate_once_and_asks_for_missing_date():
     llm = ScriptedLLM([])
     runner = AgentRunner(llm, host, AgentConfig(max_steps=2))
     recorder = TurnRecorder()
+    route_draft = {
+        "origin": "成都",
+        "destinations": ["北京", "上海", "广州"],
+        "days_total": 10,
+    }
 
     events = [event async for event in runner.run(
         [
             {"role": "system", "content": "s"},
-            {"role": "user", "content": "我有10天假期，想去北京上海广州玩一下，成都出发"},
+            {"role": "user", "content": "按已确认的路线规划"},
         ],
         recorder,
         context={
             "user_id": "u1",
             "conversation_id": "c1",
             "today": date(2027, 9, 30),
-            "user_text": "我有10天假期，想去北京上海广州玩一下，成都出发",
+            "user_text": "按已确认的路线规划",
+            "semantic_route_resume": True,
+            "route_draft": route_draft,
         },
     )]
 

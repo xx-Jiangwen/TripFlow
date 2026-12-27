@@ -8,9 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
-import pytest_asyncio
 
-from src.agent.resolver import _heuristic_params, _parse_slot, parse_date_value
 from src.agent.store import MySQLConversationStore
 from src.agent.travel_state import parse_day_range
 from src.api import app
@@ -30,7 +28,6 @@ from src.trips.errors import NotFound
 from src.trips.lifecycle import trip_lifecycle
 from src.trips.service import TripService
 from src.trips.store import TripStore
-from tests.agent_fakes import parse_sse
 
 HEADERS = {"X-Requested-With": "XMLHttpRequest"}
 
@@ -166,24 +163,20 @@ def test_trip_lifecycle_one_case_per_rule_relative_to_today():
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ("东京3至5天", (3, 5)),
-        ("东京3到5天", (3, 5)),
-        ("东京3-5天", (3, 5)),
-        ("东京三到五天", (3, 5)),
+        ("3至5天", (3, 5)),
+        ("三到五天", (3, 5)),
         ("三天到五天", (3, 5)),
         ("3天到5天", (3, 5)),
-        ("玩4天", (4, 4)),
-        ("东京玩5天", (5, 5)),
+        ("4天", (4, 4)),
+        ("5天", (5, 5)),
     ],
 )
-def test_day_range_parsing(text, expected):
+def test_day_range_value_validation_accepts_json_strings_not_live_text(text, expected):
     assert parse_day_range_from_text_for_test(text) == expected
 
 
 def parse_day_range_from_text_for_test(text: str):
-    from src.agent.resolver import parse_day_range_from_text
-
-    return parse_day_range_from_text(text)
+    return parse_day_range(text)
 
 
 @pytest.mark.parametrize(
@@ -214,7 +207,7 @@ async def test_end_date_uses_days_max_and_state_keeps_days_min_max(trip_pool):
         "range-owner", turn.conversation_id, turn_index=turn.turn_index,
         title="东京旅行", destination="东京", start_date=start.isoformat(),
     )
-    params = _heuristic_params("东京3至5天", start)
+    params = {"days": 5, "days_min": 3, "days_max": 5}
     assert params["days"] == 5 and params["days_min"] == 3 and params["days_max"] == 5
     await conversation.apply_topic_state(
         "range-owner", turn.conversation_id, topic["topic_id"],
@@ -252,17 +245,10 @@ async def test_end_date_uses_days_max_and_state_keeps_days_min_max(trip_pool):
     assert state_bad["days_max"]["value"] == 5
 
 
-def test_start_date_narrow_range_takes_later_date_unrelated_dates_keep_first():
-    reference = date(2026, 12, 16)
-    assert parse_date_value("12月20号或21号出发", reference) == date(2026, 12, 21)
-    assert parse_date_value("20号到21号出发", reference) == date(2026, 12, 21)
-    assert parse_date_value("20号去，21号回", reference) == date(2026, 12, 20)
-    # 「到」 introducing a longer trip span keeps the legacy first date.
-    assert parse_date_value("1月20号到1月25号去日本", reference) == date(2027, 1, 20)
-    assert parse_date_value("20号到25号", reference) == date(2026, 12, 20)
-    assert _parse_slot("days", "3至5天", reference) == {
-        "days": 5, "days_min": 3, "days_max": 5,
-    }
+def test_legacy_model_strings_are_only_normalized_not_used_for_live_parsing():
+    assert parse_day_range("3至5天") == (3, 5)
+    assert parse_day_range("3天到5天") == (3, 5)
+    assert parse_day_range("20号到25号") is None
 
 
 def test_expiry_values_per_row_and_updated_at_age():

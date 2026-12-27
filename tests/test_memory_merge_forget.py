@@ -11,10 +11,7 @@ import pytest
 import pytest_asyncio
 
 from src.agent.loop import AgentConfig, AgentRunner
-from src.agent.intent import Ambiguity, TurnIntent
-from src.agent.resolver import TurnResolution
 from src.agent.router import get_agent_runner
-from src.observability.trace import TurnTraceStore
 from src.api import app
 from src.llm import LLMResponse
 from src.memory.expiry import utcnow
@@ -22,7 +19,6 @@ from src.memory.maintenance import run_maintenance
 from src.memory.merge import (
     MERGE_CONFLICT_OPTIONS,
     MERGE_SAME_OPTIONS,
-    classify_merge_candidate,
     find_merge_candidates,
     insert_merge_question,
 )
@@ -774,8 +770,10 @@ async def _install_runner(*, main_script: list[Any], resolver_script: list[Any],
 
 def _intent(message: str) -> str:
     return json.dumps({
-        "kind": "continue", "topic_id": None, "rewritten": message,
-        "related": [], "needs_history": False, "confidence": 0.95,
+        "intent": "continue", "topic_target": "current", "topic_id": None,
+        "rewritten": message, "patches": [], "clarification": None,
+        "confidence": 0.95, "evidence": [], "guide_queries": [], "related": [],
+        "needs_history": False,
     }, ensure_ascii=False)
 
 

@@ -236,8 +236,9 @@ def test_models_imports_no_application_modules() -> None:
 
 def test_agent_route_parsing_boundaries() -> None:
     graph = _graph()
-    assert "src.agent.resolver" not in graph["src.agent.guide_intent"]
-    assert "src.agent.route_plan" not in graph["src.agent.guide_intent"]
+    assert "src.agent.resolver" not in graph["src.agent.semantic.parser"]
+    assert "src.agent.resolver" not in graph["src.agent.semantic.questions"]
+    assert "src.agent.route_plan" not in graph["src.agent.semantic.questions"]
     assert "src.agent.resolver" not in graph["src.agent.route_plan"]
     assert "src.agent.route_plan" not in graph["src.agent.resolver"]
 

@@ -22,15 +22,10 @@ from pydantic import ValidationError
 
 from src.plugin_host.outcome import ToolOutcome, ToolStatus
 
-from ..route_intent import parse_request as parse_route_request
 from ..route_plan import (
     RouteDraft,
     RouteQueryResult,
-    check_date_answer,
-    invalid_date_token_feedback,
-    parse_answer as parse_route_answer,
 )
-from ..route_parsing import parse_route
 from ..route_tools import (
     classify,
     flight_args,
@@ -245,19 +240,15 @@ class RouteQueriesMixin:
     async def _route_prefetch_call(
         self, context: dict[str, Any],
     ) -> dict[str, str] | None:
-        text = context.get("user_text")
-        if not isinstance(text, str) or not text.strip():
+        raw = context.get("route_draft")
+        if not isinstance(raw, dict) or not context.get("semantic_route_resume"):
             return None
-        constraints = parse_route_request(text, _route_today(context))
-        if constraints is None or not constraints.get("origin"):
+        try:
+            draft = RouteDraft.model_validate(raw)
+        except ValidationError:
             return None
-        entries = await self._deps.mount_entries("transport", context.get("user_id"))
-        if resolve_capabilities(entries) is None:
-            return None
-        serializable = {
-            key: value.isoformat() if isinstance(value, (date, datetime)) else value
-            for key, value in constraints.items()
-        }
+        text = str(context.get("user_text") or "")
+        serializable = draft.model_dump(mode="json")
         return {
             "id": f"host_route_{uuid.uuid4().hex[:12]}",
             "name": "delegate_route_planner",
@@ -301,146 +292,28 @@ class RouteQueriesMixin:
             await callback(copy.deepcopy(payload))
         context["route_draft"] = copy.deepcopy(payload)
 
-    @staticmethod
-    def _route_date_retry_feedback(
-        draft: RouteDraft,
-        answer_to: Any,
-        text: str = "",
-        today: date | None = None,
-    ) -> str | None:
-        if not isinstance(answer_to, str) or not answer_to:
-            return None
-        pending = (draft.pending or "").removeprefix("route_")
-        target = answer_to.removeprefix("route_")
-        if target != pending:
-            return None
-        if pending in {"date_range", "start_date", "end_date"}:
-            invalid = invalid_date_token_feedback(text, today or _route_today({}))
-            if invalid:
-                return invalid
-        if pending == "origin" or pending in {"destinations", "too_many"}:
-            role = "出发地" if pending == "origin" else "目的地"
-            parsed = parse_route(text)
-            if parsed.invalid_mentions:
-                return f"暂不支持「{parsed.invalid_mentions[0]}」作为{role}，请换一个城市"
-            raw = text.strip()
-            if pending == "origin":
-                raw = re.sub(r"^(?:我)?(?:从|由|在)?", "", raw)
-                raw = re.sub(r"(?:出发|走|吧|呢|啊|的)+$", "", raw).strip()
-            else:
-                raw = re.sub(r"^(?:我)?(?:想)?(?:去|到|往|目的地(?:是)?)?", "", raw)
-                raw = re.sub(r"(?:吧|呢|啊|玩|旅游|旅行)+$", "", raw).strip()
-            if (
-                raw
-                and raw not in parsed.mentioned
-                and raw.endswith("市")
-                and re.fullmatch(r"[\u4e00-\u9fff]{2,12}", raw)
-            ):
-                return f"暂不支持「{raw}」作为{role}，请换一个城市"
-            if pending == "origin":
-                return "没认出出发城市，请直接输入城市名"
-            if parsed.mentioned:
-                return "没认出目的地，请直接输入城市名"
-            return "没认出目的地城市，请直接输入城市名"
-        return {
-            "date_range": (
-                "没认出出发和返程日期，请按「1月10日出发，1月15日返程」"
-                "输入或用日历选择"
-            ),
-            "start_date": "没认出出发日期，请按「1月10日」输入或用日历选择",
-            "end_date": "没认出返程日期，请按「1月15日」输入或用日历选择",
-            "days_total": "没认出要玩几天，请直接告诉我天数，例如「5 天」",
-            "too_few_days": "没认出要玩几天，请直接告诉我天数，例如「5 天」",
-            "days_per_city": (
-                "没认出每个城市各玩几天，请点上面的选项，"
-                "或按「北京 3 天｜上海 2 天」输入"
-            ),
-            "days_mismatch": "没认出要按几天分配，请点上面的选项",
-            "leg": "没认出这条要怎么处理，请点上面的选项",
-            "hotel": "没认出这条要怎么处理，请点上面的选项",
-            "party": "没认出人数和房型，请重新选择",
-            "preferences": "没认出这个偏好，请点上面的选项或直接输入想法",
-        }.get(pending)
-
     async def _route_resume_call(
         self,
         context: dict[str, Any],
     ) -> dict[str, str] | None:
         raw = context.get("route_draft")
-        if not isinstance(raw, dict) or not raw.get("pending"):
+        if (
+            not isinstance(raw, dict)
+            or not context.get("semantic_route_resume")
+        ):
             return None
         try:
             draft = RouteDraft.model_validate(raw)
         except ValidationError:
-            await self._save_route_draft(context, None)
             return None
         text = str(context.get("user_text") or "")
-        today = _route_today(context)
-        context.pop("route_answer_feedback", None)
-        answer = parse_route_answer(draft, text, _route_today(context))
-        answer_feedback = ""
-        if isinstance(answer, dict):
-            raw_feedback = answer.pop("answer_feedback", None)
-            if isinstance(raw_feedback, str):
-                answer_feedback = raw_feedback.strip()
-        if answer is None:
-            checked = check_date_answer(draft, text, today)
-            feedback = checked.feedback if checked is not None else None
-            pending = (draft.pending or "").removeprefix("route_")
-            error_field = (
-                "date_error"
-                if pending in {"date_range", "start_date", "end_date"}
-                else "answer_error"
-            )
-            if feedback is None:
-                feedback = self._route_date_retry_feedback(
-                    draft,
-                    context.get("answer_to"),
-                    text,
-                    today,
-                )
-            if feedback:
-                updates: dict[str, Any] = {
-                    "pending": None,
-                    "date_error": None,
-                    "answer_error": None,
-                    **((checked.partial if checked is not None else None) or {}),
-                }
-                updates[error_field] = feedback
-                retry = draft.model_validate(
-                    draft.model_copy(update=updates).model_dump(mode="json")
-                )
-                context["route_draft"] = retry.model_dump(mode="json")
-                context["route_answer_feedback"] = feedback
-                return {
-                    "id": f"host_route_resume_{uuid.uuid4().hex[:12]}",
-                    "name": "delegate_route_planner",
-                    "arguments": json.dumps(
-                        {
-                            "request": text,
-                            "constraints": retry.model_dump(mode="json"),
-                        },
-                        ensure_ascii=False,
-                    ),
-                }
-            # A reply that is not an answer to this question starts a fresh turn.
-            await self._save_route_draft(context, None)
-            return None
-        merged, refresh_keys = self._merge_route_answer(draft, answer)
-        # The planner also inherits from context["route_draft"]. Keep that
-        # in-memory value aligned with the parsed answer; persistence remains
-        # the planner's responsibility.
-        context["route_draft"] = merged.model_dump(mode="json")
-        context["route_refresh_keys"] = refresh_keys
-        if answer_feedback:
-            context["route_answer_feedback"] = answer_feedback
         return {
             "id": f"host_route_resume_{uuid.uuid4().hex[:12]}",
             "name": "delegate_route_planner",
             "arguments": json.dumps(
                 {
                     "request": text,
-                    "constraints": merged.model_dump(mode="json"),
+                    "constraints": draft.model_dump(mode="json"),
                 },
                 ensure_ascii=False,
             ),

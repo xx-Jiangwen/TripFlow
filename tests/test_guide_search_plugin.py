@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 
 from src.agent import events as ev
-from src.agent.guide_intent import guide_queries
 from src.knowledge.paths import xhs_available
 from src.agent.loop import AgentConfig, AgentRunner
 from src.agent.transcript import TurnRecorder
@@ -178,9 +177,7 @@ async def _run_agent(
     recorder = TurnRecorder()
     run_context = {**({"user_text": text} if include_user_text else {}), **(context or {})}
     if include_plan and "intent" not in run_context:
-        run_context["intent"] = {
-            "guide_queries": [query.model_dump() for query in guide_queries(text)],
-        }
+        run_context["intent"] = {"kind": "continue", "guide_queries": []}
     events = [
         item async for item in runner.run(
             [

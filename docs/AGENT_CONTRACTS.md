@@ -545,7 +545,10 @@ unbooked-chengdu-4d             | unbooked | 4→4 | 3375/6000 | 检索 0.39/0.3
 
 ### 7.1 `TurnIntent`
 
-由 Turn Resolver 在每轮主 Agent 之前产生，并持久化到用户消息行。
+由 Turn Resolver 在每轮主 Agent 之前产生，并持久化到用户消息行。v1.1 起，
+自然语言先经语义解析器生成 `SemanticTurnPlan`，再由宿主边界校验和 reducer
+归约；`TurnIntent` 是归约结果对现有主链的兼容投影，不再直接承载模型猜出的
+槽位。
 
 ```text
 TurnIntent {
@@ -558,14 +561,63 @@ TurnIntent {
   needs_history: bool
   confidence: float  # 0..1
   ambiguity: {question: str, options: str[]} | null
-  source: rule | model | fallback
+  source: model | host | fallback
   trace: object
 }
 ```
 
-规则优先处理待回答槽位和明确话题切换；模型输出低置信度或非法 JSON 时按
-`continue` 降级。改写中的地名、日期、数字若不能在原文、近期上下文或当前
-TravelState 中找到，就丢弃改写而使用原文。
+结构化动作（见 §7.9、§7.10、§7.12）仍由宿主直通，不调用语义模型。自然语言
+只有一条解析链：一次模型调用返回 `SemanticTurnPlan` JSON。模型只提案，不能
+写库或执行工具；字段、城市、日期、人数的合法性、原话依据、锁定与所有权均由
+宿主边界校验，所有状态变化必须经过确定性 reducer。
+
+非法 JSON/schema 最多重试一次。仍失败、模型不可用、低置信度或存在歧义时不
+修改业务状态，改为确定性的安全提示/针对性澄清；不得用正则从用户原话补猜意图
+或参数。`rewritten` 只作为上下文/历史检索查询，不直接写状态或工具参数；每个
+状态 patch 仍由独立的用户原话 evidence 和宿主边界校验。
+
+### 7.1.1 语义提案与状态机
+
+`SemanticTurnPlan` 至少包含 `intent`、`topic_target/topic_id`、`patches`、
+`clarification`、`confidence`、`evidence`、`guide_queries` 和
+`preference_candidates`。意图枚举为 `answer`、`update_state`、`change_state`、
+`new_trip`、`switch_topic`、`cancel`、`chitchat`、`route_retry`、`continue`。
+每个 `StatePatch` 含 `target/field/operation/value/evidence/explicit`，目标仅
+允许宿主定义的 `travel_state`、`route_draft`、`trip` 等范围；`preference` 在
+W1 只记录候选，不写长期偏好。
+
+边界校验复用 `src/destinations.py` 的城市表，并统一检查日期窗口与时序、1–30 天、
+城市角色/顺序、每日分配总和、人数/房间/房型/预算、证据、锁、会话归属和字段
+冲突。证据必须是本轮/历史用户原话的片段，或只能证明当前未改变的状态值。
+
+reducer 以乐观版本锁应用或拒绝 patch，原子保存现有 `trips.travel_state`、
+`conversations.route_draft` 与 `pending_need_input`，保持旧 JSON 结构兼容。
+一次可接受多个字段；`replace/remove/clear` 可修改早先字段。回答 pending 与
+修改其它字段同时发生时分别处理：被回答的问题消费，其它未决问题保留或由问句
+规划器重建。约束变化按集中失效矩阵标明旧路线、景点、酒店、价格和最终行程失效，
+清掉草稿中的旧查询覆盖/待续酒店信息并留下审计，不把过期结果继续当当前结果。
+版本冲突不覆盖较新状态。`preference_candidates` 不进入 memory 写入链。
+路线缺失项的回答使用宿主定义的 `route_draft.leg_action` 提案：
+`train/retry/skip/show_existing/user_price`。模型不重抄内部 leg key；reducer 从
+`pending_leg/pending_legs/pending_hotel_keys` 生成 override 或本轮临时
+`route_refresh_keys`，并按当前 pending 类型拒绝不适用动作。
+
+`src/agent/semantic/questions.py` 是唯一的自然语言问句规划器，按归约后的 typed
+state 只追问缺失/非法/冲突字段；既有路线问答的优先级、日期范围和分配选项语义
+保持不变。路线 planner 只消费宿主提供的 typed constraints，不再解析 `request`
+文本；主 Agent/子 Agent 的实际交通工具参数在调用前经同一工具边界检查，模型
+不能补交通日期、城市或默认值。
+
+多工具挂载的工具边界（v1.1）：路由前必须先按 mount、插件启用状态（
+`registry.disabled`，必需核心插件例外）与用户授权（`auth_store.is_enabled`，
+授权查询异常 fail-closed）硬过滤。过滤后超过 `top_k` 时保持 BM25 + 可选向量
+RRF 排序并始终保留 pinned 工具；向量目录或路由异常不得回退暴露全部插件工具，
+必须降级为有界的「核心插件 + pinned + lexical top_k」集合，并在 router trace
+span 记录 status（`OK` / `SKIPPED` / `DEGRADED`）、mode、reason 及
+candidates/selected/pinned 数量。执行层（`AgentRunner._execute`）还必须在调用
+前校验工具名属于本轮 schema 预算裁剪后的 active 工具集合；越界（即使已挂载且
+插件已启用）返回 `DENIED` / `tool_not_active`，宿主自己的预取动作只能通过显式
+额外授权放行。schema 预算裁剪掉的工具同时从 active 集合移除。
 
 ### 7.2 `SubAgentReport`
 
@@ -834,9 +886,9 @@ trace 写入不会创建用户。
 
 ### 7.11 人数确认、日期问题与缺失航段重试（2026-12-24）
 
-- **同行人数/房型在酒店环节确认**：新路线比价先按 1 人、1 间大床房估算并产出 `route-compare`；`data.request.party_confirmed=false` 时前端只显示「按 1 人估算」而非已确认房型。`attraction_confirm`（或直接 `delegate_hotel_planner`）在 `party_confirmed=false` 时暂停，持久化 `route_draft.pending="party"`、待继续景点卡 ID 与酒店约束，并返回现有 `party` 弹窗所需的 `need_input`。回答 `answer_to="route_party"` 后更新 `party_confirmed/travelers/room_type`，原位重算同一路线卡，并直接续跑酒店查询；旧路线阶段的 `pending="party"` 保留兼容。
-- **日期 `need_input` 元数据**：交通/天气缺日期返回 `input_type="date"`，酒店缺入住/退房返回 `input_type="date_range"`，`field="start_date"`，并同时带 ISO `min`（今天）与 `max`（今天 + 365 天）。前端继续用日期选择器/日历提交；后端把范围解析为 `start_date` 与 `end_date`，并将路线约束（目的地、顺序、每日分配、人数、房型及起止日期）同步到 topic 的 `travel_state`，受既有字段置信度/锁定保护。
-- **结构化缺失航段重试**：请求可带 `route_retry: {artifact_id}`，目标必须是当前会话的 `route-compare`，或 `provenance.stage="final"` 的最终 `itinerary`（通过 `route_artifact_id` 或 `itinerary_artifact_id` 链定位所选路线）。仅对非 `ok` 航段走既有路线查询与归一化逻辑，并传 `refresh=true` 绕过插件缓存；路线卡原位更新，最终行程入口在景点/已选酒店数据齐全时生成新的 final artifact，否则明确说明缺项。短句「重试查询 / 重试 / 再查航班」在当前会话存在可重试卡片时映射为同一宿主逻辑，不调用模型；普通消息回退路径不会因此触发 rollback。
+- **同行人数/房型在酒店环节确认**：新路线比价先按 1 人、1 间大床房估算并产出 `route-compare`；`data.request.party_confirmed=false` 时前端只显示「按 1 人估算」而非已确认房型。`attraction_confirm`（或直接 `delegate_hotel_planner`）在 `party_confirmed=false` 时暂停，持久化 `route_draft.pending="party"`、待继续景点卡 ID 与酒店约束，并返回现有 `party` 弹窗所需的 `need_input`。回答 `answer_to="route_party"` 的自然语言经语义模型给出 `travelers/rooms/room_type/party_confirmed` patch，边界与 reducer 接受后原位重算同一路线卡，并直接续跑酒店查询；`party` 结构化请求仍由宿主直通，不调用模型。
+- **日期 `need_input` 元数据**：交通/天气缺日期返回 `input_type="date"`，酒店缺入住/退房返回 `input_type="date_range"`，`field="start_date"`，并同时带 ISO `min`（今天）与 `max`（今天 + 365 天）。前端继续用日期选择器/日历提交；语义模型把日期回答转为 ISO `StatePatch`，host 校验范围、时序与 evidence 后归约，并将路线约束（目的地、顺序、每日分配、人数、房型及起止日期）同步到 topic 的 `travel_state`，受既有字段置信度/锁定保护。
+- **缺失航段重试**：结构化请求可带 `route_retry: {artifact_id}`，目标必须是当前会话的 `route-compare`，或 `provenance.stage="final"` 的最终 `itinerary`（通过 `route_artifact_id` 或 `itinerary_artifact_id` 链定位所选路线）。仅对非 `ok` 航段走既有路线查询与归一化逻辑，并传 `refresh=true` 绕过插件缓存；路线卡原位更新，最终行程入口在景点/已选酒店数据齐全时生成新的 final artifact，否则明确说明缺项。自然语言重试必须由语义模型提案 `intent="route_retry"`，host 再定位当前用户会话内最新可重试卡片；无候选时不猜卡片、不调用模型内的宿主动作，也不会触发 rollback。
 - **限流状态与提问**：`rate_limited` 是独立于 `empty` 的路线 leg 状态。上游限流时 leg 保留「请求过于频繁，已暂停查询，请稍后重试」等非空原因，顶部/底部 `notes` 使用实际来源名称（如天翼出行、演示交通）提示暂停；同源只保留一个探测请求，其余并发查询在暂停期间被阻断。缺失航段提问只显示“上游限流（请求过于频繁）/查询超时/查询失败/没查到”等用户文案，不暴露枚举值；超时不重复嵌套“查询失败”。`route_retry` 对限流 leg 使用 `refresh=true` 重新查询，成功后恢复 `ok` 并移除旧的限流 note；仍受上游限流时卡片与回复继续明确说明。
 
 ### 7.12 保存行程的宿主确认契约（2026-12-25，确认卡停靠 2026-12-26）

@@ -41,7 +41,7 @@ from .route_itinerary import (
     itinerary_anchor_keywords,
 )
 from .route_tools import resolve_hotel_tool
-from .route_plan import RouteDraft, parse_party_answer, reprice_route_artifact
+from .route_plan import RouteDraft, reprice_route_artifact
 from .subagents import DELEGATE_SPECS
 from .store import (
     MySQLConversationStore,
@@ -961,6 +961,7 @@ class TurnRuntime:
                     updated = RouteDraft.model_validate(
                         draft.model_copy(update={
                             "travelers": travelers,
+                            "rooms": None,
                             "room_type": room_type,
                             "party_confirmed": True,
                         }).model_dump(mode="json"),
@@ -1150,10 +1151,11 @@ class TurnRuntime:
 
         resolver_error: BaseException | None = None
         try:
-            if hasattr(store, "resolver_context"):
+            resolver_llm = getattr(self.runner, "resolver_llm", None)
+            if hasattr(store, "resolver_context") and resolver_llm is not None:
                 resolver = TurnResolver(
                     store,
-                    getattr(self.runner, "resolver_llm", None),
+                    resolver_llm,
                     ResolverConfig(
                         confidence_threshold=self.runner.config.resolver_confidence_threshold,
                         timeout_s=self.runner.config.resolver_timeout_s,
@@ -1196,26 +1198,21 @@ class TurnRuntime:
                         return False
                     raise
             else:
-                retry_id = await TurnResolver(
-                    store,
-                ).recent_route_retry_artifact(
-                    principal, self.cid, message,
+                pending_clearer = getattr(
+                    store, "clear_pending_need_input", None,
                 )
+                if callable(pending_clearer):
+                    await pending_clearer(
+                        principal, self.cid, turn_index=self.tix,
+                    )
                 self.resolution = TurnResolution(
                     intent=TurnIntent(
                         kind="continue", rewritten=message,
                         source="fallback", confidence=0.0,
-                        trace={
-                            "model_used": False,
-                            **(
-                                {"route_retry_artifact_id": retry_id}
-                                if retry_id else {}
-                            ),
-                        },
+                        trace={"model_used": False},
                     ),
                     topic=None,
                     topics=[],
-                    route_retry_artifact_id=retry_id,
                 )
         except BaseException as exc:
             resolver_error = exc
@@ -1291,6 +1288,11 @@ class TurnRuntime:
         getter = getattr(store, "get_route_draft", None)
         if not self.resolver_paused and callable(getter):
             self.route_draft = await getter(principal, self.cid)
+        if (
+            self.resolution is not None
+            and self.resolution.route_draft is not None
+        ):
+            self.route_draft = copy.deepcopy(self.resolution.route_draft)
         if self.route_choice_action is not None and self.route_draft is not None:
             _, prepared = self.route_choice_action
             try:
@@ -1338,6 +1340,7 @@ class TurnRuntime:
         if (
             self.route_draft is not None
             and self.resolution is not None
+            and self.resolution.route_draft is None
             and (
                 self.resolution.switched
                 or self.resolution.intent.kind in {"switch_topic", "new_topic"}
@@ -1345,7 +1348,11 @@ class TurnRuntime:
         ):
             await self.save_route_draft(None)
             self.route_draft = None
-        await self._resume_hotel_party_pending()
+        if (
+            self.resolution is not None
+            and self.resolution.resumed_route_party
+        ):
+            await self._resume_hotel_party_pending(confirmed=True)
         if (
             self.route_draft is not None
             and self.topic_id
@@ -1408,13 +1415,14 @@ class TurnRuntime:
         if rejected:
             logger.info("[route] travel state kept locked fields: %s", rejected)
 
-    async def _resume_hotel_party_pending(self) -> None:
+    async def _resume_hotel_party_pending(self, *, confirmed: bool = False) -> None:
         """Continue a hotel-stage party question without re-running route search."""
+        if not confirmed:
+            return
         raw = self.route_draft
-        if not isinstance(raw, dict) or raw.get("pending") != "party":
+        if not isinstance(raw, dict):
             return
         if not raw.get("pending_attraction_artifact_id"):
-            # A route-stage party question is the legacy state machine path.
             return
         try:
             draft = RouteDraft.model_validate(raw)
@@ -1422,28 +1430,6 @@ class TurnRuntime:
             await self.save_route_draft(None)
             self.route_draft = None
             return
-        answer = parse_party_answer(self.message)
-        if answer is None:
-            feedback = "没认出人数和房型，请重新选择"
-            updated = RouteDraft.model_validate({
-                **draft.model_dump(mode="json"),
-                "answer_error": feedback,
-            })
-            payload = updated.model_dump(mode="json")
-            await self.save_route_draft(payload)
-            self.route_draft = payload
-            self.route_party_resume_need_input = ev.normalize_need_input({
-                "question": feedback,
-                "options": [],
-                "field": "route_party",
-                "input_type": "party",
-                "travelers": 1,
-                "room_type": "大床房",
-                "max_travelers": 9,
-                "room_types": list(ev.ROOM_TYPE_OPTIONS),
-            })
-            return
-
         attraction_id = draft.pending_attraction_artifact_id
         constraints = draft.pending_hotel_constraints
         try:
@@ -1463,8 +1449,8 @@ class TurnRuntime:
                 "景点分配卡片已失效，请重新生成景点分配后再推荐酒店",
             )
 
-        travelers = int(answer.get("travelers") or draft.travelers)
-        room_type = str(answer.get("room_type") or draft.room_type)
+        travelers = int(draft.travelers)
+        room_type = str(draft.room_type)
         updated = RouteDraft.model_validate({
             **draft.model_dump(mode="json"),
             "party_confirmed": True,
@@ -1499,6 +1485,7 @@ class TurnRuntime:
             if isinstance(route_artifact, dict):
                 new_data = reprice_route_artifact(
                     route_artifact.get("data"), travelers, room_type,
+                    rooms=draft.rooms,
                 )
                 updater = getattr(self.store, "update_artifact_data", None)
                 if callable(updater):
@@ -1754,6 +1741,18 @@ class TurnRuntime:
             ),
             "planner_checkpoint": self.active.planner_checkpoint,
             "route_draft": self.route_draft,
+            "semantic_plan": (
+                self.resolution.semantic_plan
+                if self.resolution is not None else None
+            ),
+            "semantic_route_resume": bool(
+                self.resolution is not None
+                and self.resolution.route_resume
+            ),
+            "route_refresh_keys": (
+                self.resolution.route_refresh_keys
+                if self.resolution is not None else None
+            ),
             "save_route_draft": self.save_route_draft,
         }
         if self.route_choice_action is not None:
@@ -2926,17 +2925,56 @@ class TurnRuntime:
         persist_attempted = False
         intent = self.resolution.intent
         ambiguity = intent.ambiguity
+        trace = intent.trace if isinstance(intent.trace, dict) else {}
+        reply = str(trace.get("reply") or "需要再确认一下。")
+        raw_need_input = trace.get("need_input")
+        need_input = (
+            raw_need_input
+            if isinstance(raw_need_input, dict)
+            else {
+                "question": ambiguity.question if ambiguity else "请补充信息",
+                "options": ambiguity.options if ambiguity else [],
+                "field": "topic_mode",
+                "input_type": "text",
+            }
+        )
+        normalized_need_input = ev.normalize_need_input(need_input)
+        pending = {
+            "topic_id": self.topic_id,
+            "slot": normalized_need_input.get("field"),
+            "field": normalized_need_input.get("field"),
+            "question": normalized_need_input.get("question"),
+            "options": normalized_need_input.get("options") or [],
+            "input_type": normalized_need_input.get("input_type") or "text",
+        }
+        for key in ("min", "max"):
+            if key in normalized_need_input:
+                pending[key] = normalized_need_input[key]
         try:
             yield ev.sse(
                 ev.SESSION, {"session_id": self.cid, "turn_index": self.tix},
             )
             yield ev.sse(ev.INTENT, self.resolution.event())
-            yield ev.sse(ev.NEED_INPUT, ev.normalize_need_input({
-                "question": ambiguity.question if ambiguity else "请选择",
-                "options": ambiguity.options if ambiguity else [],
-                "field": "topic_mode",
-            }))
-            await self.finish([], self.topic_id, self.trip_id)
+            yield ev.sse(ev.TEXT_DELTA, {"agent": "host", "delta": reply})
+            if isinstance(self.store, MySQLConversationStore):
+                await self.store.set_pending_need_input(
+                    self.principal, self.cid, pending, turn_index=self.tix,
+                )
+            else:
+                await self.store.set_pending_need_input(
+                    self.principal, self.cid, pending,
+                )
+            yield ev.sse(ev.NEED_INPUT, normalized_need_input)
+            await self.finish(
+                [{
+                    "role": "assistant",
+                    "content": reply,
+                    "tool_calls": None,
+                    "summary": None,
+                }],
+                self.topic_id,
+                self.trip_id,
+            )
             persisted = True
             self.trace.set_outcome("need_input")
             await _persist_turn_trace(self.trace, self.trace_store)

@@ -193,15 +193,33 @@ class TurnTrace:
         agent: str,
         status: str,
         duration_ms: int,
+        *,
+        mode: str | None = None,
+        reason: str | None = None,
+        candidates: int | None = None,
+        selected: int | None = None,
+        pinned: int | None = None,
     ) -> None:
+        span: dict[str, Any] = {
+            "kind": "router",
+            "name": "tool_router",
+            "status": _short_name(status, 32),
+            "duration_ms": max(0, int(duration_ms)),
+            "agent": _short_name(agent, 64),
+        }
+        if mode:
+            span["mode"] = _short_name(mode, 32)
+        if reason:
+            span["reason"] = _short_name(reason, 96)
+        for key, value in (
+            ("candidates", candidates),
+            ("selected", selected),
+            ("pinned", pinned),
+        ):
+            if value is not None:
+                span[key] = max(0, int(value))
         with self._lock:
-            self._append_span({
-                "kind": "router",
-                "name": "tool_router",
-                "status": _short_name(status, 32),
-                "duration_ms": max(0, int(duration_ms)),
-                "agent": _short_name(agent, 64),
-            })
+            self._append_span(span)
 
     def record_embedding(
         self,

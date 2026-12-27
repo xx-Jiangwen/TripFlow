@@ -7,6 +7,7 @@ import copy
 import json
 import textwrap
 import uuid
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -112,7 +113,6 @@ class MemoryStore:
         elif self.conversations.get(cid) != user_id:
             raise NotFound("会话不存在")
         else:
-            self.pending_need_input.pop(cid, None)
             self.pending_confirm.pop(cid, None)
         mine = [r for r in self.rows if r["conversation_id"] == cid]
         turn = max((r["turn_index"] for r in mine), default=0) + 1
@@ -132,6 +132,30 @@ class MemoryStore:
         return {"current_trip_id": self.current_trip_id.get(conversation_id),
                 "travel_state": None, "trip_title": None,
                 "previous_itinerary": itineraries[-1]["data"].get("itinerary") if itineraries else None}
+
+    async def resolver_context(self, user_id, conversation_id):
+        from src.agent.store import ResolverContext
+
+        if self.conversations.get(conversation_id) != user_id:
+            raise NotFound("会话不存在")
+        return ResolverContext(
+            current_topic=None,
+            topics=[],
+            conversation_date=date.today(),
+        )
+
+    async def get_pending_need_input(self, user_id, conversation_id):
+        if self.conversations.get(conversation_id) != user_id:
+            raise NotFound("会话不存在")
+        return copy.deepcopy(self.pending_need_input.get(conversation_id))
+
+    async def clear_pending_need_input(self, user_id, conversation_id, *, turn_index=None):
+        if self.conversations.get(conversation_id) != user_id:
+            raise NotFound("会话不存在")
+        self.pending_need_input.pop(conversation_id, None)
+
+    async def record_turn_intent(self, *args, **kwargs):
+        return None
 
     async def set_pending_confirm(self, user_id, conversation_id, pending):
         if self.conversations.get(conversation_id) != user_id:

@@ -189,8 +189,8 @@ class TurnQueries:
         async with self._tx() as cur:
             await self._fence(cur, user_id, conversation_id, turn_index)
             await cur.execute('UPDATE conversations SET pending_need_input=NULL WHERE id=%s AND user_id=%s', (conversation_id, user_id))
-            if cur.rowcount != 1:
-                raise ConversationNotFound('会话不存在')
+            # Clearing an already-empty slot is an idempotent no-op; the
+            # conversation row was proven to exist and locked by _fence.
 
     async def _set_pending(self, user_id: str, conversation_id: str, column: str, pending: dict[str, Any], *, turn_index: int | None=None) -> None:
         if column not in ('pending_confirm', 'pending_need_input'):
@@ -211,8 +211,9 @@ class TurnQueries:
                 if isinstance(existing, dict) and existing.get('kind') == 'memory':
                     return
             await cur.execute(f'UPDATE conversations SET {column}=%s WHERE id=%s AND user_id=%s', (_dumps(pending), conversation_id, user_id))
-            if cur.rowcount != 1:
-                raise ConversationNotFound('会话不存在')
+            # MySQL reports changed rows, so writing the same pending payload
+            # twice legitimately yields rowcount 0. The locked row was already
+            # checked above (and by _fence), so this is an idempotent no-op.
 
     async def take_pending_confirm(self, user_id: str, call_id: str, conversation_id: str | None=None) -> tuple[str, dict[str, Any]]:
         async with self._tx() as cur:

@@ -1,24 +1,23 @@
 from __future__ import annotations
 
 import copy
-from datetime import date, timedelta
+import json
+from datetime import date
 
 import pytest
 
-from src.agent.loop import AgentConfig, AgentRunner, transport_missing_input
+from src.agent.loop import AgentConfig, AgentRunner
 from src.agent.resolver import TurnResolver
+from src.agent.semantic.tools import validate_tool_call
 from src.agent.router import get_agent_runner
 from src.agent.route.actions import (
     _merge_route_retry_results,
     _retryable_route_legs,
 )
 from src.agent.route_plan import RouteDraft
-from src.agent.route_parsing import parse_date_range_value
-from src.agent.subagents import NeedInput
 from src.agent.turn_service import TurnRuntime
 from src.agent.store import MySQLConversationStore
 from src.agent.store import ResolverContext
-from src.agent.events import normalize_need_input
 from src.api import app
 from src.plugin_host.outcome import ToolStatus, failure
 from tests.agent_fakes import ScriptedLLM, parse_sse
@@ -74,13 +73,32 @@ def route_retry_harness():
     return _RouteHarnessContext()
 
 
-def _install_retry_runner(h):
+def _install_retry_runner(h, resolver_script=None):
     host = RouteResumeHost()
     llm = ScriptedLLM([])
+    resolver = (
+        ScriptedLLM(resolver_script)
+        if resolver_script is not None else None
+    )
     app.dependency_overrides[get_agent_runner] = lambda: AgentRunner(
-        llm, host, AgentConfig(),
+        llm, host, AgentConfig(), resolver_llm=resolver,
     )
     return host, llm
+
+
+def _retry_plan() -> str:
+    return json.dumps({
+        "intent": "route_retry",
+        "topic_target": "current",
+        "rewritten": "重试查询",
+        "patches": [],
+        "clarification": None,
+        "confidence": 0.96,
+        "evidence": [],
+        "guide_queries": [],
+        "related": [],
+        "needs_history": False,
+    }, ensure_ascii=False)
 
 
 class _ResolverStore(MemoryStore):
@@ -135,64 +153,6 @@ class _RateLimitedOnceHost(RouteResumeHost):
         return await super().call(
             name, args, mount=mount, refresh=refresh, **kwargs,
         )
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "2027-10-01 至 2027-10-10",
-        "2027年10月1日 到 2027年10月10日",
-        "10月1日 至 10月10日",
-    ],
-)
-def test_date_range_parser_accepts_calendar_and_typed_values(text):
-    assert parse_date_range_value(text, date(2027, 9, 30)) == (
-        date(2027, 10, 1),
-        date(2027, 10, 10),
-    )
-
-
-def test_transport_date_need_input_keeps_bounds_through_normalization():
-    ref = date(2027, 9, 30)
-    missing = transport_missing_input(
-        "查询北京酒店",
-        {"city": "北京", "城市": "北京"},
-        user_text="北京帮我查酒店",
-        state=None,
-        reference=ref,
-    )
-    assert missing == {
-        "question": "请问入住和退房分别是哪天？",
-        "options": [],
-        "field": "start_date",
-        "input_type": "date_range",
-        "min": "2027-09-30",
-        "max": "2028-09-29",
-    }
-    parsed = NeedInput.model_validate(missing)
-    assert parsed.input_type == "date_range"
-    assert parsed.min == "2027-09-30"
-    assert parsed.max == "2028-09-29"
-    assert normalize_need_input(missing) == missing
-
-
-def test_resolver_date_range_pending_answer_sets_both_slot_fields():
-    pending = {
-        "slot": "start_date",
-        "question": "请问入住和退房分别是哪天？",
-        "options": [],
-        "input_type": "date_range",
-        "min": "2027-09-30",
-        "max": "2028-09-29",
-    }
-    assert TurnResolver._pending_answer(
-        pending,
-        "2027-10-01 至 2027-10-10",
-        date(2027, 9, 30),
-    ) == {
-        "start_date": "2027-10-01",
-        "end_date": "2027-10-10",
-    }
 
 
 @pytest.mark.asyncio
@@ -255,23 +215,19 @@ async def test_date_range_state_and_synced_route_constraints_prevent_date_reask(
     assert synced["travelers"]["value"] == 3
     assert synced["room_type"]["value"] == "双床房"
     assert synced["party_confirmed"]["value"] is True
-    assert transport_missing_input(
-        "查询 2027-10-01 成都到北京的航班",
-        {"出发地": "成都", "目的地": "北京", "出发日期": "2027-10-01"},
+    assert validate_tool_call(
+        "flight_hotel_mock__search_flights",
+        {"origin": "成都", "dest": "北京", "date": "2027-10-01"},
+        state=synced,
         user_text="再查一下航班",
-        state=synced,
-        reference=date(2027, 9, 30),
+        today=date(2027, 9, 30),
     ) is None
-    assert transport_missing_input(
-        "查询 2027-10-01 至 2027-10-10 北京酒店",
-        {
-            "城市": "北京",
-            "入住日期": "2027-10-01",
-            "退房日期": "2027-10-10",
-        },
-        user_text="再查一下酒店",
+    assert validate_tool_call(
+        "flight_hotel_mock__search_hotels",
+        {"city": "北京", "checkin": "2027-10-01", "checkout": "2027-10-10"},
         state=synced,
-        reference=date(2027, 9, 30),
+        user_text="再查一下酒店",
+        today=date(2027, 9, 30),
     ) is None
 
 
@@ -421,7 +377,7 @@ async def test_route_retry_endpoint_updates_route_artifact_without_model(route_r
 async def test_short_retry_message_maps_to_route_retry_not_transport_question(route_retry_harness):
     async with route_retry_harness as h:
         seed_conversation(h.store)
-        _, llm = _install_retry_runner(h)
+        _, llm = _install_retry_runner(h, [_retry_plan()])
         h.store.artifacts[0]["data"] = _route_retry_fixture()
         resp = await h.post({
             "session_id": "s-route",
@@ -438,11 +394,11 @@ async def test_short_retry_message_maps_to_route_retry_not_transport_question(ro
 
 
 @pytest.mark.asyncio
-async def test_resolver_maps_short_retry_phrase_before_model():
+async def test_resolver_maps_semantic_retry_plan_to_owned_artifact():
     store = _ResolverStore()
     seed_conversation(store)
     store.artifacts[0]["data"] = _route_retry_fixture()
-    llm = ScriptedLLM([])
+    llm = ScriptedLLM([_retry_plan()])
     resolution = await TurnResolver(store, llm).resolve(
         "owner-a",
         "s-route",
@@ -454,7 +410,7 @@ async def test_resolver_maps_short_retry_phrase_before_model():
     assert resolution.route_retry_artifact_id == "card-route"
     assert resolution.intent.kind == "continue"
     assert resolution.intent.trace["route_retry_artifact_id"] == "card-route"
-    assert llm.calls == []
+    assert len(llm.calls) == 1
 
 
 @pytest.mark.asyncio

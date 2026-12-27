@@ -18,7 +18,6 @@ from src.plugin_host.outcome import Artifact, ToolOutcome, ToolStatus, failure
 from src.plugin_host.runtime import new_artifact_id
 
 from .. import events as ev
-from ..route_intent import parse_request as parse_route_request
 from ..route_plan import (
     Question,
     RouteDraft,
@@ -44,7 +43,6 @@ from ..subagents import DelegateSpec, SubAgentReport
 from .queries import (
     _ROUTE_LIVE_QUEUE,
     ROUTE_PLUGIN_MIN_INTERVAL_S,
-    ROUTE_RATE_LIMIT_MESSAGE,
     ROUTE_RATE_LIMIT_RETRIES,
     _GUIDE_TOOL,
     _RoutePluginBlock,
@@ -449,13 +447,6 @@ class RoutePlannerMixin:
             return False
 
         raw: dict[str, Any] = {}
-        parsed = parse_route_request(
-            str(run.context.get("user_text") or ""), run.today,
-        )
-        if isinstance(parsed, dict):
-            raw.update({
-                key: value for key, value in parsed.items() if value is not None
-            })
         raw.update({
             key: value
             for key, value in supplied.items()
@@ -478,7 +469,12 @@ class RoutePlannerMixin:
                 ) if isinstance(destinations, list) else frozenset()
                 return origin, cities
 
-            if identity(raw)[0] and identity(raw)[1] and identity(raw) == identity(inherited):
+            semantic_resume = bool(run.context.get("semantic_route_resume"))
+            if semantic_resume:
+                for key in RouteDraft.model_fields:
+                    if inherited.get(key) is not None:
+                        raw[key] = copy.deepcopy(inherited[key])
+            elif identity(raw)[0] and identity(raw)[1] and identity(raw) == identity(inherited):
                 for key in (
                     "origin", "destinations", "days_total", "start_date", "end_date",
                     "preferences", "days_per_city", "order", "return_to_origin",
@@ -682,7 +678,7 @@ class RoutePlannerMixin:
             )),
             "return_to_origin": draft.return_to_origin,
             "travelers": draft.travelers,
-            "rooms": math.ceil(draft.travelers / 2),
+            "rooms": draft.rooms if draft.rooms is not None else math.ceil(draft.travelers / 2),
             "room_type": draft.room_type,
             "party_confirmed": draft.party_confirmed,
         }

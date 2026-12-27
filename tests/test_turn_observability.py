@@ -7,7 +7,7 @@ import logging
 import os
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -375,15 +375,20 @@ async def _trace_rows(pool, user_id: str) -> list[dict[str, Any]]:
 @pytest.mark.asyncio
 async def test_main_turn_writes_exactly_one_trace_with_tool_and_first_token(api_db):
     registry = await PluginRegistry().load()
+    travel_date = (date.today() + timedelta(days=12)).isoformat()
     llm = _TracingLLM([
         call("delegate_transport", {
-            "task": "上海去东京航班",
-            "context": {"出发地": "上海", "目的地": "东京"},
+            "task": f"{travel_date} 上海去东京航班",
+            "context": {
+                "出发地": "上海", "目的地": "东京", "出发日期": travel_date,
+            },
         }, "delegate-1"),
         "已经找到航班。",
     ])
     child = _TracingLLM([
-        call("flight_hotel_mock__search_flights", {"origin": "上海", "dest": "东京"}, "flight-1"),
+        call("flight_hotel_mock__search_flights", {
+            "origin": "上海", "dest": "东京", "date": travel_date,
+        }, "flight-1"),
         json.dumps({"status": "OK", "summary": "找到航班", "artifacts": [], "issues": []}),
     ])
     runner = AgentRunner(
@@ -393,7 +398,7 @@ async def test_main_turn_writes_exactly_one_trace_with_tool_and_first_token(api_
     app.dependency_overrides[get_agent_runner] = lambda: runner
     headers = {**HEADERS, "X-User-Id": "trace-main"}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post("/api/agent/chat", headers=headers, json={"message": "下周六上海去东京"})
+        response = await client.post("/api/agent/chat", headers=headers, json={"message": f"{travel_date} 上海去东京"})
     assert response.status_code == 200
     assert parse_sse(response.text)[-1] == ("done", {"reason": "completed"})
     rows = await _trace_rows(api_db, "trace-main")
@@ -433,7 +438,9 @@ async def test_main_turn_writes_exactly_one_trace_with_tool_and_first_token(api_
 async def test_need_input_and_confirm_each_write_one_trace(
     api_db, events, reason, expected,
 ):
-    runner = AgentRunner(ScriptedLLM([]), PluginHost(await PluginRegistry().load()))
+    runner = AgentRunner(
+        ScriptedLLM([]), PluginHost(await PluginRegistry().load()),
+    )
 
     async def run(_messages, _recorder, **_kwargs):
         for event, data in events:
@@ -526,7 +533,10 @@ async def test_paused_resolver_stream_writes_one_trace(api_db, monkeypatch):
         )
 
     monkeypatch.setattr(TurnResolver, "resolve", paused)
-    runner = AgentRunner(ScriptedLLM([]), PluginHost(await PluginRegistry().load()))
+    runner = AgentRunner(
+        ScriptedLLM([]), PluginHost(await PluginRegistry().load()),
+        resolver_llm=ScriptedLLM([]),
+    )
     app.dependency_overrides[get_agent_runner] = lambda: runner
     user = "trace-paused"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -535,7 +545,7 @@ async def test_paused_resolver_stream_writes_one_trace(api_db, monkeypatch):
             json={"message": "杭州还是东京"},
         )
     assert [name for name, _ in parse_sse(response.text)] == [
-        "session", "intent", "need_input", "done",
+        "session", "intent", "text_delta", "need_input", "done",
     ]
     rows = await _trace_rows(api_db, user)
     assert len(rows) == 1

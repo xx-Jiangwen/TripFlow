@@ -15,14 +15,13 @@ from src.agent.builtin_tools import history_search
 from src.agent.loop import AgentConfig, AgentRunner
 from src.agent.router import get_agent_runner
 from src.agent.store import MySQLConversationStore
-from src.agent.transcript import TurnRecorder, assemble_topic_context
+from src.agent.transcript import assemble_topic_context
 from src.api import app
 from src.memory.rules import default_scope
 from src.memory.extraction import extract_after_reply, wait_background_extractions
 from src.memory.search import (
     ElasticSearchIndex,
     OutboxWorker,
-    SearchUnavailable,
     document_for,
 )
 from src.memory.store import MemoryStore
@@ -196,9 +195,11 @@ async def test_write_tiers_scope_sensitive_proposal_and_correction(trip_pool):
 async def test_api_explicit_memory_is_active_injected_and_acknowledged(api_pool):
     registry = await PluginRegistry().load()
     resolver = ScriptedLLM([json.dumps({
-        "kind": "new_topic", "topic_id": None,
+        "intent": "new_trip", "topic_target": "new", "topic_id": None,
         "rewritten": "我不吃海鲜，帮我安排东京",
-        "related": [], "needs_history": False, "confidence": 0.95,
+        "patches": [], "clarification": None, "confidence": 0.95,
+        "evidence": [], "guide_queries": [], "related": [],
+        "needs_history": False,
     }, ensure_ascii=False)])
     main = ScriptedLLM(["好的，会避开你过敏的食物。"])
     extractor = ScriptedLLM([])
@@ -422,9 +423,11 @@ async def test_needs_history_pre_retrieval_fills_context_layer(api_pool):
     pool = api_pool
     registry = await PluginRegistry().load()
     resolver = ScriptedLLM([json.dumps({
-        "kind": "continue", "topic_id": None,
+        "intent": "continue", "topic_target": "current", "topic_id": None,
         "rewritten": "上次说的那家面馆叫什么",
-        "related": [], "needs_history": True, "confidence": 0.95,
+        "patches": [], "clarification": None, "confidence": 0.95,
+        "evidence": [], "guide_queries": [], "related": [],
+        "needs_history": True,
     }, ensure_ascii=False)])
     main = ScriptedLLM(["它在银座。"])
 
