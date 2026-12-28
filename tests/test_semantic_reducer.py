@@ -10,7 +10,7 @@ from src.agent.route_plan import RouteDraft
 from src.agent.semantic.boundaries import BoundaryContext, BoundaryValidator
 from src.agent.semantic.reducer import SemanticState, StateReducer
 from src.agent.semantic.schemas import Evidence, SemanticTurnPlan, StatePatch
-from src.agent.travel_state import AgentTravelState
+from src.agent.travel_state import AgentTravelState, day_max_value
 from src.state.travel_state import FieldStatus, FieldValue
 
 TODAY = date(2026, 12, 27)
@@ -484,6 +484,72 @@ def test_travel_end_date_keeps_explicit_days_from_same_turn():
 
     assert result.state.travel_state.get("end_date") == "2027-01-06"
     assert result.state.travel_state.get("days") == 4
+
+
+def test_travel_date_range_clears_and_syncs_day_bounds():
+    snapshot = SemanticState(
+        travel_state=_state(days=5, days_min=5, days_max=5),
+    )
+    end_only = _reduce(
+        snapshot,
+        "1月6日返程",
+        _patch("travel_state", "end_date", "2027-01-06", "1月6日返程"),
+    )
+    middle = end_only.state.travel_state
+    assert middle.get("days") is None
+    assert middle.get("days_min") is None
+    assert middle.get("days_max") is None
+    assert day_max_value(middle) is None
+
+    with_start = _reduce(
+        end_only.state,
+        "1月1日出发",
+        _patch("travel_state", "start_date", "2027-01-01", "1月1日出发"),
+    )
+    final = with_start.state.travel_state
+    assert final.get("days") == 6
+    assert final.get("days_min") == 6
+    assert final.get("days_max") == 6
+    assert day_max_value(final) == 6
+
+
+def test_route_end_date_patch_does_not_clear_single_city_travel_days():
+    travel = _state(end_date="2027-01-06", days=5)
+    draft = RouteDraft(
+        origin="北京",
+        destinations=["成都"],
+        days_total=5,
+        start_date=date(2027, 1, 1),
+        preferences="经典",
+    )
+    snapshot = SemanticState(travel_state=travel, route_draft=draft)
+    travel_days_before = travel.days.model_dump()
+    result = _reduce(
+        snapshot,
+        "路线改成1月8日返程",
+        _patch("route_draft", "end_date", "2027-01-08", "1月8日返程"),
+    )
+
+    assert result.state.travel_state.get("start_date") is None
+    assert result.state.travel_state.get("end_date") == "2027-01-06"
+    assert result.state.travel_state.get("days") == 5
+    assert result.state.travel_state.days.model_dump() == travel_days_before
+    assert result.rejected == []
+    assert not any(
+        audit.target == "travel_state"
+        for audit in [*result.applied, *result.rejected]
+    )
+    assert result.state.route_draft.start_date == date(2027, 1, 1)
+    assert result.state.route_draft.end_date == date(2027, 1, 8)
+    assert result.state.route_draft.days_total == 8
+    assert any(
+        audit.target == "route_draft"
+        and audit.field == "days_total"
+        and audit.operation == "derive"
+        and audit.before == 5
+        and audit.after == 8
+        for audit in result.applied
+    )
 
 
 def test_route_start_date_change_keeps_duration_and_recomputes_end():

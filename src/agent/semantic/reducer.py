@@ -236,6 +236,7 @@ class StateReducer:
         )
         invalidated: set[str] = set()
         touched: set[str] = set()
+        travel_touched: set[str] = set()
         answered_pending = False
         if plan.intent == "cancel":
             state.pending = None
@@ -297,6 +298,8 @@ class StateReducer:
                 self._audit(patch, audit_before, audit_after, accepted_flag=True),
             )
             touched.add(patch.field)
+            if patch.target == "travel_state":
+                travel_touched.add(patch.field)
             if patch.target in {"travel_state", "route_draft"}:
                 invalidated.update(INVALIDATION_MATRIX.get(patch.field, ()))
 
@@ -334,7 +337,11 @@ class StateReducer:
 
         if state.route_draft is not None:
             self._derive_route_days(state.route_draft, touched, result)
-        self._derive_travel_days(state.travel_state, touched, result)
+        # Single-city day derivation must only react to patches that actually
+        # targeted travel_state; route_draft field names share the broader
+        # touched set used for invalidation.
+        self._derive_travel_days(state.travel_state, travel_touched, result)
+        touched.update(travel_touched)
         result.rejected.extend(self._rejections(boundary.rejected))
         if state.route_draft is not None and invalidated:
             self._invalidate_route_results(
@@ -640,6 +647,9 @@ class StateReducer:
                 # date can derive the actual range, while an explicit days
                 # patch in this turn remains authoritative via the guard above.
                 setattr(state, "days", FieldValue())
+                for name in ("days_min", "days_max"):
+                    if not getattr(state, name).is_locked:
+                        setattr(state, name, FieldValue())
             return
         if not (
             "end_date" in touched
@@ -655,12 +665,16 @@ class StateReducer:
         before = state.get("days")
         if before == days:
             return
-        setattr(state, "days", FieldValue(
+        derived = FieldValue(
             value=days,
             status=FieldStatus.USER_PROVIDED,
             source="derived from date range",
             updated_turn=state.turn + 1,
-        ))
+        )
+        setattr(state, "days", derived)
+        for name in ("days_min", "days_max"):
+            if not getattr(state, name).is_locked:
+                setattr(state, name, derived.model_copy())
         result.applied.append(PatchAudit(
             target="travel_state",
             field="days",
