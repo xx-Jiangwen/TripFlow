@@ -1,8 +1,11 @@
 """Memory maintenance: expiry, forgetting, restoration, merge and shrink.
 
-The loop and CLI never call a model.  Tests can call ``run_maintenance``
-directly against the test database; the CLI must never target development data
-from automated tests.
+Expiry, restoration, deterministic merge and shrink never call a model.  Only
+the semantic merge stage of a real (non-dry-run) run invokes the relation
+classifier, and only when ``memory.semantic.llm_relation`` is enabled and an
+LLM is configured; ``--dry-run`` never calls a model.  Tests can call
+``run_maintenance`` directly against the test database; the CLI must never
+target development data from automated tests.
 """
 
 from __future__ import annotations

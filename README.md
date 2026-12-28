@@ -107,8 +107,9 @@ python scripts/audit_memory.py --restore /secure/path/memory-backup.json
 路径，在锁定事务内先写 0600 备份，只归档明确噪声，保留有效的
 `user_explicit`/`user_confirmed` active 项；不确定值仅报告。真实库 apply 必须由
 owner 确认，测试只用 `tripflow_test`。旧 Stage 2B 配置和录制评测保留作历史兼容：
-旧 `llm_parse` 与后台抽取不参与对话写链，`llm_relation` 只控制维护任务的语义合并分类，
-不再触发对话写链（`apply_semantic_preferences`）的关系模型调用。
+旧 `llm_parse` 与后台抽取不参与对话写链，`llm_relation` 在运行时只用于维护任务的语义合并分类，
+不再触发对话写链（`apply_semantic_preferences`）的关系模型调用；旧兼容方法 `apply_explicit_detailed`
+仍保留并读取该配置，但没有对话入口，不属于运行时写链。
 
 离线复现 2B 门控（默认读录制输出，`--live --record` 才调用模型）：
 
@@ -130,7 +131,7 @@ owner 确认，测试只用 `tripflow_test`。旧 Stage 2B 配置和录制评测
 
 ### 语义合并与忘记命令（切片 5–6）
 
-- **语义合并问题**：维护任务在过期/恢复/清理/精确合并之后，对多值类别（饮食、行动能力、兴趣）的活跃记忆用相似度找规范值不同的候选对（全局跨行程、trip 仅同 `trip_id`；每用户每次最多 `memory.semantic.merge_pairs_per_run` 对，默认 5，环境变量 `TRIPFLOW_SEMANTIC_MERGE_PAIRS_PER_RUN` 可覆盖；未知 key 不参与）。`--dry-run` 只打印候选对，不调用分类模型也不写问题；真实运行在 `llm_relation` 开启且配置了 LLM 时调用现有关系分类器，`same` / `conflict` 写入 `memory_merge_questions`（迁移 `012_memory_merge_questions.sql`），`compatible` 或失败/无效输出不建问题。这里的 `llm_relation` 与关系分类器只属于维护任务，不参与对话写链；对话写链每轮只有 semantic resolver 一次语义解析调用。一次聊天最多问一个问题：有 open 或超过 30 天的 asked 问题时在下一轮通过 `need_input` 卡片询问，标记 asked；下一轮不是回答则关闭卡片且 30 天内不再问。回答由宿主处理、无模型调用：「同一个意思」归档新条目并把它合并进旧条目；「保留旧的 / 保留新的」归档另一条；「两条都留」关闭问题且不删除。任一条目不再活跃时问题标 stale。
+- **语义合并问题**：维护任务在过期/恢复/清理/精确合并之后，对多值类别（饮食、行动能力、兴趣）的活跃记忆用相似度找规范值不同的候选对（全局跨行程、trip 仅同 `trip_id`；每用户每次最多 `memory.semantic.merge_pairs_per_run` 对，默认 5，环境变量 `TRIPFLOW_SEMANTIC_MERGE_PAIRS_PER_RUN` 可覆盖；未知 key 不参与）。`--dry-run` 只打印候选对，不调用分类模型也不写问题；真实运行在 `llm_relation` 开启且配置了 LLM 时调用现有关系分类器，`same` / `conflict` 写入 `memory_merge_questions`（迁移 `012_memory_merge_questions.sql`），`compatible` 或失败/无效输出不建问题。这里的 `llm_relation` 与关系分类器在运行时只用于维护任务的语义合并，不参与对话写链（旧兼容方法 `apply_explicit_detailed` 保留读取该配置，但没有对话入口）；对话写链每轮只有 semantic resolver 一次语义解析调用。一次聊天最多问一个问题：有 open 或超过 30 天的 asked 问题时在下一轮通过 `need_input` 卡片询问，标记 asked；下一轮不是回答则关闭卡片且 30 天内不再问。回答由宿主处理、无模型调用：「同一个意思」归档新条目并把它合并进旧条目；「保留旧的 / 保留新的」归档另一条；「两条都留」关闭问题且不删除。任一条目不再活跃时问题标 stale。
 - **忘记命令**：宿主保留对明确 forget/never 语句的分类处理（精确类别词、第一人称与非疑问约束），命中后归档该类别所有 active/proposed 记忆并写 `evidence.forgotten.reason=user_requested`，`never` 同时写 `memory_suppressions`。抑制在同轮阻断统一语义偏好写入；`propose` 兼容入口也检查同一表。遗忘只做归档与抑制，不向助手回复追加提示；偏好页「恢复记录」解除抑制。这里保留的是用户要求的宿主动作，不用于识别新的长期偏好。
 
 ## 快速开始
