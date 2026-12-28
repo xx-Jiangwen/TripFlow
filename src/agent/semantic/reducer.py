@@ -242,6 +242,19 @@ class StateReducer:
             answered_pending = bool(old_pending)
 
         for index, patch in boundary.accepted:
+            if (
+                patch.target == "route_draft"
+                and patch.field == "preferences"
+                and state.route_draft is None
+                and not route_phase
+            ):
+                # Defense in depth for non-standard hosts: a lone preference
+                # must not create a RouteDraft and switch a single-city trip
+                # into route planning.
+                patch = patch.model_copy(update={
+                    "target": "travel_state",
+                    "field": "interests",
+                })
             accepted_flag = True
             reason = ""
             audit_before: Any = None
@@ -555,9 +568,15 @@ class StateReducer:
         updated = RouteDraft.model_validate(draft.model_dump(mode="python"))
         for name in RouteDraft.model_fields:
             setattr(draft, name, getattr(updated, name))
-        if field == "end_date" and patch.operation != "clear":
+        if (
+            field == "end_date"
+            and patch.operation != "clear"
+            and draft.start_date is not None
+        ):
             # Keep the previous duration available to _derive_route_days so
-            # its audit records the actual before → after replacement.
+            # its audit records the actual before → after replacement. Without
+            # a start date the old duration is stale and must stay cleared
+            # until a later start-date patch lets the date range derive it.
             draft.days_total = previous_days_total
         return before, _route_before(draft, field)
 

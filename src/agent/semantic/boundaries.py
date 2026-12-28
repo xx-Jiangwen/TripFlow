@@ -216,6 +216,21 @@ class BoundaryValidator:
 
         state = _state_dict(context.travel_state)
         route = _route_dict(context.route_draft)
+        pending = (
+            context.pending_question
+            if isinstance(context.pending_question, dict) else {}
+        )
+        route_pending = str(
+            pending.get("field") or pending.get("slot") or ""
+        ).startswith("route_")
+        entering_route = any(
+            patch.target == "route_draft"
+            and _canonical_field(
+                patch.target, patch.field.strip(),
+            ) != "preferences"
+            for patch in plan.patches
+        )
+        route_stage = bool(route) or route_pending or entering_route
         prospective = {"travel_state": dict(state), "route_draft": dict(route),
                        "trip": {}, "preference": {}}
         seen: set[tuple[str, str]] = set()
@@ -225,6 +240,20 @@ class BoundaryValidator:
         for index, raw_patch in enumerate(plan.patches):
             target = raw_patch.target
             field = _canonical_field(target, raw_patch.field.strip())
+            if (
+                target == "route_draft"
+                and field == "preferences"
+                and not route_stage
+            ):
+                # A standalone preference is not enough to enter route
+                # planning. Keep it as a single-trip interest before any
+                # lock, evidence, or cross-field validation runs.
+                raw_patch = raw_patch.model_copy(update={
+                    "target": "travel_state",
+                    "field": "interests",
+                })
+                target = "travel_state"
+                field = "interests"
             if target == "preference":
                 result.rejected.append(self._issue(
                     index, raw_patch, "memory_scope_forbidden",

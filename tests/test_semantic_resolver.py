@@ -9,6 +9,8 @@ import pytest
 
 from src.agent.resolver import TurnResolver
 from src.agent.store import MySQLConversationStore, turn_index_context
+from src.agent.travel_state import AgentTravelState
+from src.state.travel_state import FieldStatus, FieldValue
 from tests.agent_fakes import ScriptedLLM
 
 
@@ -88,6 +90,65 @@ async def test_semantic_resolver_updates_state_with_one_model_call(trip_pool):
     context = await store.current_context(user, cid)
     assert context["travel_state"]["budget_cny"]["value"] == 8000
     assert context["state_version"] == 2
+    assert await store.get_pending_need_input(user, cid) is None
+
+
+@pytest.mark.asyncio
+async def test_single_city_preference_does_not_start_route_planning(trip_pool):
+    store = MySQLConversationStore(trip_pool)
+    user = "semantic-single-city-preferences"
+    cid, topic = await _topic(store, user)
+    travel_state = AgentTravelState()
+    for field, value in {
+        "origin": "北京",
+        "dest": "成都",
+        "start_date": "2027-01-01",
+        "days": 4,
+    }.items():
+        setattr(travel_state, field, FieldValue(
+            value=value,
+            status=FieldStatus.USER_PROVIDED,
+            updated_turn=1,
+        ))
+    persisted, _ = await store.apply_semantic_state(
+        user,
+        cid,
+        topic["topic_id"],
+        expected_version=1,
+        travel_state=travel_state.model_dump(mode="json"),
+        route_draft=None,
+        pending_need_input=None,
+    )
+    assert persisted is True
+
+    turn = await store.begin_turn(user, cid, "想轻松一点，喜欢博物馆")
+    model = ScriptedLLM([_plan(patches=[
+        _patch(
+            "preferences",
+            "轻松慢游、博物馆",
+            "想轻松一点，喜欢博物馆",
+            target="route_draft",
+        ),
+    ])])
+    with turn_index_context(turn.turn_index):
+        resolved = await TurnResolver(store, model).resolve(
+            user,
+            cid,
+            message="想轻松一点，喜欢博物馆",
+            turn_index=turn.turn_index,
+            history=turn.history,
+        )
+
+    assert resolved.route_draft is None
+    assert resolved.route_resume is False
+    assert resolved.intent.trace["question"] is None
+    context = await store.current_context(user, cid)
+    assert context["travel_state"]["origin"]["value"] == "北京"
+    assert (
+        context["travel_state"]["interests"]["value"]
+        == "轻松慢游、博物馆"
+    )
+    assert await store.get_route_draft(user, cid) is None
     assert await store.get_pending_need_input(user, cid) is None
 
 

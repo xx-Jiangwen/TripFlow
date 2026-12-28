@@ -286,7 +286,10 @@ class TurnResolver:
         route_phase = bool(
             previous_route_draft is not None
             or pending_field.startswith("route_")
-            or any(patch.target == "route_draft" for patch in plan.patches)
+            or any(
+                patch.target == "route_draft"
+                for _, patch in boundary.accepted
+            )
         )
         reduced = self.reducer.reduce(
             snapshot,

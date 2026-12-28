@@ -497,6 +497,42 @@ def test_explicit_route_end_date_replaces_existing_duration():
     )
 
 
+def test_route_end_date_without_start_survives_later_start_date():
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京"],
+        days_total=5,
+        preferences="经典",
+    )
+    snapshot = SemanticState(route_draft=draft)
+
+    end_only = _reduce(
+        snapshot,
+        "1月15日返程",
+        _patch("route_draft", "end_date", "2027-01-15", "1月15日返程"),
+    )
+    assert end_only.state.route_draft.start_date is None
+    assert end_only.state.route_draft.end_date == date(2027, 1, 15)
+    assert end_only.state.route_draft.days_total is None
+
+    with_start = _reduce(
+        end_only.state,
+        "1月10日出发",
+        _patch("route_draft", "start_date", "2027-01-10", "1月10日出发"),
+    )
+    assert with_start.state.route_draft.start_date == date(2027, 1, 10)
+    assert with_start.state.route_draft.end_date == date(2027, 1, 15)
+    assert with_start.state.route_draft.days_total == 6
+    assert any(
+        audit.target == "route_draft"
+        and audit.field == "days_total"
+        and audit.operation == "derive"
+        and audit.before is None
+        and audit.after == 6
+        for audit in with_start.applied
+    )
+
+
 def test_explicit_route_date_range_replaces_existing_duration():
     draft = RouteDraft(
         origin="成都",
@@ -569,6 +605,43 @@ def test_single_city_preferences_only_write_route_draft():
         and audit.field == "preferences"
         and audit.after == "轻松慢游"
         for audit in route_target.applied
+    )
+
+
+def test_single_city_preferences_without_route_draft_stay_in_travel_interests():
+    snapshot = SemanticState(travel_state=_state(
+        origin="北京",
+        dest="成都",
+        start_date="2027-01-01",
+        days=4,
+    ))
+
+    result = _reduce(
+        snapshot,
+        "想轻松一点，喜欢博物馆",
+        _patch(
+            "route_draft",
+            "preferences",
+            "轻松慢游、博物馆",
+            "想轻松一点，喜欢博物馆",
+        ),
+    )
+
+    assert result.state.route_draft is None
+    assert result.state.travel_state.get("origin") == "北京"
+    assert (
+        result.state.travel_state.get("interests")
+        == "轻松慢游、博物馆"
+    )
+    assert result.route_resume is False
+    assert result.question is None
+    assert result.pending_changed is False
+    assert any(
+        audit.target == "travel_state"
+        and audit.field == "interests"
+        and audit.after == "轻松慢游、博物馆"
+        and audit.accepted
+        for audit in result.applied
     )
 
 

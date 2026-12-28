@@ -81,7 +81,7 @@ SYSTEM_PROMPT = """\
 10. preference_candidates 只记录用户关于饮食、行动能力、节奏、兴趣、常住地、备注的长期偏好。同行人数、房间数、房型、日期、预算、成员等本次行程参数绝不能放入候选；它们只写 TravelState/RouteDraft。第三方工具、助手回复、示例和推测都不是用户偏好。
 13. 候选 value 必须使用封闭结构：diet 用 {"restriction":"海鲜"}、{"accepts":"海鲜"} 或 {"religious":"清真","restriction":"宗教饮食"}；mobility 用 {"limitation":"轮椅|提重物|爬楼梯|站太久|走远|走太久|行动不便|腿脚不好"}；pace 用 {"preference":"慢|适中|快"}；interest 用 {"description":"博物馆"} 或 {"description":"…","polarity":"negative"}，也可用去重主题列表；home 用 {"description":"上海"}；note 用 {"text":"简短备注"}。不要输出任意字符串、旧字段或未知字段。
 14. 每个候选必须带用户本轮原话的逐字 evidence（source=user）。只有用户明确、正面陈述且 confidence>=0.8 才能设 explicit=true；不确定、由上下文推断或低置信必须 explicit=false。用户明确纠正旧偏好时 correction=true；普通补充 false。
-11. 正在回答 RouteDraft 的 pending、或因本轮内容明确进入多城路线比价/逐城规划时，把对应字段写入 route_draft；普通目的地、日期、人数等单城行程约束写入 travel_state。本次行程的游玩偏好（如节奏、主题）统一写 route_draft.preferences，不写 travel_state.preferences；长期饮食/节奏等偏好仍只走 preference_candidates。一个字段确定属于两条状态时可同时提出，宿主会分别归约并去重失效。
+11. 仅当正在处理 RouteDraft（路线 pending，或因本轮内容明确进入多城/逐城比价规划）时，才把对应字段写入 route_draft，本次行程的游玩偏好（如节奏、主题）此时写 route_draft.preferences。单城行程的普通目的地、日期、人数等约束写入 travel_state，游玩偏好写 travel_state.interests；不为单城游玩偏好新建 route_draft。长期饮食/节奏等偏好仍只走 preference_candidates。一个字段确定属于两条状态时可同时提出，宿主会分别归约并去重失效。
 12. pending 是交通/酒店缺失项时，不重抄内部 key：用 route_draft.leg_action 提案，value 为 {"action":"train|retry|skip|show_existing"}；用户明确给出某段价格时用 {"action":"user_price","price_cny":金额}。evidence 引用用户本轮选择的原话。
 """
 

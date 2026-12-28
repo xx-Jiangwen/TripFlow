@@ -8,7 +8,11 @@ from datetime import date
 import pytest
 from pydantic import ValidationError
 
-from src.agent.semantic.parser import SemanticParser, SemanticParserConfig
+from src.agent.semantic.parser import (
+    SYSTEM_PROMPT,
+    SemanticParser,
+    SemanticParserConfig,
+)
 from src.agent.semantic.schemas import SemanticTurnPlan
 from tests.agent_fakes import ScriptedLLM
 
@@ -140,3 +144,12 @@ def test_semantic_plan_rejects_a_clarification_that_also_commits_patches():
                 "reason": "ambiguous_date",
             },
         ))
+
+
+def test_semantic_parser_prompt_keeps_single_city_preferences_out_of_route_draft():
+    assert (
+        "仅当正在处理 RouteDraft（路线 pending，或因本轮内容明确进入多城/逐城比价规划）"
+        in SYSTEM_PROMPT
+    )
+    assert "游玩偏好写 travel_state.interests" in SYSTEM_PROMPT
+    assert "不为单城游玩偏好新建 route_draft" in SYSTEM_PROMPT
