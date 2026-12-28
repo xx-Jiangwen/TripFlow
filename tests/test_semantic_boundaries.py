@@ -6,7 +6,12 @@ from datetime import date
 
 import pytest
 
-from src.agent.semantic.boundaries import BoundaryContext, BoundaryValidator
+from src.agent.semantic.boundaries import (
+    _TRAVEL_FIELDS,
+    BoundaryContext,
+    BoundaryValidator,
+    _canonical_field,
+)
 from src.agent.semantic.schemas import (
     Evidence,
     SemanticTurnPlan,
@@ -292,6 +297,92 @@ def test_boundary_adds_and_removes_one_canonical_city_list_item():
     assert removed.accepted[0][1].value == "成都"
 
 
+def test_boundary_validates_destination_add_with_allocation_and_order():
+    route = {
+        "origin": "北京",
+        "destinations": ["成都"],
+        "days_total": 5,
+        "days_per_city": [5],
+        "order": ["成都"],
+    }
+    result = _validate(
+        _patch(
+            "destinations", "杭州", "加上杭州",
+            target="route_draft", operation="add",
+        ),
+        _patch(
+            "days_per_city", [2, 3], "杭州2天、成都3天",
+            target="route_draft", operation="replace", explicit=True,
+        ),
+        _patch(
+            "order", ["杭州", "成都"], "按杭州再到成都玩",
+            target="route_draft", operation="replace", explicit=True,
+        ),
+        message="加上杭州，杭州2天、成都3天，按杭州再到成都玩",
+        route_draft=route,
+    )
+
+    assert result.ok, [issue.code for issue in result.rejected]
+    assert result.accepted[0][1].value == "杭州"
+
+
+def test_boundary_validates_destination_remove_with_allocation_and_order():
+    route = {
+        "origin": "北京",
+        "destinations": ["成都", "杭州"],
+        "days_total": 5,
+        "days_per_city": [2, 3],
+        "order": ["成都", "杭州"],
+    }
+    result = _validate(
+        _patch(
+            "destinations", "成都", "去掉成都",
+            target="route_draft", operation="remove",
+        ),
+        _patch(
+            "days_per_city", [5], "杭州5天",
+            target="route_draft", operation="replace", explicit=True,
+        ),
+        _patch(
+            "order", ["杭州"], "只去杭州",
+            target="route_draft", operation="replace", explicit=True,
+        ),
+        message="去掉成都，杭州5天，只去杭州",
+        route_draft=route,
+    )
+
+    assert result.ok, [issue.code for issue in result.rejected]
+    assert result.accepted[0][1].value == "成都"
+
+
+def test_boundary_added_destination_cannot_duplicate_origin():
+    result = _validate(
+        _patch(
+            "destinations", "杭州", "加上杭州",
+            target="route_draft", operation="add",
+        ),
+        message="加上杭州",
+        route_draft={"origin": "杭州", "destinations": ["成都"]},
+    )
+
+    assert not result.accepted
+    assert any(issue.code == "origin_is_destination" for issue in result.rejected)
+
+
+def test_reducible_travel_fields_are_exactly_supported_by_reducer():
+    instance = AgentTravelState()
+    writable = {
+        name for name in AgentTravelState.model_fields
+        if isinstance(getattr(instance, name), FieldValue)
+    }
+    boundary_writable = {
+        _canonical_field("travel_state", field) for field in _TRAVEL_FIELDS
+    }
+
+    assert boundary_writable <= writable
+    assert "preferences" not in boundary_writable
+
+
 def test_boundary_forbids_the_w1_long_term_preference_target():
     result = _validate(
         _patch(
@@ -311,6 +402,122 @@ def test_boundary_rejects_origin_as_the_same_destination_atomically():
     )
     assert not result.accepted
     assert any(issue.code == "origin_is_destination" for issue in result.rejected)
+
+
+def _locked_state(name: str, value):
+    state = AgentTravelState()
+    setattr(state, name, FieldValue(
+        value=value, status=FieldStatus.USER_PROVIDED, locked=True,
+    ))
+    return state
+
+
+@pytest.mark.parametrize(
+    ("field", "locked_field", "current", "replacement", "route"),
+    [
+        (
+            "origin", "origin", "北京", "杭州",
+            {"origin": "北京", "destinations": ["成都"]},
+        ),
+        (
+            "dest", "dest", "成都", "杭州",
+            {"origin": "北京", "destinations": ["成都"]},
+        ),
+        (
+            "destinations", "destinations", ["成都"], ["杭州"],
+            {"origin": "北京", "destinations": ["成都"]},
+        ),
+        (
+            "start_date", "start_date", "2027-01-01", "2027-01-02",
+            {
+                "origin": "北京", "destinations": ["成都"], "days_total": 5,
+                "start_date": "2027-01-01",
+            },
+        ),
+        (
+            "end_date", "end_date", "2027-01-05", "2027-01-06",
+            {
+                "origin": "北京", "destinations": ["成都"], "days_total": 5,
+                "start_date": "2027-01-01", "end_date": "2027-01-05",
+            },
+        ),
+        (
+            "days_total", "days", 5, 6,
+            {
+                "origin": "北京", "destinations": ["成都"], "days_total": 5,
+                "start_date": "2027-01-01",
+            },
+        ),
+    ],
+)
+def test_route_draft_shared_field_respects_travel_state_lock(
+    field, locked_field, current, replacement, route,
+):
+    message = f"把{field}改成{replacement}"
+    result = _validate(
+        _patch(field, replacement, message, target="route_draft"),
+        message=message,
+        state=_locked_state(locked_field, current),
+        route_draft=route,
+    )
+
+    assert not result.accepted
+    assert result.rejected[0].code == "field_locked"
+
+
+@pytest.mark.parametrize(
+    ("field", "locked_field", "current", "replacement", "route"),
+    [
+        (
+            "origin", "origin", "北京", "杭州",
+            {"origin": "北京", "destinations": ["成都"]},
+        ),
+        (
+            "dest", "dest", "成都", "杭州",
+            {"origin": "北京", "destinations": ["成都"]},
+        ),
+        (
+            "destinations", "destinations", ["成都"], ["杭州"],
+            {"origin": "北京", "destinations": ["成都"]},
+        ),
+        (
+            "start_date", "start_date", "2027-01-01", "2027-01-02",
+            {
+                "origin": "北京", "destinations": ["成都"], "days_total": 5,
+                "start_date": "2027-01-01",
+            },
+        ),
+        (
+            "end_date", "end_date", "2027-01-05", "2027-01-06",
+            {
+                "origin": "北京", "destinations": ["成都"], "days_total": 5,
+                "start_date": "2027-01-01", "end_date": "2027-01-05",
+            },
+        ),
+        (
+            "days_total", "days", 5, 6,
+            {
+                "origin": "北京", "destinations": ["成都"], "days_total": 5,
+                "start_date": "2027-01-01",
+            },
+        ),
+    ],
+)
+def test_route_draft_explicit_replace_can_override_travel_state_lock(
+    field, locked_field, current, replacement, route,
+):
+    message = f"把{field}换成{replacement}"
+    result = _validate(
+        _patch(
+            field, replacement, message,
+            target="route_draft", operation="replace", explicit=True,
+        ),
+        message=message,
+        state=_locked_state(locked_field, current),
+        route_draft=route,
+    )
+
+    assert result.ok, [issue.code for issue in result.rejected]
 
 
 def _pending_leg_route(**updates):

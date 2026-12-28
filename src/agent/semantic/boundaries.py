@@ -29,7 +29,7 @@ _TRAVEL_FIELDS = frozenset({
     "dest", "destination", "city", "destinations", "origin", "start_date",
     "end_date", "date", "days", "days_min", "days_max", "days_per_city",
     "order", "travelers", "people", "members", "rooms", "room_type",
-    "budget_cny", "party_confirmed", "interests", "preferences",
+    "budget_cny", "party_confirmed", "interests",
 })
 _ROUTE_FIELDS = frozenset({
     "dest", "destination", "city", "destinations", "origin", "start_date",
@@ -406,21 +406,39 @@ class BoundaryValidator:
         patch: StatePatch,
         field: str,
     ) -> bool:
-        if target == "travel_state":
+        if target in {"travel_state", "route_draft"}:
             try:
                 state = coerce_travel_state(context.travel_state)
             except (TypeError, ValueError):
                 state = None
             tracked = {
-                "dest": "dest", "origin": "origin", "days": "days",
-                "days_total": "days", "start_date": "start_date",
-                "date": "start_date", "budget_cny": "budget_cny",
-                "members": "members", "interests": "interests",
+                "dest": ("dest", "destinations"),
+                "destination": ("dest", "destinations"),
+                "city": ("dest", "destinations"),
+                "destinations": ("destinations", "dest"),
+                "origin": ("origin",),
+                "days": ("days",),
+                "days_total": ("days",),
+                "start_date": ("start_date",),
+                "date": ("start_date",),
+                "end_date": ("end_date",),
+                "days_min": ("days_min",),
+                "days_max": ("days_max",),
+                "days_per_city": ("days_per_city",),
+                "order": ("order",),
+                "travelers": ("travelers",),
+                "members": ("members",),
+                "rooms": ("rooms",),
+                "room_type": ("room_type",),
+                "budget_cny": ("budget_cny",),
+                "party_confirmed": ("party_confirmed",),
+                "interests": ("interests",),
             }.get(field)
             if state is not None and tracked:
-                value = getattr(state, tracked, None)
-                if getattr(value, "is_locked", False):
-                    return True
+                for name in tracked:
+                    value = getattr(state, name, None)
+                    if getattr(value, "is_locked", False):
+                        return True
         route = _route_dict(context.route_draft)
         if field == "party_confirmed" and route.get("party_confirmed"):
             return True
@@ -611,23 +629,20 @@ class BoundaryValidator:
             field for target, field in patched if target == "route_draft"
         }
         merged = self._merged_constraints(state, route, prospective)
-        # ``route_draft.dest`` is an alias that replaces the destination list.
+        # ``route_draft.dest`` replaces the list; list patches were already
+        # reduced by operation (add/remove/replace/clear) in ``prospective``.
         dest_override: list[str] | None = None
-        dest_seen = False
         for _, patch in result.accepted:
-            if patch.target != "route_draft":
-                continue
-            if patch.field == "dest":
-                dest_seen = True
+            if patch.target == "route_draft" and patch.field == "dest":
                 dest_override = [] if patch.operation == "clear" else [patch.value]
-            elif patch.field == "destinations":
-                dest_seen = True
-                dest_override = (
-                    [] if patch.operation == "clear"
-                    else [str(item) for item in (patch.value or [])]
-                )
-        if dest_seen:
+        if dest_override is not None:
             merged["destinations"] = dest_override or []
+        else:
+            prospective_destinations = prospective["route_draft"].get(
+                "destinations",
+            )
+            if isinstance(prospective_destinations, list):
+                merged["destinations"] = list(prospective_destinations)
 
         start = self._date_or_none(merged.get("start_date"))
         end = self._date_or_none(merged.get("end_date"))

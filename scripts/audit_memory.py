@@ -93,10 +93,12 @@ def analyze_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
         decoded.append(row)
 
     issues: dict[str, dict[str, Any]] = {}
+    archive_safe: dict[str, bool] = {}
 
     def issue(row: dict[str, Any], code: str, *, safe: bool, detail: str) -> None:
-        item = issues.setdefault(str(row["id"]), {
-            "id": str(row["id"]),
+        row_id = str(row["id"])
+        item = issues.setdefault(row_id, {
+            "id": row_id,
             "user_id": str(row["user_id"]),
             "scope": row.get("scope"),
             "trip_id": row.get("trip_id"),
@@ -111,9 +113,11 @@ def analyze_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
         if code not in item["reasons"]:
             item["reasons"].append(code)
             item["details"].append(detail)
-        # Never make a review-only decision silently safe because a later rule
-        # happened to classify the same row differently.
-        item["safe_to_archive"] = bool(item["safe_to_archive"] or safe)
+        # Archive eligibility is sticky and conservative: one review-only
+        # reason must veto every archive-style reason on the same row.
+        is_safe = archive_safe.get(row_id, True) and bool(safe)
+        archive_safe[row_id] = is_safe
+        item["safe_to_archive"] = is_safe
 
     canonical_groups: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
     for row in decoded:

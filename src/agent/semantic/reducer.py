@@ -533,6 +533,13 @@ class StateReducer:
             after = patch.value
             if patch.operation in {"add", "remove"}:
                 after = _apply_collection(before, patch.operation, patch.value)
+        previous_days_total = draft.days_total
+        if field == "end_date" and patch.operation != "clear":
+            # The user's explicit return date wins over a duration carried over
+            # from the previous range.  RouteDraft's model validator otherwise
+            # recomputes end_date from start_date + the stale days_total before
+            # the reducer gets a chance to derive the new duration.
+            draft.days_total = None
         _assign_route(draft, field, after)
         if field in {"origin", "destinations", "order"}:
             destinations = list(draft.destinations or [])
@@ -548,6 +555,10 @@ class StateReducer:
         updated = RouteDraft.model_validate(draft.model_dump(mode="python"))
         for name in RouteDraft.model_fields:
             setattr(draft, name, getattr(updated, name))
+        if field == "end_date" and patch.operation != "clear":
+            # Keep the previous duration available to _derive_route_days so
+            # its audit records the actual before → after replacement.
+            draft.days_total = previous_days_total
         return before, _route_before(draft, field)
 
     @staticmethod

@@ -463,6 +463,115 @@ def test_route_start_date_change_keeps_duration_and_recomputes_end():
     assert result.state.route_draft.end_date == date(2027, 2, 5)
 
 
+def test_explicit_route_end_date_replaces_existing_duration():
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京"],
+        days_total=5,
+        start_date=date(2027, 1, 1),
+        end_date=date(2027, 1, 5),
+        preferences="经典",
+    )
+    result = _reduce(
+        SemanticState(route_draft=draft),
+        "1月15日返程",
+        _patch("route_draft", "end_date", "2027-01-15", "1月15日返程"),
+    )
+
+    assert result.changed
+    assert result.state.route_draft.start_date == date(2027, 1, 1)
+    assert result.state.route_draft.end_date == date(2027, 1, 15)
+    assert result.state.route_draft.days_total == 15
+    end_audit = next(
+        audit for audit in result.applied
+        if audit.target == "route_draft" and audit.field == "end_date"
+    )
+    assert end_audit.after == "2027-01-15"
+    assert any(
+        audit.target == "route_draft"
+        and audit.field == "days_total"
+        and audit.operation == "derive"
+        and audit.before == 5
+        and audit.after == 15
+        for audit in result.applied
+    )
+
+
+def test_explicit_route_date_range_replaces_existing_duration():
+    draft = RouteDraft(
+        origin="成都",
+        destinations=["北京"],
+        days_total=5,
+        start_date=date(2027, 1, 1),
+        end_date=date(2027, 1, 5),
+        preferences="经典",
+    )
+    result = _reduce(
+        SemanticState(route_draft=draft),
+        "1月10日出发，1月15日返程",
+        _patch("route_draft", "start_date", "2027-01-10", "1月10日出发"),
+        _patch("route_draft", "end_date", "2027-01-15", "1月15日返程"),
+    )
+
+    assert result.changed
+    assert result.state.route_draft.start_date == date(2027, 1, 10)
+    assert result.state.route_draft.end_date == date(2027, 1, 15)
+    assert result.state.route_draft.days_total == 6
+    end_audit = next(
+        audit for audit in result.applied
+        if audit.target == "route_draft" and audit.field == "end_date"
+    )
+    assert end_audit.after == "2027-01-15"
+    assert any(
+        audit.target == "route_draft"
+        and audit.field == "days_total"
+        and audit.operation == "derive"
+        and audit.before == 5
+        and audit.after == 6
+        for audit in result.applied
+    )
+
+
+def test_single_city_preferences_only_write_route_draft():
+    snapshot = SemanticState(route_draft=RouteDraft(
+        origin="北京",
+        destinations=["成都"],
+        days_total=4,
+        start_date=date(2027, 1, 1),
+        preferences="经典",
+        days_per_city=[4],
+    ))
+
+    wrong_target = _reduce(
+        snapshot,
+        "更喜欢轻松慢游",
+        _patch(
+            "travel_state", "preferences", "轻松慢游", "更喜欢轻松慢游",
+            operation="replace", explicit=True,
+        ),
+    )
+    assert wrong_target.applied == []
+    assert wrong_target.rejected[0].reason == "unsupported_field"
+    assert wrong_target.state.route_draft.preferences == "经典"
+
+    route_target = _reduce(
+        snapshot,
+        "改成轻松慢游",
+        _patch(
+            "route_draft", "preferences", "轻松慢游", "改成轻松慢游",
+            operation="replace", explicit=True,
+        ),
+    )
+    assert route_target.changed
+    assert route_target.state.route_draft.preferences == "轻松慢游"
+    assert any(
+        audit.target == "route_draft"
+        and audit.field == "preferences"
+        and audit.after == "轻松慢游"
+        for audit in route_target.applied
+    )
+
+
 def test_route_destination_change_clears_stale_daily_allocation():
     draft = RouteDraft(
         origin="北京",
