@@ -48,7 +48,7 @@ def _state_values(state: Any) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for name in (
         "origin", "dest", "destinations", "start_date", "end_date",
-        "days", "budget_cny", "travelers", "rooms", "room_type",
+        "days", "budget_cny", "interests", "travelers", "rooms", "room_type",
     ):
         value = parsed.get(name)
         if value is not None:
@@ -72,13 +72,39 @@ def _iso_date(value: Any) -> date | None:
         return None
 
 
-def _derived_end_date(values: Mapping[str, Any]) -> date | None:
-    """Derive the inclusive last day from already-confirmed host facts."""
+def _single_city_inclusive_end_date(values: Mapping[str, Any]) -> date | None:
+    """Derive the inclusive last day from confirmed single-city travel state.
+
+    This helper is not for RouteDraft: its ``return_to_origin=False`` mode
+    uses a different end-date rule. Invalid or legacy day counts never ground
+    a derived date.
+    """
     start = _iso_date(values.get("start_date"))
     days = values.get("days")
-    if start is None or type(days) is not int:
+    if start is None or type(days) is not int or not 1 <= days <= 30:
         return None
-    return start + timedelta(days=max(0, days - 1))
+    return start + timedelta(days=days - 1)
+
+
+def _preference_items(value: Any) -> tuple[str, ...] | None:
+    """Return an exact string/list preference shape without semantic expansion."""
+    if isinstance(value, str):
+        return (value,) if value.strip() else None
+    if isinstance(value, (list, tuple)) and all(
+        isinstance(item, str) and bool(item.strip()) for item in value
+    ):
+        return tuple(value)
+    return None
+
+
+def _matches_confirmed_preference(value: Any, confirmed: Any) -> bool:
+    proposed_items = _preference_items(value)
+    confirmed_items = _preference_items(confirmed)
+    return (
+        proposed_items is not None
+        and confirmed_items is not None
+        and proposed_items == confirmed_items
+    )
 
 
 def _grounded_in_text(value: Any, user_text: str) -> bool:
@@ -303,7 +329,7 @@ class ToolBoundary:
             str(value) for key in ("start_date", "end_date")
             if (value := state_values.get(key))
         }
-        derived_end = _derived_end_date(state_values)
+        derived_end = _single_city_inclusive_end_date(state_values)
         if derived_end is not None:
             state_dates.add(derived_end.isoformat())
         grounded = parsed.isoformat() in state_dates or parsed.isoformat() in str(user_text or "")
@@ -423,8 +449,8 @@ def validate_delegate_constraints(
     # For a single-city trip the draft may not exist yet. The inclusive last
     # day is still a host-derived consequence of two confirmed facts, not a
     # new fact supplied by the model.
-    if expected.get("end_date") is None:
-        derived_end = _derived_end_date({
+    if not draft and expected.get("end_date") is None:
+        derived_end = _single_city_inclusive_end_date({
             "start_date": expected.get("start_date"),
             "days": expected.get("days_total"),
         })
@@ -439,8 +465,24 @@ def validate_delegate_constraints(
         "days": ("days", "days_total"),
         "days_total": ("days_total", "days"),
     }
+    confirmed_preference = (
+        draft.get("preferences")
+        if draft.get("preferences") is not None
+        else (known.get("interests") if not draft else None)
+    )
     for key, value in supplied.items():
         if key in {"request", "task"} or value is None:
+            continue
+        if (
+            key in {"preferences", "interests"}
+            and confirmed_preference is not None
+        ):
+            if not _matches_confirmed_preference(value, confirmed_preference):
+                return ToolBoundaryIssue(
+                    "argument_conflict",
+                    "工具约束与宿主已归约的状态不一致，请使用当前已确认状态重试。",
+                    str(key),
+                )
             continue
         candidates = aliases.get(key, (key,))
         host_value = next(

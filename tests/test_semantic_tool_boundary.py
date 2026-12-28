@@ -226,6 +226,69 @@ def test_planner_request_text_is_not_evidence_for_an_unconfirmed_preference():
     assert issue.field == "preferences"
 
 
+@pytest.mark.parametrize(
+    "confirmed",
+    ["轻松慢游", ["轻松慢游", "博物馆"]],
+)
+def test_planner_constraints_accept_equal_confirmed_travel_interests(confirmed):
+    proposed = [confirmed] if isinstance(confirmed, str) else confirmed
+    issue = validate_delegate_constraints(
+        "delegate_trip_planner",
+        {"constraints": {"preferences": proposed}},
+        state=_state(
+            origin="成都",
+            dest="广州",
+            interests=confirmed,
+        ),
+        route_draft=None,
+        user_text="想轻松一点",
+        today=TODAY,
+    )
+    assert issue is None
+
+
+def test_planner_constraints_reject_preference_not_matching_confirmed_interests():
+    issue = validate_delegate_constraints(
+        "delegate_trip_planner",
+        {"constraints": {"preferences": ["海边度假"]}},
+        state=_state(
+            origin="成都",
+            dest="广州",
+            interests="轻松慢游",
+        ),
+        route_draft=None,
+        user_text="想轻松一点",
+        today=TODAY,
+    )
+    assert issue is not None
+    assert issue.code == "argument_conflict"
+    assert issue.field == "preferences"
+
+
+@pytest.mark.parametrize(
+    ("days", "end_date"),
+    [
+        (0, "2027-01-10"),
+        (31, "2027-02-09"),
+        ("4", "2027-01-13"),
+    ],
+)
+def test_planner_constraints_do_not_derive_end_date_from_invalid_days(
+    days, end_date,
+):
+    issue = validate_delegate_constraints(
+        "delegate_trip_planner",
+        {"constraints": {"end_date": end_date}},
+        state=_state(start_date="2027-01-10", days=days),
+        route_draft=None,
+        user_text="成都出发，1 月 10 日走",
+        today=TODAY,
+    )
+    assert issue is not None
+    assert issue.code == "ungrounded_argument"
+    assert issue.field == "end_date"
+
+
 @pytest.mark.parametrize("tool", ["artifact_get", "memory_propose", "load_skill"])
 def test_non_transport_builtin_calls_do_not_get_travel_defaults(tool):
     assert validate_tool_call(
