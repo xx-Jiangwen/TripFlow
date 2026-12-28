@@ -443,6 +443,49 @@ def test_travel_date_range_patches_derive_days_once():
     assert result.state.travel_state.get("end_date") == "2027-01-15"
 
 
+def test_travel_end_date_without_start_clears_stale_days_for_later_range():
+    snapshot = SemanticState(travel_state=_state(days=5))
+
+    end_only = _reduce(
+        snapshot,
+        "1月6日返程",
+        _patch("travel_state", "end_date", "2027-01-06", "1月6日返程"),
+    )
+    assert end_only.state.travel_state.get("start_date") is None
+    assert end_only.state.travel_state.get("end_date") == "2027-01-06"
+    assert end_only.state.travel_state.get("days") is None
+
+    with_start = _reduce(
+        end_only.state,
+        "1月1日出发",
+        _patch("travel_state", "start_date", "2027-01-01", "1月1日出发"),
+    )
+    assert with_start.state.travel_state.get("start_date") == "2027-01-01"
+    assert with_start.state.travel_state.get("end_date") == "2027-01-06"
+    assert with_start.state.travel_state.get("days") == 6
+    assert any(
+        audit.target == "travel_state"
+        and audit.field == "days"
+        and audit.operation == "derive"
+        and audit.before is None
+        and audit.after == 6
+        for audit in with_start.applied
+    )
+
+
+def test_travel_end_date_keeps_explicit_days_from_same_turn():
+    snapshot = SemanticState(travel_state=_state(days=5))
+    result = _reduce(
+        snapshot,
+        "1月6日返程，玩4天",
+        _patch("travel_state", "end_date", "2027-01-06", "1月6日返程"),
+        _patch("travel_state", "days", 4, "玩4天"),
+    )
+
+    assert result.state.travel_state.get("end_date") == "2027-01-06"
+    assert result.state.travel_state.get("days") == 4
+
+
 def test_route_start_date_change_keeps_duration_and_recomputes_end():
     draft = RouteDraft(
         origin="成都",

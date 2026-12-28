@@ -319,7 +319,7 @@ plan → validate ─┬─ passed ───────────────
 - 新路径在一个事务内按用户加锁；同轮和跨轮按 `(category, canonical key, scope)` 去重。同 key 的明确陈述追加证据（已有 proposed 则原地确认），推断重复不新增。active 冲突继续走 `decide_write` 并保留确认保护；只有用户明确且 `correction=true` 的目标才按纠正规则归档旧项后新建，不原地覆盖历史行。
 - 写入按 `canonical_key(category, value)` 比较；旧整句行尽量从原值推导 key，推导不出视为 unknown，按不同值处理，不静默合并。
 - 决策表：规范值相同 → `same`（追加证据）；同一规范值极性相反且无纠错提示 → `conflict`；明确纠错且找到相反极性目标 → 仅归档目标后新建；单值类别不同值 → `conflict`；多值类别同极性、不同值且相似度 ≥ `memory.semantic.same` → 问「同一个意思吗？」；其余 → `compatible` 新建。新条目总在提问前创建。
-- 以上决策表由宿主持久化层执行，不再由第二遍快模型补做自然语言识别。`llm_parse`、后台抽取和 `memory_relation` 的旧配置/评测兼容面不参与对话写链；semantic resolver 已是每轮唯一的自然语言解析调用。
+- 以上决策表由宿主持久化层执行，不再由第二遍快模型补做自然语言识别。`llm_parse`、后台抽取和 `memory.semantic.llm_relation` 的旧配置/评测兼容面不参与对话写链；semantic resolver 已是每轮唯一的自然语言解析调用。
 - 过期规则（slice 1）：`memory_items.expires_at` 由 `src/expiry.py` 计算；active global 不过期，trip 记忆随 `trip_lifecycle`（归档 0 天、其他结束原因 +30 天；无 trip_id +180 天），proposed +14 天。读 `status=active|proposed` 时过滤 `expires_at <= NOW()` 但不回写；维护任务负责写入 `status=archived` 与 `evidence.forgotten={reason,at,trip_id}`；编辑 active 行的 scope/trip_id/status 会重算 expires_at（改到 global 清除过期）。
 - 恢复/彻底删除（slice 2）：`PATCH /api/memory/{id}` `{status:"active"}` 恢复并清除 `forgotten`；`DELETE /api/memory/{id}/purge` 与 `DELETE /api/memory/archived/purge` 在同一事务删除 MySQL 行并写 outbox `op=delete`；归档超过 90 天由维护清理；`reconcile_memory_index` 删除 ES 中 MySQL 已不存在的 memory 文档。`POST /api/trips/{id}/end` 标记结束，`POST /api/trips/{id}/activate` 恢复 active 并刷新该行程记忆过期；`user_marked` 归档可随状态恢复还原，`trip_deleted` 永不还原。
 - 压缩与合并（slice 3–4）：`render_memory_context` 对 >5 条同类别活跃记忆输出规范值摘要，预算按渲染文本估算；维护任务合并 `(category, canonical_key)` 相同的活跃重复项（保留 explicit 且最早，其他归档 `merged_into`，引用最多 5 条），并在 60 天未更新后只留最后 2 条引用；key 为 unknown 永不合并。
@@ -601,7 +601,7 @@ reducer 以乐观版本锁应用或拒绝 patch，原子保存现有 `trips.trav
 修改其它字段同时发生时分别处理：被回答的问题消费，其它未决问题保留或由问句
 规划器重建。约束变化按集中失效矩阵标明旧路线、景点、酒店、价格和最终行程失效，
 清掉草稿中的旧查询覆盖/待续酒店信息并留下审计，不把过期结果继续当当前结果。
-版本冲突不覆盖较新状态。`preference_candidates` 不进入 memory 写入链。
+版本冲突不覆盖较新状态。`preference_candidates` 不进入 reducer 的状态 patch 写入链（只走 `apply_semantic_preferences` 记忆写链）。
 路线缺失项的回答使用宿主定义的 `route_draft.leg_action` 提案：
 `train/retry/skip/show_existing/user_price`。模型不重抄内部 leg key；reducer 从
 `pending_leg/pending_legs/pending_hotel_keys` 生成 override 或本轮临时

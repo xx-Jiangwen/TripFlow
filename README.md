@@ -28,7 +28,7 @@
 ┌───────▼──────────────────────────────────────────────┐
 │ FastAPI 宿主                                           │
 │  登录 · 会话 · 记忆 · 行程 · 指标                        │
-│  Turn Resolver：规则 + 模型，做改写、相关性和话题判定     │
+│  Turn Resolver：模型语义提案 → 宿主边界校验 → 确定性 reducer │
 │  主 Agent：工具循环；追问、确认、授权三道门由宿主强制      │
 │    ├─ delegate_transport   → 交通子 Agent               │
 │    ├─ delegate_research    → 研究子 Agent               │
@@ -208,9 +208,9 @@ TRIPFLOW_XHS_DIR="$PWD/data/xhs_travel_dataset" \
 .venv/bin/python -m evals.run_step3b_evals     # 离线评测（录制的模型响应，不花钱）
 ```
 
-2026-12-26 在 MySQL / Redis / ES 可用、挂载完整攻略快照的隔离环境中，使用非敏感
+2026-12-28 在 MySQL / Redis / ES 可用、挂载完整攻略快照的隔离环境中，使用非敏感
 占位 `ARK_API_KEY=test-key`、`DASHSCOPE_API_KEY=test-key` 运行，当前基线为后端
-**1722 passed / 4 skipped / 0 failed**；前端 **47 个测试文件、314 passed**，
+**1619 passed / 4 skipped / 0 failed**；前端 **47 个测试文件、317 passed**，
 `npm run build` 通过。4 个跳过分别是：Kimi 模型不匹配、未配置
 `ANTHROPIC_API_KEY`、天翼出行 live 测试，以及默认跳过的 LLM live 测试；后两者
 分别需要 `TIANYI_TRAVEL_LIVE=1`、`TRIPFLOW_LLM_LIVE=1` 和各自有效 Key 显式开启。

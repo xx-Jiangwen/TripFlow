@@ -628,6 +628,18 @@ class StateReducer:
         start = _as_date(state.get("start_date"))
         end = _as_date(state.get("end_date"))
         if start is None or end is None:
+            current = state.days
+            if (
+                end is not None
+                and "end_date" in touched
+                and current.is_set()
+                and not current.is_locked
+            ):
+                # A duration carried over without a start date is stale once
+                # an explicit end date arrives. Clear it so the later start
+                # date can derive the actual range, while an explicit days
+                # patch in this turn remains authoritative via the guard above.
+                setattr(state, "days", FieldValue())
             return
         if not (
             "end_date" in touched

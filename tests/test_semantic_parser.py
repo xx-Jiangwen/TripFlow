@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
 
 import pytest
@@ -153,3 +154,11 @@ def test_semantic_parser_prompt_keeps_single_city_preferences_out_of_route_draft
     )
     assert "游玩偏好写 travel_state.interests" in SYSTEM_PROMPT
     assert "不为单城游玩偏好新建 route_draft" in SYSTEM_PROMPT
+
+
+def test_semantic_parser_prompt_excludes_preference_patch_target_and_numbers_rules():
+    assert '"target": "travel_state|route_draft|trip"' in SYSTEM_PROMPT
+    assert '"target": "travel_state|route_draft|trip|preference"' not in SYSTEM_PROMPT
+    assert re.findall(r"(?m)^(\d+)\. ", SYSTEM_PROMPT) == [
+        str(number) for number in range(1, 15)
+    ]
