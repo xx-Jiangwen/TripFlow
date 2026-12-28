@@ -887,7 +887,11 @@ class MemoryStore:
         This is the only conversational preference write path.  It contains no
         natural-language matching: evidence and scope are checked here, strict
         canonical values come from :mod:`src.memory.preferences`, and all
-        candidates in one turn commit in one transaction.
+        candidates in one turn commit in one transaction.  It never calls the
+        relation classifier, even when ``memory.semantic.llm_relation`` is on:
+        near-but-different canonical values follow the deterministic decision
+        table and are left for maintenance semantic merge to question later.
+        ``llm`` remains accepted for call-site compatibility but is unused.
         """
         outcome = ExplicitWriteOutcome()
         expanded: list[tuple[CanonicalPreference, PreferenceCandidate, bool]] = []
@@ -1073,91 +1077,6 @@ class MemoryStore:
                 ) if active else WritePlan("create", create=True, reason="no_existing")
 
                 classifier = "semantic_typed"
-                band_candidates = [
-                    item for item in existing_memories
-                    if item.similarity is not None
-                    and item.similarity >= float(thresholds["near"])
-                    and item.key != preference.key
-                ]
-                if (
-                    explicit
-                    and bool(thresholds.get("llm_relation"))
-                    and llm is not None
-                    and category in MULTI_VALUED_CATEGORIES
-                    and not candidate.correction
-                    and plan.relation in {"same?", "compatible"}
-                    and band_candidates
-                ):
-                    ranked = sorted(
-                        band_candidates,
-                        key=lambda item: (
-                            item.similarity
-                            if item.similarity is not None else -1.0,
-                            item.updated_at or "",
-                        ),
-                        reverse=True,
-                    )[:3]
-                    new_payload = {
-                        "category": category,
-                        "value": preference.human_value,
-                        "canonical": (
-                            canonical_phrase(category, preference.value)
-                            or preference.human_value
-                        ),
-                        "polarity": value_polarity(category, preference.value),
-                        "quote": quote,
-                    }
-                    existing_payload = [
-                        {
-                            "id": item.id,
-                            "category": item.category,
-                            "value": human_value(item.category, item.value),
-                            "canonical": (
-                                canonical_phrase(item.category, item.value) or ""
-                            ),
-                            "polarity": item.polarity,
-                            "quote": item.quote,
-                        }
-                        for item in ranked
-                    ]
-                    relation_map = await classify_relations_with_llm(
-                        llm, new_payload, existing_payload,
-                    )
-                    classifier = "llm_relation"
-                    plan = WritePlan(
-                        "compatible",
-                        create=True,
-                        reason="row7_llm_relation_fallback",
-                    )
-                    if relation_map is not None:
-                        chosen = next(
-                            (
-                                (item, relation_map.get(item.id))
-                                for item in ranked
-                                if relation_map.get(item.id) in {"same", "conflict"}
-                            ),
-                            None,
-                        )
-                        if chosen is None:
-                            plan.reason = "row7_llm_relation_compatible"
-                        else:
-                            chosen_item, relation = chosen
-                            plan = WritePlan(
-                                (
-                                    "same?"
-                                    if relation == "same" else "conflict"
-                                ),
-                                create=True,
-                                question_kind=(
-                                    "same" if relation == "same" else "conflict"
-                                ),
-                                question_against=chosen_item.id,
-                                reason=(
-                                    "row6_llm_relation_same"
-                                    if relation == "same"
-                                    else "row6_llm_relation_conflict"
-                                ),
-                            )
 
                 # Inferred or low-confidence output is never allowed to replace
                 # or reinterpret a confirmed preference.  It only adds a

@@ -79,6 +79,8 @@
 
 记忆问题复用 `need_input` 卡片，但不暂停本轮回复；一次只保留一个问题，若 Turn Resolver 已在等用户回答，就不发记忆问题并保留两条，在追踪里记录 `skipped_resolver_pending`。回答是宿主处理，不调用模型：改成新的 → 归档旧条目；同一个意思 → 归档新条目并把新原话并入旧条目证据；两条都留、其他回复或不回复 → 两条都保留，问题只问一次。
 
+对话写链每轮只有 semantic resolver 一次自然语言模型调用：`MemoryStore.apply_semantic_preferences` 不调用关系分类模型，即使 `memory.semantic.llm_relation=true` 或调用方传入 `llm` 也不会发起 `memory_relation` 请求。近邻但规范值不同的候选完全按上面的确定性决策表处理：同极性相似度 ≥ `same` 时按 row 6 问「是同一个意思吗」，其余按 `compatible` 新建，两条都保留，不会静默覆盖已确认 `active`；明确纠错只归档目标旧项。近似候选的二次判断留给维护任务（见「语义合并问题」），由它在运行期调用关系分类器后再询问。
+
 每轮实际生效的记忆随 SSE `memory_applied` 事件返回 `[{id, category, value, text}]`（`text` 是 `human_value`，如「不吃海鲜」），只要本轮应用了记忆就发送、不依赖「已记住」提示是否由宿主追加；前端按 id 渲染撤销卡片（如「已记住：不吃海鲜」）；撤销调用 `DELETE /api/memory/{id}`（软删除为 `archived`），只移除被撤销的那张卡片。
 
 匹配阈值在 `config/config.yaml` 的 `memory.semantic` 下（`near=0.40`、`same=0.86`），可用环境变量 `TRIPFLOW_SEMANTIC_NEAR`、`TRIPFLOW_SEMANTIC_SAME` 覆盖；`same=0.86` 来自 `--canonical` 的 row-6 子集网格（0.01 步长）。离线复现：
@@ -104,8 +106,9 @@ python scripts/audit_memory.py --restore /secure/path/memory-backup.json
 默认输出包含机器可读 `summary/issues` 和可读 `report`。`--apply` 必须显式给新备份
 路径，在锁定事务内先写 0600 备份，只归档明确噪声，保留有效的
 `user_explicit`/`user_confirmed` active 项；不确定值仅报告。真实库 apply 必须由
-owner 确认，测试只用 `tripflow_test`。旧 Stage 2B 配置和录制评测保留作历史兼容，
-不再触发运行时第二轮解析或关系模型。
+owner 确认，测试只用 `tripflow_test`。旧 Stage 2B 配置和录制评测保留作历史兼容：
+旧 `llm_parse` 与后台抽取不参与对话写链，`llm_relation` 只控制维护任务的语义合并分类，
+不再触发对话写链（`apply_semantic_preferences`）的关系模型调用。
 
 离线复现 2B 门控（默认读录制输出，`--live --record` 才调用模型）：
 
@@ -118,7 +121,7 @@ owner 确认，测试只用 `tripflow_test`。旧 Stage 2B 配置和录制评测
 
 ### 压缩与遗忘（切片 1–4）
 
-- **行程生命周期**：`src/lifecycle.py` 用规则把行程分成规划中 / 进行中 / 已结束，依据归档时间、手动结束、结束日期、出发后 14 天窗口（有排期时取最后排期日）和 180 天无更新。行程详情/列表带 `lifecycle_state`，可在行程页「标记为已结束」，也可以「恢复为进行中」（`POST /api/trips/{id}/activate`）；手动结束随后撤回时，按 `user_marked` 归档的记忆会由维护任务恢复（`trip_deleted` 不可恢复）。
+- **行程生命周期**：`src/lifecycle.py` 用规则把行程分成规划中 / 进行中 / 已结束，依据归档时间、手动结束、结束日期、出发后 14 天窗口（有排期时取最后排期日）和 180 天无更新。数据库中的 naive DATETIME（`archived_at`、`updated_at`）按 UTC 解释并转换为 `Asia/Shanghai` 日历日，再判断归档/手动结束/180 天不活跃日期边界（回归用例 `tests/test_lifecycle_timezone.py`）。行程详情/列表带 `lifecycle_state`，可在行程页「标记为已结束」，也可以「恢复为进行中」（`POST /api/trips/{id}/activate`）；手动结束随后撤回时，按 `user_marked` 归档的记忆会由维护任务恢复（`trip_deleted` 不可恢复）。
 - **过期与归档**：`memory_items.expires_at`（迁移 `011_memory_expiry.sql`）按规则计算：行程结束的记忆 +30 天（删行程为 0 天）、无行程的 trip 记忆 +180 天、待确认 proposal +14 天，全局记忆不过期。读路径（`list_items(status=active|proposed)`、上下文召回）过滤已过期行，但不写入数据库；后台维护任务负责归档并写入 `evidence.forgotten`。
 - **恢复与彻底删除**：归档项在偏好页「已归档」区显示原因和时间，可恢复（`PATCH status: active`）；彻底删除调用 `DELETE /api/memory/{id}/purge`（`DELETE /api/memory/archived/purge` 清空已归档），MySQL 删除与 outbox `delete` 同一事务，ES worker 随后删除文档；归档超过 90 天的项由维护任务清理。`python -m src.memory.maintenance --reconcile-index --dry-run` 可打印 ES 中 MySQL 已不存在的文档数。
 - **上下文压缩**：`render_memory_context` 把同一类别超过 5 条的活跃记忆压成一行规范值摘要（如 `- [diet] 不吃 海鲜；不吃 辣`），未知规范值保留各自一行；`active_for_context` 的预算按渲染后的文本估算。
@@ -127,7 +130,7 @@ owner 确认，测试只用 `tripflow_test`。旧 Stage 2B 配置和录制评测
 
 ### 语义合并与忘记命令（切片 5–6）
 
-- **语义合并问题**：维护任务在过期/恢复/清理/精确合并之后，对多值类别（饮食、行动能力、兴趣）的活跃记忆用相似度找规范值不同的候选对（全局跨行程、trip 仅同 `trip_id`；每用户每次最多 `memory.semantic.merge_pairs_per_run` 对，默认 5，环境变量 `TRIPFLOW_SEMANTIC_MERGE_PAIRS_PER_RUN` 可覆盖；未知 key 不参与）。`--dry-run` 只打印候选对，不调用分类模型也不写问题；真实运行在 `llm_relation` 开启且配置了 LLM 时调用现有关系分类器，`same` / `conflict` 写入 `memory_merge_questions`（迁移 `012_memory_merge_questions.sql`），`compatible` 或失败/无效输出不建问题。一次聊天最多问一个问题：有 open 或超过 30 天的 asked 问题时在下一轮通过 `need_input` 卡片询问，标记 asked；下一轮不是回答则关闭卡片且 30 天内不再问。回答由宿主处理、无模型调用：「同一个意思」归档新条目并把它合并进旧条目；「保留旧的 / 保留新的」归档另一条；「两条都留」关闭问题且不删除。任一条目不再活跃时问题标 stale。
+- **语义合并问题**：维护任务在过期/恢复/清理/精确合并之后，对多值类别（饮食、行动能力、兴趣）的活跃记忆用相似度找规范值不同的候选对（全局跨行程、trip 仅同 `trip_id`；每用户每次最多 `memory.semantic.merge_pairs_per_run` 对，默认 5，环境变量 `TRIPFLOW_SEMANTIC_MERGE_PAIRS_PER_RUN` 可覆盖；未知 key 不参与）。`--dry-run` 只打印候选对，不调用分类模型也不写问题；真实运行在 `llm_relation` 开启且配置了 LLM 时调用现有关系分类器，`same` / `conflict` 写入 `memory_merge_questions`（迁移 `012_memory_merge_questions.sql`），`compatible` 或失败/无效输出不建问题。这里的 `llm_relation` 与关系分类器只属于维护任务，不参与对话写链；对话写链每轮只有 semantic resolver 一次语义解析调用。一次聊天最多问一个问题：有 open 或超过 30 天的 asked 问题时在下一轮通过 `need_input` 卡片询问，标记 asked；下一轮不是回答则关闭卡片且 30 天内不再问。回答由宿主处理、无模型调用：「同一个意思」归档新条目并把它合并进旧条目；「保留旧的 / 保留新的」归档另一条；「两条都留」关闭问题且不删除。任一条目不再活跃时问题标 stale。
 - **忘记命令**：宿主保留对明确 forget/never 语句的分类处理（精确类别词、第一人称与非疑问约束），命中后归档该类别所有 active/proposed 记忆并写 `evidence.forgotten.reason=user_requested`，`never` 同时写 `memory_suppressions`。抑制在同轮阻断统一语义偏好写入；`propose` 兼容入口也检查同一表。遗忘只做归档与抑制，不向助手回复追加提示；偏好页「恢复记录」解除抑制。这里保留的是用户要求的宿主动作，不用于识别新的长期偏好。
 
 ## 快速开始
@@ -203,14 +206,14 @@ MySQL / Redis，并要求 `localhost:9200` 已有健康 ES；没有时脚本报�
 ```bash
 TRIPFLOW_XHS_DIR="$PWD/data/xhs_travel_dataset" \
   .venv/bin/python -m pytest tests -q           # 后端全量测试
-(cd frontend && npm test && npm run build)      # 前端测试与生产构建
+(cd frontend && npm test && npm run build)      # 前端测试与生产构建（Vitest 用 --maxWorkers=2 限制测试并发，仅影响测试）
 
 .venv/bin/python -m evals.run_step3b_evals     # 离线评测（录制的模型响应，不花钱）
 ```
 
 2026-12-28 在 MySQL / Redis / ES 可用、挂载完整攻略快照的隔离环境中，使用非敏感
 占位 `ARK_API_KEY=test-key`、`DASHSCOPE_API_KEY=test-key` 运行，当前基线为后端
-**1631 passed / 4 skipped / 0 failed**；前端 **47 个测试文件、317 passed**，
+**1632 passed / 4 skipped / 0 failed**；前端 **47 个测试文件、317 passed**，
 `npm run build` 通过。4 个跳过分别是：Kimi 模型不匹配、未配置
 `ANTHROPIC_API_KEY`、天翼出行 live 测试，以及默认跳过的 LLM live 测试；后两者
 分别需要 `TIANYI_TRAVEL_LIVE=1`、`TRIPFLOW_LLM_LIVE=1` 和各自有效 Key 显式开启。
@@ -281,4 +284,5 @@ docs/superpowers/  设计稿、实施方案、报告与截图
 
 - 设计稿：`docs/superpowers/specs/2026-12-08-chat-plugin-agent-design.md`
 - 架构与契约：`ARCHITECTURE.md`、`docs/AGENT_CONTRACTS.md`
+- v1.1 发布说明：`docs/RELEASE_NOTES_v1.1.0.md`
 - 实施报告与截图：`docs/superpowers/reports/`

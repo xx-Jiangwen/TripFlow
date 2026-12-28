@@ -378,29 +378,66 @@ def _semantic_relation(**overrides: Any) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("relation", "expected_question", "expected_applied_count"),
-    [
-        ("same", "same", 1),
-        ("conflict", "conflict", 1),
-        ("compatible", None, 1),
-    ],
-)
-async def test_relation_mapping_asks_or_creates_without_silent_merge_or_replace(
-    trip_pool, relation, expected_question, expected_applied_count,
+@pytest.mark.parametrize("llm_relation", [True, False])
+async def test_semantic_write_chain_never_calls_relation_classifier(
+    trip_pool, llm_relation,
 ):
-    user = f"relation-map-{relation}"
+    user = f"relation-write-off-{llm_relation}"
     base = MemoryStore(trip_pool)
     old = (await base.apply_semantic_preferences(
         user,
         [_candidate("interest", {"description": "参观博物馆"}, "我喜欢参观博物馆")],
         user_text="我喜欢参观博物馆",
     )).applied[0]
-    fake = MemoryPurposeLLM([
-        _relation_response(old.id, relation),
-    ])
+    # Even a scripted "conflict" response must never be requested at write time.
+    fake = MemoryPurposeLLM([_relation_response(old.id, "conflict")])
     store = MemoryStore(
         trip_pool, search=FakeSearch({user: [(old.id, 0.70)]}),
+        semantic=_semantic_relation(llm_relation=llm_relation),
+    )
+    outcome = await store.apply_semantic_preferences(
+        user,
+        [_candidate("interest", {"description": "逛博物馆"}, "我喜欢逛博物馆")],
+        user_text="我喜欢逛博物馆",
+        llm=fake,
+    )
+    assert fake.calls == []
+    assert all(call["purpose"] != "memory_relation" for call in fake.calls)
+
+    # Near-but-different canonical value: deterministic row-7 compatible keeps
+    # the new candidate and leaves the confirmed active row untouched.
+    assert len(outcome.applied) == 1
+    new_id = outcome.applied[0].id
+    assert new_id != old.id
+    assert outcome.archived == []
+    assert outcome.questions == []
+    assert outcome.trace[0]["relation"] == "compatible"
+    assert outcome.trace[0]["reason"] == "row7_multi_valued_compatible"
+    assert outcome.trace[0]["classifier"] == "semantic_typed"
+    active = await store.list_items(user, status="active")
+    assert {item.id for item in active} == {old.id, new_id}
+    old_after = await store.get(user, old.id)
+    assert old_after.status == "active"
+    assert old_after.value == {"description": "参观博物馆"}
+    assert old_after.evidence["quotes"] == ["我喜欢参观博物馆"]
+    new_after = await store.get(user, new_id)
+    assert new_after.value == {"description": "逛博物馆"}
+
+
+@pytest.mark.asyncio
+async def test_semantic_write_chain_high_similarity_asks_same_without_model(
+    trip_pool,
+):
+    user = "relation-write-high-sim"
+    base = MemoryStore(trip_pool)
+    old = (await base.apply_semantic_preferences(
+        user,
+        [_candidate("interest", {"description": "参观博物馆"}, "我喜欢参观博物馆")],
+        user_text="我喜欢参观博物馆",
+    )).applied[0]
+    fake = MemoryPurposeLLM([_relation_response(old.id, "conflict")])
+    store = MemoryStore(
+        trip_pool, search=FakeSearch({user: [(old.id, 0.95)]}),
         semantic=_semantic_relation(),
     )
     outcome = await store.apply_semantic_preferences(
@@ -409,40 +446,61 @@ async def test_relation_mapping_asks_or_creates_without_silent_merge_or_replace(
         user_text="我喜欢逛博物馆",
         llm=fake,
     )
-    assert len(fake.calls) == 1
-    call = fake.calls[0]
-    assert call["purpose"] == "memory_relation"
-    assert call["kwargs"]["response_format"] == {"type": "json_object"}
-    new_payload = call["payload"]["new_statement"]
-    assert new_payload["category"] == "interest"
-    assert new_payload["value"] == "喜欢 逛博物馆"
-    assert new_payload["polarity"] == "positive"
-    assert new_payload["canonical"] == "兴趣 喜欢 逛博物馆"
-    assert new_payload["quote"] == "我喜欢逛博物馆"
-    existing_payload = call["payload"]["existing"][0]
-    assert existing_payload["id"] == old.id
-    assert existing_payload["value"] == "喜欢 参观博物馆"
-    assert existing_payload["polarity"] == "positive"
-    assert existing_payload["quote"] == "我喜欢参观博物馆"
-
-    assert len(outcome.applied) == expected_applied_count
+    assert fake.calls == []
+    assert len(outcome.applied) == 1
     new_id = outcome.applied[0].id
     assert new_id != old.id
     assert outcome.archived == []
-    if expected_question is None:
-        assert outcome.questions == []
-        assert outcome.trace[0]["relation"] == "compatible"
-        assert outcome.trace[0]["classifier"] == "llm_relation"
-    else:
-        assert len(outcome.questions) == 1
-        assert outcome.questions[0].kind == expected_question
-        assert outcome.questions[0].existing_id == old.id
-        assert outcome.questions[0].new_id == new_id
-        assert outcome.trace[0]["classifier"] == "llm_relation"
+    assert len(outcome.questions) == 1
+    assert outcome.questions[0].kind == "same"
+    assert outcome.questions[0].existing_id == old.id
+    assert outcome.questions[0].new_id == new_id
+    assert outcome.trace[0]["relation"] == "same?"
+    assert outcome.trace[0]["reason"] == "row6_multi_valued_high_similarity"
+    assert outcome.trace[0]["classifier"] == "semantic_typed"
     active = await store.list_items(user, status="active")
     assert {item.id for item in active} == {old.id, new_id}
     old_after = await store.get(user, old.id)
+    assert old_after.status == "active"
+    assert old_after.value == {"description": "参观博物馆"}
     assert old_after.evidence["quotes"] == ["我喜欢参观博物馆"]
+
+
+@pytest.mark.asyncio
+async def test_semantic_write_chain_correction_archives_target_without_model(
+    trip_pool,
+):
+    user = "relation-write-correction"
+    base = MemoryStore(trip_pool)
+    old = (await base.apply_semantic_preferences(
+        user,
+        [_candidate("diet", {"restriction": "海鲜"}, "我不吃海鲜")],
+        user_text="我不吃海鲜",
+    )).applied[0]
+    fake = MemoryPurposeLLM([_relation_response(old.id, "same")])
+    store = MemoryStore(
+        trip_pool, search=FakeSearch({user: [(old.id, 0.95)]}),
+        semantic=_semantic_relation(),
+    )
+    outcome = await store.apply_semantic_preferences(
+        user,
+        [_candidate(
+            "diet", {"accepts": "海鲜"}, "我其实能吃海鲜了", correction=True,
+        )],
+        user_text="我其实能吃海鲜了",
+        llm=fake,
+    )
+    assert fake.calls == []
+    assert outcome.archived == [old.id]
+    assert outcome.questions == []
+    assert outcome.trace[0]["relation"] == "correction"
+    assert outcome.trace[0]["reason"] == "row4_correction_target"
+    assert outcome.trace[0]["classifier"] == "semantic_typed"
+    assert (await store.get(user, old.id)).status == "archived"
+    new_id = outcome.applied[0].id
+    new_after = await store.get(user, new_id)
+    assert new_after.status == "active"
+    assert new_after.value == {"accepts": "海鲜"}
 
 
 @pytest.mark.asyncio
@@ -871,7 +929,7 @@ async def test_retired_parse_fallback_never_writes_or_calls_model(api_pool, monk
 
 
 @pytest.mark.asyncio
-async def test_runtime_relation_trace_records_purpose_and_question(
+async def test_runtime_write_chain_makes_no_relation_call_and_keeps_both(
     api_pool, monkeypatch,
 ):
     monkeypatch.setenv("TRIPFLOW_SEMANTIC_LLM_PARSE", "false")
@@ -893,28 +951,23 @@ async def test_runtime_relation_trace_records_purpose_and_question(
     )
     events = await _post("我喜欢逛博物馆", "relation-api-owner")
     assert _event(events, "done") == [{"reason": "completed"}]
-    assert _event(events, "need_input") == [{
-        "question": (
-            "你之前记的是『喜欢 参观博物馆』，这次说的是『喜欢 逛博物馆』。"
-            "要改成新的，还是两条都留？"
-        ),
-        "options": ["改成新的", "两条都留"],
-        "field": "memory",
-        "input_type": "text",
-    }]
-    assert len(memory_llm.calls) == 1
-    assert memory_llm.calls[0]["purpose"] == "memory_relation"
+    assert _event(events, "need_input") == []
+    assert len(resolver.calls) == 1
+    assert memory_llm.calls == []
+    assert all(
+        call["purpose"] != "memory_relation" for call in memory_llm.calls
+    )
     traces = await TurnTraceStore(api_pool).rows(user_id="relation-api-owner", days=1)
     spans = [span for row in traces for span in row["spans"]]
-    assert any(
-        span.get("purpose") == "memory_relation"
-        and span.get("name") == "fake-memory-llm"
-        and span.get("status") == "OK"
-        and span.get("total_tokens") == 6
-        for span in spans
-    )
+    assert all(span.get("purpose") != "memory_relation" for span in spans)
     active = await base.list_items("relation-api-owner", status="active")
     assert len(active) == 2
+    new_items = [item for item in active if item.id != old.id]
+    assert len(new_items) == 1
+    assert new_items[0].value == {"description": "逛博物馆"}
+    old_after = await base.get("relation-api-owner", old.id)
+    assert old_after.status == "active"
+    assert old_after.evidence["quotes"] == ["我喜欢参观博物馆"]
 
 
 # ---------------------------------------------------------------------------

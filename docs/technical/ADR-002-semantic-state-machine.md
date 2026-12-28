@@ -131,7 +131,17 @@ category + scope 去重；active 冲突沿用 `decide_write` 的确认保护，�
 目标旧行，不能原地覆盖已确认事实。敏感类别仍要求原话引文，抑制/遗忘先于写入。
 
 对话写链不再调用 `rules.explicit_memories`、`extract_after_reply` 或
-`memory_propose`，唯一自然语言解析是 semantic resolver。`memory_propose` 从主
+`memory_propose`，唯一自然语言解析是 semantic resolver：每轮只有这一次语义解析
+模型调用。`apply_semantic_preferences` 也不再调用 `classify_relations_with_llm`，
+即使 `memory.semantic.llm_relation=true` 或调用方传入 `llm` 也不会发起“第二次”
+关系分类请求（不存在 `purpose=memory_relation` 的写链调用）；近邻但规范值不同的
+候选按确定性决策表处理——同极性相似度达到 `same` 时问「同一个意思吗」，其余按
+`compatible` 新建并保留两条，不静默覆盖已确认 `active`，明确纠正只归档目标旧项。
+近似候选留给维护任务（maintenance semantic merge）用关系分类器判断后再询问；
+`classify_relations_with_llm` 与旧 2B 直写兼容面（`apply_explicit_detailed`）仅保留给
+维护任务、历史评测和兼容测试，不是对话写链来源。
+
+`memory_propose` 从主
 Agent schema、工具列表和处理中移除；后台二次抽取为无操作兼容面，消除重复与无证据
 噪声。旧 helper 仅保留给隔离兼容测试或 canonical 复用，不是写入来源。
 
