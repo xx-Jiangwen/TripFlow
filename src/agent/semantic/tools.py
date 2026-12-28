@@ -72,6 +72,28 @@ def _iso_date(value: Any) -> date | None:
         return None
 
 
+def _derived_end_date(values: Mapping[str, Any]) -> date | None:
+    """Derive the inclusive last day from already-confirmed host facts."""
+    start = _iso_date(values.get("start_date"))
+    days = values.get("days")
+    if start is None or type(days) is not int:
+        return None
+    return start + timedelta(days=max(0, days - 1))
+
+
+def _grounded_in_text(value: Any, user_text: str) -> bool:
+    """Require every proposed preference/value to occur in user text."""
+    text = str(user_text or "")
+    if isinstance(value, str):
+        return value in text
+    if isinstance(value, (list, tuple)):
+        return bool(value) and all(
+            isinstance(item, str) and bool(item.strip()) and item in text
+            for item in value
+        )
+    return str(value) in text
+
+
 class ToolBoundary:
     """Validate actual tool arguments immediately before a host/plugin call."""
 
@@ -281,10 +303,9 @@ class ToolBoundary:
             str(value) for key in ("start_date", "end_date")
             if (value := state_values.get(key))
         }
-        start = _iso_date(state_values.get("start_date"))
-        days = state_values.get("days")
-        if start and type(days) is int:
-            state_dates.add((start + timedelta(days=max(0, days - 1))).isoformat())
+        derived_end = _derived_end_date(state_values)
+        if derived_end is not None:
+            state_dates.add(derived_end.isoformat())
         grounded = parsed.isoformat() in state_dates or parsed.isoformat() in str(user_text or "")
         if not grounded:
             return ToolBoundaryIssue(
@@ -399,8 +420,21 @@ def validate_delegate_constraints(
         "start_date": draft.get("start_date", known.get("start_date")),
         "end_date": draft.get("end_date", known.get("end_date")),
     }
+    # For a single-city trip the draft may not exist yet. The inclusive last
+    # day is still a host-derived consequence of two confirmed facts, not a
+    # new fact supplied by the model.
+    if expected.get("end_date") is None:
+        derived_end = _derived_end_date({
+            "start_date": expected.get("start_date"),
+            "days": expected.get("days_total"),
+        })
+        expected["end_date"] = (
+            derived_end.isoformat() if derived_end is not None else None
+        )
     aliases = {
         "dest": ("dest", "city"),
+        "city": ("dest", "city"),
+        "destination": ("dest", "city"),
         "origin": ("origin",),
         "days": ("days", "days_total"),
         "days_total": ("days_total", "days"),
@@ -422,10 +456,16 @@ def validate_delegate_constraints(
                     str(key),
                 )
             continue
-        # Empty collections and the host's party defaults are not model-created
-        # facts. Every other newly invented value needs a user quote.
-        if value not in ([], {}, "", None, 1, "大床房") and str(value) not in str(
-            user_text or "",
+        # Empty collections and schema defaults are not model-created facts.
+        # Every other newly invented value needs a user quote; a preference
+        # list is grounded item by item rather than by its Python repr.
+        is_default = (
+            (type(value) is int and value == 1)
+            or value == "大床房"
+            or (key == "return_to_origin" and value is True)
+        )
+        if value not in ([], {}, "", None) and not is_default and not _grounded_in_text(
+            value, user_text,
         ):
             return ToolBoundaryIssue(
                 "ungrounded_argument",

@@ -145,6 +145,87 @@ def test_planner_constraints_cannot_fill_an_unconfirmed_missing_value():
     assert issue.code in {"ungrounded_argument", "missing_required_argument"}
 
 
+def test_planner_constraints_accept_confirmed_aliases_and_derived_end_date():
+    issue = validate_delegate_constraints(
+        "delegate_trip_planner",
+        {
+            "request": "按已确认信息生成广州 4 天逐日行程",
+            "constraints": {
+                "city": "广州",
+                "dest": "广州",
+                "origin": "成都",
+                "days": 4,
+                "days_total": 4,
+                "start_date": "2027-01-10",
+                "end_date": "2027-01-13",
+                "travelers": 1,
+                "preferences": ["不吃辣"],
+                "return_to_origin": True,
+            },
+        },
+        state=_state(
+            origin="成都",
+            dest="广州",
+            start_date="2027-01-10",
+            days=4,
+        ),
+        route_draft=None,
+        user_text="成都出发，2027-01-10 出发，4 天行程，1 人出行，不吃辣",
+        today=TODAY,
+    )
+    assert issue is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_code"),
+    [
+        ("end_date", "2027-01-14", "argument_conflict"),
+        ("preferences", ["海鲜"], "ungrounded_argument"),
+    ],
+)
+def test_planner_constraints_still_reject_unconfirmed_values(
+    field, value, expected_code,
+):
+    issue = validate_delegate_constraints(
+        "delegate_trip_planner",
+        {"constraints": {field: value}},
+        state=_state(
+            origin="成都",
+            dest="广州",
+            start_date="2027-01-10",
+            days=4,
+        ),
+        route_draft=None,
+        user_text="成都出发，2027-01-10 出发，4 天行程，1 人出行，不吃辣",
+        today=TODAY,
+    )
+    assert issue is not None
+    assert issue.code == expected_code
+    assert issue.field == field
+
+
+def test_planner_request_text_is_not_evidence_for_an_unconfirmed_preference():
+    issue = validate_delegate_constraints(
+        "delegate_trip_planner",
+        {
+            "request": "按适中节奏安排，不吃辣",
+            "constraints": {"preferences": ["不吃辣"]},
+        },
+        state=_state(
+            origin="成都",
+            dest="广州",
+            start_date="2027-01-10",
+            days=4,
+        ),
+        route_draft=None,
+        user_text="成都出发，2027-01-10 出发，4 天行程",
+        today=TODAY,
+    )
+    assert issue is not None
+    assert issue.code == "ungrounded_argument"
+    assert issue.field == "preferences"
+
+
 @pytest.mark.parametrize("tool", ["artifact_get", "memory_propose", "load_skill"])
 def test_non_transport_builtin_calls_do_not_get_travel_defaults(tool):
     assert validate_tool_call(
